@@ -43,8 +43,18 @@ Design: `docs/05-design-notes/hcp.md` (§4.2, §4.3, §5.2, §8, §9.4).
   the observer *after* the acknowledgement, so a host that stops on it never
   cuts the acknowledgement off.
 - **Renewal.** A persistent grant's token is renewed (`hcp/grants/renew`,
-  signed, no token) when under a minute is left; a refused renewal ends the
-  handle and is never retried.
+  signed, no token) when under a minute is left. Only a final refusal
+  (`Refusal::is_final`) ends the handle; the check of a restored grant follows
+  the same rule. Any other is
+  `HcpError::PutOff`: the handle and its record stay, nothing is served, and
+  the VTA is not asked before `retryAfter` (an hour at most) or a wait that
+  doubles from 1 second to 5 minutes. The client never asks again by itself.
+  The developer kit's `packages/hcp` has the same rule: change both.
+  A held request asked again has the opposite default
+  (`Refusal::keeps_a_held_request`): it stays held, with the same waits, only
+  when the VTA could not answer (`unavailable`, `internalError`,
+  `indeterminate`) or marks the refusal `retryable: true`. Anything else ends
+  it, so a request that can never succeed does not look open for good.
 - **Wording belongs to the host.** Errors and statuses are typed; a host words
   them for its own audience (`vta-mcp/src/hcp.rs` maps them to tool errors with
   a `next` step). Do not put tool names or model instructions here.

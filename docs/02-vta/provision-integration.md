@@ -387,11 +387,11 @@ What it does:
    store and the operator publishes it wherever (S3, nginx, GitHub
    Pages) later.
 5. Mints the long-term admin DID if `adminTemplate` is set.
-6. Writes the admin ACL row.
-7. Issues a `VtaAuthorizationCredential` signed with the VTA's key.
-8. HPKE-seals a `TemplateBootstrapPayload` (integration keys, admin
+6. Issues a `VtaAuthorizationCredential` signed with the VTA's key.
+7. HPKE-seals a `TemplateBootstrapPayload` (integration keys, admin
    keys, webvh log, VTA trust bundle, VC) to the VP holder's X25519
    derivation.
+8. Writes the admin ACL row, once the bundle is sealed.
 9. Writes the armored bundle to `--out` and prints the SHA-256 digest
    plus provisioning summary.
 
@@ -901,12 +901,13 @@ pub enum TemplateOutput {
     // Grow here as new template kinds need new side-outputs.
 }
 
+/// Proves nothing by itself: whoever makes the bundle chooses all three.
+/// Checked against the VTA DID known from elsewhere, see below.
 pub struct VtaTrustBundle {
     pub vta_did: String,
     pub vta_did_document: serde_json::Value,
-    /// For `did:webvh` VTAs — raw `did.jsonl` so the integration can
-    /// replay the log and verify the doc independently. None for
-    /// self-resolving methods like `did:key`.
+    /// For `did:webvh` VTAs — raw `did.jsonl`, which the document is
+    /// verified by. None for self-resolving methods like `did:key`.
     pub vta_did_log: Option<String>,
 }
 ```
@@ -1031,9 +1032,10 @@ look up `secrets[credentialSubject.id]` to find the matching keys.
 1. Parse the armored bundle, run sealed-transfer integrity checks
    (digest matches `--expect-digest`).
 2. Verify sealed-transfer producer assertion: `DidSigned` by `vta_did`.
-   Resolve `vta_did` offline via the `VtaTrustBundle` (replay
-   `vta_did_log` to verify the shipped doc; extract assertion key;
-   verify signature over producer pubkey + bundle digest).
+   The integration must know `vta_did` from elsewhere; the one in the
+   bundle is compared with it. Work its document out from that DID
+   ([what an offline check covers](#what-an-offline-check-covers)),
+   and verify the signature by it.
 3. Open the HPKE envelope (integration's X25519 secret, derived
    from the Ed25519 seed it kept at request-creation time).
 4. Deserialize `TemplateBootstrapPayload`.
@@ -1067,6 +1069,32 @@ authoritative channel.
 tolerance as the VP's. The VC's `validFrom` is checked with the same
 skew. This is a verifier-library default; we rely on
 `affinidi-data-integrity`'s defaults rather than overriding.
+
+### What an offline check covers
+
+`verify_template_bootstrap` in `vta-sdk` works the VTA's document out from
+the DID the integration expects, and never takes it from the bundle as it is:
+
+- `did:webvh`: the log in the bundle is replayed. The bundle is refused if
+  the log is missing, does not verify, belongs to another DID, says that the
+  DID is deactivated, or gives another document than the one in the bundle.
+- `did:key`: the DID is the key.
+- Any other method: refused, because its document has to be resolved.
+
+Its limits:
+
+- An old log verifies too. A log that ends before a later key change still
+  gives the earlier key, and nothing in the bundle shows that. The
+  out-of-band digest, or resolving the DID, does.
+- The witness proofs of a DID log are not in the bundle, so
+  `verify_template_bootstrap` refuses a log that names witnesses.
+- A `did:key` VTA signs bundles as `#sealed-transfer-0`, a key that a
+  `did:key` does not give. The VC can be checked, that signature cannot.
+
+`pnm bootstrap open` and `vta bootstrap open` with `--expect-vta-did` say
+which of these were checked. What could not be checked, such as a DID with
+witnesses, is accepted only with `--expect-digest` and is not called
+verified. Without the digest nothing is called verified.
 
 ## Admin-DID rollover (optional)
 
@@ -1574,8 +1602,8 @@ Inside:
    store to prevent replay.
 9. Armor, digest, return.
 
-Persistence: admin ACL row written atomically with the seal (same
-pattern as `vta context provision`). Integration DID + log cached in
+Persistence: the admin ACL row is written once the bundle is sealed, so a
+run that fails before then leaves the caller's own entry as it was. Integration DID + log cached in
 the VTA's webvh store (existing schema) so `GET /did/{did}/log` can
 serve it later.
 

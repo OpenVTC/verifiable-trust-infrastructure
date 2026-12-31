@@ -290,10 +290,23 @@ signing one proof and is unaffected.
 A commit signer needs neither. `keys/sign-sshsig/0.1` signs an SSHSIG statement
 — the VTA builds the bytes from a digest and a namespace — so its result verifies
 as an SSHSIG signature and as nothing else, and it is gated on its own narrow
-capability, `sign-sshsig` (every role that derives `sign` derives it, and `sign`
-is accepted in its place). `did-git-sign` uses it; narrow its credential to it
-with `pnm acl update <did> --capabilities sign-sshsig`. Each signature is audited
+capability, `sign-sshsig` (every role that derives `sign` derives it).
+`did-git-sign` uses it; narrow its credential to it with
+`pnm acl update <did> --capabilities sign-sshsig`. Each signature is audited
 as `keys.sign-sshsig` with the namespace and the digest.
+
+An entry whose list names `sign` but not `sign-sshsig` still signs SSHSIG for
+now: the VTA logs a warning once a day for each such caller, with the command to
+run, and marks the audit rows `capability=sign`. **A later release refuses it.**
+`sign` cannot otherwise yield an SSHSIG signature, because `keys/sign` payloads
+are framed under the VTA's own signing domain. The VTA changes no entry itself.
+`--capabilities` replaces the list, so state what the entry should keep:
+
+```bash
+pnm acl get <did>                                        # what it lists now
+pnm acl update <did> --capabilities <existing>,sign-sshsig
+pnm acl update <did> --capabilities sign-sshsig          # if it only signs commits
+```
 
 Nor does a verifier whose key stays in the VTA. `keys/sign-jws/0.1`
 returns a compact JWS: the VTA sets `alg` from the key (ES256 for P-256, EdDSA
@@ -302,7 +315,7 @@ for Ed25519), refuses the header members it sets or never signs (`alg`, `crit`,
 builds the signing input itself. `keys/sign-csr/0.1` returns a PKCS#10 request
 for a P-256 or Ed25519 key, built from a structured subject and optional
 alternative names, so a CA can certify a key that never leaves. Each is gated on
-its own capability — `sign-jws`, `sign-csr` — and, unlike SSHSIG, **`sign` is not
+its own capability — `sign-jws`, `sign-csr` — and **`sign` is not
 accepted in their place**: this VTA frames `keys/sign` payloads under its own
 signing domain, so `sign` cannot yield a JWS or a certificate request, and the
 specifications say such a custodian should not widen it into one. Every role that
@@ -471,7 +484,12 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
 > entry that became a holder later, and never under `key-export`. A key
 > revoked for compromise has no hold and is released to no one. A retiring
 > signing key (nothing to decrypt), and a key a change being published removes,
-> are withheld. A planned rotation's staged successor goes to the holder of
+> are withheld. While such a change is unfinished and the DID's document still
+> lists the key for a use no other active key serves, the answer is the
+> framework's `unavailable` instead of a bundle without it: the holder keeps
+> its keys and asks again. When the plan that was removing the key is gone and
+> its mark stayed, only that key is withheld; an alert and an audit row name
+> `vta key-roles marks lift`. A planned rotation's staged successor goes to the holder of
 > record, as `state: staged`, so it holds the key before the switch.
 >
 > A DID for which this VTA holds no key material is answered with an empty
@@ -722,7 +740,19 @@ pnm acl create --did <service-did> --role initiator --contexts gw \
   Only a did:webvh (or its did:scid presentation) that the VTA mints in that
   create, every key derived under the context's own base and key agreement
   on its own key: a create naming a signing or key-agreement key, a
-  document, a log or a template is refused. The set is audited
+  document or a log is refused, and so is any template but the built-in
+  `context-signer-ml-dsa-87` without variables, which gives a context that
+  only signs an ML-DSA-87 key.
+
+  A create through `vta/webvh/dids/create` makes a level-1 identity, which has
+  no `messaging` key for `context-messaging-release` to release. A service that
+  needs those keys creates a level-2 identity with `vta/dids/create`: preview,
+  then apply with the `previewId`. On a context in its reach with no primary
+  DID the new identity becomes it, and no step-up is asked for: VTI-KEY-180
+  recommends one at level 2, and this grant is for opening contexts
+  unattended (VTI-CTX-043).
+
+  The set is audited
   `context.primary_did_set` (entry, context, DID); a refusal
   `context.did_create_denied`, with a security alert. A sub-service holds
   the capability only while every writer up to the service root still does.

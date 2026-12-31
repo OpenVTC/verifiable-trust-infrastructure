@@ -633,7 +633,7 @@ Investigated: the claim builder (`OpState::person`, `id_token_claims`, `add_prof
 
 ### R9. Pending logouts are not backed up
 
-- **Where:** README section 11.
+- **Where:** README section 12.
 - **Assumption:** the provider's store is ephemeral (step 4, O5), so a restore loses the records and pending deliveries; a
   person removed during the outage is refused at every provider step but not logged out of apps that had sessions.
 - **Reason:** adding the store to backup contradicts O5.

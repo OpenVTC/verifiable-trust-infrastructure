@@ -814,6 +814,39 @@ async fn keep_credential(
     Ok(())
 }
 
+/// `id`'s record as it is held now, for a change whose caller has waited for the
+/// provider: none for a connector removed, or being removed, meanwhile. Called under
+/// [`WRITE_LOCK`].
+async fn still_held(ks: &KeyspaceHandle, id: &str) -> Result<Connector, Refusal> {
+    match get(ks, id).await? {
+        Some(c) if c.state == ConnectorState::Removing => Err(Refusal::Removing),
+        Some(c) => Ok(c),
+        None => Err(Refusal::NotFound),
+    }
+}
+
+/// `held` with what `changed` made of `first`, so that a change read before a wait
+/// takes nothing back that another made during it.
+fn onto(
+    held: &Connector,
+    first: &Connector,
+    changed: &Connector,
+) -> Result<Connector, serde_json::Error> {
+    let mut out = serde_json::to_value(held)?;
+    let (first, changed) = (serde_json::to_value(first)?, serde_json::to_value(changed)?);
+    if let (Some(out), Some(first), Some(changed)) =
+        (out.as_object_mut(), first.as_object(), changed.as_object())
+    {
+        for (k, v) in changed.iter().filter(|(k, v)| first.get(*k) != Some(v)) {
+            out.insert(k.clone(), v.clone());
+        }
+        for k in first.keys().filter(|k| !changed.contains_key(*k)) {
+            out.remove(k);
+        }
+    }
+    serde_json::from_value(out)
+}
+
 async fn credential(
     state: &AppState,
     c: &Connector,
@@ -2062,7 +2095,7 @@ pub async fn complete(
     now: SystemTime,
 ) -> Result<Connector, Refusal> {
     let id = str_of(p, "connectorId").unwrap_or_default();
-    let mut c = visible_one(state, auth, id).await?;
+    let c = visible_one(state, auth, id).await?;
     let Some(grant) = pending_grant(state, &c).await? else {
         return Err(Refusal::NotFound);
     };
@@ -2152,23 +2185,34 @@ pub async fn complete(
         }
         return Err(e.into());
     }
+    let lock = WRITE_LOCK.lock().await;
+    // As it is now: its choices may have changed, or it may be gone.
+    let mut c = match still_held(&state.calendar_ks, id).await {
+        Ok(now) => now,
+        Err(e) => {
+            drop(lock);
+            if c.provider == Provider::Google {
+                provider::google_revoke(refresh).await;
+            }
+            return Err(e);
+        }
+    };
     keep_credential(state, &mut c, refresh).await?;
     // The credential was issued to this client: every refresh uses it from now on.
     c.client_id = Some(client.client_id.clone());
     c.client_builtin = cfg.is_builtin(&client.client_id);
-    ACCESS.lock().await.insert(
-        c.connector_id.clone(),
-        (tokens.access_token.clone(), tokens.expires_at),
-    );
     c.scopes = tokens.scopes.clone();
     c.flow = Some(Flow::AuthorizationCode);
     c.state = ConnectorState::Active;
     c.attempts = 0;
     c.next_attempt_at = None;
     c.updated_at = now;
-    let _g = WRITE_LOCK.lock().await;
     put(&state.calendar_ks, &c).await?;
-    drop(_g);
+    drop(lock);
+    ACCESS.lock().await.insert(
+        c.connector_id.clone(),
+        (tokens.access_token.clone(), tokens.expires_at),
+    );
     audit(
         state,
         if renewal {
@@ -2205,6 +2249,7 @@ pub async fn update(
     if c.state == ConnectorState::Removing {
         return Err(Refusal::Removing);
     }
+    let first = c.clone();
     let changes = [
         "label",
         "coverage",
@@ -2315,6 +2360,8 @@ pub async fn update(
         ));
         changed.push("reauthorize");
     }
+    // Kept with the record, once it is known to be held still.
+    let mut secret = None;
     if let Some(sealed) = str_of(p, "caldavPassword") {
         let (Some(endpoint), Some(username)) =
             (c.caldav_endpoint.clone(), c.caldav_username.clone())
@@ -2332,7 +2379,7 @@ pub async fn update(
         };
         dav.home().await.map_err(caldav_fault)?;
         crate::auth::standing::recheck(auth).await?;
-        keep_credential(state, &mut c, &password).await?;
+        secret = Some(password);
         if c.state == ConnectorState::ReauthorizationRequired {
             c.state = ConnectorState::Active;
             c.attempts = 0;
@@ -2346,7 +2393,7 @@ pub async fn update(
         let address = open_ics_address(state, sealed).await?;
         check_ics(&address).await?;
         crate::auth::standing::recheck(auth).await?;
-        keep_credential(state, &mut c, &address).await?;
+        secret = Some(address);
         if matches!(
             c.state,
             ConnectorState::ReauthorizationRequired | ConnectorState::Failing
@@ -2354,17 +2401,31 @@ pub async fn update(
             c.state = ConnectorState::Active;
             c.attempts = 0;
         }
-        // Read from the new address at once.
-        c.last_read_at = None;
         address_replaced = true;
         changed.push("address");
+    }
+    let _g = WRITE_LOCK.lock().await;
+    // What was not asked to change is taken as it stands now, the sweeper's calendars and
+    // another's choices alike, never as read above.
+    let held = match still_held(&state.calendar_ks, &c.connector_id).await {
+        Ok(held) => held,
+        Err(e) => {
+            // Nothing is left behind of the grant begun for it.
+            erase(state, &auth_key(&c.connector_id)).await?;
+            erase(state, &device_key(&c.connector_id)).await?;
+            return Err(e);
+        }
+    };
+    c = onto(&held, &first, &c).map_err(|e| Refusal::Store(e.to_string()))?;
+    if let Some(secret) = &secret {
+        keep_credential(state, &mut c, secret).await?;
     }
     // Item 4: reading turned off discards what was read (VTI-CAL-111).
     if !c.busy.enabled {
         state.calendar_ks.remove(busy_key(&c.connector_id)).await?;
         c.last_read_at = None;
-    } else if !was_reading {
-        // Read once at once.
+    } else if !was_reading || address_replaced {
+        // Read at once.
         c.last_read_at = None;
     }
     c.updated_at = now;
@@ -2372,12 +2433,6 @@ pub async fn update(
     c.next_attempt_at = None;
     // Each context written now, with its calendar's name (VTI-CAL-127 – 129).
     let targets = written_contexts(state, &c).await;
-    let _g = WRITE_LOCK.lock().await;
-    // The calendars are the sweeper's: taken as they stand now, never as read above.
-    if let Some(fresh) = get(&state.calendar_ks, &c.connector_id).await? {
-        c.calendar = fresh.calendar;
-        c.calendars = fresh.calendars;
-    }
     if c.provider.writes() && c.calendar.is_none() && !c.provisioning {
         // A context added is `creating` and one dropped `removing` in this very answer; nothing
         // more is written into a dropped one (VTI-CAL-128, 129).

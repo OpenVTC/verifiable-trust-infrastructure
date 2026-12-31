@@ -11,7 +11,7 @@ use crate::acl::delegation::{self, DelegationReview};
 use crate::acl::{AdminAuthority, AdminRole, VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
 use crate::ceremony::EffectPlan;
 use crate::groups::bindings;
-use crate::members::{Member, get_member, store_member};
+use crate::members::{Member, get_member, pseudonym, store_member};
 use crate::server::AppState;
 use crate::test_support::{TEST_VTC_DID, TestVtc};
 
@@ -416,4 +416,280 @@ async fn a_completed_move_is_settled() {
         let left = state.acl_ks.prefix_keys(b"move-pending:".to_vec()).await;
         assert!(left.unwrap().is_empty(), "swapped {swapped}");
     }
+}
+
+const COMMUNITY: &str = TEST_VTC_DID;
+
+/// Bind `person` to `member` as an accepted provider's credential does, or as
+/// a statement of the community's own does.
+async fn bind(
+    state: &AppState,
+    person: &str,
+    member: &str,
+    statement: Option<uuid::Uuid>,
+) -> Result<(), AppError> {
+    let ks = &state.members_ks;
+    match statement {
+        None => pseudonym::claim(ks, COMMUNITY, person, member).await,
+        Some(id) => pseudonym::claim_for_statement(ks, COMMUNITY, person, member, id)
+            .await
+            .map(|_| ()),
+    }
+}
+
+async fn bound_to(state: &AppState, person: &str) -> Option<pseudonym::PseudonymClaim> {
+    pseudonym::holder(&state.members_ks, COMMUNITY, person)
+        .await
+        .unwrap()
+}
+
+/// A member's personhood bindings follow them to a new DID, whichever task
+/// moves them: one membership per person holds as before, and what released a
+/// binding still does.
+#[tokio::test]
+async fn personhood_bindings_follow_the_member() {
+    for swapped in [true, false] {
+        let vtc = vtc().await;
+        let state = &vtc.state;
+        let m = member(state, AdminAuthority::none()).await;
+        let other = member(state, AdminAuthority::none()).await;
+        let new = Party::new();
+        let statement = uuid::Uuid::new_v4();
+        bind(state, "p-1", &m.did, None).await.unwrap();
+        bind(state, "p-2", &m.did, Some(statement)).await.unwrap();
+        bind(state, "p-other", &other.did, None).await.unwrap();
+        let before = [bound_to(state, "p-1").await, bound_to(state, "p-2").await];
+
+        move_by(swapped, state, &m, &new).await;
+
+        for (person, before) in ["p-1", "p-2"].into_iter().zip(before) {
+            let expected = pseudonym::PseudonymClaim {
+                member_did: new.did.clone(),
+                ..before.unwrap()
+            };
+            assert_eq!(bound_to(state, person).await, Some(expected));
+            bind(state, person, &new.did, None).await.expect("theirs");
+            bind(state, person, &other.did, None)
+                .await
+                .expect_err("one membership per person");
+        }
+        assert!(
+            !pseudonym::is_bound(&state.members_ks, &m.did)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            bound_to(state, "p-other").await.unwrap().member_did,
+            other.did
+        );
+    }
+}
+
+/// Revoking a statement releases the binding it made, wherever its member is.
+#[tokio::test]
+async fn a_statement_releases_its_binding_after_a_move() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let (m, new) = (member(state, AdminAuthority::none()).await, Party::new());
+    let statement = uuid::Uuid::new_v4();
+    bind(state, "p-1", &m.did, Some(statement)).await.unwrap();
+    move_by(true, state, &m, &new).await;
+    let freed = pseudonym::release_for_statement(&state.members_ks, statement).await;
+    assert_eq!(freed.unwrap(), 1);
+    assert!(bound_to(state, "p-1").await.is_none());
+}
+
+/// Whoever has a DID after a member left it has none of that member's
+/// bindings, and purging them releases only their own.
+#[tokio::test]
+async fn the_next_holder_of_a_did_has_no_binding_from_it() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let _admin = member(state, AdminAuthority::community_admin()).await;
+    let (m, new) = (member(state, AdminAuthority::none()).await, Party::new());
+    bind(state, "p-1", &m.did, None).await.unwrap();
+    move_by(false, state, &m, &new).await;
+    let depart = |did: &str, disposition: &str| EffectPlan::Depart {
+        subject: did.into(),
+        disposition: Some(disposition.into()),
+    };
+    // The DID is free for another entry once this one is gone.
+    crate::ceremony::apply(state, depart(&new.did, "tombstone"), "did:key:zRemover")
+        .await
+        .unwrap();
+
+    let entry = VtcAclEntry::new(
+        &m.did,
+        VtcRole::Member,
+        AdminAuthority::none(),
+        "did:key:vtc-install",
+    );
+    store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+    store_member(&state.members_ks, &Member::fresh(&m.did))
+        .await
+        .unwrap();
+    assert!(
+        !pseudonym::is_bound(&state.members_ks, &m.did)
+            .await
+            .unwrap()
+    );
+    bind(state, "p-1", &m.did, None)
+        .await
+        .expect_err("somebody else's");
+    bind(state, "p-2", &m.did, None).await.expect("their own");
+
+    crate::ceremony::apply(state, depart(&m.did, "purge"), "did:key:zRemover")
+        .await
+        .unwrap();
+    assert!(bound_to(state, "p-2").await.is_none());
+    assert_eq!(bound_to(state, "p-1").await.unwrap().member_did, new.did);
+}
+
+/// A move that is refused leaves the bindings where they were, and one back to
+/// the DID the member had takes them back.
+#[tokio::test]
+async fn bindings_stay_on_a_refused_move_and_return_on_one_back() {
+    for swapped in [true, false] {
+        let vtc = vtc().await;
+        let state = &vtc.state;
+        let m = member(state, AdminAuthority::none()).await;
+        let (new, former) = (Party::new(), Party::new());
+        let mut record = Member::fresh(&former.did);
+        record.tombstone();
+        store_member(&state.members_ks, &record).await.unwrap();
+        bind(state, "p-1", &m.did, None).await.unwrap();
+
+        let refused = if swapped {
+            swap(state, &m, &former).await
+        } else {
+            rotate(state, &m, &former).await
+        };
+        assert!(refused.is_err());
+        assert_eq!(bound_to(state, "p-1").await.unwrap().member_did, m.did);
+
+        move_by(swapped, state, &m, &new).await;
+        move_by(swapped, state, &new, &m).await;
+        assert_eq!(bound_to(state, "p-1").await.unwrap().member_did, m.did);
+    }
+}
+
+/// A member record that is there already keeps both the record and the bindings
+/// where they are: they move together or not at all.
+#[tokio::test]
+async fn bindings_move_with_the_member_record_or_not_at_all() {
+    use crate::members::storage::{MemberMove, move_member};
+    let vtc = vtc().await;
+    let ks = &vtc.state.members_ks;
+    let (old, taken) = ("did:key:zOld", "did:key:zTaken");
+    for did in [old, taken] {
+        store_member(ks, &Member::fresh(did)).await.unwrap();
+    }
+    bind(&vtc.state, "p-1", old, None).await.unwrap();
+    let moved = move_member(ks, old, taken).await.unwrap();
+    assert_eq!(moved, MemberMove::TargetExists);
+    assert_eq!(bound_to(&vtc.state, "p-1").await.unwrap().member_did, old);
+
+    // An entry of the access list alone has no record, and may have a binding.
+    ks.remove(format!("members:{old}")).await.unwrap();
+    let moved = move_member(ks, old, "did:key:zNew").await.unwrap();
+    assert_eq!(moved, MemberMove::NoMember);
+    let held = bound_to(&vtc.state, "p-1").await.unwrap();
+    assert_eq!(held.member_did, "did:key:zNew");
+}
+
+/// Interrupted right after the entry moved, the bindings follow when the move
+/// is completed, once; purged before that, the member leaves none behind.
+#[tokio::test]
+async fn bindings_follow_when_an_interrupted_move_is_completed() {
+    for purged in [false, true] {
+        let vtc = vtc().await;
+        let state = &vtc.state;
+        let (m, new) = (member(state, AdminAuthority::none()).await, Party::new());
+        bind(state, "p-1", &m.did, None).await.unwrap();
+        interrupted(state, &m, &new).await;
+        assert_eq!(bound_to(state, "p-1").await.unwrap().member_did, m.did);
+        if purged {
+            let plan = EffectPlan::Depart {
+                subject: new.did.clone(),
+                disposition: Some("purge".into()),
+            };
+            crate::ceremony::apply(state, plan, "did:key:zRemover")
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            crate::admin_actions::sweep_once(state).await.unwrap();
+            let held = bound_to(state, "p-1").await.map(|c| c.member_did);
+            assert_eq!(held, (!purged).then(|| new.did.clone()));
+        }
+    }
+}
+
+/// A binding the new DID has already is kept beside those that arrive.
+#[tokio::test]
+async fn bindings_that_meet_are_all_kept() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let (m, new) = (member(state, AdminAuthority::none()).await, Party::new());
+    let statement = uuid::Uuid::new_v4();
+    bind(state, "p-1", &m.did, None).await.unwrap();
+    bind(state, "p-2", &new.did, Some(statement)).await.unwrap();
+    let there = bound_to(state, "p-2").await;
+    move_by(true, state, &m, &new).await;
+    assert_eq!(bound_to(state, "p-1").await.unwrap().member_did, new.did);
+    assert_eq!(bound_to(state, "p-2").await, there);
+    let freed = pseudonym::release_for_member(&state.members_ks, &new.did).await;
+    assert_eq!(freed.unwrap(), 2);
+}
+
+/// A statement revoked while its member moves releases the binding all the same,
+/// and does not keep the member from moving.
+#[tokio::test]
+async fn a_binding_released_during_a_move_does_not_come_back() {
+    const N: usize = 30;
+    let vtc = vtc().await;
+    let ks = &vtc.state.members_ks;
+    let (old, new) = ("did:key:zOld", "did:key:zNew");
+    store_member(ks, &Member::fresh(old)).await.unwrap();
+    let statements: Vec<_> = (0..N).map(|_| uuid::Uuid::new_v4()).collect();
+    for (n, id) in statements.iter().enumerate() {
+        bind(&vtc.state, &format!("p-{n}"), old, Some(*id))
+            .await
+            .unwrap();
+    }
+    let releasing = async {
+        for id in &statements {
+            let freed = pseudonym::release_for_statement(ks, *id).await;
+            assert_eq!(freed.unwrap(), 1);
+        }
+    };
+    let moving = async {
+        tokio::task::yield_now().await;
+        crate::members::storage::move_member(ks, old, new).await
+    };
+    let (moved, ()) = tokio::join!(moving, releasing);
+    moved.expect("the member moves");
+    assert!(get_member(ks, new).await.unwrap().is_some());
+    for did in [old, new] {
+        assert!(!pseudonym::is_bound(ks, did).await.unwrap());
+    }
+}
+
+/// Releasing a statement's binding waits for a member who is moving: read before
+/// the move and removed after it, the binding would no longer be found.
+#[tokio::test]
+async fn a_statements_release_waits_for_a_move() {
+    let vtc = vtc().await;
+    let ks = &vtc.state.members_ks;
+    let statement = uuid::Uuid::new_v4();
+    bind(&vtc.state, "p", "did:key:zHolder", Some(statement))
+        .await
+        .unwrap();
+    let moving = crate::members::storage::edit_lock().await;
+    let release = pseudonym::release_for_statement(ks, statement);
+    tokio::pin!(release);
+    let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut release).await;
+    assert!(early.is_err(), "{early:?}");
+    drop(moving);
+    assert_eq!(release.await.unwrap(), 1);
 }

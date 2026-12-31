@@ -1903,6 +1903,17 @@ fn every_builtin_still_declares_the_historical_key_pair() {
             continue;
         }
 
+        // Publishes its ML-DSA-87 key only: the Ed25519 update key stays out of
+        // the document, and a context that only signs has no key agreement.
+        if *name == "context-signer-ml-dsa-87" {
+            assert_eq!(tpl.schema_version, 2);
+            assert_eq!(slots[SLOT_SIGNING].algorithms, vec!["ed25519".to_string()]);
+            assert!(!slots[SLOT_SIGNING].publish);
+            assert!(!slots.contains_key(SLOT_KA));
+            assert_eq!(slots["issuer"].algorithms, vec!["mldsa87".to_string()]);
+            continue;
+        }
+
         // `vtc-host` less its post-quantum slot: v2 because it is derived from
         // `vtc-host`, and declaring exactly the historical pair.
         if *name == "vtc-host-classical" {

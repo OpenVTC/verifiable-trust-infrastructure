@@ -43,7 +43,10 @@ planning-review D2 (VP-only assert).
 2. Verify the VP's `holder` matches the path-DID.
 3. Verify the VP's `DataIntegrityProof` against the member's
    resolved `#key-0` (via the workspace DID resolver).
-4. Run `extract_vp_claims` (Phase 2 M2.6) → policy input.
+4. Verify each credential in the VP as a join does (issuer proof,
+   validity, revocation status, subject is the member), leave out
+   any that fails, and run `extract_vp_claims` (Phase 2 M2.6) on
+   the rest → policy input.
 5. Eval `personhood.rego`. On `deny` → `403
    personhood-policy-denied`.
 6. Write `Member.personhood = true`,

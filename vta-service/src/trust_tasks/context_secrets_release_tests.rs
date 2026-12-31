@@ -1181,10 +1181,10 @@ async fn vti_ctx_033_an_imported_key_is_refused() {
     assert_refused(&h, &holder, fetch(&h, &holder).await, "not-derived").await;
 }
 
-/// Item 4, VTI-CTX-034: a revoked key, and a key a pending retirement holds
-/// (retiring), are left out without refusing; the rest is released.
+/// Item 4, VTI-CTX-034: a revoked key is left out without refusing; the rest
+/// is released.
 #[tokio::test]
-async fn vti_ctx_034_revoked_and_retiring_keys_are_left_out() {
+async fn vti_ctx_034_revoked_keys_are_left_out() {
     let h = H::new().await;
     let did = level1(&h, 1).await;
     let holder = holder_of(&h, &did).await;
@@ -1192,24 +1192,6 @@ async fn vti_ctx_034_revoked_and_retiring_keys_are_left_out() {
         k.status = vta_sdk::keys::KeyStatus::Revoked;
     })
     .await;
-    let (out, _) = fetch(&h, &holder).await;
-    assert_eq!(out.unwrap(), vec![vm(&did, "key-0")]);
-
-    let h = H::new().await;
-    let did = level1(&h, 1).await;
-    let holder = holder_of(&h, &did).await;
-    h.state
-        .keys_ks
-        .insert_raw(
-            format!(
-                "{}{}",
-                crate::operations::dids::role_keys::RETIRE_PENDING_PREFIX,
-                vm(&did, "key-1")
-            ),
-            b"{}".to_vec(),
-        )
-        .await
-        .unwrap();
     let (out, _) = fetch(&h, &holder).await;
     assert_eq!(out.unwrap(), vec![vm(&did, "key-0")]);
 }
@@ -2439,6 +2421,63 @@ async fn through_spine(h: &H, auth: &AuthClaims, body: &[u8]) -> Value {
     serde_json::from_slice::<Value>(&out.body).expect("a response document")
 }
 
+/// 2.0 Conformance item 1 through the spine: a caller with an ML-DSA
+/// authentication key is answered when that key made the proof, alone or as
+/// one proof of a set (what `vta-sdk` sends), and refused when it made none or
+/// its proof does not verify.
+#[tokio::test]
+async fn vti_ctx_035_v2_through_the_spine_an_ml_dsa_proof_may_be_one_of_a_set() {
+    use vta_sdk::did_peer::{PqSignatureLevel, mint_pq_client_peer_with, pq_client_holder_key};
+    for level in [PqSignatureLevel::MlDsa65, PqSignatureLevel::MlDsa87] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        set_context_did(&h, &did).await;
+        let peer = mint_pq_client_peer_with(None, level, false).unwrap();
+        entry(
+            &h,
+            &peer.did,
+            &[CONTEXT],
+            vec![Capability::ContextSecretsRelease],
+        )
+        .await
+        .unwrap();
+        let auth = auth_as(&peer.did, Role::Initiator, &[CONTEXT]);
+        let holder = pq_client_holder_key(&peer).unwrap();
+        let vta_did = h.state.config.read().await.vta_did.clone().unwrap();
+        // The answer to a fresh request whose proof set `edit` changed.
+        let ask = async |edit: fn(&mut Vec<Value>)| {
+            let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+            let mut doc = v2_doc(&peer.did, CONTEXT, &pk.to_multibase());
+            doc.recipient = Some(vta_did.clone());
+            vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &holder)
+                .await
+                .unwrap();
+            let mut doc = serde_json::to_value(&doc).unwrap();
+            let proofs = doc["proof"].as_array_mut().expect("a proof set");
+            assert_eq!(proofs.len(), 2);
+            assert_eq!(proofs[0]["cryptosuite"], "eddsa-jcs-2022");
+            edit(proofs);
+            through_spine(&h, &auth, &serde_json::to_vec(&doc).unwrap()).await
+        };
+
+        let set = ask(|_| {}).await;
+        assert_eq!(code(&set), "", "{level:?}: {set}");
+        assert!(set["payload"]["sealedSecrets"].is_string(), "{set}");
+
+        let ml_dsa_alone = ask(|p| drop(p.remove(0))).await;
+        assert_eq!(code(&ml_dsa_alone), "", "{level:?}: {ml_dsa_alone}");
+
+        let classical_alone = ask(|p| p.truncate(1)).await;
+        assert_eq!(code(&classical_alone), "permissionDenied");
+        assert!(classical_alone.to_string().contains("ML-DSA"));
+
+        // The Ed25519 proof still verifies; the ML-DSA one is over other bytes.
+        let forged = ask(|p| p[1]["created"] = json!("2020-01-01T00:00:00Z")).await;
+        assert_eq!(code(&forged), "proofInvalid", "{level:?}: {forged}");
+        assert!(forged["payload"].get("sealedSecrets").is_none());
+    }
+}
+
 /// 2.0 *Retries* through the spine: a duplicate is dispatched again
 /// ([`reissued_on_redelivery`]) and answered from the DID's current keys, and
 /// no response — no sealed bundle — is kept in the accepted-document record.
@@ -2468,6 +2507,88 @@ async fn vti_ctx_035_v2_through_the_spine_a_duplicate_is_evaluated_again() {
             "a response kept under {}",
             String::from_utf8_lossy(&key)
         );
+    }
+}
+
+/// 2.0 Conformance item 1 through the spine, for a caller that signs with
+/// Ed25519 alone: refused when its document also lists an ML-DSA JWK, or an
+/// `AKP` JWK that cannot be read, under `authentication`, and the refusal
+/// names that method. The same caller without that method is answered.
+#[tokio::test]
+async fn vti_ctx_035_v2_through_the_spine_a_jwk_authentication_key_is_read() {
+    use affinidi_crypto::ml_dsa::{ParameterSet, public_jwk};
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    set_context_did(&h, &did).await;
+    let vta_did = h.state.config.read().await.vta_did.clone().unwrap();
+    let key = ParameterSet::MlDsa87.generate(Some(&[0x5a; 32]));
+    let ml_dsa = json!(public_jwk(ParameterSet::MlDsa87, &key.public_bytes).unwrap());
+    let mut without_pub = ml_dsa.clone();
+    without_pub.as_object_mut().unwrap().remove("pub");
+    let mut unknown_alg = ml_dsa.clone();
+    unknown_alg["alg"] = json!("ML-DSA-99");
+
+    for (host, jwk) in [
+        ("classical", None),
+        ("ml-dsa", Some(ml_dsa)),
+        ("without-pub", Some(without_pub)),
+        ("unknown-alg", Some(unknown_alg)),
+    ] {
+        let caller = format!("did:web:{host}.example");
+        let (seed_did, seed, _) = vta_sdk::did_key::generate_did_key().unwrap();
+        let mut document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": caller,
+            "verificationMethod": [{
+                "id": format!("{caller}#key-0"), "type": "Multikey", "controller": caller,
+                "publicKeyMultibase": seed_did.strip_prefix("did:key:").unwrap(),
+            }],
+            "authentication": [format!("{caller}#key-0")],
+        });
+        if let Some(jwk) = &jwk {
+            let pq = json!({
+                "id": format!("{caller}#pq"), "type": "JsonWebKey", "controller": caller,
+                "publicKeyJwk": jwk,
+            });
+            document["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(pq);
+            document["authentication"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(format!("{caller}#pq")));
+        }
+        let mut resolver = h.state.did_resolver.clone().unwrap();
+        resolver
+            .add_did_document(&caller, serde_json::from_value(document).unwrap())
+            .await;
+        entry(
+            &h,
+            &caller,
+            &[CONTEXT],
+            vec![Capability::ContextSecretsRelease],
+        )
+        .await
+        .unwrap();
+
+        let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        let mut doc = v2_doc(&caller, CONTEXT, &pk.to_multibase());
+        doc.recipient = Some(vta_did.clone());
+        let holder =
+            vta_sdk::trust_task_sign::HolderKey::new(format!("{caller}#key-0"), seed).unwrap();
+        vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &holder)
+            .await
+            .unwrap();
+        let auth = auth_as(&caller, Role::Initiator, &[CONTEXT]);
+        let answer = through_spine(&h, &auth, &serde_json::to_vec(&doc).unwrap()).await;
+        if jwk.is_none() {
+            assert_eq!(code(&answer), "", "{host}: {answer}");
+            assert!(answer["payload"]["sealedSecrets"].is_string(), "{answer}");
+        } else {
+            assert_eq!(code(&answer), "permissionDenied", "{host}: {answer}");
+            assert!(answer.to_string().contains(&format!("{caller}#pq")));
+        }
     }
 }
 
@@ -2725,50 +2846,146 @@ async fn vti_ctx_034_v2_a_planned_rotation_in_progress_refuses_nothing() {
     assert!(!states(&open_v2(&b, &secret)).contains_key(&vm(&did, "key-1")));
 }
 
-/// A key a change being published removes (a `retire_pending:` mark) is
-/// "about to be removed" — `retiring` under 2.0 — and withheld, not refused:
-/// to the holder of record and under `key-export` alike.
+/// Mark `keys` of `did` as removed by the unfinished plan `plan`.
+async fn mark_leaving(h: &H, did: &str, plan: &str, keys: &[&str]) {
+    crate::operations::dids::role_keys::mark_keys_pending_retirement(
+        &h.state.keys_ks,
+        plan,
+        did,
+        keys,
+        crate::clock::now_secs(),
+    )
+    .await
+    .unwrap();
+}
+
+/// 2.0 *Conformance* item 8: while a change that removes keys the DID's
+/// document still lists is unfinished, and no active key serves their use, the
+/// release is the framework's `unavailable` — never a bundle without them, to
+/// the holder of record and under `key-export` alike. No `bundleVersion` is
+/// used, and once the change is given up the same keys are released again.
 #[tokio::test]
-async fn vti_ctx_034_v2_a_key_being_removed_is_withheld_not_refused() {
+async fn an_unfinished_change_answers_unavailable_never_an_incomplete_bundle() {
+    for leaving in [&["key-0", "key-1"][..], &["key-0"], &["key-1"]] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        let holder = holder_of(&h, &did).await;
+        const EXPORTER: &str = "did:key:zContextExporter";
+        let exporter = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
+        let before = opened_by(&h, &holder, HOLDER).await;
+        let ids: Vec<String> = leaving.iter().map(|k| vm(&did, k)).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        hold_plan(&h, &did, "plan-unfinished", "removeKey", ids[0]).await;
+        mark_leaving(&h, &did, "plan-unfinished", &ids).await;
+        for (auth, subject) in [(&holder, HOLDER), (&exporter, EXPORTER)] {
+            let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+            let b = serve_v2(&h, auth, v2_doc(subject, CONTEXT, &pk.to_multibase()), true).await;
+            assert_eq!(code(&b), "unavailable", "{leaving:?} {subject}: {b}");
+        }
+        for id in &ids {
+            h.state
+                .keys_ks
+                .remove(format!(
+                    "{}{id}",
+                    crate::operations::dids::role_keys::RETIRE_PENDING_PREFIX
+                ))
+                .await
+                .unwrap();
+        }
+        let after = opened_by(&h, &holder, HOLDER).await;
+        assert_eq!(states(&after), states(&before));
+        assert_eq!(after["bundleVersion"], before["bundleVersion"]);
+    }
+}
+
+/// A key a revocation removes is withheld without refusing the rest: the
+/// holder must stop using it, whatever its document still lists.
+#[tokio::test]
+async fn a_key_a_revocation_is_removing_is_withheld_and_the_rest_released() {
     let h = H::new().await;
     let did = level1(&h, 1).await;
     let holder = holder_of(&h, &did).await;
-    h.state
-        .keys_ks
-        .insert_raw(
-            format!(
-                "{}{}",
-                crate::operations::dids::role_keys::RETIRE_PENDING_PREFIX,
-                vm(&did, "key-1")
-            ),
-            b"{}".to_vec(),
+    let key_id = vm(&did, "key-1");
+    mark_leaving(&h, &did, "plan-removal", &[&key_id]).await;
+    hold_revocation(&h, &did, &key_id).await;
+    let got = states(&opened_by(&h, &holder, HOLDER).await);
+    assert_eq!(got.keys().collect::<Vec<_>>(), vec![&vm(&did, "key-0")]);
+}
+
+/// A mark no plan owns — a revocation that lapsed, or marks a restore brought
+/// back without their plans — does not end by itself, so it stops nobody else:
+/// the marked key is withheld, the rest is released, and the operator is told
+/// what to do. Lifted, the key is released again.
+#[tokio::test]
+async fn an_orphaned_mark_withholds_its_key_and_releases_the_rest() {
+    use crate::operations::dids::{plans::PlanStore, role_keys::RETIRE_PENDING_PREFIX};
+    for readable in [true, false] {
+        let h = H::new().await;
+        let did = level1(&h, 1).await;
+        let holder = holder_of(&h, &did).await;
+        let key_id = vm(&did, "key-1");
+        let mark = format!("{RETIRE_PENDING_PREFIX}{key_id}");
+        if readable {
+            hold_revocation(&h, &did, &key_id).await;
+            mark_leaving(&h, &did, "plan-removal", &[&key_id]).await;
+            let plans = PlanStore::new(&h.state.dids_plans_ks);
+            assert!(plans.get("plan-removal").await.unwrap().is_some());
+            let rows = h.state.dids_plans_ks.prefix_iter_raw("").await.unwrap();
+            for (row, _) in rows {
+                h.state.dids_plans_ks.remove(row).await.unwrap();
+            }
+        } else {
+            let raw = b"{}".to_vec();
+            h.state.keys_ks.insert_raw(mark.clone(), raw).await.unwrap();
+        }
+        let got = states(&opened_by(&h, &holder, HOLDER).await);
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec![&vm(&did, "key-0")]);
+        let rows = h.state.audit_ks.prefix_iter_raw("").await.unwrap();
+        let audited: String = rows
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .collect();
+        assert!(audited.contains("did.keys.retirementKept"), "{audited}");
+        assert!(
+            audited.contains(&format!("vta key-roles marks lift {key_id}")),
+            "{audited}"
+        );
+
+        h.state.keys_ks.remove(mark).await.unwrap();
+        assert_eq!(states(&opened_by(&h, &holder, HOLDER).await).len(), 2);
+    }
+}
+
+/// The plan `plan-removal`: a revocation of `key_id`.
+async fn hold_revocation(h: &H, did: &str, key_id: &str) {
+    hold_plan(h, did, "plan-removal", "revokeKey", key_id).await;
+}
+
+/// The plan `plan`, whose change does `op` to `key_id`.
+async fn hold_plan(h: &H, did: &str, plan: &str, op: &str, key_id: &str) {
+    crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks)
+        .preview_with_id(
+            vta_key_roles::plan::PlanDraft {
+                type_uri: vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5.into(),
+                subject: vta_key_roles::plan::PlanSubject::Identity {
+                    did: did.to_string(),
+                },
+                caller: "did:key:z6MkInitiator".into(),
+                roles: vec![vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole::Messaging],
+                assurance_level: vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
+                request_digest: "sha256:revocation".into(),
+                base_version_id: None,
+                identity_keys: Vec::new(),
+                preview: json!({ "changes": [{ "op": op, "verificationMethod": key_id }] }),
+                pending_keys: Vec::new(),
+            },
+            plan.into(),
+            None,
+            crate::clock::now_secs(),
+            3_600,
         )
         .await
         .unwrap();
-    for _ in 0..2 {
-        let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
-        let b = serve_v2(
-            &h,
-            &holder,
-            v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
-            true,
-        )
-        .await;
-        assert_eq!(code(&b), "", "{b}");
-        assert_eq!(v2_key_ids(&open_v2(&b, &secret)), vec![vm(&did, "key-0")]);
-    }
-    const EXPORTER: &str = "did:key:zContextExporter";
-    let auth = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
-    let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
-    let b = serve_v2(
-        &h,
-        &auth,
-        v2_doc(EXPORTER, CONTEXT, &pk.to_multibase()),
-        true,
-    )
-    .await;
-    assert_eq!(code(&b), "", "{b}");
-    assert_eq!(v2_key_ids(&open_v2(&b, &secret)), vec![vm(&did, "key-0")]);
 }
 
 // ── The decryption hold (VTI-KEY-236, VTI-CTX-033 item 4) ──
@@ -3192,8 +3409,9 @@ async fn vti_ctx_033_a_hold_for_another_holder_is_an_empty_answer_not_failed_pre
 /// 2.0 *Conformance* item 4, VTI-CTX-033 (#3476 review, L5): a `messaging`
 /// predecessor past its `overlapUntil` whose removal is being published (its
 /// retirement pending) is withheld, not counted withdrawn: a DID whose only
-/// other key is withdrawn is answered with an empty `secrets` array, never
-/// `failedPrecondition` — its hold is recorded only once the change is.
+/// other key is withdrawn is answered `unavailable` until the change is
+/// finished, never `failedPrecondition` — its hold is recorded only once the
+/// change is.
 #[tokio::test]
 async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdrawn() {
     let h = H::new().await;
@@ -3209,42 +3427,23 @@ async fn vti_ctx_033_a_pending_messaging_retirement_past_overlap_is_not_withdraw
     bind_messaging(&h, &did, &key_id).await;
     let now = crate::clock::now_secs();
     schedule(&h, &did, &key_id, "predecessor", now - 600, now - 60).await;
-    crate::operations::dids::role_keys::mark_keys_pending_retirement(
-        &h.state.keys_ks,
-        "plan-removal",
-        &did,
-        &[key_id.as_str()],
-        now,
+    hold_plan(&h, &did, "plan-routine", "removeKey", &key_id).await;
+    mark_leaving(&h, &did, "plan-routine", &[&key_id]).await;
+    let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+    let b = serve_v2(
+        &h,
+        &holder,
+        v2_doc(HOLDER, CONTEXT, &pk.to_multibase()),
+        true,
     )
-    .await
-    .unwrap();
-    let got = states(&opened_by(&h, &holder, HOLDER).await);
-    assert!(got.is_empty(), "withheld, not released: {got:?}");
+    .await;
+    assert_eq!(code(&b), "unavailable", "withheld, not released: {b}");
 
     // A revocation's pending removal records no hold (#3476 re-review,
     // LOW-4): the key is withdrawn, and with every other key withdrawn the
     // DID answers `failedPrecondition`.
-    crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks)
-        .preview_with_id(
-            vta_key_roles::plan::PlanDraft {
-                type_uri: vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5.into(),
-                subject: vta_key_roles::plan::PlanSubject::Identity { did: did.clone() },
-                caller: "did:key:z6MkInitiator".into(),
-                roles: vec![vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole::Messaging],
-                assurance_level: vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
-                request_digest: "sha256:revocation".into(),
-                base_version_id: None,
-                identity_keys: Vec::new(),
-                preview: json!({ "changes": [{ "op": "revokeKey", "verificationMethod": key_id }] }),
-                pending_keys: Vec::new(),
-            },
-            "plan-removal".into(),
-            None,
-            now,
-            3_600,
-        )
-        .await
-        .unwrap();
+    hold_revocation(&h, &did, &key_id).await;
+    mark_leaving(&h, &did, "plan-removal", &[&key_id]).await;
     let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
     let b = serve_v2(
         &h,
@@ -3716,6 +3915,73 @@ async fn vti_ctx_044_only_messaging_keys_are_released() {
         .unwrap();
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     assert_eq!(recorded[0].subject, HOLDER);
+}
+
+/// VTI-CTX-043, VTI-CTX-044: a service holding both capabilities opens a
+/// context unattended — it creates the context's level-2 primary DID and takes
+/// that DID's `messaging` keys, and no other, with no administrator or step-up.
+#[tokio::test]
+async fn vti_ctx_044_a_service_takes_the_messaging_keys_of_the_did_it_created() {
+    let h = H::new().await;
+    entry(
+        &h,
+        HOLDER,
+        &[CONTEXT],
+        vec![
+            Capability::ServiceOwner,
+            Capability::ContextDidCreate,
+            Capability::ContextMessagingRelease,
+        ],
+    )
+    .await
+    .unwrap();
+    let service = auth_as(HOLDER, Role::Initiator, &[CONTEXT]);
+    let create = |payload: Value| async {
+        body(
+            &crate::trust_tasks::dids_create::handle_create(
+                &h.state,
+                &service,
+                doc_with(HOLDER, CREATE, payload),
+            )
+            .await,
+        )
+    };
+    let mut payload = json!({
+        "contextId": CONTEXT,
+        "method": "webvh",
+        "template": "vtc-key-roles",
+        "templateVars": { "URL": "https://vtc.example" },
+        "assuranceLevel": 2,
+        "methodParameters": { "url": "https://vtc.example/" },
+    });
+    let b = create(payload.clone()).await;
+    payload["previewId"] = b["payload"]["preview"]["previewId"].clone();
+    let b = create(payload).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    let did = b["payload"]["did"].as_str().unwrap();
+
+    let (out, rows) = fetch(&h, &service).await;
+    let out = out.unwrap();
+    assert!(!out.is_empty(), "the DID has messaging keys");
+    assert_eq!(rows.released().await, out);
+
+    let document = h.document(did).await;
+    let ids = |relationship: &str| -> Vec<String> {
+        document[relationship]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_str().unwrap().rsplit('#').next().unwrap().to_string())
+            .collect()
+    };
+    for kid in &out {
+        assert!(kid.starts_with(did), "{kid}");
+        let fragment = kid.rsplit('#').next().unwrap().to_string();
+        assert!(ids("keyAgreement").contains(&fragment), "{kid}");
+        for signing in ["authentication", "assertionMethod", "capabilityInvocation"] {
+            assert!(!ids(signing).contains(&fragment), "{kid} in {signing}");
+        }
+    }
 }
 
 /// VTI-CTX-044 item 2: a DID with no key the capability releases — a level-1

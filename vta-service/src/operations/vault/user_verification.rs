@@ -187,6 +187,14 @@ pub enum UvRefusal {
         attempts_remaining: u32,
         locked_until: Option<i64>,
     },
+    /// [`Self::WrongPin`], for a PIN that may have been set with browser plugin
+    /// 0.2.0 and could not be converted
+    /// ([`crate::operations::uv_pin::convert_old_pins`]): the same reason and
+    /// details, and a message that says what to do.
+    WrongOldPin {
+        attempts_remaining: u32,
+        locked_until: Option<i64>,
+    },
     /// The decision has already been spent on a signature.
     Spent,
     /// A remote approval was declined.
@@ -215,9 +223,10 @@ impl UvRefusal {
     pub fn reason(&self) -> &'static str {
         match self {
             UvRefusal::Required => "userVerificationRequired",
-            UvRefusal::Invalid(_) | UvRefusal::WrongPin { .. } | UvRefusal::App(_) => {
-                "userVerificationInvalid"
-            }
+            UvRefusal::Invalid(_)
+            | UvRefusal::WrongPin { .. }
+            | UvRefusal::WrongOldPin { .. }
+            | UvRefusal::App(_) => "userVerificationInvalid",
             UvRefusal::Spent => "userVerificationSpent",
             UvRefusal::Declined => "userVerificationDeclined",
             UvRefusal::Locked { .. } => "userVerificationLocked",
@@ -237,6 +246,12 @@ impl UvRefusal {
             UvRefusal::WrongPin {
                 attempts_remaining, ..
             } => format!("the PIN is wrong; {attempts_remaining} attempt(s) left before a lock"),
+            UvRefusal::WrongOldPin {
+                attempts_remaining, ..
+            } => format!(
+                "the PIN is wrong; {attempts_remaining} attempt(s) left before a lock; {}",
+                crate::operations::uv_pin::OLD_PIN_ADVICE
+            ),
             UvRefusal::Spent => "this user verification has already been used for a signature; \
                  approve the envelope again"
                 .into(),
@@ -255,6 +270,10 @@ impl UvRefusal {
         let mut out = json!({ "reason": self.reason() });
         match self {
             UvRefusal::WrongPin {
+                attempts_remaining,
+                locked_until,
+            }
+            | UvRefusal::WrongOldPin {
                 attempts_remaining,
                 locked_until,
             } => {
@@ -282,6 +301,7 @@ impl UvRefusal {
             self,
             UvRefusal::Invalid(_)
                 | UvRefusal::WrongPin { .. }
+                | UvRefusal::WrongOldPin { .. }
                 | UvRefusal::Spent
                 | UvRefusal::Locked { .. }
         )
@@ -689,6 +709,14 @@ async fn check_pin(
                     attempts_remaining,
                     locked_until,
                     ..
+                } if uv_pin::is_undecided(deps.acl_ks, key).await => UvRefusal::WrongOldPin {
+                    attempts_remaining,
+                    locked_until,
+                },
+                PinRefusal::Wrong {
+                    attempts_remaining,
+                    locked_until,
+                    ..
                 } => UvRefusal::WrongPin {
                     attempts_remaining,
                     locked_until,
@@ -869,6 +897,12 @@ mod tests {
             d,
             json!({ "reason": "userVerificationInvalid", "attemptsRemaining": 2 })
         );
+        let old = UvRefusal::WrongOldPin {
+            attempts_remaining: 2,
+            locked_until: None,
+        };
+        assert_eq!(old.details(), d);
+        assert!(old.message().contains("connect the browser again"));
         let d = UvRefusal::Locked {
             locked_until: 1_800_000_000,
         }

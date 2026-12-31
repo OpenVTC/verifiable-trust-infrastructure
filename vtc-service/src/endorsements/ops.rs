@@ -436,6 +436,15 @@ pub(crate) async fn issue_inner(
     let id = Uuid::new_v4();
     let bound_here = match &pseudonym {
         Some(p) => {
+            // For a member who is still here under this DID, which none leaves
+            // meanwhile (`crate::members::storage::move_member`).
+            let _edit = crate::members::storage::edit_lock().await;
+            if get_acl_entry(&state.acl_ks, subject_did).await?.is_none() {
+                return Err(AppError::Conflict(format!(
+                    "{subject_did} left, or moved to another DID, while this was in progress"
+                ))
+                .into());
+            }
             let outcome = crate::members::pseudonym::claim_for_statement(
                 &state.members_ks,
                 signer.issuer_did(),

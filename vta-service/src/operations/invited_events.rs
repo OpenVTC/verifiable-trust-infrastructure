@@ -329,6 +329,9 @@ pub(crate) async fn exchange(
         // host's — is the host out of reach: nothing believable came back.
         Err(e) => return Err(InvitedError::HostUnreachable(e.to_string())),
     };
+    // The host was looked up and has answered. An answer not kept for this is asked for
+    // again by the request sent again, as one lost on the way is.
+    crate::auth::standing::recheck(auth).await?;
     let reply_type = reply
         .get("type")
         .and_then(Value::as_str)
@@ -515,7 +518,15 @@ pub async fn respond(
         ..
     }) = &prior
     {
-        return finish(state, ctx, reply, view.clone().unwrap_or(Value::Null), now).await;
+        return finish(
+            state,
+            auth,
+            ctx,
+            reply,
+            view.clone().unwrap_or(Value::Null),
+            now,
+        )
+        .await;
     }
     let invitee = match &prior {
         Some(o) => o
@@ -586,22 +597,24 @@ pub async fn respond(
         .ok_or_else(|| AppError::Internal("the outgoing record vanished".into()))?;
     kept.reply = Some(reply.clone());
     state.calendar_ks.insert(key, &kept).await?;
-    finish(state, ctx, &reply, view, now).await
+    finish(state, auth, ctx, &reply, view, now).await
 }
 
 /// Keep the host's reply as a receipt and state the registration and event from it, laid over
 /// the invitee's view of the event.
 async fn finish(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     reply: &Value,
     view: Value,
     now: SystemTime,
 ) -> Result<Responded, InvitedError> {
-    let (receipt, _) = super::calendar::deposit_host_receipt(state, ctx, reply, now)
+    let (receipt, _) = super::calendar::deposit_host_receipt(state, auth, ctx, reply, now)
         .await
-        .map_err(|e| {
-            InvitedError::HostUnreachable(format!("the host's reply cannot be kept: {e:?}"))
+        .map_err(|e| match e {
+            super::calendar::ReceiptError::Store(e) => InvitedError::Store(e),
+            e => InvitedError::HostUnreachable(format!("the host's reply cannot be kept: {e:?}")),
         })?;
     let p = reply.get("payload").cloned().unwrap_or(Value::Null);
     let registration = p.get("registration").cloned().unwrap_or(Value::Null);

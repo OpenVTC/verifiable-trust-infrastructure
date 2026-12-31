@@ -394,7 +394,14 @@ pub(super) async fn create_as(
 /// An application of `test-ctx` narrowed to `sign-sshsig` alone — the
 /// shape `did-git-sign` is provisioned with.
 pub(super) async fn git_signer(h: &TestHarness) -> AuthClaims {
-    let auth = AuthClaims {
+    let auth = git_auth();
+    store_narrowed(h, &auth, vec![Capability::SignSshsig]).await;
+    auth
+}
+
+/// The claims of [`git_signer`], with no entry stored.
+pub(super) fn git_auth() -> AuthClaims {
+    AuthClaims {
         did: "did:key:z6MkGitSigner".to_string(),
         role: Role::Application,
         allowed_contexts: vec!["test-ctx".to_string()],
@@ -403,9 +410,34 @@ pub(super) async fn git_signer(h: &TestHarness) -> AuthClaims {
         issued_at: 0,
         amr: Vec::new(),
         acr: String::new(),
-    };
-    store_narrowed(h, &auth, vec![Capability::SignSshsig]).await;
-    auth
+    }
+}
+
+/// A `MakeWriter` that keeps every log line written.
+#[derive(Clone, Default)]
+pub(super) struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    pub(super) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
 }
 
 pub(super) async fn sshsig(

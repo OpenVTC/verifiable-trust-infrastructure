@@ -551,10 +551,7 @@ pub(super) async fn page(
             break;
         }
         for (k, v) in rows {
-            let version = k
-                .strip_prefix(prefix.as_bytes())
-                .and_then(|d| std::str::from_utf8(d).ok())
-                .and_then(|d| d.parse::<u64>().ok())
+            let version = version_of(&prefix, &k)
                 .ok_or_else(|| internal(room_id, "a version row's key is not a version"))?;
             match order {
                 RecordOrder::OldestFirst if below.is_some_and(|b| version >= b) => break 'walk,
@@ -583,6 +580,33 @@ pub(super) async fn page(
         }
     }
     Ok(out)
+}
+
+/// The highest version any record of the room holds, tombstones included: one seek on the
+/// version rows. `None` for a room with no record. The room must be indexed ([`ensure`]).
+pub(super) async fn highest_version(
+    records: &KeyspaceHandle,
+    room_id: &str,
+) -> Result<Option<u64>, AppError> {
+    let prefix = by_version_prefix(room_id);
+    let rows = records
+        .scan_pager(ScanOpts::newest_first(prefix.clone(), 1))
+        .next_page()
+        .await?;
+    rows.first()
+        .map(|(k, _)| {
+            version_of(&prefix, k)
+                .ok_or_else(|| internal(room_id, "a version row's key is not a version"))
+        })
+        .transpose()
+}
+
+/// The version a `by_version` row's key names.
+fn version_of(prefix: &str, key: &[u8]) -> Option<u64> {
+    std::str::from_utf8(key.strip_prefix(prefix.as_bytes())?)
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// Remove every index row of the room, head first: an interrupted removal leaves the

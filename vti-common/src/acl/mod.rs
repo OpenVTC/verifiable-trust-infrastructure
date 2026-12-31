@@ -175,16 +175,18 @@ pub enum Capability {
     /// choosing. That is what lets a commit signer (`did-git-sign`) be narrowed
     /// to it, instead of exporting the key or holding the general oracle.
     ///
-    /// Derived by every role that derives `Sign`, which already confers strictly
-    /// more; the gate accepts either.
+    /// Derived by every role that derives `Sign`. Neither includes the other:
+    /// `keys/sign` signs behind a fixed frame, so `Sign` cannot yield an SSHSIG
+    /// signature there. The gate still accepts `Sign` for a transition period,
+    /// with a warning; a later release refuses it.
     SignSshsig,
     /// JWS signing — `keys/sign-jws/0.1`: a compact JWS (an OpenID4VP request
     /// object, a proof-of-possession JWT) from a key that never leaves the VTA.
     ///
     /// Registered upstream as `signJws`. The VTA writes the header's `alg`
     /// and builds the JWS signing input itself, so a holder obtains a JWS and
-    /// nothing else. Unlike [`Capability::SignSshsig`], the gate does **not**
-    /// accept [`Capability::Sign`] in its place: this VTA frames `keys/sign`
+    /// nothing else. The gate does **not** accept
+    /// [`Capability::Sign`] in its place: this VTA frames `keys/sign`
     /// payloads under its own signing domain, so `sign` is a grant that cannot
     /// yield a JWS, and the specification says such a custodian SHOULD NOT
     /// widen it into one.

@@ -36,6 +36,10 @@
 //! the registry are claimed once at boot ([`claim_enrolled_salts`]); at use,
 //! a salt the device has not claimed is refused.
 //!
+//! PINs set with browser plugin 0.2.0 hold `K` itself as the verifier (v1).
+//! [`convert_old_pins`] turns them into the form above at boot, where the
+//! stored value cannot already be a public key.
+//!
 //! Nothing here logs, audits or returns the verifier or a proof.
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
@@ -49,6 +53,7 @@ use vta_sdk::protocols::device_management::{
 use vti_common::acl::UvKey;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
+use zeroize::Zeroizing;
 
 /// Consecutive wrong proofs before the first lock.
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -254,6 +259,26 @@ struct SaltClaim {
     /// salt must be its own), and the collision has been alerted once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     collided: bool,
+    /// What [`convert_old_pins`] did with the enrolment this salt belongs to.
+    /// Absent: nothing, and nothing to say about it. Kept here because a salt
+    /// belongs to exactly one enrolment, so this says nothing about a PIN set
+    /// later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_pin: Option<OldPin>,
+}
+
+/// Where one enrolment stands in [`convert_old_pins`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum OldPin {
+    /// Written before the verifier is replaced: a boot that finds this and a
+    /// public key was stopped between the two, or before the audit entry.
+    Converting,
+    /// Converted, and recorded in the audit trail.
+    Converted,
+    /// The stored verifier can be read in either form. Left as it is, and
+    /// recorded in the audit trail once.
+    Undecided,
 }
 
 /// Record that `device_did` uses the PIN salt `salt_b64` (base64url), or say
@@ -281,6 +306,7 @@ pub async fn claim_salt(
         let claim = SaltClaim {
             device: device_did.to_string(),
             collided: false,
+            old_pin: None,
         };
         return acl_ks.insert_if_absent(key, &claim).await;
     }
@@ -337,6 +363,7 @@ pub async fn claim_enrolled_salts(acl_ks: &KeyspaceHandle) -> Result<SaltMigrati
         let claim = SaltClaim {
             device: entry.did.clone(),
             collided: false,
+            old_pin: None,
         };
         if acl_ks.insert_if_absent(key.clone(), &claim).await? {
             out.claimed += 1;
@@ -360,6 +387,228 @@ pub async fn claim_enrolled_salts(acl_ks: &KeyspaceHandle) -> Result<SaltMigrati
         );
     }
     Ok(out)
+}
+
+/// Bytes of salt browser plugin 0.2.0 gave a PIN. Later plugins use 32, so a
+/// PIN with any other length was not set by it.
+const OLD_PIN_SALT_BYTES: usize = 16;
+
+/// What the person whose PIN could not be converted has to do. Part of the
+/// refusal of a wrong PIN, the audit entry and the boot log.
+pub const OLD_PIN_ADVICE: &str = "if this PIN was set with version 0.2.0 of the browser plugin, \
+     this VTA can no longer check it: connect the browser again (\"+ Add VTA\" with this VTA), \
+     set a PIN there, then disable the old device with `pnm device disable <id>`";
+
+/// What [`convert_old_pins`] did on this boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PinConversion {
+    /// Old enrolments whose verifier is a public key now.
+    pub converted: usize,
+    /// Enrolments found, for the first time, whose verifier can be read in
+    /// either form. Left as they are.
+    pub undecided: usize,
+    /// Enrolments not finished on this boot (a store or audit failure, or a
+    /// salt the device does not hold). Tried again at the next one.
+    pub unfinished: usize,
+}
+
+/// Whether `verifier` can be the public key a PIN enrols: the canonical
+/// encoding of a point of the prime-order subgroup, other than the identity.
+///
+/// Every key derived from a seed is one ([`pin_signing_key`]), so `false`
+/// proves the value is not a new-form verifier. `true` proves nothing: about
+/// one in sixteen 32-byte values passes (half are points of the curve, and an
+/// eighth of those are in the subgroup).
+fn can_be_public_key(verifier: &[u8; 32]) -> bool {
+    VerifyingKey::from_bytes(verifier).is_ok_and(|key| {
+        let point = key.to_edwards();
+        !key.is_weak() && point.is_torsion_free() && point.compress().as_bytes() == verifier
+    })
+}
+
+/// Convert the PINs set with browser plugin 0.2.0, once, at boot, after
+/// [`claim_enrolled_salts`] and before anything is served.
+///
+/// That plugin enrolled `K`, the PBKDF2 output, as the verifier and proved a
+/// PIN with an HMAC keyed by it. Today's plugin proves the same PIN with a
+/// signature by the key derived from `K` ([`pin_signing_key`]). So `K` is
+/// replaced by that key's public half, and the person's PIN goes on working.
+/// The HMAC proof is not accepted, before or after.
+///
+/// Only a verifier under a salt of the length that plugin used, which cannot be
+/// a public key, is converted. Under any other salt it is no PIN of 0.2.0, and
+/// is left as it is. About one old
+/// verifier in sixteen can ([`can_be_public_key`]) and stays as it is: to
+/// convert it on a guess would lock out the owner of a new-form PIN, and to
+/// accept both readings would let anyone who has a copy of a new-form
+/// verifier, which is not a secret key, sign with the key derived from it.
+///
+/// Idempotent, and safe to stop anywhere: the salt's record says what was
+/// begun, and the next boot finishes it. Stopped right after the audit entry,
+/// or run by two processes at once, it may record a PIN twice. The guess count and any lock stay.
+/// Nothing here logs or audits the salt, the old verifier or the new one.
+pub async fn convert_old_pins(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+) -> Result<PinConversion, AppError> {
+    let mut out = PinConversion::default();
+    for entry in vti_common::acl::list_acl_entries(acl_ks).await? {
+        let Some(key) = entry.device.as_ref().and_then(|d| d.uv_key.as_ref()) else {
+            continue;
+        };
+        match convert_old_pin(acl_ks, audit, &entry.did, key).await {
+            Ok(None) => {}
+            Ok(Some(OldPin::Converted)) => out.converted += 1,
+            Ok(Some(OldPin::Undecided)) => out.undecided += 1,
+            Ok(Some(OldPin::Converting)) => out.unfinished += 1,
+            // One entry that cannot be written must not keep the others from
+            // their owners.
+            Err(e) => {
+                out.unfinished += 1;
+                tracing::warn!(
+                    device = %entry.did,
+                    error = %e,
+                    "uv-pin: could not convert a PIN of browser plugin 0.2.0; tried again at the \
+                     next start"
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One enrolment of [`convert_old_pins`]. `None`: nothing was to be done;
+/// [`OldPin::Converting`]: something is, and it is left to a later boot.
+async fn convert_old_pin(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    device_did: &str,
+    key: &UvKey,
+) -> Result<Option<OldPin>, AppError> {
+    let UvKeyMaterial::VtaPin { verifier, salt, .. } = &key.enrolment.key else {
+        return Ok(None);
+    };
+    // Neither can be stored by an enrolment; both are refused at use.
+    let (Some(stored), Ok(salt)) = (verifier.key_bytes().map(Zeroizing::new), decode_salt(salt))
+    else {
+        return Ok(None);
+    };
+    if salt.len() != OLD_PIN_SALT_BYTES {
+        return Ok(None);
+    }
+    let is_key = can_be_public_key(&stored);
+    let claim_key = salt_key(&salt);
+    let claim = acl_ks
+        .get::<SaltClaim>(claim_key.clone())
+        .await?
+        .filter(|c| c.device == device_did && !c.collided);
+    let Some(mut claim) = claim else {
+        // The PIN is refused for its salt, whatever its verifier is.
+        return Ok((!is_key).then_some(OldPin::Converting));
+    };
+
+    let done = match (is_key, claim.old_pin) {
+        (false, begun) => {
+            if begun != Some(OldPin::Converting) {
+                claim.old_pin = Some(OldPin::Converting);
+                acl_ks.insert(claim_key.clone(), &claim).await?;
+            }
+            if !replace_verifier(acl_ks, device_did, key, &stored).await? {
+                // The device has another key by now.
+                return Ok(None);
+            }
+            OldPin::Converted
+        }
+        (true, Some(OldPin::Converting)) => OldPin::Converted,
+        (true, None) => OldPin::Undecided,
+        (true, Some(OldPin::Converted | OldPin::Undecided)) => return Ok(None),
+    };
+
+    let (action, outcome, detail) = match done {
+        OldPin::Undecided => (
+            "device.uv-pin.undecided",
+            "unchanged",
+            format!(
+                "this PIN's stored verifier can be of browser plugin 0.2.0 or of a later one, so \
+                 it was not converted; {OLD_PIN_ADVICE}"
+            ),
+        ),
+        _ => (
+            "device.uv-pin.converted",
+            "success",
+            "a PIN set with browser plugin 0.2.0: its stored verifier was replaced by the \
+             public key of the same PIN"
+                .to_string(),
+        ),
+    };
+    if let Err(e) = vta_audit::record_with_detail(
+        audit,
+        action,
+        "vta",
+        Some(device_did),
+        outcome,
+        Some("boot"),
+        None,
+        Some(&detail),
+    )
+    .await
+    {
+        // The claim still says what is missing, so the next boot records it.
+        tracing::warn!(device = %device_did, action, error = %e, "uv-pin: audit entry not written; tried again at the next start");
+        return Ok(Some(OldPin::Converting));
+    }
+    claim.old_pin = Some(done);
+    acl_ks.insert(claim_key, &claim).await?;
+    if done == OldPin::Undecided {
+        tracing::warn!(device = %device_did, "uv-pin: a PIN was not converted; {OLD_PIN_ADVICE}");
+    }
+    Ok(Some(done))
+}
+
+/// Replace `K` by the public key derived from it, only while the device still
+/// has the UV key that was read. `false` when it has another one.
+async fn replace_verifier(
+    acl_ks: &KeyspaceHandle,
+    device_did: &str,
+    read: &UvKey,
+    k: &[u8; 32],
+) -> Result<bool, AppError> {
+    use base64::Engine as _;
+    let public = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(pin_signing_key(k).verifying_key().to_bytes());
+    let written = vti_common::acl::modify_acl_entry(acl_ks, device_did, |entry| {
+        let stored = entry.device.as_mut().and_then(|d| d.uv_key.as_mut());
+        let Some(stored) = stored.filter(|s| **s == *read) else {
+            return Ok(false);
+        };
+        let UvKeyMaterial::VtaPin { verifier, .. } = &mut stored.enrolment.key else {
+            return Ok(false);
+        };
+        verifier.0.clone_from(&public);
+        Ok(true)
+    })
+    .await?;
+    Ok(written.is_some_and(|(_, replaced)| replaced))
+}
+
+/// Whether [`convert_old_pins`] left `key` as it was because its verifier can
+/// be read in either form. For the text of a refusal only: a failed read is
+/// `false`.
+pub async fn is_undecided(acl_ks: &KeyspaceHandle, key: &UvKey) -> bool {
+    let UvKeyMaterial::VtaPin { salt, .. } = &key.enrolment.key else {
+        return false;
+    };
+    let Ok(salt) = decode_salt(salt) else {
+        return false;
+    };
+    matches!(
+        acl_ks.get::<SaltClaim>(salt_key(&salt)).await,
+        Ok(Some(SaltClaim {
+            old_pin: Some(OldPin::Undecided),
+            ..
+        }))
+    )
 }
 
 /// Write `next` only while the row is still `expected`. `false` on a lost race.
@@ -784,6 +1033,374 @@ mod tests {
         // Idempotent, and the collision is not found (or alerted) again.
         let m = claim_enrolled_salts(&ts.acl_ks).await.unwrap();
         assert_eq!((m.claimed, m.collisions), (0, 0), "{m:?}");
+    }
+
+    // Records as browser plugin 0.2.0 makes them, computed with its own code
+    // (`packages/core/src/vault/uv-pin.ts` at VTI-Fig) for the PIN 482913:
+    // (salt, K = PBKDF2-HMAC-SHA256(PIN, salt, 600000), the public key today's
+    // plugin derives from that K).
+
+    /// `K` is not a point of the curve.
+    const OLD: [&str; 3] = [
+        "OXO3IPXNqiuEjMJvOv1Xyw",
+        "nscw9OqciJT_bmfM1zrOTMJbYnz9xxsoY9njj5Smq2o",
+        "sM_axsV8PYiHctJ4CYoV7B1zW8BC3mZUgksg3cec9po",
+    ];
+    /// `K` is a point of the curve, outside the prime-order subgroup.
+    const OLD_ON_CURVE: [&str; 3] = [
+        "XA7uNeprjRNMk0wMH-kZiA",
+        "JFkNZeh05rH7iaJCqEqixJqJy5_8cqIOre5Go6rXJm0",
+        "rBg26QibCmmj8HFZmxqu_BO0WZcXxKnoWIaVcWzMtao",
+    ];
+    /// `K` is a point of the prime-order subgroup: the one in sixteen.
+    const OLD_LIKE_A_KEY: [&str; 3] = [
+        "MmG0qPvlS0fAEJscxxqctQ",
+        "kPznYE7ENda_dnokYvuCBRiPGc0Rybq6AHUQfM5Fy6k",
+        "NsPDWND-RG11fY_74OpuKq3KiSImohJU5ophOHvI0o4",
+    ];
+
+    fn bytes32(b64: &str) -> [u8; 32] {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(b64)
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    fn stored_pin(salt: &str, verifier: &str) -> UvKey {
+        let mut key = pin_key(&RIGHT, 0, "2026-11-01T00:00:00Z");
+        let UvKeyMaterial::VtaPin {
+            salt: s,
+            verifier: v,
+            ..
+        } = &mut key.enrolment.key
+        else {
+            panic!("not a PIN");
+        };
+        *s = salt.into();
+        v.0 = verifier.into();
+        key
+    }
+
+    async fn uv_key_of(acl_ks: &KeyspaceHandle, did: &str) -> UvKey {
+        let entry = vti_common::acl::get_acl_entry(acl_ks, did).await.unwrap();
+        entry.unwrap().device.unwrap().uv_key.unwrap()
+    }
+
+    fn verifier_of(key: &UvKey) -> &str {
+        let UvKeyMaterial::VtaPin { verifier, .. } = &key.enrolment.key else {
+            panic!("not a PIN");
+        };
+        &verifier.0
+    }
+
+    async fn old_pin_of(acl_ks: &KeyspaceHandle, salt: &str) -> Option<OldPin> {
+        let key = salt_key(&decode_salt(salt).unwrap());
+        let claim: SaltClaim = acl_ks.get(key).await.unwrap().unwrap();
+        claim.old_pin
+    }
+
+    /// `(action, resource)` of every audit row, and all their text.
+    async fn audited(audit_ks: &KeyspaceHandle) -> (Vec<(String, String)>, String) {
+        let rows = audit_ks.prefix_iter_raw(Vec::new()).await.unwrap();
+        let text: String = rows
+            .iter()
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .collect();
+        let mut found: Vec<_> = rows
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<Value>(v).ok())
+            .filter_map(|v| {
+                Some((
+                    v.get("action")?.as_str()?.to_string(),
+                    v.get("resource")?.as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        found.sort();
+        (found, text)
+    }
+
+    async fn boot(ts: &crate::test_support::TestStore) -> PinConversion {
+        claim_enrolled_salts(&ts.acl_ks).await.unwrap();
+        convert_old_pins(&ts.acl_ks, &ts.audit).await.unwrap()
+    }
+
+    fn counts(c: PinConversion) -> (usize, usize, usize) {
+        (c.converted, c.undecided, c.unfinished)
+    }
+
+    /// The rule the conversion rests on: a key made from a seed always passes,
+    /// so a value that does not pass is no new-form verifier.
+    #[test]
+    fn every_pin_key_can_be_a_public_key_and_one_other_value_in_sixteen_can() {
+        let mut like_a_key = 0;
+        for n in 0..4096u32 {
+            let k: [u8; 32] = Sha256::digest(n.to_be_bytes()).into();
+            if n < 512 {
+                assert!(can_be_public_key(
+                    pin_signing_key(&k).verifying_key().as_bytes()
+                ));
+            }
+            like_a_key += u32::from(can_be_public_key(&k));
+        }
+        // 256 expected; the values are fixed, so this never varies.
+        assert!((200..=312).contains(&like_a_key), "{like_a_key}");
+
+        assert!(!can_be_public_key(&bytes32(OLD[1])));
+        assert!(VerifyingKey::from_bytes(&bytes32(OLD_ON_CURVE[1])).is_ok());
+        assert!(!can_be_public_key(&bytes32(OLD_ON_CURVE[1])));
+        assert!(can_be_public_key(&bytes32(OLD_LIKE_A_KEY[1])));
+        // y = p, which is y = 0 written another way: no key's own encoding.
+        let mut not_canonical = [0xff; 32];
+        not_canonical[0] = 0xed;
+        not_canonical[31] = 0x7f;
+        assert!(!can_be_public_key(&not_canonical));
+        // The identity: in the subgroup, and no key.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        assert!(!can_be_public_key(&identity));
+    }
+
+    #[tokio::test]
+    async fn old_pins_are_converted_and_their_owners_pin_goes_on_working() {
+        let ts = crate::test_support::open_test_store().await;
+        let devices = ["did:key:z6MkOldA", "did:key:z6MkOldB"];
+        for (did, [salt, k, _]) in devices.iter().zip([OLD, OLD_ON_CURVE]) {
+            store_device(&ts.acl_ks, did, stored_pin(salt, k)).await;
+        }
+        assert_eq!(counts(boot(&ts).await), (2, 0, 0));
+
+        for (did, [salt, k, public]) in devices.iter().zip([OLD, OLD_ON_CURVE]) {
+            let key = uv_key_of(&ts.acl_ks, did).await;
+            // Only the verifier changed, and to the plugin's own key.
+            assert_eq!(key, stored_pin(salt, public));
+            check(&ts.acl_ks, did, &key, "m", &proof(&bytes32(k), "m"), 1)
+                .await
+                .expect("the person's PIN");
+            let r = check(&ts.acl_ks, did, &key, "m", &proof(&WRONG, "m"), 1).await;
+            assert!(matches!(r, Err(PinRefusal::Wrong { .. })), "{r:?}");
+            assert!(!is_undecided(&ts.acl_ks, &key).await);
+        }
+
+        let (rows, text) = audited(&ts.audit_ks).await;
+        let expected = devices.map(|d| ("device.uv-pin.converted".to_string(), d.to_string()));
+        assert_eq!(rows, expected);
+        for secret in [OLD, OLD_ON_CURVE].concat() {
+            assert!(!text.contains(secret), "{text}");
+        }
+
+        // Again: nothing to do, nothing recorded.
+        assert_eq!(counts(boot(&ts).await), (0, 0, 0));
+        assert_eq!(audited(&ts.audit_ks).await.0.len(), 2);
+    }
+
+    /// The old value proves nothing after the conversion: neither the HMAC
+    /// 0.2.0 made with it, nor a signature by the stored value as a seed.
+    #[tokio::test]
+    async fn the_old_proof_is_never_accepted() {
+        use base64::Engine as _;
+        use hmac::{Hmac, KeyInit, Mac};
+        let ts = crate::test_support::open_test_store().await;
+        store_device(&ts.acl_ks, DEVICE, stored_pin(OLD[0], OLD[1])).await;
+        boot(&ts).await;
+        let key = uv_key_of(&ts.acl_ks, DEVICE).await;
+        for keyed_with in [OLD[1], OLD[2]] {
+            let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&bytes32(keyed_with)).unwrap();
+            mac.update(b"m");
+            let hmac = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(mac.finalize().into_bytes());
+            let r = check(&ts.acl_ks, DEVICE, &key, "m", &hmac, 1).await;
+            assert!(matches!(r, Err(PinRefusal::Malformed)), "{r:?}");
+            let seeded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                SigningKey::from_bytes(&bytes32(keyed_with))
+                    .sign(b"m")
+                    .to_bytes(),
+            );
+            let r = check(&ts.acl_ks, DEVICE, &key, "m", &seeded, 1).await;
+            assert!(matches!(r, Err(PinRefusal::Wrong { .. })), "{r:?}");
+        }
+        // Who reads the converted row cannot derive the PIN's key from it.
+        let r = check(
+            &ts.acl_ks,
+            DEVICE,
+            &key,
+            "m",
+            &proof(&bytes32(verifier_of(&key)), "m"),
+            1,
+        )
+        .await;
+        assert!(matches!(r, Err(PinRefusal::Wrong { .. })), "{r:?}");
+    }
+
+    /// The one in sixteen, and a new-form PIN, whichever salt it has: both
+    /// stay byte for byte. Only a salt of 0.2.0's length is worth a message,
+    /// and only once.
+    #[tokio::test]
+    async fn a_verifier_that_can_be_a_key_is_left_alone() {
+        let ts = crate::test_support::open_test_store().await;
+        let (old, short, long) = ("did:key:z6MkA", "did:key:z6MkB", "did:key:z6MkC");
+        let old_pin = stored_pin(OLD_LIKE_A_KEY[0], OLD_LIKE_A_KEY[1]);
+        let short_salt = pin_key(&RIGHT, 0x21, "2026-12-01T00:00:00Z");
+        let long_salt = {
+            use base64::Engine as _;
+            let salt = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x22; 32]);
+            stored_pin(&salt, verifier_of(&short_salt))
+        };
+        let all = [(old, &old_pin), (short, &short_salt), (long, &long_salt)];
+        for (did, key) in all {
+            store_device(&ts.acl_ks, did, key.clone()).await;
+        }
+        assert_eq!(counts(boot(&ts).await), (0, 2, 0));
+        assert_eq!(counts(boot(&ts).await), (0, 0, 0), "said once");
+        for (did, key) in all {
+            assert_eq!(uv_key_of(&ts.acl_ks, did).await, *key);
+        }
+        for (did, key) in [(short, &short_salt), (long, &long_salt)] {
+            check(&ts.acl_ks, did, key, "m", &proof(&RIGHT, "m"), 1)
+                .await
+                .expect("a new-form PIN works as before");
+        }
+        // Nobody signs with a key derived from the undecided value, though
+        // that is what the person's own wallet does.
+        let r = check(
+            &ts.acl_ks,
+            old,
+            &old_pin,
+            "m",
+            &proof(&bytes32(OLD_LIKE_A_KEY[1]), "m"),
+            1,
+        )
+        .await;
+        assert!(matches!(r, Err(PinRefusal::Wrong { .. })), "{r:?}");
+        assert!(is_undecided(&ts.acl_ks, &old_pin).await);
+        assert!(!is_undecided(&ts.acl_ks, &long_salt).await);
+
+        let (rows, text) = audited(&ts.audit_ks).await;
+        let expected = [old, short].map(|d| ("device.uv-pin.undecided".to_string(), d.to_string()));
+        assert_eq!(rows, expected);
+        assert!(text.contains("connect the browser again"), "{text}");
+        assert!(!text.contains(OLD_LIKE_A_KEY[0]) && !text.contains(OLD_LIKE_A_KEY[1]));
+    }
+
+    /// 0.2.0 used 16 bytes of salt. A value under any other salt is not its
+    /// PIN, whatever it is, and is neither converted nor spoken of.
+    #[tokio::test]
+    async fn only_a_salt_of_the_old_length_marks_an_old_pin() {
+        use base64::Engine as _;
+        let ts = crate::test_support::open_test_store().await;
+        for (n, len) in [15usize, 17, 32, 64].into_iter().enumerate() {
+            let did = format!("did:key:z6MkLen{len}");
+            let salt =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(vec![n as u8 + 1; len]);
+            let key = stored_pin(&salt, OLD[1]);
+            store_device(&ts.acl_ks, &did, key.clone()).await;
+            assert_eq!(counts(boot(&ts).await), (0, 0, 0), "{len}");
+            assert_eq!(uv_key_of(&ts.acl_ks, &did).await, key, "{len}");
+            assert_eq!(old_pin_of(&ts.acl_ks, &salt).await, None, "{len}");
+        }
+        assert!(audited(&ts.audit_ks).await.0.is_empty());
+    }
+
+    struct NoSink;
+
+    #[async_trait::async_trait]
+    impl vta_audit::AuditSink for NoSink {
+        async fn record(
+            &self,
+            _: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+        ) -> Result<(), AppError> {
+            Err(AppError::Internal("no audit store".into()))
+        }
+    }
+
+    /// The PIN works although the audit entry could not be written, and the
+    /// next boot writes it.
+    #[tokio::test]
+    async fn a_conversion_the_audit_trail_missed_is_recorded_at_the_next_boot() {
+        let ts = crate::test_support::open_test_store().await;
+        store_device(&ts.acl_ks, DEVICE, stored_pin(OLD[0], OLD[1])).await;
+        claim_enrolled_salts(&ts.acl_ks).await.unwrap();
+        let broken: vta_audit::SharedAuditSink = std::sync::Arc::new(NoSink);
+        let c = convert_old_pins(&ts.acl_ks, &broken).await.unwrap();
+        assert_eq!(counts(c), (0, 0, 1));
+        let key = uv_key_of(&ts.acl_ks, DEVICE).await;
+        assert_eq!(verifier_of(&key), OLD[2]);
+        assert!(audited(&ts.audit_ks).await.0.is_empty());
+
+        assert_eq!(counts(boot(&ts).await), (1, 0, 0));
+        assert_eq!(audited(&ts.audit_ks).await.0.len(), 1);
+    }
+
+    /// Stopped before the verifier is written, and after it but before the
+    /// audit entry: the next boot finishes, with one entry, and never takes a
+    /// converted PIN for an undecided one.
+    #[tokio::test]
+    async fn an_interrupted_conversion_is_finished_at_the_next_boot() {
+        for verifier in [OLD[1], OLD[2]] {
+            let ts = crate::test_support::open_test_store().await;
+            store_device(&ts.acl_ks, DEVICE, stored_pin(OLD[0], verifier)).await;
+            claim_enrolled_salts(&ts.acl_ks).await.unwrap();
+            let salt = salt_key(&decode_salt(OLD[0]).unwrap());
+            let mut claim: SaltClaim = ts.acl_ks.get(salt.clone()).await.unwrap().unwrap();
+            claim.old_pin = Some(OldPin::Converting);
+            ts.acl_ks.insert(salt, &claim).await.unwrap();
+
+            assert_eq!(counts(boot(&ts).await), (1, 0, 0));
+            assert_eq!(counts(boot(&ts).await), (0, 0, 0));
+            let key = uv_key_of(&ts.acl_ks, DEVICE).await;
+            assert_eq!(verifier_of(&key), OLD[2]);
+            assert_eq!(
+                old_pin_of(&ts.acl_ks, OLD[0]).await,
+                Some(OldPin::Converted)
+            );
+            assert_eq!(audited(&ts.audit_ks).await.0.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guess_count_and_a_lock_outlive_the_conversion() {
+        let ts = crate::test_support::open_test_store().await;
+        store_device(&ts.acl_ks, DEVICE, stored_pin(OLD[0], OLD[1])).await;
+        let guard = PinGuard {
+            failed_attempts: 5,
+            locks: 1,
+            locked_until: Some(5_000),
+            ..PinGuard::fresh("2026-11-01T00:00:00Z")
+        };
+        ts.acl_ks.insert(guard_key(DEVICE), &guard).await.unwrap();
+        boot(&ts).await;
+        let key = uv_key_of(&ts.acl_ks, DEVICE).await;
+        let right = proof(&bytes32(OLD[1]), "m");
+        let r = check(&ts.acl_ks, DEVICE, &key, "m", &right, 4_999).await;
+        assert!(
+            matches!(
+                r,
+                Err(PinRefusal::Locked {
+                    locked_until: 5_000
+                })
+            ),
+            "{r:?}"
+        );
+        check(&ts.acl_ks, DEVICE, &key, "m", &right, 5_001)
+            .await
+            .expect("the PIN, once the lock has ended");
+    }
+
+    /// Two devices with one salt: both PINs are refused for it, so neither is
+    /// touched.
+    #[tokio::test]
+    async fn an_old_pin_with_a_shared_salt_is_not_converted() {
+        let ts = crate::test_support::open_test_store().await;
+        for did in ["did:key:z6MkA", "did:key:z6MkB"] {
+            store_device(&ts.acl_ks, did, stored_pin(OLD[0], OLD[1])).await;
+        }
+        assert_eq!(counts(boot(&ts).await), (0, 0, 2));
+        for did in ["did:key:z6MkA", "did:key:z6MkB"] {
+            assert_eq!(verifier_of(&uv_key_of(&ts.acl_ks, did).await), OLD[1]);
+        }
+        assert!(audited(&ts.audit_ks).await.0.is_empty());
     }
 
     #[test]

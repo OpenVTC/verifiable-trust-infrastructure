@@ -2,6 +2,9 @@
 //! Data Integrity documents, and signing as a delegated identity
 //! (`derive-and-sign*`).
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use super::*;
 
 /// Sign a payload using a VTA-managed key.
@@ -480,27 +483,86 @@ impl From<AppError> for SshsigRefusal {
     }
 }
 
-/// The SSHSIG gate: the caller must hold [`Capability::SignSshsig`], or
-/// [`Capability::Sign`], which confers strictly more.
+/// What let a caller through [`ensure_may_sign_sshsig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SshsigAuthority {
+    /// [`Capability::SignSshsig`], the task's own.
+    Own,
+    /// [`Capability::Sign`] alone, for the transition. Holds the `--capabilities`
+    /// value that keeps what the entry has and adds `sign-sshsig`.
+    SignOnly { grant: String },
+}
+
+/// The SSHSIG gate: the caller must hold [`Capability::SignSshsig`], or, for a
+/// transition period, [`Capability::Sign`].
 ///
-/// `keys/sign-sshsig/0.1` forbids requiring `sign` here — that would put the
-/// general oracle in every commit signer's hands, the grant this task exists to
-/// avoid — and lets a custodian accept it. An entry narrowed to `sign-sshsig`
-/// alone is the shape `did-git-sign` is provisioned with.
+/// Neither grant includes the other. `keys/sign` signs a caller's bytes behind
+/// a fixed frame ([`SigningDomain::Opaque`]), so `sign` cannot yield an SSHSIG
+/// signature there, and accepting it here widens it into one. `keys/sign-sshsig`
+/// therefore says a custodian SHOULD NOT accept `sign`, and MAY while its
+/// producers are granted `sign-sshsig`. An entry let through that way is warned
+/// of ([`warn_sign_only`]) and its audit rows say so; a later release refuses it.
+///
+/// Requiring `sign` is forbidden: it would put the general oracle in every
+/// commit signer's hands. An entry narrowed to `sign-sshsig` alone is the shape
+/// a commit signer needs.
 pub(crate) async fn ensure_may_sign_sshsig(
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
-) -> Result<(), AppError> {
+) -> Result<SshsigAuthority, AppError> {
     let entry = entry_for_capability_gate(acl_ks, auth, "keys/sign-sshsig", "sign-sshsig").await?;
-    if auth.holds(entry.as_ref(), Capability::SignSshsig)
-        || auth.holds(entry.as_ref(), Capability::Sign)
-    {
-        return Ok(());
+    if auth.holds(entry.as_ref(), Capability::SignSshsig) {
+        return Ok(SshsigAuthority::Own);
+    }
+    if auth.holds(entry.as_ref(), Capability::Sign) {
+        // Every role that derives `sign` derives `sign-sshsig`, so only an entry
+        // narrowed to a list gets here.
+        let grant = entry
+            .as_ref()
+            .and_then(|e| restated_narrowing(e, Capability::SignSshsig))
+            .unwrap_or_else(|| "sign-sshsig".into());
+        return Ok(SshsigAuthority::SignOnly { grant });
     }
     Err(AppError::Forbidden(format!(
         "keys/sign-sshsig denied: {} carries neither the sign-sshsig nor the sign capability",
         auth.did
     )))
+}
+
+/// How long a caller that signs SSHSIG with `sign` alone goes unmentioned after
+/// it was warned of.
+const SIGN_ONLY_WARN_SECS: u64 = 24 * 3_600;
+
+/// Whether a warning about `key` is due at `now`, which it then counts as given.
+/// `warned` holds one entry for each caller warned of within the window, so it
+/// is bounded by the callers the VTA has.
+fn warning_due(warned: &mut HashMap<String, u64>, key: &str, now: u64) -> bool {
+    warned.retain(|_, at| now.saturating_sub(*at) < SIGN_ONLY_WARN_SECS);
+    if warned.contains_key(key) {
+        return false;
+    }
+    warned.insert(key.to_string(), now);
+    true
+}
+
+/// Say that `did` signs SSHSIG with `sign` alone, and what to grant it: once
+/// for each caller in [`SIGN_ONLY_WARN_SECS`], not once for each signature.
+fn warn_sign_only(did: &str, grant: &str) {
+    static WARNED: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Mutex::default);
+    let now = vti_common::auth::session::now_epoch();
+    if !warning_due(
+        &mut WARNED.lock().unwrap_or_else(|p| p.into_inner()),
+        did,
+        now,
+    ) {
+        return;
+    }
+    tracing::warn!(
+        %did,
+        "this caller signs SSHSIG (git commits) with the general `sign` right alone. It still \
+         works; a later release refuses it. Grant it `sign-sshsig`: `pnm acl update {did} \
+         --capabilities {grant}` — or `--capabilities sign-sshsig` if signing commits is all it does"
+    );
 }
 
 /// `keys/sign-sshsig/0.1`: an SSHSIG signature over `message_hash`.
@@ -515,7 +577,8 @@ pub(crate) async fn ensure_may_sign_sshsig(
 /// everywhere), then the signing chokepoint, which re-applies scope, the
 /// context's signing policy and its daily quota. The audit row names the
 /// namespace and the digest — enough to answer "who signed this commit" after a
-/// compromise, and nothing about the commit itself.
+/// compromise, and nothing about the commit itself — and `capability=sign` where
+/// the caller holds only that.
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_sshsig(
     keys_ks: &KeyspaceHandle,
@@ -536,7 +599,7 @@ pub async fn sign_sshsig(
 ) -> Result<SignResultBody, SshsigRefusal> {
     use vta_sdk::protocols::key_management::sign_sshsig::signed_data;
 
-    ensure_may_sign_sshsig(acl_ks, auth).await?;
+    let authority = ensure_may_sign_sshsig(acl_ks, auth).await?;
 
     if message_hash.len() != expected_digest_len {
         return Err(SshsigRefusal::InvalidArgument(format!(
@@ -568,11 +631,14 @@ pub async fn sign_sshsig(
     }
 
     let data = signed_data(namespace, hash_algorithm, message_hash);
-    let detail = format!(
+    let mut detail = format!(
         "namespace={namespace} {hash_algorithm}={}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(message_hash)
     );
-    Ok(sign_payload_recorded(
+    if matches!(authority, SshsigAuthority::SignOnly { .. }) {
+        detail.push_str(" capability=sign");
+    }
+    let signed = sign_payload_recorded(
         keys_ks,
         imported_ks,
         internal_ks,
@@ -591,7 +657,11 @@ pub async fn sign_sshsig(
             detail: Some(&detail),
         },
     )
-    .await?)
+    .await?;
+    if let SshsigAuthority::SignOnly { grant } = &authority {
+        warn_sign_only(&auth.did, grant);
+    }
+    Ok(signed)
 }
 
 /// Why [`sign_jws`] or [`sign_csr`] refused, where its specification declares a
@@ -629,7 +699,8 @@ impl From<crate::operations::sign_formats::FormatRefusal> for ProtocolSignRefusa
 
 /// The gate of a protocol signing task: the caller must hold `cap` itself.
 ///
-/// Unlike SSHSIG, `sign` is **not** accepted in its place. `keys/sign-jws` and
+/// `sign` is **not** accepted in its place, as SSHSIG still does for a
+/// transition period ([`ensure_may_sign_sshsig`]). `keys/sign-jws` and
 /// `keys/sign-csr` say a custodian that frames `keys/sign` payloads under its
 /// own signing domain — this one does, [`SigningDomain::Opaque`] — has made
 /// `sign` a grant that cannot yield a JWS or a certificate request, and SHOULD
@@ -1650,6 +1721,184 @@ pub(super) async fn record_delegated_signature(
         Some(&format!("{detail} sha256:{digest}")),
     )
     .await
+}
+
+/// What [`sign_raise_entry`] signs with: a level-1 identity's update key,
+/// held by its webvh handle rather than a key record.
+#[derive(Debug, Clone)]
+pub struct RaiseKey<'a> {
+    /// The identity's context, whose base path the key's derivation must lie
+    /// under (key custody rule 6).
+    pub context_id: &'a str,
+    /// The key's `publicKeyMultibase`.
+    pub public_key: &'a str,
+    /// Its derivation path, from the handle.
+    pub derivation_path: &'a str,
+    /// The seed generation it was derived from, from the handle.
+    pub seed_id: Option<u32>,
+}
+
+/// Sign `hash_data` — the `eddsa-jcs-2022` proof input of the one entry that
+/// raises `head.did` from key assurance level 1 to level 2, which the
+/// operation built — with the level-1 head's own update key (`vta/dids/upgrade`,
+/// CONVENTIONS §3.5).
+///
+/// The key is admitted by `key_custody::require_raise_key_use` as
+/// [`KeyUse::RaiseEntry`](vta_key_roles::key_use::KeyUse::RaiseEntry): bound to
+/// no role, the head at level 1, the head's own update authority, and never
+/// before — the admission is recorded once, so a second call for the same key
+/// is refused whatever became of the first signature. Only a super-admin
+/// raises an identity, and only through the raise's operation, which holds the
+/// identity's update lock. The key is derived through key custody, under the
+/// identity's context base, from a transient record that is never stored;
+/// the signature is made inside the derived key, and recorded as `keys.sign`
+/// with `detail` before it leaves (VTI-VTA-006).
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_raise_entry(
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    head: crate::operations::key_custody::RaiseHead<'_>,
+    key: &RaiseKey<'_>,
+    preview_id: &str,
+    hash_data: &[u8],
+    detail: &str,
+    channel: &str,
+) -> Result<Vec<u8>, AppError> {
+    if !auth.is_super_admin() {
+        return Err(AppError::Forbidden(
+            "only a super-admin raises an identity's key assurance level".into(),
+        ));
+    }
+    // The admission serves one entry: the raise of a claimed
+    // `vta/dids/upgrade` plan of this identity, on this head, that has not
+    // signed yet. Anything else asking for the level-1 key is refused before
+    // the key is admitted (#3238 review).
+    let plan = crate::operations::dids::plans::PlanStore::new(plans_ks)
+        .get(preview_id)
+        .await?;
+    let upgrade = |uri: &str| {
+        uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
+    };
+    let fits = plan.as_ref().is_some_and(|p| {
+        matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
+            && upgrade(&p.type_uri)
+            && matches!(p.state, vta_key_roles::plan::PlanState::Applying { .. })
+            && p.base_version_id.as_deref() == Some(head.version_id)
+            && p.prepared.is_none()
+    });
+    if !fits {
+        let reason = format!(
+            "no claimed vta/dids/upgrade plan {preview_id} of {} on {} awaits its raise",
+            head.did, head.version_id
+        );
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            preview_id,
+            channel,
+            reason = %reason,
+            "a level-1 update key was asked to sign outside a raise",
+        );
+        audit::record_with_detail_best_effort(
+            audit,
+            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+            &auth.did,
+            Some(head.did),
+            "denied",
+            Some(channel),
+            Some(key.context_id),
+            Some(&format!(
+                "raiseEntry publicKey={}: {reason}",
+                key.public_key
+            )),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!("key role: {reason}")));
+    }
+    crate::operations::key_custody::require_raise_key_use(
+        keys_ks,
+        plans_ks,
+        audit,
+        &auth.did,
+        head,
+        key.public_key,
+        preview_id,
+        channel,
+    )
+    .await?;
+    let key_id = format!("{}#raise-{}", head.did, key.public_key);
+    let now = crate::clock::now();
+    // Transient: names the handle's path for key custody, never stored.
+    let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: key_id.clone(),
+        derivation_path: key.derivation_path.to_string(),
+        key_type: vta_sdk::keys::KeyType::Ed25519,
+        status: KeyStatus::Active,
+        public_key: key.public_key.to_string(),
+        label: None,
+        context_id: Some(key.context_id.to_string()),
+        seed_id: key.seed_id,
+        exportable: None,
+        origin: KeyOrigin::Derived,
+        purpose: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let derived = crate::operations::key_custody::derive_record_key(
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit,
+        &auth.did,
+        &record,
+        channel,
+    )
+    .await?;
+    // The derived key must be the handle's key: a handle whose path derives
+    // another key would sign as something the head never named.
+    let derived_public = derived
+        .ed25519_secret()?
+        .get_public_keymultibase()
+        .map_err(|e| AppError::Internal(format!("read a derived key: {e}")))?;
+    if derived_public != key.public_key {
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            public_key = key.public_key,
+            channel,
+            "a level-1 update key's handle derives another key; the raise is not signed",
+        );
+        return Err(AppError::Forbidden(format!(
+            "key role: the handle of {}'s update key derives another key",
+            head.did
+        )));
+    }
+    let signature = derived.sign_message(hash_data)?;
+    audit::record_with_detail_or_withhold(
+        audit,
+        "keys.sign",
+        &auth.did,
+        Some(&key_id),
+        "success",
+        Some(channel),
+        Some(key.context_id),
+        Some(detail),
+    )
+    .await?;
+    Ok(signature)
 }
 
 #[cfg(test)]
@@ -3203,7 +3452,7 @@ mod tests {
         );
     }
 
-    /// `sign` confers strictly more, so the spec lets a custodian accept it;
+    /// `sign` is still accepted, for the transition the specification allows;
     /// an entry with neither is refused before any key is looked up.
     #[tokio::test]
     async fn sign_sshsig_takes_either_capability_and_refuses_neither() {
@@ -3214,7 +3463,7 @@ mod tests {
         store_narrowed(&h, &auth, vec![Capability::Sign]).await;
         sshsig(&h, &h.audit, &auth, "git-key", &[1u8; 64])
             .await
-            .expect("sign is accepted in place of sign-sshsig");
+            .expect("sign is still accepted");
 
         store_narrowed(&h, &auth, vec![Capability::VaultRead]).await;
         let denied = sshsig(&h, &h.audit, &auth, "no-such-key", &[1u8; 64]).await;
@@ -3222,6 +3471,96 @@ mod tests {
             matches!(denied, Err(SshsigRefusal::App(AppError::Forbidden(ref m))) if m.contains("sign-sshsig")),
             "refused at the capability gate, before the key is looked up: {denied:?}"
         );
+    }
+
+    /// One warning for each caller, however often it signs, naming the right and
+    /// the command that keeps what the entry has. Nothing changes the entry.
+    #[tokio::test]
+    async fn sign_sshsig_with_sign_alone_is_warned_of_once_and_recorded() {
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(log.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // Keeps `tracing` asking every live subscriber, so a parallel test
+        // without one cannot switch the warning off.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+
+        let h = TestHarness::new().await;
+        mint_derived(&h, "git-key").await;
+        let sink = recording_sink(false);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+        // DIDs of this test alone: the warnings given are kept per process.
+        let signer = |name: &str| AuthClaims {
+            did: format!("did:key:z6MkTransition{name}"),
+            ..git_auth()
+        };
+
+        let old = signer("Old");
+        store_narrowed(&h, &old, vec![Capability::VaultRead, Capability::Sign]).await;
+        for n in 0..3u8 {
+            sshsig(&h, &audit, &old, "git-key", &[n; 64])
+                .await
+                .expect("still signs");
+        }
+        let new = signer("New");
+        store_narrowed(&h, &new, vec![Capability::Sign, Capability::SignSshsig]).await;
+        sshsig(&h, &audit, &new, "git-key", &[9u8; 64])
+            .await
+            .expect("signs");
+
+        let said = log.text();
+        assert_eq!(
+            said.matches("a later release refuses it").count(),
+            1,
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "pnm acl update {} --capabilities vault-read,sign,sign-sshsig",
+                old.did
+            )),
+            "{said}"
+        );
+        assert!(!said.contains(&new.did), "{said}");
+        let kept = vti_common::acl::get_acl_entry(&h.acl_ks, &old.did)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.capabilities, [Capability::VaultRead, Capability::Sign]);
+
+        let rows = sink.rows.lock().await;
+        let by_sign: Vec<bool> = rows
+            .iter()
+            .filter(|r| r.action == "keys.sign-sshsig")
+            .map(|r| {
+                r.detail
+                    .as_deref()
+                    .unwrap_or_default()
+                    .ends_with(" capability=sign")
+            })
+            .collect();
+        assert_eq!(by_sign, [true, true, true, false], "{rows:?}");
+    }
+
+    #[test]
+    fn a_sign_only_caller_is_warned_of_again_after_a_day() {
+        let mut warned = HashMap::new();
+        assert!(warning_due(&mut warned, "a", 1_000));
+        assert!(!warning_due(
+            &mut warned,
+            "a",
+            1_000 + SIGN_ONLY_WARN_SECS - 1
+        ));
+        assert!(warning_due(
+            &mut warned,
+            "b",
+            1_000 + SIGN_ONLY_WARN_SECS - 1
+        ));
+        assert!(warning_due(&mut warned, "a", 1_000 + SIGN_ONLY_WARN_SECS));
+        assert_eq!(warned.len(), 2);
     }
 
     /// The two refusals the specification declares codes for.
@@ -3898,182 +4237,4 @@ mod tests {
         assert!(!detail.contains("do-not-audit-me"), "{detail}");
         assert!(!detail.contains("POST"), "{detail}");
     }
-}
-
-/// What [`sign_raise_entry`] signs with: a level-1 identity's update key,
-/// held by its webvh handle rather than a key record.
-#[derive(Debug, Clone)]
-pub struct RaiseKey<'a> {
-    /// The identity's context, whose base path the key's derivation must lie
-    /// under (key custody rule 6).
-    pub context_id: &'a str,
-    /// The key's `publicKeyMultibase`.
-    pub public_key: &'a str,
-    /// Its derivation path, from the handle.
-    pub derivation_path: &'a str,
-    /// The seed generation it was derived from, from the handle.
-    pub seed_id: Option<u32>,
-}
-
-/// Sign `hash_data` — the `eddsa-jcs-2022` proof input of the one entry that
-/// raises `head.did` from key assurance level 1 to level 2, which the
-/// operation built — with the level-1 head's own update key (`vta/dids/upgrade`,
-/// CONVENTIONS §3.5).
-///
-/// The key is admitted by `key_custody::require_raise_key_use` as
-/// [`KeyUse::RaiseEntry`](vta_key_roles::key_use::KeyUse::RaiseEntry): bound to
-/// no role, the head at level 1, the head's own update authority, and never
-/// before — the admission is recorded once, so a second call for the same key
-/// is refused whatever became of the first signature. Only a super-admin
-/// raises an identity, and only through the raise's operation, which holds the
-/// identity's update lock. The key is derived through key custody, under the
-/// identity's context base, from a transient record that is never stored;
-/// the signature is made inside the derived key, and recorded as `keys.sign`
-/// with `detail` before it leaves (VTI-VTA-006).
-#[allow(clippy::too_many_arguments)]
-pub async fn sign_raise_entry(
-    keys_ks: &KeyspaceHandle,
-    contexts_ks: &KeyspaceHandle,
-    plans_ks: &KeyspaceHandle,
-    engine: &crate::keys::engine::KeyEngine,
-    audit: &vta_audit::SharedAuditSink,
-    auth: &AuthClaims,
-    head: crate::operations::key_custody::RaiseHead<'_>,
-    key: &RaiseKey<'_>,
-    preview_id: &str,
-    hash_data: &[u8],
-    detail: &str,
-    channel: &str,
-) -> Result<Vec<u8>, AppError> {
-    if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only a super-admin raises an identity's key assurance level".into(),
-        ));
-    }
-    // The admission serves one entry: the raise of a claimed
-    // `vta/dids/upgrade` plan of this identity, on this head, that has not
-    // signed yet. Anything else asking for the level-1 key is refused before
-    // the key is admitted (#3238 review).
-    let plan = crate::operations::dids::plans::PlanStore::new(plans_ks)
-        .get(preview_id)
-        .await?;
-    let upgrade = |uri: &str| {
-        uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
-            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
-            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
-            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
-    };
-    let fits = plan.as_ref().is_some_and(|p| {
-        matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
-            && upgrade(&p.type_uri)
-            && matches!(p.state, vta_key_roles::plan::PlanState::Applying { .. })
-            && p.base_version_id.as_deref() == Some(head.version_id)
-            && p.prepared.is_none()
-    });
-    if !fits {
-        let reason = format!(
-            "no claimed vta/dids/upgrade plan {preview_id} of {} on {} awaits its raise",
-            head.did, head.version_id
-        );
-        tracing::error!(
-            audit = true,
-            security_alert = true,
-            actor = %auth.did,
-            did = head.did,
-            preview_id,
-            channel,
-            reason = %reason,
-            "a level-1 update key was asked to sign outside a raise",
-        );
-        audit::record_with_detail_best_effort(
-            audit,
-            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
-            &auth.did,
-            Some(head.did),
-            "denied",
-            Some(channel),
-            Some(key.context_id),
-            Some(&format!(
-                "raiseEntry publicKey={}: {reason}",
-                key.public_key
-            )),
-        )
-        .await;
-        return Err(AppError::Forbidden(format!("key role: {reason}")));
-    }
-    crate::operations::key_custody::require_raise_key_use(
-        keys_ks,
-        plans_ks,
-        audit,
-        &auth.did,
-        head,
-        key.public_key,
-        preview_id,
-        channel,
-    )
-    .await?;
-    let key_id = format!("{}#raise-{}", head.did, key.public_key);
-    let now = crate::clock::now();
-    // Transient: names the handle's path for key custody, never stored.
-    let record = KeyRecord {
-        owner: None,
-        owner_handle: None,
-        key_id: key_id.clone(),
-        derivation_path: key.derivation_path.to_string(),
-        key_type: vta_sdk::keys::KeyType::Ed25519,
-        status: KeyStatus::Active,
-        public_key: key.public_key.to_string(),
-        label: None,
-        context_id: Some(key.context_id.to_string()),
-        seed_id: key.seed_id,
-        exportable: None,
-        origin: KeyOrigin::Derived,
-        purpose: None,
-        created_at: now,
-        updated_at: now,
-    };
-    let derived = crate::operations::key_custody::derive_record_key(
-        contexts_ks,
-        keys_ks,
-        engine,
-        audit,
-        &auth.did,
-        &record,
-        channel,
-    )
-    .await?;
-    // The derived key must be the handle's key: a handle whose path derives
-    // another key would sign as something the head never named.
-    let derived_public = derived
-        .ed25519_secret()?
-        .get_public_keymultibase()
-        .map_err(|e| AppError::Internal(format!("read a derived key: {e}")))?;
-    if derived_public != key.public_key {
-        tracing::error!(
-            audit = true,
-            security_alert = true,
-            actor = %auth.did,
-            did = head.did,
-            public_key = key.public_key,
-            channel,
-            "a level-1 update key's handle derives another key; the raise is not signed",
-        );
-        return Err(AppError::Forbidden(format!(
-            "key role: the handle of {}'s update key derives another key",
-            head.did
-        )));
-    }
-    let signature = derived.sign_message(hash_data)?;
-    audit::record_with_detail_or_withhold(
-        audit,
-        "keys.sign",
-        &auth.did,
-        Some(&key_id),
-        "success",
-        Some(channel),
-        Some(key.context_id),
-        Some(detail),
-    )
-    .await?;
-    Ok(signature)
 }

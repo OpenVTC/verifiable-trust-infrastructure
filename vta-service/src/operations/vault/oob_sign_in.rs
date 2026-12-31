@@ -415,6 +415,14 @@ pub enum OobError {
         attempts_remaining: u32,
         locked_until: Option<i64>,
     },
+    /// [`Self::UvPinWrong`], for a PIN that may have been set with browser
+    /// plugin 0.2.0 and could not be converted
+    /// ([`crate::operations::uv_pin::convert_old_pins`]): the same code and
+    /// details, and a message that says what to do.
+    UvOldPinWrong {
+        attempts_remaining: u32,
+        locked_until: Option<i64>,
+    },
     /// Too many wrong PINs: refused unchecked until `locked_until` (unix s).
     UvLocked { locked_until: i64 },
     /// The phone has been asked and has not answered yet.
@@ -499,6 +507,15 @@ impl OobError {
                 "oobUvPinWrong",
                 format!("the PIN is wrong; {attempts_remaining} attempt(s) left before a lock"),
             ),
+            OobError::UvOldPinWrong {
+                attempts_remaining, ..
+            } => (
+                "oobUvPinWrong",
+                format!(
+                    "the PIN is wrong; {attempts_remaining} attempt(s) left before a lock; {}",
+                    crate::operations::uv_pin::OLD_PIN_ADVICE
+                ),
+            ),
             OobError::UvLocked { .. } => (
                 "oobUvLocked",
                 "too many wrong PINs; the PIN is locked for now".into(),
@@ -551,6 +568,10 @@ impl OobError {
         let mut out = json!({ "code": code });
         match self {
             OobError::UvPinWrong {
+                attempts_remaining,
+                locked_until,
+            }
+            | OobError::UvOldPinWrong {
                 attempts_remaining,
                 locked_until,
             } => {
@@ -1686,6 +1707,14 @@ async fn check_pin(
             uv_pin::audit_refusal(deps.audit, device_did, "oob-grant", &refusal).await;
             Err(match refusal {
                 PinRefusal::Locked { locked_until } => OobError::UvLocked { locked_until },
+                PinRefusal::Wrong {
+                    attempts_remaining,
+                    locked_until,
+                    ..
+                } if uv_pin::is_undecided(deps.acl_ks, uv_key).await => OobError::UvOldPinWrong {
+                    attempts_remaining,
+                    locked_until,
+                },
                 PinRefusal::Wrong {
                     attempts_remaining,
                     locked_until,

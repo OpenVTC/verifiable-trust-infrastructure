@@ -20,6 +20,7 @@ pub mod accepts;
 pub mod defaults;
 /// The operations its Trust Tasks run, over their generated payloads (#2574).
 pub(crate) mod ops;
+mod predicates;
 pub mod storage;
 pub mod validate;
 
@@ -28,6 +29,7 @@ pub use accepts::{
     published_criteria, seed_default_criteria, store_accepts, validate_accepts_query,
 };
 pub use defaults::{DEFAULT_ISSUES_TYPES, seed_default_issues};
+pub(crate) use predicates::{warn_about_criteria, warn_about_criterion};
 use std::time::SystemTime;
 pub use validate::{check_schema, validate_instance, validate_issued};
 
