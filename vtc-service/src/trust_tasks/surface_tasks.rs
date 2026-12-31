@@ -1008,6 +1008,17 @@ async fn handle_accepts_register(
                 format!("vetting: {e}"),
             );
         }
+        if let Some(wanted) = crate::schemas::accepts::excess_statements(vetting) {
+            return declared(
+                &doc,
+                ACCEPTS_REGISTER_ERR_INVALID_VETTING,
+                format!(
+                    "vetting: minStatements asks for {wanted} statements, and one submission \
+                     carries at most {} credentials, so nobody could meet it",
+                    crate::join::MAX_CREDENTIALS_PER_PRESENTATION
+                ),
+            );
+        }
     }
     if let Some(reason) = unsupported_requirement(state, &criterion) {
         return declared(&doc, ACCEPTS_REGISTER_ERR_UNSUPPORTED_REQUIREMENT, reason);

@@ -315,6 +315,26 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         eprintln!("  {CYAN}{:<13}{RESET} {custom_count}", "Custom");
     }
 
+    // --- Join criteria nobody can meet ---
+    let schemas_ks = store.keyspace(keyspaces::SCHEMAS)?;
+    let unmeetable: Vec<(String, u64)> = crate::schemas::accepts::list_accepts(&schemas_ks)
+        .await?
+        .into_iter()
+        .filter_map(|c| c.unmeetable_statements().map(|n| (c.id, n)))
+        .collect();
+    if !unmeetable.is_empty() {
+        section("Join criteria");
+        for (id, wanted) in unmeetable {
+            eprintln!(
+                "  {YELLOW}!{RESET} {id}: nobody can meet it. It asks for {wanted} vetting \
+                 statements, and an application carries at most {max} credentials; lower the \
+                 number in the console",
+                id = shown(&id),
+                max = crate::join::MAX_CREDENTIALS_PER_PRESENTATION,
+            );
+        }
+    }
+
     // --- Sessions ---
     let sessions = session::list_sessions(&sessions_ks).await?;
     let authenticated = sessions

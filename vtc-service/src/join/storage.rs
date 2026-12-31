@@ -21,8 +21,9 @@ pub const JOIN_REQUEST_VP_MAX_BYTES: usize = 256 * 1024;
 /// Hard cap on `JoinRequest.extensions`.
 pub const JOIN_REQUEST_EXTENSIONS_MAX_BYTES: usize = 16 * 1024;
 
-/// The most credentials one presentation may carry, in a join request and in a
-/// personhood assertion. Each can cost a DID resolution and a status list
+/// The most credentials one presentation may carry, wherever the community reads
+/// one: a join request, a personhood assertion, a directory card, a member of
+/// another community asking to be recognised. Each can cost a DID resolution and a status list
 /// fetch; an honest presentation carries a few.
 pub(crate) const MAX_CREDENTIALS_PER_PRESENTATION: usize = 32;
 

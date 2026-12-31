@@ -227,6 +227,19 @@ impl AcceptsCriterion {
         out
     }
 
+    /// The number of vetting statements this criterion asks for, where it is
+    /// more than one submission may carry, so that nobody can meet it. `None`
+    /// with hidden vetting on, whose proof carries no statement.
+    ///
+    /// Registering such a criterion is refused; one stored before is kept, and
+    /// `vtc status` names it.
+    pub fn unmeetable_statements(&self) -> Option<u64> {
+        if self.hidden_vetting.is_some() {
+            return None;
+        }
+        self.vetting.as_ref().and_then(excess_statements)
+    }
+
     /// The DCQL query, parsed. `None` when the criterion requires no
     /// credential.
     ///
@@ -379,6 +392,13 @@ fn check_trusted_authorities(
         }
     }
     Ok(())
+}
+
+/// `vetting.minStatements`, where it is more than the credentials one
+/// submission may carry.
+pub(crate) fn excess_statements(vetting: &VettingRequirements) -> Option<u64> {
+    let wanted = u64::from(vetting.min_statements);
+    (wanted > crate::join::MAX_CREDENTIALS_PER_PRESENTATION as u64).then_some(wanted)
 }
 
 /// The rules the criterion's own shape states, which a JSON Schema
@@ -855,6 +875,19 @@ mod tests {
             "requirementsGrace": "P14D"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_criterion_asking_for_more_statements_than_one_submission_carries_is_named() {
+        let mut c = criterion("kernel", MEMBERSHIP_VCT);
+        assert_eq!(c.unmeetable_statements(), None);
+        c.vetting = Some(vetting(32, json!({})));
+        assert_eq!(c.unmeetable_statements(), None);
+        c.vetting = Some(vetting(33, json!({})));
+        assert_eq!(c.unmeetable_statements(), Some(33));
+        // A hidden-vetting proof carries no statement.
+        c.hidden_vetting = Some(json!({}));
+        assert_eq!(c.unmeetable_statements(), None);
     }
 
     #[tokio::test]

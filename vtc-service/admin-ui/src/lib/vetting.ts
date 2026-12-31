@@ -391,6 +391,10 @@ const isCount = (v: unknown): v is number =>
 const isStringArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((s) => typeof s === "string");
 
+/** The most credentials one application may carry, and so the most statements
+ *  a criterion can ask for. */
+const MAX_STATEMENTS = 32;
+
 const ROLE = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const TOKEN = /^[a-z][a-zA-Z0-9]*$/;
 
@@ -435,6 +439,10 @@ export function validateRequirements(value: unknown): string[] {
       v.minStatements === 0
         ? "Require at least 1 statement. A criterion that needs no vetting should have no vetting requirements."
         : "Set minStatements to a whole number of at least 1.",
+    );
+  } else if (v.minStatements > MAX_STATEMENTS) {
+    problems.push(
+      `Require at most ${MAX_STATEMENTS} statements. An application carries at most ${MAX_STATEMENTS} credentials, so nobody can present ${v.minStatements}.`,
     );
   }
 

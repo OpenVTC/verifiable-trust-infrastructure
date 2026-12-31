@@ -178,6 +178,32 @@ describe("CriterionEditor", () => {
     ).toBeTruthy();
   });
 
+  it("says that nobody can meet a stored criterion asking for more statements than one application carries", () => {
+    const vetting = {
+      version: "0.1",
+      statementType: STATEMENT_TYPE,
+      minStatements: 33,
+      acceptedMethods: ["inPerson"],
+      eligibleVetters: { role: "vetter" },
+    };
+    const editor = (minStatements: number) => (
+      <CriterionEditor
+        criterion={stored({ ...vetting, minStatements })}
+        existingIds={["kernel-developer"]}
+        statementTypes={TYPES}
+        onDone={() => {}}
+      />
+    );
+    renderWithProviders(editor(33));
+    expect(screen.getByText(/nobody can present 33/)).toBeTruthy();
+    const save = screen.getByRole("button", { name: "Save criterion" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText("Statements required"), { target: { value: "32" } });
+    expect(screen.queryByText(/nobody can present/)).toBeNull();
+    expect(save.disabled).toBe(false);
+  });
+
   it("names a criterion that already exists rather than replacing it", () => {
     mockFetch([saveRoute]);
     renderWithProviders(
