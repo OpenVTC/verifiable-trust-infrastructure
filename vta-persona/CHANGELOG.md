@@ -2,7 +2,7 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.77.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.77.0...vta-persona-v0.77.1) — 2026-12-31
+## [0.78.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.77.0...vta-persona-v0.78.0) — 2026-12-31
 
 
 ## [0.77.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.74.0...vta-persona-v0.77.0) — 2026-12-27

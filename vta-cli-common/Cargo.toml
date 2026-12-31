@@ -27,7 +27,7 @@ test-support = [
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../vti-specs", version = "0.39" }
+vti-specs = { path = "../vti-specs", version = "0.40" }
 # `time` for the consent loop's bounded wait between polls; `net` and `io-util` for
 # `pnm calendar connectors`' one-shot loopback redirect listener (RFC 8252 §7.3).
 tokio = { workspace = true, features = ["time", "net", "io-util"] }
@@ -44,7 +44,7 @@ vta-sdk = { path = "../vta-sdk", version = "0.124", features = [
 vti-common = { path = "../vti-common", version = "0.100" }
 # `plan::step_up_binding`: an inline step-up is approved only when its
 # `boundTo` names the plan `pnm` showed (`dids upgrade`, `dids posture`).
-vta-key-roles = { path = "../vta-key-roles", version = "0.16" }
+vta-key-roles = { path = "../vta-key-roles", version = "0.17" }
 # The room client. Named for the VTC, but host-neutral by construction: a room's
 # protocol is the same whether a community or a standalone `room-host` serves it,
 # and `room-host`'s own example drives itself with this crate. Taking a second
@@ -53,7 +53,7 @@ vta-key-roles = { path = "../vta-key-roles", version = "0.16" }
 vtc-client = { path = "../vtc-client", version = "0.79" }
 # `pnm rooms file …`: a file's STREAM sealing, without the group layer. The key
 # comes from the operator's VTA (`rooms/keys/file-key/0.2`), so OpenMLS is not needed.
-vti-rooms = { path = "../vti-rooms", version = "0.70", default-features = false, features = [
+vti-rooms = { path = "../vti-rooms", version = "0.71", default-features = false, features = [
   "files",
 ] }
 affinidi-crypto = { workspace = true }
