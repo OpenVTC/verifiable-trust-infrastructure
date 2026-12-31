@@ -4,7 +4,7 @@ A backup is the whole agent: its master seed, JWT signing key, and every row of
 every keyspace that is the agent's state — keys and contexts, ACL, audit trail
 and its keys, the holder's vault and credentials, persona, memory, application
 state, room keys, policy, consents, DID templates, issued credentials, hosted-DID
-records and service state. It is encrypted with a password you choose
+records, the list of webvh witnesses with the proofs held, and service state. It is encrypted with a password you choose
 (Argon2id + AES-256-GCM, at least 15 characters) and is useless without it.
 
 A backup restores into **any** kind of VTA from **any** kind:

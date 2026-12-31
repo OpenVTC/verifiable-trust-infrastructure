@@ -31,6 +31,7 @@ use std::time::SystemTime;
 use tracing::{info, warn};
 use vtc_audit::{AuditEvent, ElectionChangedData};
 
+use super::gate::Acting;
 use super::ops::{self, Delivered};
 use super::store::{self, Standing};
 use crate::error::AppError;
@@ -81,6 +82,11 @@ pub fn spawn(
 /// A store failure reading the elections; a failure on one election is logged and the pass
 /// goes on.
 pub async fn pass(state: &AppState, now: SystemTime) -> Result<(), AppError> {
+    // Nothing is settled while a backup is restored; a restore that begins meanwhile waits for the
+    // election in hand, not for the rest of the pass.
+    let Ok(acting) = state.elections.acting() else {
+        return Ok(());
+    };
     if let Err(e) = store::prune_presentations(state.elections.ks(), now).await {
         warn!(error = %e, "could not forget expired presentation acceptances this pass");
     }
@@ -103,6 +109,9 @@ pub async fn pass(state: &AppState, now: SystemTime) -> Result<(), AppError> {
         Err(e) => warn!(error = %e, "could not read tombstones this pass"),
     }
     for rec in store::all(state.elections.ks()).await? {
+        if state.elections.restore_pending() {
+            return Ok(());
+        }
         let id = rec.election_id.clone();
         // The member party a credential roll names is told once the election is
         // registered, and told again if it is withdrawn (VTI-NTF-061). Before `settle`,
@@ -110,7 +119,7 @@ pub async fn pass(state: &AppState, now: SystemTime) -> Result<(), AppError> {
         if let Err(e) = crate::notifications::election::settle(state, &rec, now).await {
             warn!(election = %id, error = %e, "could not settle a member-party notification this pass");
         }
-        if let Err(e) = settle(state, rec, now).await {
+        if let Err(e) = settle(state, &acting, rec, now).await {
             warn!(election = %id, error = %e, "could not settle an election this pass");
         }
     }
@@ -119,6 +128,7 @@ pub async fn pass(state: &AppState, now: SystemTime) -> Result<(), AppError> {
 
 async fn settle(
     state: &AppState,
+    acting: &Acting<'_>,
     rec: store::ElectionRecord,
     now: SystemTime,
 ) -> Result<(), AppError> {
@@ -127,7 +137,7 @@ async fn settle(
     // answered: this pass is its one retry owner (VTI-BRD-006).
     if let Some(p) = rec.pending_end.as_ref().filter(|p| p.next_at <= now) {
         let (id, kind, reason) = (rec.election_id.clone(), p.kind, p.reason.clone());
-        match ops::request_end(state, &id, kind, &reason, now).await? {
+        match ops::request_end(state, acting, &id, kind, &reason, now).await? {
             ops::EndAttempt::Done => {
                 let change = match kind {
                     store::EndKind::Close => "closedEarly",
@@ -145,7 +155,8 @@ async fn settle(
             if !rec.issuance_stopped && rec.delivery.as_ref().is_some_and(|d| d.next_at <= now) =>
         {
             let id = rec.election_id.clone();
-            let (answer, refused) = match ops::deliver_registration(state, rec, now).await? {
+            let (answer, refused) = match ops::deliver_registration(state, acting, rec, now).await?
+            {
                 Delivered::Registered(_) => ("success".to_string(), false),
                 Delivered::Pending(_) => return Ok(()),
                 Delivered::Refused { rec, code, message } => {
@@ -180,7 +191,8 @@ async fn settle(
             // above, until it is answered.
             if rec.close_in_flight
                 && rec.pending_end.is_none()
-                && let Some(change) = ops::resolve_close(state, &rec.election_id, now).await?
+                && let Some(change) =
+                    ops::resolve_close(state, acting, &rec.election_id, now).await?
             {
                 info!(election = %rec.election_id, change, "an unanswered early close was found out");
                 audit(state, &rec.election_id, change, "success".into()).await;
@@ -189,24 +201,24 @@ async fn settle(
             let closed = now >= rec.voting_closes || rec.standing == Standing::Closed;
             if closed {
                 if !rec.final_checkpoint {
-                    ops::checkpoint(state, &rec.election_id, true).await;
+                    ops::checkpoint(state, acting, &rec.election_id, true).await;
                 }
             } else if now >= rec.voting_opens && checkpoint_due(&rec, now) {
-                ops::checkpoint(state, &rec.election_id, false).await;
+                ops::checkpoint(state, acting, &rec.election_id, false).await;
             } else if ops::probe_due(&rec, now) {
                 // Before voting opens no head is read: probe, so a ballot box that lost the
                 // election is found while it can still be registered again.
-                ops::probe(state, &rec.election_id, now).await;
+                ops::probe(state, acting, &rec.election_id, now).await;
             }
             // The trustees form the key before voting opens, at the latest; keep reading until
             // it is held.
             if !closed && rec.election_key.is_none() && rec.manifest.get("trustees").is_some() {
-                ops::read_election_key(state, &rec.election_id).await;
+                ops::read_election_key(state, acting, &rec.election_id).await;
             }
             // Once voting has closed, the community authorizes exactly the decryption the board
             // calls for (CONVENTIONS §9.7).
             if closed && !rec.decryption_authorized && rec.manifest.get("trustees").is_some() {
-                ops::authorize_decryption(state, &rec.election_id).await;
+                ops::authorize_decryption(state, acting, &rec.election_id).await;
             }
             if now >= rec.voting_closes {
                 discard_pre_credentials(state, &rec.election_id).await?;
@@ -219,7 +231,7 @@ async fn settle(
                 && rec.certified.is_none()
                 && rec.verified.is_none()
                 && crate::boards::is_board_election(&rec.election_id)
-                && let Err(e) = ops::verify_and_keep(state, &rec.election_id, now).await
+                && let Err(e) = ops::verify_and_keep(state, acting, &rec.election_id, now).await
             {
                 tracing::debug!(election = %rec.election_id, error = ?e, "a board election's result is not verified yet");
             }

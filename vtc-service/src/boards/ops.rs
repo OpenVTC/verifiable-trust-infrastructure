@@ -150,7 +150,11 @@ pub async fn check_template(
     if board.voting.closes_at <= now {
         manifest["votingClosesAt"] = json!(stamp(now + clock::hours(1)));
     }
-    match eops::check_create(state, &manifest, now).await {
+    let acting = state
+        .elections
+        .acting()
+        .map_err(|e| ("templateInvalid", e.to_string()))?;
+    match eops::check_create(state, &acting, &manifest, now).await {
         Ok(_) | Err(CreateError::ElectionExists) => Ok(()),
         Err(CreateError::BallotBoxNotTrusted) => Err((
             "ballotBoxNotTrusted",
@@ -190,6 +194,8 @@ pub async fn open_election(
     requester: &str,
     now: SystemTime,
 ) -> Result<crate::elections::store::ElectionRecord, OpenError> {
+    // Before the roll is read: no backup is restored until the election stands.
+    let acting = state.elections.acting()?;
     // A board whose audience is an event enfranchises by roll rule `listed`, which shows every
     // party it lists (VTI-VOT-015): on a `hidden` or `anonymous` roster no idea is accepted
     // (VTI-EVT-250, VTI-BRD-030). The board itself may stand — ideas and notes are shown as
@@ -212,7 +218,7 @@ pub async fn open_election(
         code: code.to_string(),
         message,
     };
-    let checked = match eops::check_create(state, &manifest, now).await {
+    let checked = match eops::check_create(state, &acting, &manifest, now).await {
         Ok(c) => c,
         Err(CreateError::App(e)) => return Err(OpenError::App(e)),
         Err(CreateError::InvalidManifest(why)) => return Err(refused("invalidManifest", why)),
@@ -249,7 +255,7 @@ pub async fn open_election(
         }
     };
     let roll_member_of = manifest["roll"]["memberOf"].as_str().map(str::to_string);
-    let rec = match eops::create(state, requester, &manifest, checked, None, now).await {
+    let rec = match eops::create(state, &acting, requester, &manifest, checked, None, now).await {
         Ok(r) => r,
         Err(CreateError::App(e)) => return Err(OpenError::App(e)),
         Err(CreateError::BallotBoxRefused { code, message }) => {
@@ -312,7 +318,8 @@ pub async fn result_for(
     if let Some(c) = &rec.certified {
         return Ok(Some((c["result"].clone(), true)));
     }
-    match eops::verify_and_keep(state, election_id, now).await {
+    let acting = state.elections.acting().map_err(|e| e.to_string())?;
+    match eops::verify_and_keep(state, &acting, election_id, now).await {
         Ok(result) => Ok(Some((result, false))),
         Err(eops::CertifyError::NotTallied | eops::CertifyError::ElectionUnknown) => Ok(None),
         Err(e) => Err(format!("{e:?}")),
@@ -394,9 +401,15 @@ pub async fn end_voting(
         let state = state.clone();
         tokio::spawn(async move {
             for (id, kind) in asked {
-                if let Err(e) =
-                    eops::request_end(&state, &id, kind, &reason, SystemTime::now()).await
-                {
+                let ended = match state.elections.acting() {
+                    Ok(acting) => {
+                        eops::request_end(&state, &acting, &id, kind, &reason, SystemTime::now())
+                            .await
+                            .map(drop)
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = ended {
                     tracing::warn!(election = %id, error = %e, "could not ask the ballot box to end a closed board's election; the sweeper will");
                 }
             }
