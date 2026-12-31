@@ -640,3 +640,42 @@ async fn vti_ntf_055_a_document_a_direct_delivery_would_refuse_is_document_inval
             .is_empty()
     );
 }
+
+/// A notification handed over is kept only for a caller whose access is as it was once its
+/// composer is looked up.
+#[tokio::test]
+async fn a_deposited_notification_is_kept_only_for_a_caller_who_still_stands() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use vti_common::acl::{AclEntry, delete_acl_entry, store_acl_entry};
+    for ends in [false, true] {
+        let (state, _dir, member) = state().await;
+        acl(&state, COMMUNITY).await;
+        let caller = did_for_seed(78).0;
+        let entry =
+            AclEntry::new(&caller, crate::acl::Role::Admin, "test").with_contexts(vec![CTX.into()]);
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let auth =
+            crate::messaging::auth::auth_from_did(&caller, &state.acl_ks, &state.sessions_ks)
+                .await
+                .unwrap();
+        let sent = notify_doc(
+            COMMUNITY,
+            &member,
+            notification("dep-1", 1, "available", true),
+        );
+        let ask = async {
+            if ends {
+                delete_acl_entry(&state.acl_ks, &caller).await.unwrap();
+            }
+            deposit(&state, &auth, CTX, sent).await
+        };
+        let out = with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), ask).await;
+        assert_eq!(code(&out) == "permissionDenied", ends, "{}", body(&out));
+        let held = state
+            .notifications_ks
+            .prefix_iter_raw(format!("held:{CTX}\0"))
+            .await
+            .unwrap();
+        assert_eq!(held.is_empty(), ends);
+    }
+}

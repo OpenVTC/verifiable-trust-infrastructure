@@ -4,6 +4,7 @@
 //! DID held outside it (`vta/dids:heldElsewhere`, VTI-KEY-233), the command
 //! to run again with `--acknowledge-holder-break`, verbatim.
 
+use crate::render::{OwnText, own_text};
 use vta_sdk::error::VtaError;
 use vta_sdk::specs::vta::dids::create::v1_5 as registry_types;
 use vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout;
@@ -291,29 +292,36 @@ fn flag(words: &mut Vec<String>, name: &str, value: &str) {
 /// again with the acknowledgement where it overrides the refusal and was not
 /// given; where it cannot (VTI-KEY-230, VTI-KEY-231), that there is no online
 /// override, and the order to follow instead.
-pub fn holder_break_fix(error: &VtaError, acknowledged: bool, command: &str) -> Option<String> {
+pub fn holder_break_fix(error: &VtaError, acknowledged: bool, command: &str) -> Option<OwnText> {
     let held = held_elsewhere(error)?;
     let safe = held
         .safe_sequence
         .as_deref()
-        .map(|s| format!("\n  Safe sequence: {s}"))
+        .map(|s| own_text!("\n  Safe sequence: {s}"))
         .unwrap_or_default();
     if !held.overridable {
-        return Some(format!(
+        let mut fix = own_text!(
             "The DID's keys are held outside this VTA, and this change would leave the holder \
              no key it uses; `{ACK_FLAG}` does not override that (VTI-KEY-230, \
-             VTI-KEY-231), and there is no online path.{safe}"
-        ));
+             VTI-KEY-231), and there is no online path."
+        );
+        fix.add(&safe);
+        return Some(fix);
     }
     if acknowledged {
         return None;
     }
-    Some(format!(
+    let mut fix = own_text!(
         "The DID's keys are held outside this VTA, and the change would leave the holder \
-         without keys it uses until it has the new ones.{safe}\n  To apply it anyway, then \
+         without keys it uses until it has the new ones."
+    );
+    fix.add(&safe);
+    fix.add(&own_text!(
+        "\n  To apply it anyway, then \
          re-deliver the keys to the holder (`pnm contexts reprovision --id <context> \
          --recipient <request.json>`):\n  {command}"
-    ))
+    ));
+    Some(fix)
 }
 
 /// `word` as one POSIX shell word: unchanged when it is plainly safe, single-
@@ -433,6 +441,7 @@ mod tests {
         };
         let fix = holder_break_fix(&refused, false, &command).unwrap();
         assert!(fix.ends_with(&command), "{fix}");
+        crate::test_support::commands_can_be_copied(&fix.to_print(true));
         assert!(holder_break_fix(&refused, true, &command).is_none());
         let before_22 = VtaError::Conflict("vta/dids:heldElsewhere: did:webvh:x".into());
         assert!(holder_break_fix(&before_22, false, &command).is_some());

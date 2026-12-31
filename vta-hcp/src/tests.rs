@@ -70,6 +70,16 @@ impl vta_audit::AuditSink for DeadSink {
     }
 }
 
+/// A sender whose access does not change.
+struct Stands;
+
+#[async_trait]
+impl crate::Standing for Stands {
+    async fn recheck(&self, _: Option<&crate::ManagementAuthority>) -> Result<(), HcpError> {
+        Ok(())
+    }
+}
+
 pub(crate) struct Harness {
     _dir: tempfile::TempDir,
     _store: Store,
@@ -114,6 +124,7 @@ impl Harness {
             origin,
             now,
         )
+        .with_standing(Stands)
     }
 
     pub(crate) async fn index(&self) -> Vec<events::IndexRow> {

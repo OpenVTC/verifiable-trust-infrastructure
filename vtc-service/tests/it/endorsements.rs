@@ -1119,6 +1119,32 @@ async fn a_uniqueness_pseudonym_is_bound_at_issue_and_released_on_revoke() {
     assert!(!pseudonym::is_bound(&members, SUBJECT_DID).await.unwrap());
 }
 
+/// A pseudonym is not bound to a DID its member is just leaving.
+#[tokio::test]
+async fn no_uniqueness_pseudonym_is_bound_to_a_did_a_member_left_meanwhile() {
+    use vtc_service::members::{pseudonym, storage::edit_lock};
+    let fix = build().await;
+    let state = &fix._vtc.state;
+    let edit = edit_lock().await;
+    let issuing = issue_check_with_ext(&fix, SUBJECT_DID, uniqueness("person-1"));
+    let leaving = async {
+        // The issue runs until it waits for the member's record.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        vtc_service::acl::delete_acl_entry(&state.acl_ks, SUBJECT_DID)
+            .await
+            .unwrap();
+        drop(edit);
+    };
+    let ((status, body), ()) = tokio::join!(issuing, leaving);
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(body["details"]["reason"], "conflict", "{body}");
+    assert!(
+        !pseudonym::is_bound(&state.members_ks, SUBJECT_DID)
+            .await
+            .unwrap()
+    );
+}
+
 /// The extension is read only under `vetted/1`, and only in its one shape.
 #[tokio::test]
 async fn a_misplaced_or_malformed_uniqueness_extension_is_refused() {

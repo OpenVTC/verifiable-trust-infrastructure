@@ -25,7 +25,6 @@ use super::rooms::{RoomTarget, inert, inert_line};
 // What a host, a community or another member wrote is in much of what these commands print,
 // so all of it is printed without what would drive the terminal. JSON goes out through
 // `render::print_json`.
-use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 type CmdResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -292,7 +291,7 @@ pub async fn cmd_rooms_owner_register(
                  Do not register again to fix this: deliver the list with\n    {fix}\n  \
                  and if the host refuses again, the refusal says why.",
                 resp.host,
-                r["code"].as_str().unwrap_or("no code given"),
+                inert_line(r["code"].as_str().unwrap_or("no code given")),
             ),
             _ => println!(
                 "  WARNING: the room's revocation list (sequence {sequence}) is not yet in \
@@ -1117,8 +1116,8 @@ fn print_profile(room_id: &str, resp: &serde_json::Value) {
             }
             println!(
                 "  named by {} at {}{}",
-                resp["author"].as_str().unwrap_or("?"),
-                resp["issuedAt"].as_str().unwrap_or("?"),
+                inert_line(resp["author"].as_str().unwrap_or("?")),
+                inert_line(resp["issuedAt"].as_str().unwrap_or("?")),
                 resp["epoch"]
                     .as_u64()
                     .map(|e| format!(", under epoch {e}"))
@@ -1141,13 +1140,13 @@ fn print_profile(room_id: &str, resp: &serde_json::Value) {
         ),
     }
     for r in resp["rejected"].as_array().into_iter().flatten() {
-        let reason = r["reason"].as_str().unwrap_or_default();
-        let who = r["author"].as_str().unwrap_or("somebody");
+        let reason = inert_line(r["reason"].as_str().unwrap_or_default());
+        let who = inert_line(r["author"].as_str().unwrap_or("somebody"));
         let at = r["epoch"]
             .as_u64()
             .map(|e| format!(" under epoch {e}"))
             .unwrap_or_default();
-        match reason {
+        match reason.as_str() {
             "noAuthority" | "timing" | "revoked" => println!(
                 "  ! {who} wrote a newer profile{at} without the standing to name the room \
                  ({reason}); it is ignored."

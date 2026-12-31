@@ -8,6 +8,9 @@ use dialoguer::Confirm;
 #[allow(unused_imports)]
 use std::ops::Deref as _;
 use std::path::PathBuf;
+use vta_cli_common::render::shown;
+use vta_cli_common::{tell, tell_err};
+use vti_common::acl::{Dependant, RevocationRecord};
 
 /// Create an ACL entry directly in the store.
 ///
@@ -214,19 +217,23 @@ pub async fn run_acl_list(
         return Ok(());
     }
 
-    eprintln!("{} ACL entries:\n", entries.len());
-    for entry in &entries {
-        eprintln!("  DID:      {}", entry.did);
-        eprintln!("  Role:     {}", format_role(entry));
-        if let Some(label) = &entry.label {
-            eprintln!("  Label:    {label}");
-        }
-        eprintln!("  Contexts: {}", format_contexts(entry));
-        eprintln!("  Created:  {}", format_timestamp(entry.created_at));
-        eprintln!();
-    }
-
+    print_entries(&entries);
     Ok(())
+}
+
+fn print_entries(entries: &[AclEntry]) {
+    only_tell!();
+    tell_err!("{} ACL entries:\n", entries.len());
+    for entry in entries {
+        tell_err!("  DID:      {}", shown(&entry.did));
+        tell_err!("  Role:     {}", shown(&format_role(entry)));
+        if let Some(label) = &entry.label {
+            tell_err!("  Label:    {}", shown(label));
+        }
+        tell_err!("  Contexts: {}", shown(&format_contexts(entry)));
+        tell_err!("  Created:  {}", format_timestamp(entry.created_at));
+        tell_err!("");
+    }
 }
 
 pub async fn run_acl_get(
@@ -239,7 +246,7 @@ pub async fn run_acl_get(
 
     let Some(entry) = get_acl_entry(&acl_ks, &did).await? else {
         let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
-        return Err(format!("no ACL entry found for {named}").into());
+        return Err(no_entry(&named).into());
     };
 
     print_entry_details(&entry);
@@ -358,7 +365,7 @@ pub async fn run_acl_update(
     .await?;
     let Some((entry, ())) = updated else {
         let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
-        return Err(format!("no ACL entry found for {named}").into());
+        return Err(no_entry(&named).into());
     };
     let before = before.ok_or("the ACL entry was not read")?;
 
@@ -395,7 +402,7 @@ pub async fn run_acl_delete(
     let Some((entry, bytes)) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, &did).await?
     else {
         let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
-        return Err(format!("no ACL entry found for {named}").into());
+        return Err(no_entry(&named).into());
     };
     // VTI-ACL-076: a removal states what becomes of the entries and grants the
     // entry wrote. Offline there is no adopter to name, so the one disposition
@@ -412,33 +419,7 @@ pub async fn run_acl_delete(
         .into());
     }
 
-    eprintln!("About to delete:\n");
-    print_entry_details(&entry);
-    eprintln!(
-        "  Deleting revokes: {did} cannot be enrolled again in {} until the revocation is \
-         lifted (`vta acl lift-revocation`).\n",
-        vti_common::acl::Reach::of_entry(&entry)
-    );
-    if !dependants.is_empty() {
-        eprintln!(
-            "  It wrote {} dependant(s); each is suspended, confers nothing until an \
-             administrator re-establishes it, and is withdrawn after the review period \
-             (VTI-ACL-075, VTI-ACL-078):",
-            dependants.len()
-        );
-        for d in &dependants {
-            eprintln!(
-                "    {} {}{}",
-                d.kind.as_str(),
-                d.subject.as_deref().unwrap_or("-"),
-                d.resource
-                    .as_deref()
-                    .map(|r| format!(" ({r})"))
-                    .unwrap_or_default()
-            );
-        }
-        eprintln!();
-    }
+    show_deletion(&entry, &dependants);
 
     if !skip_confirm
         && !Confirm::new()
@@ -502,7 +483,7 @@ pub async fn run_acl_delete(
     .await?;
     cs.persist().await?;
 
-    eprintln!("ACL entry deleted and revoked: {did}");
+    tell_err!("ACL entry deleted and revoked: {}", shown(&did));
     Ok(())
 }
 
@@ -517,18 +498,37 @@ pub async fn run_acl_revoked(
         eprintln!("No revocation records.");
         return Ok(());
     }
-    for r in records {
-        println!("{}  barred from: {}", r.subject, r.scope);
-        for ev in &r.revocations {
-            println!(
-                "    revoked {} by {} (reach: {})",
-                format_timestamp(ev.revoked_at),
-                ev.revoked_by,
-                ev.scope
-            );
-        }
-    }
+    records.iter().for_each(show_revoked);
     Ok(())
+}
+
+fn show_revoked(record: &RevocationRecord) {
+    only_tell!();
+    tell!(
+        "{}  barred from: {}",
+        shown(&record.subject),
+        shown(&record.scope.to_string())
+    );
+    for ev in &record.revocations {
+        tell!(
+            "    revoked {} by {} (reach: {})",
+            format_timestamp(ev.revoked_at),
+            shown(&ev.revoked_by),
+            shown(&ev.scope.to_string())
+        );
+    }
+}
+
+/// What `vta acl lift-revocation` asks about.
+fn show_lift(did: &str, record: &RevocationRecord) {
+    only_tell!();
+    tell_err!(
+        "About to lift the revocation of {}, barred from: {}",
+        shown(did),
+        shown(&record.scope.to_string())
+    );
+    tell_err!("  It may then be enrolled there again. This grants nothing by itself.");
+    tell_err!();
 }
 
 pub async fn run_acl_lift_revocation(
@@ -547,11 +547,7 @@ pub async fn run_acl_lift_revocation(
     let (record, bytes) = vti_common::acl::get_revocation_record_with_bytes(&acl_ks, &did)
         .await?
         .ok_or_else(|| format!("no revocation record for {did}"))?;
-    eprintln!(
-        "About to lift the revocation of {did}, barred from: {}\n  It may then be enrolled \
-         there again. This grants nothing by itself.\n",
-        record.scope
-    );
+    show_lift(&did, &record);
     if !skip_confirm
         && !Confirm::new()
             .with_prompt("Lift this revocation?")
@@ -584,20 +580,79 @@ pub async fn run_acl_lift_revocation(
         .into());
     }
     cs.persist().await?;
-    eprintln!("Revocation lifted: {did}. Enrol it with `vta acl create` if it should come back.");
+    tell_err!(
+        "Revocation lifted: {}. Enrol it with `vta acl create` if it should come back.",
+        shown(&did)
+    );
     Ok(())
 }
 
-fn print_entry_details(entry: &AclEntry) {
-    eprintln!("  DID:        {}", entry.did);
-    eprintln!("  Role:       {}", format_role(entry));
-    if let Some(label) = &entry.label {
-        eprintln!("  Label:      {label}");
+/// What `vta acl delete` asks about.
+fn show_deletion(entry: &AclEntry, dependants: &[Dependant]) {
+    only_tell!();
+    tell_err!("About to delete:");
+    tell_err!();
+    print_entry_details(entry);
+    tell_err!(
+        "  Deleting revokes: {} cannot be enrolled again in {} until the revocation is \
+         lifted (`vta acl lift-revocation`).",
+        shown(&entry.did),
+        shown(&vti_common::acl::Reach::of_entry(entry).to_string())
+    );
+    tell_err!();
+    if dependants.is_empty() {
+        return;
     }
-    eprintln!("  Contexts:   {}", format_contexts(entry));
-    eprintln!("  Created:    {}", format_timestamp(entry.created_at));
-    eprintln!("  Created by: {}", entry.created_by);
-    eprintln!();
+    tell_err!(
+        "  It wrote {} dependant(s); each is suspended, confers nothing until an \
+         administrator re-establishes it, and is withdrawn after the review period \
+         (VTI-ACL-075, VTI-ACL-078):",
+        dependants.len()
+    );
+    for d in dependants {
+        tell_err!(
+            "    {} {}{}",
+            d.kind.as_str(),
+            shown(d.subject.as_deref().unwrap_or("-")),
+            d.resource
+                .as_deref()
+                .map(|r| format!(" ({})", shown(r)))
+                .unwrap_or_default()
+        );
+    }
+    tell_err!();
+}
+
+/// The refusal of a DID without an entry. It may name the entry that took its place.
+fn no_entry(named: &str) -> String {
+    format!("no ACL entry found for {}", shown(named))
+}
+
+/// What `vta bootstrap-admin` shows before it goes on.
+pub(crate) fn show_super_admins(admins: &[&AclEntry]) {
+    only_tell!();
+    tell_err!("WARNING: {} existing super admin(s) found:", admins.len());
+    for admin in admins {
+        tell_err!(
+            "  - {} ({})",
+            shown(&admin.did),
+            shown(admin.label.as_deref().unwrap_or("no label"))
+        );
+    }
+    tell_err!();
+}
+
+fn print_entry_details(entry: &AclEntry) {
+    only_tell!();
+    tell_err!("  DID:        {}", shown(&entry.did));
+    tell_err!("  Role:       {}", shown(&format_role(entry)));
+    if let Some(label) = &entry.label {
+        tell_err!("  Label:      {}", shown(label));
+    }
+    tell_err!("  Contexts:   {}", shown(&format_contexts(entry)));
+    tell_err!("  Created:    {}", format_timestamp(entry.created_at));
+    tell_err!("  Created by: {}", shown(&entry.created_by));
+    tell_err!();
 }
 
 /// Role-aware, for the same reason as the `pnm` copy in
@@ -633,7 +688,90 @@ fn format_timestamp(epoch: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vta_cli_common::test_support::stays_in_its_place;
     use vti_common::acl::Capability;
+    use vti_common::acl::{Reach, RevocationEvent};
+
+    #[test]
+    fn what_a_deletion_asks_about_stays_in_its_place() {
+        let answer = serde_json::json!({
+            "did": "did:key:z6MkA", "label": "laptop", "context": "lab",
+            "by": "did:key:z6MkB", "subject": "did:key:z6MkC", "resource": "grant-1",
+        });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let entry = AclEntry::new(is("did"), Role::Initiator, is("by"))
+                .with_label(Some(is("label")))
+                .with_contexts(vec![is("context")]);
+            let mut grant = Dependant::entry(is("subject"));
+            grant.resource = Some(is("resource"));
+            show_deletion(&entry, &[grant]);
+        });
+    }
+
+    #[test]
+    fn the_entries_of_a_list_stay_in_their_place() {
+        let answer = serde_json::json!({
+            "did": "did:key:z6MkA", "label": "laptop", "context": "lab",
+        });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let entry = AclEntry::new(is("did"), Role::Initiator, "did:key:z6MkB")
+                .with_label(Some(is("label")))
+                .with_contexts(vec![is("context")]);
+            print_entries(&[entry]);
+        });
+    }
+
+    #[test]
+    fn a_did_without_an_entry_stays_in_its_place() {
+        let answer = serde_json::json!({ "named": "did:key:z6MkA" });
+        stays_in_its_place(&answer, |v| {
+            tell_err!("{}", no_entry(v["named"].as_str().unwrap()));
+        });
+        assert_eq!(
+            no_entry("a\u{1b}[2J\nb"),
+            "no ACL entry found for a\\u{1b}[2J\\nb"
+        );
+    }
+
+    #[test]
+    fn the_super_admins_stay_in_their_place() {
+        let answer = serde_json::json!({ "did": "did:key:z6MkA", "label": "laptop" });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let admin = AclEntry::new(is("did"), Role::Admin, "cli").with_label(Some(is("label")));
+            show_super_admins(&[&admin]);
+        });
+    }
+
+    #[test]
+    fn a_revocation_stays_in_its_place() {
+        let answer = serde_json::json!({
+            "did": "did:key:z6MkA", "context": "lab", "by": "did:key:z6MkB",
+        });
+        let record = |v: &serde_json::Value| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let scope = Reach::of_entry(
+                &AclEntry::new(is("did"), Role::Initiator, is("by"))
+                    .with_contexts(vec![is("context")]),
+            );
+            RevocationRecord {
+                subject: is("did"),
+                scope: scope.clone(),
+                revocations: vec![RevocationEvent {
+                    revoked_by: is("by"),
+                    revoked_at: 0,
+                    scope,
+                }],
+            }
+        };
+        stays_in_its_place(&answer, |v| show_revoked(&record(v)));
+        stays_in_its_place(&answer, |v| {
+            let record = record(v);
+            show_lift(&record.subject, &record);
+        });
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

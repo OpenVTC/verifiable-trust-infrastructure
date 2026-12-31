@@ -805,6 +805,388 @@ async fn an_uncommitted_restore_is_discarded_and_changes_nothing() {
     );
 }
 
+/// A seed store whose write fails, before the new seed is in place or after,
+/// and which may then not be readable.
+struct FailingSeedStore {
+    inner: MemSeedStore,
+    lands: bool,
+    read_after: bool,
+    written: std::sync::atomic::AtomicBool,
+}
+
+impl vta_keys::seed_store::SeedStore for FailingSeedStore {
+    fn get(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<Vec<u8>>, vti_common::error::AppError>>
+                + Send
+                + '_,
+        >,
+    > {
+        if self.written.load(std::sync::atomic::Ordering::SeqCst) && !self.read_after {
+            return Box::pin(async { Err(AppError::Internal("not readable".into())) });
+        }
+        self.inner.get()
+    }
+
+    fn set(
+        &self,
+        seed: &[u8],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), vti_common::error::AppError>> + Send + '_>,
+    > {
+        self.written
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.lands {
+            *self.inner.0.lock().unwrap() = seed.to_vec();
+        }
+        Box::pin(async { Err(AppError::Internal("not written".into())) })
+    }
+}
+
+/// Stage `payload` into `target` through `seed_store`.
+async fn stage_through(
+    target: &BackupTarget<'_>,
+    data_dir: &std::path::Path,
+    seed_store: &dyn vta_keys::seed_store::SeedStore,
+    payload: BackupPayload,
+) -> Result<(), AppError> {
+    let config = tokio::sync::RwLock::new(test_app_config(data_dir.to_path_buf()));
+    stage_import(
+        payload,
+        StageRequest {
+            target,
+            config: &config,
+            committer: &SeedStoreCommitter { seed_store },
+            auth: &super_admin_claims(),
+            replace_identity: false,
+            move_identity: false,
+        },
+    )
+    .await
+    .map(drop)
+}
+
+/// A restore whose seed store fails is not applied by the next boot. A backup that
+/// carries the seed in place needs no write, and is committed. Where the new seed
+/// did land, the store
+/// is readable only once its restore is applied: that restore is committed, or,
+/// where the seed store cannot say so, its error does.
+#[tokio::test]
+async fn a_restore_whose_seed_store_fails_is_applied_only_if_its_seed_landed() {
+    #[derive(Debug, PartialEq)]
+    enum Next {
+        Discards,
+        Applies,
+    }
+    for (seed, lands, read_after, reported, next) in [
+        (SOURCE_SEED, false, true, true, Next::Applies),
+        (SOURCE_SEED, false, false, true, Next::Applies),
+        (SOURCE_SEED, true, true, true, Next::Applies),
+        (SOURCE_SEED, true, false, true, Next::Applies),
+        (TARGET_SEED, false, true, false, Next::Discards),
+        (TARGET_SEED, false, false, false, Next::Discards),
+        (TARGET_SEED, true, true, true, Next::Applies),
+        (TARGET_SEED, true, false, false, Next::Applies),
+    ] {
+        let case = format!("own={} {lands} {read_after}", seed == SOURCE_SEED);
+        let source = open_test_store().await;
+        let config = test_app_config(source.data_dir.clone());
+        let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+        let target = open_test_store().await;
+        let before = target_for(&target, BackupEnvironment::Hardened, &seed);
+        let seed_store = FailingSeedStore {
+            inner: MemSeedStore::new(&seed),
+            lands,
+            read_after,
+            written: false.into(),
+        };
+        let staged = stage_through(&before, &target.data_dir, &seed_store, payload).await;
+        assert_eq!(staged.is_ok(), reported, "{case}: {staged:?}");
+        if let Err(e) = staged {
+            let told = e.to_string().contains("applies this restore");
+            assert!(told, "{case}: {e}");
+        }
+
+        let found = match restore::load_pending(&before, &seed_store.inner.current())
+            .await
+            .unwrap()
+        {
+            PendingRestore::Ready(_) => Next::Applies,
+            PendingRestore::None => panic!("{case}: no stage is there"),
+            PendingRestore::Discarded { .. } => Next::Discards,
+        };
+        assert_eq!(found, next, "{case}");
+    }
+}
+
+/// A committed restore keeps its stage until a boot applies it: another import
+/// before that is refused, whether the seed store reported the commit or not.
+#[tokio::test]
+async fn an_import_is_refused_while_a_committed_restore_waits() {
+    for failed in [false, true] {
+        let source = open_test_store().await;
+        let config = test_app_config(source.data_dir.clone());
+        let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+        let target = open_test_store().await;
+        let before = target_for(&target, BackupEnvironment::Hardened, &TARGET_SEED);
+        let seed_store = FailingSeedStore {
+            inner: MemSeedStore::new(&TARGET_SEED),
+            lands: true,
+            read_after: false,
+            written: false.into(),
+        };
+        let again = clone_payload(&payload);
+        let first = if failed {
+            stage_through(&before, &target.data_dir, &seed_store, payload).await
+        } else {
+            stage_through(&before, &target.data_dir, &seed_store.inner, payload).await
+        };
+        assert_eq!(first.is_err(), failed, "{first:?}");
+
+        // The seed store can be read again, and still takes no write.
+        let seed_store = FailingSeedStore {
+            read_after: true,
+            written: false.into(),
+            ..seed_store
+        };
+        let second = stage_through(&before, &target.data_dir, &seed_store, again).await;
+        assert!(matches!(second, Err(AppError::Conflict(_))), "{second:?}");
+        assert!(
+            matches!(
+                restore::load_pending(&before, &seed_store.inner.current())
+                    .await
+                    .unwrap(),
+                PendingRestore::Ready(_)
+            ),
+            "the store is readable only once the first restore is applied"
+        );
+    }
+}
+
+/// A remote seed store that answers a write with an error, and may take it later.
+/// It can cache reads as `CachingSeedStore` does: a write drops what is cached,
+/// a read fills it.
+struct LateSeedStore {
+    held: std::sync::Mutex<Vec<u8>>,
+    cached: std::sync::Mutex<Option<Vec<u8>>>,
+    caches: bool,
+}
+
+impl vta_keys::seed_store::SeedStore for LateSeedStore {
+    fn get(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<Vec<u8>>, vti_common::error::AppError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let mut cached = self.cached.lock().unwrap();
+        let seed = match cached.take() {
+            Some(seed) if self.caches => seed,
+            _ => self.held.lock().unwrap().clone(),
+        };
+        *cached = Some(seed.clone());
+        Box::pin(async move { Ok(Some(seed)) })
+    }
+
+    fn set(
+        &self,
+        _: &[u8],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), vti_common::error::AppError>> + Send + '_>,
+    > {
+        *self.cached.lock().unwrap() = None;
+        Box::pin(async { Err(AppError::Internal("timed out".into())) })
+    }
+}
+
+/// An import failed, and its seed lands before the next import, after it or
+/// never. In every order the boot that finds that seed finds its restore, and a
+/// boot under the former seed applies nothing.
+#[tokio::test]
+async fn a_second_import_never_takes_the_stage_a_late_seed_needs() {
+    const THIRD_SEED: [u8; 32] = [0x33; 32];
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Lands {
+        Before,
+        After,
+        Never,
+    }
+    for caches in [false, true] {
+        for second in [TARGET_SEED, SOURCE_SEED, THIRD_SEED] {
+            for lands in [Lands::Before, Lands::After, Lands::Never] {
+                let case = format!("caches={caches} second={:#x} {lands:?}", second[0]);
+                let source = open_test_store().await;
+                let config = test_app_config(source.data_dir.clone());
+                let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+                let mut next = clone_payload(&payload);
+                next.active_seed_hex = hex::encode(second);
+                let target = open_test_store().await;
+                let before = target_for(&target, BackupEnvironment::Hardened, &TARGET_SEED);
+                let store = LateSeedStore {
+                    held: TARGET_SEED.to_vec().into(),
+                    cached: None.into(),
+                    caches,
+                };
+                let land = || *store.held.lock().unwrap() = SOURCE_SEED.to_vec();
+
+                stage_through(&before, &target.data_dir, &store, payload)
+                    .await
+                    .expect_err("the first import is answered with an error");
+                if lands == Lands::Before {
+                    land();
+                }
+                let again = stage_through(&before, &target.data_dir, &store, next).await;
+                if second == SOURCE_SEED {
+                    // Without a cache the seed is seen before anything is staged.
+                    let seen = lands == Lands::Before && caches;
+                    assert_eq!(again.is_ok(), seen, "{case}: {again:?}");
+                } else {
+                    assert!(
+                        matches!(again, Err(AppError::Conflict(_))),
+                        "{case}: {again:?}"
+                    );
+                }
+                if lands == Lands::After {
+                    land();
+                }
+
+                let held = store.held.lock().unwrap().clone();
+                let pending = restore::load_pending(&before, &held).await.unwrap();
+                match lands {
+                    Lands::Never => {
+                        assert!(
+                            matches!(pending, PendingRestore::Discarded { .. }),
+                            "{case}"
+                        )
+                    }
+                    _ => assert!(matches!(pending, PendingRestore::Ready(_)), "{case}"),
+                }
+            }
+        }
+    }
+}
+
+/// An import whose stage could not be written in full is not applied by the next
+/// boot, also where the backup carries the seed in place, which opens what is
+/// there of it.
+#[tokio::test]
+async fn an_import_whose_stage_fails_leaves_none() {
+    use crate::fault::{At, FAILS};
+    let source = open_test_store().await;
+    let config = test_app_config(source.data_dir.clone());
+    let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+    let target = open_test_store().await;
+    let before = target_for(&target, BackupEnvironment::Hardened, &SOURCE_SEED);
+    let seed_store = MemSeedStore::new(&SOURCE_SEED);
+    let import = |payload| stage_through(&before, &target.data_dir, &seed_store, payload);
+    FAILS
+        .scope(At::Stage, import(clone_payload(&payload)))
+        .await
+        .expect_err("the stage is not written");
+    let pending = restore::load_pending(&before, &SOURCE_SEED).await.unwrap();
+    assert!(matches!(pending, PendingRestore::None));
+    import(payload).await.expect("nothing is in its way");
+}
+
+/// A committed import is answered as committed, and applied by the next boot, also
+/// where its bundle could not be recorded as such.
+#[tokio::test]
+async fn an_import_is_answered_as_committed_without_its_record() {
+    use crate::backup_bundle_store::{BundleKind, BundleRecord, BundleState, store_bundle};
+    use crate::fault::{At, FAILS};
+    use crate::ops::descriptors::{DescriptorDeps, finalize_import};
+    let source = open_test_store().await;
+    let config = test_app_config(source.data_dir.clone());
+    let copy = export_backup(
+        &target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED),
+        &MemSeedStore::new(&SOURCE_SEED),
+        &config,
+        &super_admin_claims(),
+        PASSWORD,
+        false,
+    )
+    .await
+    .unwrap();
+    let target = open_test_store().await;
+    let upload = target.data_dir.join("upload.vtabak");
+    std::fs::write(&upload, serde_json::to_vec(&copy).unwrap()).unwrap();
+    let bundles = target
+        .store
+        .keyspace(vta_keyspaces::BACKUP_BUNDLES)
+        .unwrap();
+    let record = BundleRecord {
+        bundle_id: uuid::Uuid::new_v4(),
+        kind: BundleKind::Import,
+        state: BundleState::ImportReceived,
+        created_at: affinidi_time::now(),
+        expires_at: affinidi_time::now() + std::time::Duration::from_secs(300),
+        created_by: super_admin_claims().did,
+        algorithm: "stream".into(),
+        expected_sha256: "00".repeat(32),
+        expected_size_bytes: 1,
+        token_hash: [0; 32],
+        blob_path: Some(upload),
+    };
+    store_bundle(&bundles, &record).await.unwrap();
+    let seeds = std::sync::Arc::new(MemSeedStore::new(&TARGET_SEED));
+    let seed_store: std::sync::Arc<dyn vta_keys::seed_store::SeedStore> = seeds.clone();
+    let config = tokio::sync::RwLock::new(test_app_config(target.data_dir.clone()));
+    let before = target_for(&target, BackupEnvironment::Hardened, &TARGET_SEED);
+    let deps = DescriptorDeps {
+        bundles_ks: &bundles,
+        blob_dir: &target.data_dir,
+        target: before,
+        seed_store: &seed_store,
+        config: &config,
+        committer: &SeedStoreCommitter {
+            seed_store: &*seeds,
+        },
+    };
+    let body = serde_json::json!({
+        "bundleId": record.bundle_id.to_string(),
+        "password": PASSWORD,
+        "confirm": true,
+    });
+    let auth = super_admin_claims();
+    let asked = finalize_import(&deps, &auth, serde_json::from_value(body).unwrap());
+    let answer = FAILS.scope(At::BundleRecord, asked).await;
+    let answer = answer.expect("the restore is committed");
+    assert_eq!(answer.status, "committed");
+    assert!(answer.message.unwrap().contains("Warning"));
+    assert_eq!(seeds.current(), SOURCE_SEED);
+    let pending = restore::load_pending(&before, &SOURCE_SEED).await.unwrap();
+    assert!(matches!(pending, PendingRestore::Ready(_)));
+}
+
+/// An import is refused, and stages nothing, when the seed store cannot be read.
+#[tokio::test]
+async fn an_import_needs_a_seed_store_that_can_be_read() {
+    let source = open_test_store().await;
+    let config = test_app_config(source.data_dir.clone());
+    let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+    let target = open_test_store().await;
+    let before = target_for(&target, BackupEnvironment::Plain, &TARGET_SEED);
+    let seed_store = FailingSeedStore {
+        inner: MemSeedStore::new(&TARGET_SEED),
+        lands: true,
+        read_after: false,
+        written: true.into(),
+    };
+    stage_through(&before, &target.data_dir, &seed_store, payload)
+        .await
+        .expect_err("which seed is in place is not known");
+    assert_eq!(seed_store.inner.current(), TARGET_SEED);
+    assert!(matches!(
+        restore::load_pending(&before, &TARGET_SEED).await.unwrap(),
+        PendingRestore::None
+    ));
+}
+
 /// A boot interrupted while applying applies again, to the same result.
 #[tokio::test]
 async fn applying_a_restore_twice_is_the_same_as_once() {

@@ -2,6 +2,50 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.70.0...vti-rooms-v0.71.0) — 2026-12-31
+
+
+### Build & CI
+
+- **deps**: Bump rust-toolchain from 1.100.1 to 1.101.0 ([#3539](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3539))
+
+* build(deps): bump rust-toolchain from 1.100.1 to 1.101.0
+
+  Bumps [rust-toolchain](https://github.com/rust-lang/rust) from 1.100.1 to 1.101.0.
+  - [Release notes](https://github.com/rust-lang/rust/releases)
+  - [Changelog](https://github.com/rust-lang/rust/blob/main/RELEASES.md)
+  - [Commits](https://github.com/rust-lang/rust/compare/1.100.1...1.101.0)
+
+  ---
+  updated-dependencies:
+  - dependency-name: rust-toolchain
+    dependency-version: 1.101.0
+    dependency-type: direct:production
+    update-type: version-update:semver-minor
+  ...
+
+
+
+### Fixed
+
+- **rooms**: Never reissue a record version after an interrupted write ([#3608](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3608))
+
+A record write stores the record and then advances the room's version
+  counter in a second write, in another keyspace. A host that stopped
+  between the two gave the next change the same version. A put to another
+  key then replaced the first record's row in the version index, so it
+  dropped out of `rooms/records/list` while still counted in the tree head;
+  a curation left the record at the version it already had, and a prune
+  marked itself with a version a record held.
+
+  Every allocation now takes the higher of the counter and one past the
+  highest version a record holds, read with one seek on the version index.
+  No wire or storage-format change. A store that already has a counter
+  behind its records is put right by its next write; two records that
+  already share a version are not repaired.
+
+
+
 ## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.69.0...vti-rooms-v0.70.0) — 2026-12-30
 
 

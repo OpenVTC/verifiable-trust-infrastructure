@@ -271,7 +271,7 @@ fn print_asked(
     asked: &[vtc_client::join_requests::manifest::v0_4::ResponseRequestedAttributesItem],
 ) -> CliResult {
     if is_json_output() {
-        println!("{}", serde_json::to_string_pretty(asked)?);
+        print_json(&asked)?;
         return Ok(());
     }
     if asked.is_empty() {

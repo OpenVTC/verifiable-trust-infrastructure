@@ -85,7 +85,12 @@ struct Fake {
     ics_reads: usize,
     /// `/ics/cal.ics` is gone (`404`).
     ics_gone: bool,
+    /// What happens while this path is next asked for.
+    meanwhile: Option<(&'static str, Done)>,
 }
+
+/// Something done at one moment of a test.
+type Done = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 type Shared = Arc<StdMutex<Fake>>;
 
@@ -101,6 +106,13 @@ async fn fake(
     body: Bytes,
 ) -> Response {
     let path = uri.path().to_string();
+    let now = {
+        let mut f = s.lock().unwrap();
+        f.meanwhile.take_if(|(at, _)| *at == path)
+    };
+    if let Some((_, done)) = now {
+        done.await;
+    }
     let mut f = s.lock().unwrap();
     // ── Google ──
     if path == "/token" {
@@ -3360,5 +3372,81 @@ async fn vti_cal_132_providers_list_answers_why_not() {
         "127.0.0.1",
     ] {
         assert!(!text.contains(never), "{never} is never answered");
+    }
+}
+
+/// VTI-CAL-108: what is done to a connector while its provider is asked stands: what was
+/// chosen is kept, one being removed is not brought back, and one removed leaves no credential.
+#[tokio::test]
+async fn vti_cal_108_what_is_done_to_a_connector_meanwhile_stands() {
+    let _g = SERIAL.lock().await;
+    for updates in [false, true] {
+        for does in ["changes it", "is removing it", "removed it"] {
+            let (fake, base) = start_fake().await;
+            let (state, _dir) = state().await;
+            fake.lock().unwrap().ics_body = published_calendar();
+            let address = format!("{base}/ics/cal.ics");
+            let (id, st) = if updates {
+                let sealed = sealed_address(&state, &address).await;
+                let p = json!({ "contextId": CTX, "provider": "icsBusy", "label": "Personal",
+                                "busy": { "enabled": true }, "ics": { "sealedAddress": sealed } });
+                let made = ok(&handle_create_v2(&state, &alice(), create_v2(p)).await);
+                let id = made["connector"]["connectorId"].as_str().unwrap();
+                (id.to_string(), String::new())
+            } else {
+                create_google(&state, "busy", true).await
+            };
+            let kept = |id: &str| {
+                let (state, key) = (state.clone(), format!("secret:cconn:{id}"));
+                async move { state.external_secrets_ks.get_raw(key).await.unwrap() }
+            };
+            let before = kept(&id).await;
+            let (ks, of) = (state.calendar_ks.clone(), id.clone());
+            let done = async move {
+                let mut c = conn::get(&ks, &of).await.unwrap().unwrap();
+                match does {
+                    "changes it" => {
+                        c.label = "Renamed".into();
+                        c.busy.context_ids = vec![CTX.into()];
+                    }
+                    "is removing it" => c.state = conn::ConnectorState::Removing,
+                    _ => return ks.remove(format!("cconn:{of}")).await.unwrap(),
+                }
+                conn::put(&ks, &c).await.unwrap();
+            };
+            let at = if updates { "/ics/cal.ics" } else { "/token" };
+            fake.lock().unwrap().meanwhile = Some((at, Box::pin(done)));
+            let out = if updates {
+                let sealed = sealed_address(&state, &address).await;
+                let p = json!({ "connectorId": id, "icsAddress": sealed });
+                handle_update_v2(&state, &alice(), update_v2(p)).await
+            } else {
+                complete(&state, &id, &st, json!({ "code": "good" })).await
+            };
+            let case = format!("updates: {updates}, meanwhile somebody {does}");
+            assert!(fake.lock().unwrap().meanwhile.is_none(), "{case}");
+            let held = conn::get(&state.calendar_ks, &id).await.unwrap();
+            if does == "changes it" {
+                assert!(out.status.is_success(), "{case}: {}", body(&out));
+                let c = held.unwrap();
+                assert_eq!(c.state, conn::ConnectorState::Active, "{case}");
+                assert_eq!(c.label, "Renamed", "{case}");
+                assert_eq!(c.busy.context_ids, [CTX], "{case}");
+                assert_ne!(
+                    kept(&id).await,
+                    before,
+                    "{case}: the new credential is kept"
+                );
+                continue;
+            }
+            assert!(!out.status.is_success(), "{case}");
+            assert_eq!(kept(&id).await, before, "{case}: no credential is kept");
+            let state_now = held.map(|c| c.state);
+            let expected = (does == "is removing it").then_some(conn::ConnectorState::Removing);
+            assert_eq!(state_now, expected, "{case}");
+            if !updates {
+                assert_eq!(fake.lock().unwrap().revoked, ["rt-1"], "{case}");
+            }
+        }
     }
 }

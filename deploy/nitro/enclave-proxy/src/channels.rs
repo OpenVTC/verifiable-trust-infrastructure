@@ -575,6 +575,24 @@ fn sanitize_log_line(line: &str) -> String {
     out
 }
 
+/// Where this proxy writes its own log: an event may quote another party, such as an endpoint in a
+/// DID document, so it goes through [`sanitize_log_line`] and stays one line. The formatter hands
+/// over one event in one piece, and is told `with_ansi(false)`.
+pub(crate) struct CleanLog<W>(pub(crate) W);
+
+impl<W: std::io::Write> std::io::Write for CleanLog<W> {
+    fn write(&mut self, event: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(event);
+        let line = sanitize_log_line(text.strip_suffix('\n').unwrap_or(&text));
+        writeln!(self.0, "{line}")?;
+        Ok(event.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Unicode general category Cf (Format), as of Unicode 16.
 fn is_format_char(c: char) -> bool {
     matches!(
@@ -793,7 +811,7 @@ pub async fn run_config_server(vsock_port: u32, envelope_path: std::path::PathBu
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LOG_LINE_CHARS, log_peer_allowed, sanitize_log_line};
+    use super::{CleanLog, MAX_LOG_LINE_CHARS, log_peer_allowed, sanitize_log_line};
     use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VMADDR_CID_HYPERVISOR};
 
     /// VTI-B017: only the enclave's CID may stream logs to the parent console.
@@ -810,6 +828,22 @@ mod tests {
         ] {
             assert!(!log_peer_allowed(other, 16), "CID {other} must be refused");
         }
+    }
+
+    /// VTI-B017: an event of this proxy's own log is one line, whatever a field of it holds.
+    #[test]
+    fn an_event_of_the_log_is_one_line() {
+        use std::io::Write;
+        let mut out = Vec::new();
+        let event = "INFO endpoint=https://a\n\u{1b}[32mINFO b\u{202e}\n";
+        assert_eq!(
+            CleanLog(&mut out).write(event.as_bytes()).unwrap(),
+            event.len()
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "INFO endpoint=https://a\\n\\u{1b}[32mINFO b\\u{202e}\n"
+        );
     }
 
     /// VTI-B017: an enclave log line cannot drive the parent console.

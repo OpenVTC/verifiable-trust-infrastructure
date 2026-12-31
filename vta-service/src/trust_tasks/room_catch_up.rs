@@ -241,13 +241,17 @@ async fn extend_chain(
         // below the floor held is kept, and a repair never restores what lies below it
         // (`rooms/keys/read/0.1`). The host is whichever the caller named, so its bare number
         // is no evidence.
-        if let Some(f) = super::room_group::verified_floor(
+        let floor = super::room_group::verified_floor(
             state,
             &member.member,
             reply.get("epochFloorAuthority"),
         )
-        .await
-        {
+        .await;
+        // Whoever signed it was looked up.
+        crate::auth::standing::recheck(auth)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(f) = floor {
             room_groups::apply_epoch_floor(
                 &state.room_groups_ks,
                 &member.member,

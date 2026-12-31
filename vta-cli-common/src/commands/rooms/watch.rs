@@ -4,7 +4,6 @@
 use super::*;
 // What a host, a community or another member wrote is in what is printed here, so none of
 // it goes to the terminal as it came. JSON goes out through `render::print_json`.
-use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 /// What `rooms watch` asks for when the VTA watches (`rooms/keys/watch/0.1`).
 #[derive(Debug, Clone)]
@@ -202,7 +201,7 @@ pub async fn cmd_rooms_watch_live(
                     // minute away and the lease outlasts it. Two in a row end the tail.
                     Err(e) => {
                         failed_renewals += 1;
-                        eprintln!("Could not renew the live watch: {e}");
+                        eprintln!("Could not renew the live watch: {e}", e = crate::render::shown(&e.to_string()));
                         if failed_renewals >= 2 {
                             break Err(format!("the live watch could not be renewed: {e}").into());
                         }
@@ -297,10 +296,7 @@ pub(super) fn print_live_signal(frame: &str, member: &str, host: &str, vta_did: 
         return;
     }
     if crate::render::is_json_output() {
-        println!(
-            "{}",
-            crate::render::json_for_terminal(&serde_json::to_string(&signal).unwrap_or_default())
-        );
+        crate::render::print_json_text(&serde_json::to_string(&signal).unwrap_or_default());
     } else {
         println!(
             "{}  room {} is at version {}",
@@ -318,7 +314,8 @@ pub(super) async fn cancel_live(client: &VtaClient, member: &str, host: &str, ro
     match client.room_watch_cancel(member, host, &rooms).await {
         Ok(_) => eprintln!("Live watch cancelled."),
         Err(e) => eprintln!(
-            "Could not cancel the live watch ({e}); it ends by itself within two minutes."
+            "Could not cancel the live watch ({e}); it ends by itself within two minutes.",
+            e = crate::render::shown(&e.to_string())
         ),
     }
 }
@@ -402,9 +399,9 @@ pub(super) fn watch_reason(reason: &str, host_code: Option<&str>) -> String {
         }
         "hostRefused" => format!(
             "the host refused ({}); poll this room with `pnm rooms list --since-version`",
-            host_code.unwrap_or("no code")
+            inert_line(host_code.unwrap_or("no code"))
         ),
-        other => other.to_string(),
+        other => inert_line(other),
     }
 }
 
@@ -628,5 +625,17 @@ mod tests {
             forbidden_watch_address("did:key:zWatches", me, Some(vta), Some(m)),
             None
         );
+    }
+
+    #[test]
+    fn the_code_of_a_host_stays_in_its_place() {
+        let said = watch_reason("hostRefused", Some("x)\n\u{2713} Watching room\u{1b}[2J"));
+        assert!(
+            said.starts_with("the host refused (x) \u{2713} Watching room"),
+            "{said}"
+        );
+        for said in [said, watch_reason("later\nthan this", None)] {
+            assert!(!said.contains(['\n', '\u{1b}']), "{said}");
+        }
     }
 }

@@ -118,7 +118,11 @@ pub async fn cmd_secret_set(client: &VtaClient, context: &str, id: &str) -> CliR
         .map(str::to_string);
     let secret = zeroize::Zeroizing::new(if std::io::stdin().is_terminal() {
         dialoguer::Password::new()
-            .with_prompt(format!("Secret for {context}/{id}"))
+            .with_prompt(format!(
+                "Secret for {}/{}",
+                crate::render::shown(context),
+                crate::render::shown(id)
+            ))
             .interact()?
     } else {
         let mut s = String::new();

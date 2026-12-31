@@ -71,7 +71,7 @@ pub fn read_secret(
 }
 
 fn prompt(src: &SecretSource<'_>) -> Result<Zeroizing<String>, Box<dyn std::error::Error>> {
-    let mut p = dialoguer::Password::new().with_prompt(src.prompt);
+    let mut p = dialoguer::Password::new().with_prompt(crate::render::shown(src.prompt));
     if src.confirm {
         p = p.with_confirmation("Confirm", "the two entries do not match");
     }

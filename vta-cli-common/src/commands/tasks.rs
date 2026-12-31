@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use vta_sdk::client::VtaClient;
 use vtc_client::VtcClient;
 
-use crate::render::{BOLD, DIM, GREEN, RED, RESET};
+use crate::render::{BOLD, DIM, GREEN, OwnText, RED, RESET, own_text, print_own};
 
 /// The prefix every Trust Task Type URI shares; the short form is what follows.
 pub const SPEC_PREFIX: &str = "https://trusttasks.org/spec/";
@@ -246,9 +246,9 @@ pub fn check(catalog: &Catalog, queries: &[TaskQuery]) -> Vec<CheckResult> {
 }
 
 /// The list, as the terminal shows it. `subject` is `VTA` or `VTC`.
-pub fn render_list(catalog: &Catalog, subject: &str, framework: Option<&str>) -> String {
+pub fn render_list(catalog: &Catalog, subject: &str, framework: Option<&str>) -> OwnText {
     let families = catalog.families();
-    let mut out = format!(
+    let mut out = own_text!(
         "{BOLD}The {subject} serves {} Trust Task types{RESET} \
          {DIM}({} tasks in {} families{}){RESET}\n",
         catalog.type_count(),
@@ -266,42 +266,41 @@ pub fn render_list(catalog: &Catalog, subject: &str, framework: Option<&str>) ->
             .map(|(task, _)| task.len().max(1))
             .max()
             .unwrap_or(1);
-        out.push_str(&format!("\n{BOLD}{family}{RESET}\n"));
+        out.add(&own_text!("\n{BOLD}{family}{RESET}\n"));
         for (task, versions) in tasks {
             let name = if task.is_empty() { "-" } else { task };
-            out.push_str(&format!("  {name:<width$}  {}\n", versions.join(", ")));
+            out.add(&own_text!("  {name:<width$}  {}\n", versions.join(", ")));
         }
     }
     if !catalog.other.is_empty() {
-        out.push_str(&format!("\n{BOLD}other{RESET}\n"));
+        out.add(&own_text!("\n{BOLD}other{RESET}\n"));
         for uri in &catalog.other {
-            out.push_str(&format!("  {uri}\n"));
+            out.add(&own_text!("  {uri}\n"));
         }
     }
     out
 }
 
 /// The check results, as the terminal shows them.
-pub fn render_checks(results: &[CheckResult], subject: &str) -> String {
-    let mut out = String::new();
+pub fn render_checks(results: &[CheckResult], subject: &str) -> OwnText {
+    let mut out = OwnText::default();
     for r in results {
         let short = r.type_uri.strip_prefix(SPEC_PREFIX).unwrap_or(&r.type_uri);
-        let line = match (&r.version, r.served) {
-            (Some(_), true) => format!("{GREEN}✓{RESET} {short}  served"),
-            (None, true) => format!(
+        out.add(&match (&r.version, r.served) {
+            (Some(_), true) => own_text!("{GREEN}✓{RESET} {short}  served"),
+            (None, true) => own_text!(
                 "{GREEN}✓{RESET} {short}  served at {}",
                 r.served_versions.join(", ")
             ),
             (_, false) if r.served_versions.is_empty() => {
-                format!("{RED}✗{RESET} {short}  not served by this {subject} at any version")
+                own_text!("{RED}✗{RESET} {short}  not served by this {subject} at any version")
             }
-            (_, false) => format!(
+            (_, false) => own_text!(
                 "{RED}✗{RESET} {short}  not served {DIM}(this {subject} serves {}){RESET}",
                 r.served_versions.join(", ")
             ),
-        };
-        out.push_str(&line);
-        out.push('\n');
+        });
+        out.add(&own_text!("\n"));
     }
     out
 }
@@ -385,7 +384,7 @@ pub fn report<S: AsRef<str>>(
         if json {
             crate::render::print_json(&list_json(&catalog, subject, framework))?;
         } else {
-            print!("{}", render_list(&catalog, subject, framework));
+            print_own(&render_list(&catalog, subject, framework));
         }
         return Ok(());
     }
@@ -394,7 +393,7 @@ pub fn report<S: AsRef<str>>(
     if json {
         crate::render::print_json(&checks_json(&results, subject, framework))?;
     } else {
-        print!("{}", render_checks(&results, subject));
+        print_own(&render_checks(&results, subject));
     }
     let missing = results.iter().filter(|r| !r.served).count();
     if missing > 0 {
