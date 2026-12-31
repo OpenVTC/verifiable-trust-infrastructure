@@ -82,7 +82,9 @@ import does three things and no more (`vta_support::restore_stage`):
    secret store for a plain or hardened VTA; for an enclave, one KMS-sealed row
    holding the data-key, seed and JWT ciphertexts.
 3. **Reboot** — a re-exec of the binary, since nothing restarts an enclave's
-   process from outside and a soft restart keeps the old storage key.
+   process from outside and a soft restart keeps the old storage key. A
+   soft restart that finds a stage there, also of an import that failed, reboots
+   for the same reason.
 
 Each binary, as soon as it knows its seed and storage key and before anything
 else reads the store, opens the stage under that seed and applies it: wipe every
