@@ -1117,14 +1117,17 @@ pub(crate) async fn ask_step_up(
 ) -> CliResult {
     let reason = terminal_safe(req["reason"].as_str().unwrap_or_default());
     let bound = terminal_safe(req["boundTo"].as_str().unwrap_or_default());
-    eprintln!(
+    vta_cli_common::tell_err!(
         "{BOLD}This needs a passkey gesture bound to this one request.{RESET}\n  \
-         {reason}\n  bound to: {bound}\nOpen this in a browser and confirm with \
+         {reason}\n  bound to: {bound}"
+    );
+    eprintln!(
+        "Open this in a browser and confirm with \
          your passkey — a console passkey, or the step-up passkey a community \
          administrator invited you to enrol (no sign-in needed):\n  {}\nPaste the \
          answer code the page shows and press Enter; if the page says the gesture \
          is recorded, just press Enter (within five minutes).",
-        step_up_url(base, req)
+        terminal_safe(&step_up_url(base, req))
     );
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;

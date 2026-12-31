@@ -1304,7 +1304,10 @@ async fn run_import_backup_cli(
         .map_err(|e| e.to_string())?;
     println!(
         "Community: {}",
-        preview.source_did.as_deref().unwrap_or("(none named)")
+        preview
+            .source_did
+            .as_deref()
+            .map_or("(none named)".into(), one_word)
     );
     println!("Taken:     {}", envelope.created_at.to_rfc3339());
     println!("Rows:      {}", preview.counts.values().sum::<usize>());
@@ -1321,8 +1324,27 @@ async fn run_import_backup_cli(
     let secret_store = create_secret_store(&config)?;
     let done =
         server::import_backup_offline(config, store, secret_store, &envelope, &password).await?;
-    println!("{}", done.message);
+    // It may name entries of the backup.
+    println!(
+        "{}",
+        vta_sdk::untrusted_text::sanitize_display_bounded(&done.message, 64 * 1024)
+    );
     Ok(())
+}
+
+/// A DID that a file names, for a line on the terminal: what a terminal acts on is escaped, and so
+/// is white space, which no DID has, so that it reads as one word however long it is.
+#[cfg(feature = "setup")]
+fn one_word(did: &str) -> String {
+    let mut out = String::new();
+    for c in vta_sdk::untrusted_text::sanitize_display_bounded(did, 8192).chars() {
+        if c.is_whitespace() {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The backup password: from `file` (`-` for standard input), else asked for. Never an argument,
@@ -1445,5 +1467,21 @@ fn init_tracing(config: &AppConfig) {
     match config.log.format {
         LogFormat::Json => subscriber.json().init(),
         LogFormat::Text => subscriber.init(),
+    }
+}
+
+#[cfg(all(test, feature = "setup"))]
+mod shown_tests {
+    use super::one_word;
+
+    #[test]
+    fn a_did_from_a_file_is_one_word() {
+        let did = "did:webvh:QmA:vtc.example";
+        assert_eq!(one_word(did), did);
+        let said = one_word(&format!("{did}\u{1b}[2J\r\n\u{202e} \u{a0}Rows: 0"));
+        assert_eq!(
+            said,
+            format!("{did}\\u{{1b}}[2J\\r\\n\\u{{202e}}\\u{{20}}\\u{{a0}}Rows:\\u{{20}}0")
+        );
     }
 }

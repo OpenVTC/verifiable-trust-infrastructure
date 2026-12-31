@@ -28,6 +28,7 @@ use rmcp::{ErrorData as McpError, RoleServer, tool, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use vtc_client::election_disclosure::plain;
 
 use crate::server::{VtcMcp, outcome};
 use vti_mcp_common::tool_error::ToolError;
@@ -831,7 +832,7 @@ impl VtcMcp {
         let fields: Vec<String> = verified
             .fields
             .iter()
-            .map(|(name, value)| format!("{name}: {value}"))
+            .map(|(name, value)| plain(&format!("{name}: {value}")))
             .collect();
         let prompt = format!(
             "{} {} parked action {}: \"{}\"{}. {} Requested by {}. Match code {}: approve only \
@@ -850,7 +851,7 @@ impl VtcMcp {
             } else {
                 format!("{}.", fields.join("; "))
             },
-            verified.action["requester"].as_str().unwrap_or("?"),
+            plain(verified.action["requester"].as_str().unwrap_or("?")),
             match_code,
         );
         // Always: this is the identity vouching for someone else's authority,

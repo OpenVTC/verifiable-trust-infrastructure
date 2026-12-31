@@ -372,8 +372,8 @@ export async function verifySummary(
     if (text === null || short === null) {
       return new SummaryRefusal("badFormat", `field ${name}: not a ${field.format}`);
     }
-    rendered.push({ name, format: field.format, text });
-    inline[name] = short;
+    rendered.push({ name, format: field.format, text: visible(text, true) });
+    inline[name] = visible(short);
   }
 
   const title = fill(summary.title, inline);
@@ -389,6 +389,22 @@ export async function verifySummary(
     effect = filled;
   }
   return VerifiedSummary.create(title, effect, rendered);
+}
+
+// What shows nothing, looks blank or changes the order text is read in (as `election-shown.ts`). Not
+// the two joiners and the selector that some scripts and emoji are written with.
+const UNPRINTED =
+  /(?!\u200c|\u200d|\ufe0f)[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\u{1d159}]/gu;
+
+/**
+ * `text` with the characters that print as nothing, break the line or reorder what follows
+ * written out (`\u{202e}`), so that what is approved reads as it is. `lines` keeps a field's own
+ * line breaks and tabs.
+ */
+export function visible(text: string, lines = false): string {
+  return text.replace(UNPRINTED, (c) =>
+    lines && (c === "\n" || c === "\t") ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`,
+  );
 }
 
 /** Replace each `{name}` with `values[name]`; `null` when one is unknown. */

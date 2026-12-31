@@ -9,6 +9,7 @@ use dialoguer::Confirm;
 #[allow(unused_imports)]
 use std::ops::Deref as _;
 use std::path::PathBuf;
+use vta_cli_common::tell_err;
 
 /// Create an ACL entry directly in the store.
 ///
@@ -377,20 +378,25 @@ pub async fn run_acl_delete(
     .await?;
     cs.persist().await?;
 
-    eprintln!("ACL entry deleted: {did}");
+    tell_err!("ACL entry deleted: {}", shown(&did));
     Ok(())
 }
 
+/// A stored value on one line, with what a terminal acts on escaped.
+pub(crate) fn shown(value: &str) -> String {
+    vta_sdk::untrusted_text::sanitize_display_bounded(value, 8192)
+}
+
 fn print_entry_details(entry: &AclEntry) {
-    eprintln!("  DID:        {}", entry.did);
-    eprintln!("  Role:       {}", format_role(entry));
+    tell_err!("  DID:        {}", shown(&entry.did));
+    tell_err!("  Role:       {}", format_role(entry));
     if let Some(label) = &entry.label {
-        eprintln!("  Label:      {label}");
+        tell_err!("  Label:      {}", shown(label));
     }
-    eprintln!("  Contexts:   {}", format_contexts(entry));
-    eprintln!("  Created:    {}", format_timestamp(entry.created_at));
-    eprintln!("  Created by: {}", entry.created_by);
-    eprintln!();
+    tell_err!("  Contexts:   {}", shown(&format_contexts(entry)));
+    tell_err!("  Created:    {}", format_timestamp(entry.created_at));
+    tell_err!("  Created by: {}", shown(&entry.created_by));
+    tell_err!("");
 }
 
 /// Role-aware, for the same reason as the `pnm` copy in
@@ -424,7 +430,23 @@ fn format_timestamp(epoch: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vta_cli_common::test_support::stays_in_its_place;
     use vti_common::acl::Capability;
+
+    #[test]
+    fn what_a_deletion_asks_about_stays_in_its_place() {
+        let answer = serde_json::json!({
+            "did": "did:key:z6MkA", "label": "laptop", "context": "lab",
+            "by": "did:key:z6MkB",
+        });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let entry = AclEntry::new(is("did"), Role::Initiator, is("by"))
+                .with_label(Some(is("label")))
+                .with_contexts(vec![is("context")]);
+            print_entry_details(&entry);
+        });
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

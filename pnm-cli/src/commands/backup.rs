@@ -9,7 +9,7 @@
 use vta_cli_common::confirm::confirm_destructive;
 use vta_cli_common::render::{DIM, GREEN, RED, RESET};
 use vta_cli_common::secret_input::backup_password;
-use vta_cli_common::secure_file;
+use vta_cli_common::{secure_file, tell};
 
 /// The environment variable a scheduled backup reads its password from.
 const PASSWORD_ENV: &str = "PNM_BACKUP_PASSWORD";
@@ -165,6 +165,13 @@ fn human_bytes(n: u64) -> String {
     }
 }
 
+/// Whose backup it is, as the file says: what is replaced is decided on it.
+fn tell_source(did: Option<&str>, version: &str) {
+    let shown = |text| vta_sdk::untrusted_text::sanitize_display_bounded(text, usize::MAX);
+    tell!("  Source DID:  {}", shown(did.unwrap_or("(none)")));
+    tell!("  Version:     {}", shown(version));
+}
+
 async fn cmd_backup_import_descriptor(
     client: &VtaClient,
     file: std::path::PathBuf,
@@ -183,12 +190,8 @@ async fn cmd_backup_import_descriptor(
             .map_err(|e| format!("{} is not a valid backup file: {e}", file.display()))?;
 
     println!("Backup file: {}", file.display());
-    println!(
-        "  Source DID:  {}",
-        envelope.source_did.as_deref().unwrap_or("(none)")
-    );
+    tell_source(envelope.source_did.as_deref(), &envelope.source_version);
     println!("  Created:     {}", envelope.created_at);
-    println!("  Version:     {}", envelope.source_version);
     println!("  Audit:       {}", envelope.includes_audit);
 
     // The floor binds on the way in too, so check it here rather than let the
@@ -323,5 +326,16 @@ mod tests {
         assert_eq!(human_bytes(12), "12 B");
         assert_eq!(human_bytes(262_144), "256.0 KiB");
         assert_eq!(human_bytes(3 * 1024 * 1024), "3.0 MiB");
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    #[test]
+    fn a_backup_files_words_are_shown_as_nothing_but_text() {
+        let file = serde_json::json!({ "did": "did:web:vta.example", "version": "1.2.3" });
+        vta_cli_common::test_support::stays_in_its_place(&file, |f| {
+            super::tell_source(f["did"].as_str(), f["version"].as_str().unwrap_or_default());
+        });
     }
 }

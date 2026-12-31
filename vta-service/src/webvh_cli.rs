@@ -3,12 +3,14 @@ use std::sync::Arc;
 
 use vta_sdk::protocols::did_management::create::WebvhPathMode;
 
+use crate::acl_cli::shown;
 use crate::auth::AuthClaims;
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
 use crate::keys::seed_store::create_seed_store;
 use crate::operations;
+use vta_cli_common::{tell, tell_err};
 
 /// Format a UTC `DateTime` as a readable local-timezone string with ISO offset.
 ///
@@ -386,38 +388,39 @@ fn render_did_deletion_plan(
     plan: &operations::did_webvh::DidDeletionPlan,
     local_only: bool,
 ) {
-    println!("Deleting {did} would:");
+    tell!("Deleting {} would:", shown(did));
     if plan.has_acl_entry {
-        println!("  - remove its ACL entry (its authorization at this VTA)");
+        tell!("  - remove its ACL entry (its authorization at this VTA)");
     }
     if plan.sessions_to_revoke > 0 {
-        println!("  - end {} live session(s)", plan.sessions_to_revoke);
+        tell!("  - end {} live session(s)", plan.sessions_to_revoke);
     }
     if plan.credentials_to_revoke.is_empty() {
-        println!("  - revoke no credentials");
+        tell!("  - revoke no credentials");
     } else {
-        println!(
+        tell!(
             "  - REVOKE {} credential(s) issued to it — copies held by others stop being \
              valid, and this cannot be undone:",
             plan.credentials_to_revoke.len()
         );
         for id in &plan.credentials_to_revoke {
-            println!("      {id}");
+            tell!("      {}", shown(id));
         }
     }
     if local_only {
-        println!("  - delete its keys and its local record");
-        println!("  - LEAVE its published log on the hosting server, where it may still resolve");
+        tell!("  - delete its keys and its local record");
+        tell!("  - LEAVE its published log on the hosting server, where it may still resolve");
     } else {
-        println!("  - delete its keys, its local record and its published log");
+        tell!("  - delete its keys, its local record and its published log");
     }
     if !plan.blockers.is_empty() {
-        println!("\nIt will be refused until these are resolved:");
+        tell!();
+        tell!("It will be refused until these are resolved:");
         for blocker in &plan.blockers {
-            println!("  - {blocker}");
+            tell!("  - {}", shown(blocker));
         }
     }
-    println!();
+    tell!();
 }
 
 pub async fn run_delete_did(
@@ -519,11 +522,11 @@ pub async fn run_delete_did(
     .await?;
     cs.persist().await?;
 
-    eprintln!("WebVH DID deleted: {did}");
+    tell_err!("WebVH DID deleted: {}", shown(&did));
     // The spec's partial success: the record is gone but the host copy was not
     // confirmed deleted, so the DID may still resolve. Said, never swallowed.
     if let Some(reason) = &result.daemon_cleanup_error {
-        eprintln!("warning: {reason}");
+        tell_err!("warning: {}", shown(reason));
     }
     Ok(())
 }
@@ -1009,8 +1012,27 @@ pub async fn run_register_did(
 mod tests {
     use super::*;
     use operations::did_webvh::UpdateDidWebvhError;
+    use vta_cli_common::test_support::stays_in_its_place;
     use vta_sdk::protocol::matching::Protocol;
     use vti_common::error::NoMatchingProtocol;
+
+    #[test]
+    fn what_a_did_deletion_asks_about_stays_in_its_place() {
+        let answer = serde_json::json!({
+            "did": "did:webvh:QmA:dids.example", "credential": "urn:uuid:1",
+            "blocker": "on hosting server `main`",
+        });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let plan = operations::did_webvh::DidDeletionPlan {
+                blockers: vec![is("blocker")],
+                credentials_to_revoke: vec![is("credential")],
+                sessions_to_revoke: 1,
+                has_acl_entry: true,
+            };
+            render_did_deletion_plan(&is("did"), &plan, false);
+        });
+    }
 
     fn no_transport(step: &'static str) -> UpdateDidWebvhError {
         UpdateDidWebvhError::NoMatchingProtocol {

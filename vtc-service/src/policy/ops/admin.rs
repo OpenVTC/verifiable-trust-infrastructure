@@ -88,6 +88,26 @@ fn upsert_purpose(body: &upsert::Payload) -> Result<PolicyPurpose, AppError> {
     })
 }
 
+/// Refuse a policy name that cannot be shown as it is written. Administrators read the name in
+/// the title of what they approve, so it is one line of plain text: no control characters, line
+/// breaks or format characters. The two joiners that some scripts and emoji are written with are
+/// allowed.
+fn check_policy_name(name: &str) -> Result<(), AppError> {
+    let refused = |c: char| {
+        matches!(c, '\u{2028}' | '\u{2029}')
+            || (vta_sdk::untrusted_text::is_unsafe_display_char(c)
+                && !matches!(c, '\u{200c}' | '\u{200d}'))
+    };
+    if name.chars().any(refused) {
+        return Err(AppError::Validation(
+            "the policy's name must be one line of plain text, without control characters, line \
+             breaks or text direction marks"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The canonical `policy/upsert` members this maintainer does not implement,
 /// which an upsert carrying them is refused for rather than silently dropping
 /// — a caller that sets `enabled: false` must not have it ignored.
@@ -183,6 +203,7 @@ pub(crate) fn precheck_upload(body: &upsert::Payload) -> Result<PolicyPurpose, A
             unsupported.join(", "),
         )));
     }
+    check_policy_name(&body.name)?;
     let purpose = upsert_purpose(body)?;
     if body.module.len() > POLICY_SOURCE_MAX_BYTES {
         return Err(AppError::Validation(format!(
@@ -240,6 +261,7 @@ pub(crate) async fn check_upload(state: &AppState, body: &upsert::Payload) -> Re
             unsupported.join(", "),
         )));
     }
+    check_policy_name(&body.name)?;
     let purpose = upsert_purpose(body)?;
     if body.module.len() > POLICY_SOURCE_MAX_BYTES {
         return Err(AppError::Validation(format!(
@@ -279,6 +301,7 @@ pub(crate) async fn upload_inner(
             unsupported.join(", "),
         )));
     }
+    check_policy_name(&body.name)?;
     let purpose = upsert_purpose(&body)?;
 
     if body.module.len() > POLICY_SOURCE_MAX_BYTES {

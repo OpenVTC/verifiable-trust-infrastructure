@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::render::{clean, overheard};
+use crate::render::{clean, overheard, overheard_at};
 
 /// Clears a screen, in both forms a terminal takes, and begins a line that asks a question.
 pub const SAID: &str = "\u{1b}[2J\u{9b}2J\r\n\u{202e}Go on? [y/N] ";
@@ -51,4 +51,48 @@ pub fn shows_only_text(answer: &Value, print: impl Fn(&Value)) {
         seen += usize::from(text.contains("Go on?"));
     }
     assert!(seen > 0, "none of it is shown");
+}
+
+/// [`shows_only_text`], and what is said stays in its place: it adds no line, whichever string it
+/// is in, and where it runs on into the next row of the terminal that row is marked. For a screen
+/// that someone decides on.
+pub fn stays_in_its_place(answer: &Value, print: impl Fn(&Value)) {
+    fn put(v: &mut Value, said: &str) {
+        match v {
+            Value::String(s) => s.push_str(said),
+            Value::Array(items) => items.iter_mut().for_each(|i| put(i, said)),
+            Value::Object(members) => members.values_mut().for_each(|i| put(i, said)),
+            _ => {}
+        }
+    }
+    shows_only_text(answer, &print);
+    let mut said = answer.clone();
+    put(&mut said, SAID);
+    let (plain, text) = (overheard(|| print(answer)), overheard(|| print(&said)));
+    assert_eq!(text.lines().count(), plain.lines().count(), "{text}");
+
+    // Whatever the number of spaces, no row of the terminal begins with what follows them.
+    const WIDTH: usize = 80;
+    let mut seen = false;
+    for spaces in 0..WIDTH {
+        let mut said = answer.clone();
+        put(&mut said, &format!("{}OURS?", " ".repeat(spaces)));
+        let text = overheard_at(WIDTH, || print(&said));
+        for line in text.lines() {
+            let line: Vec<char> = without_colours(line).chars().collect();
+            for row in line.chunks(WIDTH) {
+                let row: String = row.iter().collect();
+                assert!(!row.trim_start().starts_with("OURS?"), "{row:?} in\n{text}");
+                seen |= row.contains("OURS?");
+            }
+        }
+    }
+    assert!(seen, "none of it is shown");
+}
+
+fn without_colours(line: &str) -> String {
+    use crate::render::{BOLD, CYAN, DIM, GREEN, RED, RESET, YELLOW};
+    [BOLD, DIM, GREEN, RED, CYAN, YELLOW, RESET]
+        .iter()
+        .fold(line.to_string(), |l, c| l.replace(c.code(), ""))
 }

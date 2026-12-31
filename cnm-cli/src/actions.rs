@@ -14,8 +14,10 @@ use std::io::IsTerminal;
 use clap::Subcommand;
 use serde_json::Value;
 use vta_cli_common::render::{BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name};
+use vta_cli_common::tell;
 use vta_sdk::session::TransportChoice;
 use vtc_client::actions::VerifiedAction;
+use vtc_client::election_disclosure::{plain, plain_json};
 
 use crate::vtc::{self, VtcTarget};
 
@@ -189,11 +191,12 @@ fn consent_waived(action: &Value) -> bool {
 
 fn print_line(action: &Value) {
     let title = vtc_client::actions::verify_action(action)
-        .map(|v| v.title)
-        .unwrap_or_else(|e| format!("{RED}summary refused: {e}{RESET}"));
+        .map(|v| plain(&v.title))
+        .unwrap_or_else(|e| format!("{RED}summary refused: {}{RESET}", plain(&e)));
+    let action = &plain_json(action);
     let s = |k: &str| action[k].as_str().unwrap_or("?").to_string();
     if consent_waived(action) {
-        println!(
+        tell!(
             "  {}  {}  {title}  {DIM}{} · {YELLOW}consent waived (single-administrator mode){RESET}",
             s("actionId"),
             s("status"),
@@ -215,7 +218,7 @@ fn print_line(action: &Value) {
             s("expiresAt"),
         ),
     };
-    println!(
+    tell!(
         "  {}  {}  {title}  {DIM}{} · {progress}{RESET}",
         s("actionId"),
         s("status"),
@@ -273,28 +276,30 @@ pub fn match_code(v: &VerifiedAction) -> Option<String> {
 }
 
 pub fn render(v: &VerifiedAction) {
-    let a = &v.action;
-    println!();
-    println!("  {BOLD}{}{RESET}", v.title);
+    // The requester chose what is in it, and this screen is what an administrator approves on:
+    // no value may add a line, repaint one or hide one.
+    let a = &plain_json(&v.action);
+    tell!();
+    tell!("  {BOLD}{}{RESET}", plain(&v.title));
     if let Some(effect) = &v.effect {
-        println!("  {YELLOW}! {effect}{RESET}");
+        tell!("  {YELLOW}! {}{RESET}", plain(effect));
     }
     for (name, value) in &v.fields {
-        println!("  {DIM}{name}:{RESET} {value}");
+        tell!("  {DIM}{}:{RESET} {}", plain(name), plain_json(value));
     }
-    println!(
+    tell!(
         "  {DIM}action:   {RESET} {}",
         a["actionId"].as_str().unwrap_or("?")
     );
-    println!(
+    tell!(
         "  {DIM}task:     {RESET} {}",
         a["typeUri"].as_str().unwrap_or("?")
     );
-    println!(
+    tell!(
         "  {DIM}requester:{RESET} {}",
         a["requester"].as_str().unwrap_or("?")
     );
-    println!(
+    tell!(
         "  {DIM}status:   {RESET} {}{}",
         a["status"].as_str().unwrap_or("?"),
         a["closedReason"]
@@ -305,14 +310,14 @@ pub fn render(v: &VerifiedAction) {
     if let Some(lands) = a["landsAt"].as_str() {
         // VTI-APV-019: nobody approves it; it lands by itself unless its
         // requester cancels it first.
-        println!(
+        tell!(
             "  {DIM}cooling-off:{RESET} {} ({lands}) unless {} cancels it",
             lands_in(lands, chrono::Utc::now()),
             a["requester"].as_str().unwrap_or("its requester")
         );
         if a["status"] == "open" {
             // §8.2: the subject is suspended until it lands or is cancelled.
-            println!(
+            tell!(
                 "  {YELLOW}! {} is suspended until then: their entry authorizes nothing, and \
                  cancelling restores it{RESET}",
                 a["ext"]["org.openvtc"]["subjectSuspended"]["subject"]
@@ -321,49 +326,49 @@ pub fn render(v: &VerifiedAction) {
             );
         }
         if a["callerRole"] == "subject" {
-            println!(
+            tell!(
                 "  {RED}! this reduces your own authority; you cannot approve or block it{RESET}"
             );
         }
     } else {
-        println!(
+        tell!(
             "  {DIM}approvals:{RESET} {} of {}",
             a["approvals"].as_array().map(Vec::len).unwrap_or(0),
             a["threshold"]
         );
     }
     if let Some(n) = a["requesterOpenActions"].as_u64() {
-        println!("  {DIM}requester has {n} open action(s){RESET}");
+        tell!("  {DIM}requester has {n} open action(s){RESET}");
     }
     if consent_waived(a) {
-        println!(
+        tell!(
             "  {YELLOW}! consent waived — single-administrator mode (VTI-APV-022): every \
              administrator is one person, so the requester's passkey gesture authorized it{RESET}"
         );
     }
     if let Some(by) = a["ext"]["org.openvtc"]["landedNow"]["by"].as_str() {
-        println!(
+        tell!(
             "  {YELLOW}! landed now by {by}, without waiting out the cooling-off — \
              single-administrator mode (vtc-action-list.md §8.5){RESET}"
         );
     }
     if a["ext"]["org.openvtc"]["burst"] == true {
-        println!(
+        tell!(
             "  {RED}! this requester raised {} actions in the last 10 minutes{RESET}",
             a["ext"]["org.openvtc"]["requesterRecentActions"]
         );
     }
     if let Some(m) = a["ext"]["org.openvtc"]["closedMessage"].as_str() {
-        println!("  {DIM}closed:   {RESET} {m}");
+        tell!("  {DIM}closed:   {RESET} {m}");
     }
     if let Some(e) = a["expiresAt"].as_str() {
-        println!("  {DIM}expires:  {RESET} {e}");
+        tell!("  {DIM}expires:  {RESET} {e}");
     }
     if let Some(code) = match_code(v) {
-        println!();
-        println!("      {BOLD}code: {code}{RESET}");
+        tell!();
+        tell!("      {BOLD}code: {code}{RESET}");
     }
-    println!();
+    tell!();
 }
 
 /// Approval proceeds only on a code the operator compared.
@@ -399,20 +404,21 @@ pub fn report_decision(r: &vtc_client::actions::decision_v0_2::Response) {
         .ext
         .as_ref()
         .and_then(|e| serde_json::to_value(e).ok())
+        .map(|e| plain_json(&e))
         .unwrap_or_default();
     match r.status {
-        ResponseStatus::Granted if ext["org.openvtc"]["actionStatus"] == "failed" => println!(
+        ResponseStatus::Granted if ext["org.openvtc"]["actionStatus"] == "failed" => tell!(
             "{YELLOW}✓ approved — but the operation was refused when it ran{RESET}: {}",
             ext["org.openvtc"]["closedMessage"]
                 .as_str()
                 .unwrap_or("see `cnm actions show`")
         ),
         ResponseStatus::Granted => {
-            println!(
+            tell!(
                 "{GREEN}✓ approved{RESET} — that was the last approval needed; the operation ran."
             )
         }
-        ResponseStatus::Pending => println!(
+        ResponseStatus::Pending => tell!(
             "{GREEN}✓ approval recorded{RESET} — {} of {} so far.",
             r.approvals.unwrap_or(0),
             r.needed
@@ -420,15 +426,39 @@ pub fn report_decision(r: &vtc_client::actions::decision_v0_2::Response) {
                 .unwrap_or_else(|| "?".into()),
         ),
         ResponseStatus::Denied => {
-            println!("{YELLOW}✗ declined{RESET} — the action is closed for everyone.")
+            tell!("{YELLOW}✗ declined{RESET} — the action is closed for everyone.")
         }
-        other => println!("the VTC answered `{other}`"),
+        other => tell!("the VTC answered `{other}`"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An administrator approves on these two screens, and the requester chose the text in them:
+    /// whichever value it is in, it adds no line and drives no terminal.
+    #[test]
+    fn an_action_is_shown_as_nothing_but_text() {
+        let action = serde_json::json!({
+            "actionId": "act-1", "typeUri": "https://trusttasks.org/spec/policy/upsert/0.3",
+            "requester": "did:key:z6MkA", "status": "open", "closedReason": "r",
+            "threshold": 2, "approvals": [], "expiresAt": "2026-12-29T00:00:00Z",
+            "summary": { "title": "Replace the policy P", "effect": "E" },
+            "ext": { "org.openvtc": { "closedMessage": "m" } },
+        });
+        vta_cli_common::test_support::stays_in_its_place(&action, |a| {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            let v = VerifiedAction {
+                title: text(&a["summary"]["title"]),
+                effect: Some(text(&a["summary"]["effect"])),
+                fields: vec![(text(&a["summary"]["title"]), a["summary"]["title"].clone())],
+                action: a.clone(),
+            };
+            render(&v);
+            print_line(a);
+        });
+    }
 
     fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(s)

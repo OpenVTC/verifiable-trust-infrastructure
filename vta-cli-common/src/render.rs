@@ -397,6 +397,7 @@ fn in_rows(text: &str, width: usize) -> String {
 
 thread_local! {
     static HEARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run `f` and return what it told, for a test of what a command shows.
@@ -405,6 +406,15 @@ pub fn overheard(f: impl FnOnce()) -> String {
     HEARD.with(|h| *h.borrow_mut() = Some(String::new()));
     f();
     HEARD.with(|h| h.borrow_mut().take()).unwrap_or_default()
+}
+
+/// [`overheard`], on a terminal of `width` columns.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn overheard_at(width: usize, f: impl FnOnce()) -> String {
+    WIDTH.set(Some(width));
+    let text = overheard(f);
+    WIDTH.set(None);
+    text
 }
 
 fn heard(text: &str) -> bool {
@@ -418,8 +428,11 @@ fn heard(text: &str) -> bool {
     })
 }
 
-fn for_terminal(text: &str, terminal: bool) -> String {
+pub(crate) fn for_terminal(text: &str, terminal: bool) -> String {
     let text = clean(text);
+    if let Some(width) = WIDTH.get() {
+        return in_rows(&text, width);
+    }
     match ratatui::crossterm::terminal::size() {
         Ok((width, _)) if terminal => in_rows(&text, width.into()),
         _ => text,
@@ -429,6 +442,14 @@ fn for_terminal(text: &str, terminal: bool) -> String {
 /// Print one line to stdout: the body of [`tell!`](crate::tell).
 pub fn tell_line(text: &str) {
     let text = for_terminal(text, std::io::stdout().is_terminal());
+    if !heard(&text) {
+        println!("{text}");
+    }
+}
+
+/// [`tell_line`] for a command to be copied: a row that goes on has no mark.
+pub(crate) fn tell_whole(text: &str) {
+    let text = clean(text);
     if !heard(&text) {
         println!("{text}");
     }
