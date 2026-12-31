@@ -51,7 +51,7 @@ serde_json_canonicalizer = { workspace = true }
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../../vti-specs", version = "0.39" }
+vti-specs = { path = "../../vti-specs", version = "0.40" }
 
 affinidi-tdk = { workspace = true }
 affinidi-secrets-resolver = { workspace = true }
@@ -71,6 +71,8 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# `SessionBackend::load` hands out a zeroizing copy.
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

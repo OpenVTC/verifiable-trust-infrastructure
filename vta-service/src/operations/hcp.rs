@@ -670,19 +670,19 @@ pub(crate) async fn removal_notice_acknowledged(
 }
 
 /// A `trust-task-error` on `thread`: `None` when no removal notice went on
-/// it; else `Some(true)`, consumed. A non-retryable error from the key it
-/// went to ends delivery to that key; a retryable one leaves it to the push
-/// engine.
+/// it; else `Some(true)`, consumed. A non-retryable error that the key it
+/// went to signed ends delivery to that key; a retryable one, or one without
+/// that key's proof, leaves it to the push engine, until its 24 hours end.
 pub(crate) async fn removal_notice_error(
     state: &crate::server::AppState,
     sender: &str,
     thread: &str,
     doc: &serde_json::Value,
 ) -> Option<bool> {
-    match state.hcp.stores.removal_notice(thread).await {
-        Ok(Some(_)) => {}
+    let delivery = match state.hcp.stores.removal_notice(thread).await {
+        Ok(Some(delivery)) => delivery,
         _ => return None,
-    }
+    };
     let retryable = doc
         .pointer("/payload/retryable")
         .and_then(serde_json::Value::as_bool)
@@ -693,6 +693,11 @@ pub(crate) async fn removal_notice_error(
         .unwrap_or_default();
     if retryable || code == "unavailable" {
         tracing::info!(code, "a key asked for the hcp removal notice to be retried");
+        return Some(true);
+    }
+    if delivery.recipient.as_str() == sender
+        && !crate::trust_tasks::error_is_proven(state, sender, doc).await
+    {
         return Some(true);
     }
     if let Err(e) = vta_hcp::management_client::removal_notice_answered(

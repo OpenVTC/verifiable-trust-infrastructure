@@ -2,6 +2,57 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.75.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.74.0...vta-support-v0.75.0) — 2026-12-31
+
+
+### Fixed
+
+- **cli**: Mark every line break that a value brings, on a terminal alone
+
+The print macros count the line breaks of their format string. If a finished
+  line has more, a value brought one: each further line begins with a bar. Text of
+  several lines of our own is built with `own_text!`.
+
+  - What goes to a file or a pipe is the text as it is. Each of stdout and stderr
+    is looked at by itself. A log is cleaned wherever it goes, and has no colours.
+  - A signing request, a policy module, an event log and a DID log are written
+    without the mark on a terminal as well, since a person copies them. So are the
+    commands of `vta room-floors`.
+  - The services report the error that ends them to their log. The exit code stays
+    1.
+  - The SDK refuses a bundled DID log if any entry names witnesses, in whatever
+    form.
+  - A test over the sources lists each place that goes around the macros, with its
+    reason.
+
+  BREAKING CHANGE: `vta_cli_common::commands::acl::format_entry_attestation_grants`
+  is gone.
+- **cli**: Keep a value in a listing on its line
+
+The line-based listings of pnm, cnm, vta and vtc, the status of the services and
+  the set-up dialogues show each name, label, DID and description on one line.
+  Tables and JSON are unchanged. A report of an error keeps no colours, and its
+  further lines begin with a bar.
+- **vta**: A restore that failed is not applied by the next boot
+
+A restore is staged, sealed under the restored seed, before that seed is put
+  in place. The stage goes with an import that failed. It stays where the seed
+  store may have taken the seed: the store is read back after an error, and if it
+  holds the restored seed the import has succeeded. If not, the error says that
+  the restore is applied should the seed be in place after all. A boot under any
+  other seed discards the stage, as before.
+
+  - An import is refused while a committed restore waits for its boot, while a
+    stage is there that the import's own seed does not open, and into a VTA whose
+    seed store cannot be read. The same backup can be imported again without a
+    restart.
+  - A new stage replaces an earlier one in a single write, so a write that fails
+    leaves one of the two whole.
+  - A restored seed that is in place already is not written again.
+
+  `RestoreCommitter::before_commit` is new and has a default that keeps the stage.
+
+
 ## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.73.0...vta-support-v0.74.0) — 2026-12-30
 
 

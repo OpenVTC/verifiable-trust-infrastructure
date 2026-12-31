@@ -39,6 +39,20 @@ async fn get(app: &Router, uri: &str) -> (StatusCode, String, String) {
     (status, ctype, String::from_utf8_lossy(&body).into_owned())
 }
 
+/// `/readyz` once the store has answered in time. On a busy machine it can miss
+/// the probe's limit, which is right for a service and says nothing here.
+async fn readyz(app: &Router) -> (StatusCode, String) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (status, _, body) = get(app, "/readyz").await;
+        if json(&body)["storage"] == "ok" || std::time::Instant::now() > deadline {
+            return (status, body);
+        }
+        // The probe keeps an answer this long.
+        tokio::time::sleep(vti_common::health::PROBE_CACHE).await;
+    }
+}
+
 fn json(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or(Value::Null)
 }
@@ -83,7 +97,7 @@ async fn step_4a_livez_answers_ok_without_authentication() {
 #[tokio::test]
 async fn step_4a_readyz_is_ready_when_store_signer_and_allow_list_are_good() {
     let r = rig(true, Some(GOOD_ALLOW));
-    let (status, _, body) = get(&r.app, "/readyz").await;
+    let (status, body) = readyz(&r.app).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let v = json(&body);
     assert_eq!(v["status"], "ready");
@@ -97,14 +111,14 @@ async fn step_4a_readyz_is_ready_when_store_signer_and_allow_list_are_good() {
 async fn step_4a_readyz_with_no_allow_file_is_ready_and_closed() {
     // A missing file is an empty list: nobody signs in, but the provider is up.
     let r = rig(true, None);
-    let (status, _, body) = get(&r.app, "/readyz").await;
+    let (status, body) = readyz(&r.app).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]
 async fn step_4a_readyz_fails_while_the_allow_list_does_not_parse_and_recovers() {
     let r = rig(true, Some("this is [not toml"));
-    let (status, _, body) = get(&r.app, "/readyz").await;
+    let (status, body) = readyz(&r.app).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let v = json(&body);
     assert_eq!(v["status"], "notReady");
@@ -114,7 +128,7 @@ async fn step_4a_readyz_fails_while_the_allow_list_does_not_parse_and_recovers()
     assert_eq!(get(&r.app, "/livez").await.0, StatusCode::OK);
     // Repaired (a different length, so the stamp changes), it is ready again.
     std::fs::write(&r.allow_path, format!("{GOOD_ALLOW}\n# repaired\n")).unwrap();
-    assert_eq!(get(&r.app, "/readyz").await.0, StatusCode::OK);
+    assert_eq!(readyz(&r.app).await.0, StatusCode::OK);
 }
 
 #[tokio::test]

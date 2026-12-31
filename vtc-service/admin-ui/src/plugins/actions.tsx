@@ -308,6 +308,7 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
   const summary = useVerifiedSummary(action);
   const book = useNameBook();
   const ext = actionExt(action);
+  const waitingOn = ext.waitingOn;
   const code = matchCode(action.payloadDigest);
   const open = action.status === "open";
   const ack = isAcknowledgeItem(action);
@@ -457,7 +458,18 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
                       : action.approvals.length}
                     {action.approvals.length > 0 && <ApprovalList action={action} book={book} />}
                   </dd>
-                  {open && (
+                  {open && waitingOn && (
+                    <>
+                      <dt>Waiting for</dt>
+                      <dd>
+                        The ballot box did not answer, so the election is not created yet. The
+                        community asks it again by itself at{" "}
+                        <strong>{formatIso(waitingOn.nextAttemptAt)}</strong>, and keeps asking
+                        until it answers or this request expires.
+                      </dd>
+                    </>
+                  )}
+                  {open && !waitingOn && (
                     <>
                       <dt>Who can approve</dt>
                       <dd>

@@ -179,7 +179,6 @@ impl RecordStore {
         let Some(text) = self.backend.load(&storage_key) else {
             return Ok(None);
         };
-        let text = Zeroizing::new(text);
         let envelope: Value = serde_json::from_str(&text).map_err(|_| RecordError::Unreadable)?;
         if envelope.get("v").and_then(Value::as_u64) != Some(1) {
             return Err(RecordError::Unreadable);
@@ -328,7 +327,7 @@ mod tests {
     fn a_custom_backend_that_does_not_say_is_treated_as_plaintext() {
         struct Silent;
         impl SessionBackend for Silent {
-            fn load(&self, _: &str) -> Option<String> {
+            fn load(&self, _: &str) -> Option<zeroize::Zeroizing<String>> {
                 None
             }
             fn save(&self, _: &str, _: &str) -> Result<(), Box<dyn std::error::Error>> {

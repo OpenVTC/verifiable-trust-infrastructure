@@ -58,7 +58,7 @@ const SHOW_V0_2: &str = "https://trusttasks.org/spec/vtc/admin/actions/show/0.3"
 const CANCEL_V0_2: &str = "https://trusttasks.org/spec/vtc/admin/actions/cancel/0.3";
 const ACKNOWLEDGE_V0_2: &str = "https://trusttasks.org/spec/vtc/admin/actions/acknowledge/0.3";
 /// The record type an operator's offline write is named by (VTI-VTC-023).
-const OFFLINE_WRITE: &str = "https://trusttasks.org/spec/vtc/operator/offline-write/0.2";
+const OFFLINE_WRITE: &str = "https://trusttasks.org/spec/vtc/operator/offline-write/0.3";
 const UPSERT: &str = "https://trusttasks.org/spec/policy/upsert/0.3";
 const COOLING_OFF_KEY: &str = "acl.removal_cooling_off";
 
@@ -380,7 +380,7 @@ async fn vti_vtc_023_every_offline_writer_raises_an_acknowledge_item() {
         assert_eq!(item["typeUri"], OFFLINE_WRITE, "{item}");
         {
             use trust_tasks_rs::validate::ValidatedPayload as _;
-            vti_specs::vtc::operator::offline_write::v0_2::Payload::validate_value(
+            vti_specs::vtc::operator::offline_write::v0_3::Payload::validate_value(
                 &item["payload"],
             )
             .unwrap_or_else(|e| panic!("not an offline-write record: {e}\n{item}"));
@@ -412,6 +412,37 @@ async fn vti_vtc_023_every_offline_writer_raises_an_acknowledge_item() {
     let shown = action_v0_2(&fix, &a, removed["actionId"].as_str().unwrap()).await;
     assert_eq!(shown["category"], "acknowledge");
     assert_eq!(shown["typeUri"], OFFLINE_WRITE);
+    // So is one stored under an earlier record type, with the same payload.
+    let stored = &fix.vtc.state.admin_actions_ks;
+    let removed_id = removed["actionId"].as_str().unwrap();
+    let (key, row) = stored
+        .prefix_iter_raw(Vec::<u8>::new())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(_, v)| serde_json::from_slice::<Value>(v).is_ok_and(|r| r["id"] == removed_id))
+        .expect("the item is stored");
+    for (version, time) in [("0.1", "at"), ("0.2", "writtenAt")] {
+        let mut earlier: Value = serde_json::from_slice(&row).unwrap();
+        earlier["typeUri"] = json!(OFFLINE_WRITE.replace("0.3", version));
+        let at = earlier["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("writtenAt")
+            .unwrap();
+        earlier["payload"][time] = at;
+        stored
+            .insert_raw(key.clone(), serde_json::to_vec(&earlier).unwrap())
+            .await
+            .unwrap();
+        let shown = action(&fix, &a, removed_id).await;
+        assert_eq!(shown["typeUri"], OFFLINE_WRITE, "{version}");
+        assert_eq!(shown["payload"], removed["payload"], "{version}");
+        assert_eq!(
+            shown["payloadDigest"], removed["payloadDigest"],
+            "{version}"
+        );
+    }
 
     // `a` acknowledges one: recorded, still open for the scoped admin.
     let id = items[0]["actionId"].as_str().unwrap().to_string();
@@ -535,7 +566,7 @@ async fn vti_vtc_023_an_emergency_bootstrap_is_acknowledged_by_the_new_administr
     assert_eq!(history["actions"].as_array().unwrap().len(), 1);
 }
 
-/// `vtc/operator/offline-write/0.2` is a record type: an acknowledge item
+/// `vtc/operator/offline-write/0.3` is a record type: an acknowledge item
 /// names it, nobody sends it. A document of that type, even from an
 /// administrator, is not dispatched — it answers `unsupportedType`, like every
 /// other embedded-only type.

@@ -2,6 +2,167 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.124.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.123.0...vta-sdk-v0.124.0) — 2026-12-31
+
+
+### Added
+
+- **keys**: Warn when an SSHSIG signature rests on the general sign right alone ([#3622](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3622))
+- **vta-service**: Let a service create a context DID that signs with ML-DSA-87 ([#3605](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3605))
+
+A service holding `context-did-create` (VTI-CTX-043) could give its context
+  an Ed25519 did:webvh only: every template was refused, and a template is how
+  the VTA is asked for another key algorithm.
+
+  - New built-in template `context-signer-ml-dsa-87`: one ML-DSA-87 key under
+    `authentication` and `assertionMethod`. The Ed25519 update key stays in the
+    log only.
+  - Such a service may name this template only, without variables. A stored
+    template of the same name is refused, and the template checked is the one
+    rendered. The VTA still derives every key.
+  - The `vta/webvh/dids/create/1.2` reply no longer carries `additionalKeyIds`,
+    which its schema forbids.
+
+- **vta-sdk**: Sign detached Trust Tasks with an ML-DSA-87 key ([#3569](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3569))
+
+* feat(vta-sdk): sign detached Trust Tasks with an ML-DSA-87 key
+
+  `DetachedTrustTasks` signed only as a `ClientIdentity`, which holds ML-DSA-65
+  at most. `DetachedTrustTasks::from_holder_key` takes any `HolderKey`, such as
+  the ML-DSA-87 key of a level-5 `did:peer` (`did_peer::pq_client_holder_key`).
+  Additive: existing constructors sign as before.
+
+
+### Chore
+
+- **deps**: Move to affinidi-messaging-sdk 0.62, affinidi-tdk 0.64 and trust-tasks-rs 0.49 ([#3624](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3624))
+
+
+### Fixed
+
+- **cli**: Mark every line break that a value brings, on a terminal alone
+
+The print macros count the line breaks of their format string. If a finished
+  line has more, a value brought one: each further line begins with a bar. Text of
+  several lines of our own is built with `own_text!`.
+
+  - What goes to a file or a pipe is the text as it is. Each of stdout and stderr
+    is looked at by itself. A log is cleaned wherever it goes, and has no colours.
+  - A signing request, a policy module, an event log and a DID log are written
+    without the mark on a terminal as well, since a person copies them. So are the
+    commands of `vta room-floors`.
+  - The services report the error that ends them to their log. The exit code stays
+    1.
+  - The SDK refuses a bundled DID log if any entry names witnesses, in whatever
+    form.
+  - A test over the sources lists each place that goes around the macros, with its
+    reason.
+
+  BREAKING CHANGE: `vta_cli_common::commands::acl::format_entry_attestation_grants`
+  is gone.
+- **cli**: Say first what `bootstrap open` verified
+
+`pnm bootstrap open` and `vta bootstrap open` share one check and say its result
+  before the contents of the bundle.
+
+  - With a pinned VTA DID, the bundle's producer has to be that VTA, and its
+    signature has to verify under the sealed-transfer key of the VTA's DID
+    document. A bundle that is refused, also with `--out`, is not shown.
+  - `verify_template_bootstrap` of `vta-sdk` works the VTA's DID document out from
+    its DID: it replays the did:webvh log that the bundle carries, and derives the
+    document of a did:key. It refuses a DID method whose document cannot be
+    checked offline.
+  - Where the producer cannot be checked offline, as for a did:key VTA or a DID
+    with witnesses, the commands say so, and only the checked digest vouches for
+    the bundle. Without the digest there is a warning first and nothing is called
+    verified.
+  - `cnm bootstrap open` says first when a bundle's credential or digest was not
+    checked, and names a digest to install with only if it was checked.
+
+  The documentation says what an offline check covers.
+- **cli**: Print text from others as plain text
+
+pnm, cnm, vta and vtc print through one filter. The crate roots define
+  `println!` and its kin, and clippy refuses the standard ones, so a new command
+  uses the filter without asking for it.
+
+  - The screens on which somebody approves or confirms, those of the offline
+    commands too, also clean each value (`shown`, `shown_json`) and are printed
+    with `tell!`, which marks the rows a long line goes on in. A row is measured
+    so that it fits terminals that draw a ligature or an emoji with a modifier as
+    separate characters.
+  - `vta_sdk::untrusted_text` holds the one list of characters, with the line and
+    paragraph separators and the characters that show nothing or look blank.
+    Running text keeps the two joiners and the emoji selector.
+  - JSON on stdout stays valid JSON, one-line events and starter files included.
+    A DID log or a calendar file is written to a file or a pipe as it is.
+  - `shown` cuts a value after 8192 characters and says how many more there are.
+    Names in the questions of the prompt library have at most 60.
+- Reprovision a DID with more than one version, and two fixes of the client ([#3621](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3621))
+
+
+### Security
+
+- **vtc-client**: Require the operational key on replies and choose the signing key by authentication ([#3493](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3493))
+
+* security(vtc-client): verify the proof on every HTTPS reply
+
+  HTTPS replies were not verified before this change. VtcClient posted a
+  signed Trust Task document to {base}/trust-tasks and believed whatever
+  came back: a body that carried no proof, a proof by another DID, or an
+  answer to a different request was parsed and used. Anyone who could
+  answer on the wire (a TLS-terminating proxy, a hostile or misdirected
+  endpoint, a replayed reply) could therefore forge a community's answer,
+  including the refusals the client takes as "not found" or "not
+  supported". The session transports (DIDComm, TSP) were not affected:
+  VtaClient already verifies the reply proof there.
+
+  Every document posted over HTTPS now has its reply checked before it is
+  read (VTI-KEY-022, VTI-KEY-106):
+
+  - a proof must be present (absent, null or an empty set is refused);
+  - every member's cryptosuite must be eddsa-jcs-2022 or mldsa44-jcs-2024,
+    and its proofPurpose authentication, and its verification method must
+    belong to the community DID the client was built with. These are
+    checked before any DID is resolved, so a server cannot make the client
+    resolve a DID of its choosing;
+  - the reply's threadId must be the id of the document that was sent, so
+    a genuine answer to another request is not accepted as this one;
+  - the proof, or every member of a proof set, must verify against the key
+    the verification method resolves to, through
+    vta_sdk::trust_task_proof::verify_trust_task_proof_value (no new
+    cryptography; the SDK's rules for proof sets, key purpose and
+    post-quantum posture apply), and the proven signer must be the
+    community's DID.
+
+  Eddsa-jcs-2022 alone and the hybrid set (eddsa-jcs-2022 with
+  mldsa44-jcs-2024, all members verifying) are accepted. Anything else
+  fails closed with the new VtcError::UnverifiedReply { vtc_did, status,
+  reason }, where reason is a ReplyRefusal (Unsigned, Malformed,
+  UnsupportedSuite, WrongPurpose, WrongSigner, BadProof, KeyUnavailable,
+  NotThisRequest, NotADocument). A failing status is held to the same rule
+  when its body is a Trust Task document, so a forged refusal cannot steer
+  a fallback; a failing status with a body that is not a document (a proxy
+  502 or 429) stays a plain VtcError::Http.
+
+  The check is in every HTTPS call site: post_document, the git-ns
+  posts (which had a one-off signer comparison on one path only, now
+  replaced by this), community elections, the wallet sign-in
+  out-of-band posts and the room posts. VtcClient::with_reply_resolver
+  supplies another DID resolver; the default is the SDK's shared one.
+
+  Not covered here: the role the signing key holds (VTI-KEY-087 and
+  VTI-KEY-088), which the SDK exposes only for approvals, is left to a
+  later change; and replies that are not Trust Task documents (the
+  sign-in config read) and the challenge-response in connect().
+
+  Behaviour change for callers: a community that answers HTTPS without a
+  proof is now refused. room-host's mirror pull needs the primary's DID
+  (primary_did) and a primary that signs its answers; a mirror told of no
+  primary DID now refuses the pull with a message naming the setting
+  rather than checking against a placeholder.
+
+
 ## [0.123.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.122.0...vta-sdk-v0.123.0) — 2026-12-30
 
 

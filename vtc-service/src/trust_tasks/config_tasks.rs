@@ -1338,6 +1338,29 @@ mod backup_export_tests {
         assert_conforms::<backup_export::Response>(&out);
     }
 
+    /// While an import has not finished, what is stored is no whole community,
+    /// so no backup is taken of it.
+    #[tokio::test]
+    async fn an_unfinished_restore_refuses_the_export() {
+        let fix = fixture().await;
+        crate::backup::stamp_import_in_progress_for_test(
+            &fix.vtc.state.config_ks,
+            std::time::SystemTime::now(),
+        )
+        .await
+        .expect("stamp");
+        let doc = signed(
+            &fix.super_admin,
+            BACKUP_EXPORT_TYPE,
+            json!({ "password": PASSWORD }),
+        )
+        .await;
+        let out = dispatch_didcomm(&fix.vtc, &doc).await;
+        let body = String::from_utf8_lossy(&out.body);
+        assert!(!out.status.is_success(), "{body}");
+        assert!(body.contains("being restored from a backup"), "{body}");
+    }
+
     /// The super-admin bar holds: a context-scoped admin is refused, as the
     /// bearer route's super-admin check refused them, and so is a member.
     #[tokio::test]

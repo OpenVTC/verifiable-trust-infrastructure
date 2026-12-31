@@ -569,7 +569,9 @@ pub use webs::webs_refusal_fix;
 #[cfg(feature = "sealed-transfer")]
 mod context_secrets;
 #[cfg(feature = "sealed-transfer")]
-pub use context_secrets::{ContextSecretsRelease, ReleasedKey, ReleasedKeyState};
+pub use context_secrets::{
+    ContextSecretsRelease, HeldKey, IncompleteRelease, ReleasedKey, ReleasedKeyState,
+};
 mod secrets;
 mod vault;
 mod vta_management;
@@ -2731,7 +2733,7 @@ impl VtaClient {
         reply: &serde_json::Value,
     ) -> Result<(), VtaError> {
         use crate::trust_task_proof::purpose::{
-            ProofPurpose, authorised_method, published_key_types,
+            ProofPurpose, authorised_method, read_published_key_types,
         };
         use affinidi_secrets_resolver::secrets::KeyType;
         let Some(identity) = self.identity.as_ref() else {
@@ -2756,7 +2758,15 @@ impl VtaClient {
         };
         let is_ml_dsa =
             |kt: &KeyType| matches!(kt, KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87);
-        if !published_key_types(&document, vta_did, ProofPurpose::Authentication)
+        // A method that cannot be read may be an ML-DSA one: an error, as an
+        // unreadable document is.
+        if !read_published_key_types(&document, vta_did, ProofPurpose::Authentication)
+            .map_err(|e| {
+                VtaError::Protocol(format!(
+                    "could not check `{vta_did}`'s reply's proof against its post-quantum keys \
+                     ({e}); the reply is not believed"
+                ))
+            })?
             .iter()
             .any(is_ml_dsa)
         {

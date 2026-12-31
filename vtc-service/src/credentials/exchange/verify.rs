@@ -522,6 +522,9 @@ pub(crate) async fn verify_vp_token_from(
 ) -> Result<VerifiedPresentationSet, AppError> {
     // Flatten the vp_token into the individual presentation values to verify.
     let entries = flatten_vp_token(vp_token)?;
+    // Before any is checked: each can cost a DID resolution and a status list fetch.
+    crate::join::refuse_excess_credentials(entries.iter().copied())
+        .map_err(AppError::Validation)?;
 
     let mut presentations = Vec::with_capacity(entries.len());
     let mut holder: Option<String> = None;

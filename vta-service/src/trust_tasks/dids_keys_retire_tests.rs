@@ -119,6 +119,30 @@ async fn vti_key_125_a_retired_key_leaves_the_identity_and_is_used_for_nothing()
     let audit = h.audit_text().await;
     assert!(audit.contains("did.keys.retire"));
     assert!(audit.contains("did.keys.preview"));
+    // The caller's reason, although no rotation keeps it (CONVENTIONS §12).
+    assert!(audit.contains("statedReason=no longer needed"), "{audit}");
+}
+
+/// CONVENTIONS §12: a caller's reason stands in the row of a refused
+/// retirement too, as one line and cut in the middle where it is long.
+#[tokio::test]
+async fn a_refused_retirement_is_audited_with_its_reason() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let only = role_ids(&h.head(&did).await.document, "operational")[0].clone();
+    let reason = format!("first\nsecond {} last", "x".repeat(400));
+    let b = dry(
+        &h,
+        &sa,
+        json!({ "did": did, "verificationMethod": only, "reason": reason }),
+    )
+    .await;
+    assert_eq!(code(&b), "vta/dids:wouldEmptyRole", "{b}");
+    let audit = h.audit_text().await;
+    assert!(audit.contains("statedReason=firstsecond xxx"), "{audit}");
+    assert!(audit.contains("xxx last"), "{audit}");
+    assert!(!audit.contains(&"x".repeat(200)), "{audit}");
 }
 
 /// CONVENTIONS §10.2 phase 4: the predecessor of a rotation is retired no

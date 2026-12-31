@@ -15,8 +15,8 @@ passkey step-up.
 This doc covers the **VTA-minted-DID** path (the VTA mints and manages the
 agent DID via the `ai-agent` template + provision-integration). The lighter
 alternative — agent self-generates a `did:key` and enrolls via
-`device/register` — skips steps 2–3 but gives up central revocation of the
-agent identity.
+`device/register` — skips step 2 (it still needs the ACL entry of step 3) but
+gives up central revocation of the agent identity.
 
 ## Layers of "service"
 
@@ -26,15 +26,14 @@ There are three distinct things to turn on, in order:
 2. **Integrations** you *provision* via DID templates (mediator, push gateway,
    the agent itself).
 3. **Capabilities / Trust Task slices** you *grant* to the agent
-   (least-privilege; set on the agent's `DeviceBinding`).
+   (least-privilege; set on the agent's ACL entry).
 
 ## Priority order (TL;DR)
 
 1. DIDComm transport + a mediator — the agent's backbone (async, NAT-friendly,
    intrinsic sender auth). Keep REST enabled as the fallback.
-2. Agent identity — provision the `ai-agent` template → VTA-minted agent DID +
-   ACL entry.
-3. Device enrollment + least-privilege capabilities (`SignTrustTask`,
+2. Agent identity — provision the `ai-agent` template → VTA-minted agent DID.
+3. An ACL entry for that DID, device enrollment + least-privilege capabilities (`SignTrustTask`,
    `VaultRead`, `FillRelease`).
 4. Push gateway + `device/set-wake` — so the VTA can wake a sleeping agent.
 5. Step-up + WebAuthn — human-in-the-loop guardrail on the agent's high-impact
@@ -60,8 +59,10 @@ pnm services didcomm enable --mediator-did <mediator-did>       # see Step 1a fi
 
 ```bash
 # Author/keep the built-in mediator template, then provision it.
-pnm bootstrap provision-request  --template didcomm-mediator --var URL=https://mediator.example.com
-pnm bootstrap provision-integration --request <request.json> --out mediator-bundle.armor
+pnm bootstrap provision-request --template didcomm-mediator \
+  --var URL=https://mediator.example.com --out mediator-request.json
+pnm bootstrap provision-integration --request mediator-request.json \
+  --context <ctx-id> --create-context --out mediator-bundle.armor
 # The minted mediator DID is what you pass to `services didcomm enable --mediator-did`.
 ```
 
@@ -69,9 +70,9 @@ pnm bootstrap provision-integration --request <request.json> --out mediator-bund
 
 The `ai-agent` built-in template (shipped with the SDK) mints an agent DID whose
 document carries a signing key (authentication + assertionMethod), a
-key-agreement key (keyAgreement — for authcrypt + sealed-transfer), and a single
-`DIDCommMessaging` service routing inbound traffic through the operator's
-mediator.
+key-agreement key (keyAgreement — for authcrypt + sealed-transfer), and a
+`TSPTransport` and a `DIDCommMessaging` service, both routing inbound traffic
+through the operator's mediator.
 
 To customize the shape (extra service entry, labels), fork it first:
 
@@ -81,20 +82,27 @@ pnm did-templates init agent > my-ai-agent.json   # 'agent' aliases 'ai-agent'
 pnm did-templates create --file my-ai-agent.json
 ```
 
-Provision one agent identity. `MEDIATOR_DID` is the only required variable; pass
+Provision one agent identity. The template requires `MEDIATOR_DID`, and the
+minted `did:webvh` needs a place for its log: `URL` to host it yourself, or
+`WEBVH_SERVER=<id>` for a hosting server registered with the VTA. The context
+must be named, here or in the request (`--context-hint`); pass
 `--create-context` to create the agent's isolation context inline if it doesn't
-exist:
+exist (super-admin only):
 
 ```bash
+# On the agent's machine: the seed that opens the bundle stays here.
 pnm bootstrap provision-request \
   --template ai-agent \
   --var MEDIATOR_DID=<mediator-did> \
-  --var LABEL=nano-claw-laptop
+  --var WEBVH_SERVER=<server-id> \
+  --var LABEL=nano-claw-laptop \
+  --out nano-claw-request.json
 
+# Where the operator is signed in. Prints the agent's DID as "Integration DID".
 pnm bootstrap provision-integration \
-  --request <request.json> \
-  --out nano-claw-bundle.armor \
-  --create-context
+  --request nano-claw-request.json \
+  --context <ctx-id> --create-context \
+  --out nano-claw-bundle.armor
 # The agent runtime opens the sealed bundle to recover its DID + private keys.
 ```
 
@@ -103,22 +111,28 @@ command can't read the agent's keys. Verify the out-of-band digest on open.
 
 ## Step 3 — ACL role + device enrollment + capabilities (per agent)
 
-The agent DID must be in the ACL before it can register a device — provision
-above adds it. Set its role/context scope:
+The agent DID must be in the ACL before it can authenticate or register a
+device, and **provisioning does not add it**. Create its entry, with its role
+and context scope:
 
 ```bash
-pnm acl create --did <agent-did> --role member --contexts <ctx-id> --expires 30d
+pnm acl create --did <agent-did> --role application --contexts <ctx-id> --expires 30d
 ```
 
-**An agent provisioned from the `ai-agent` or `ai-agent-peer` template holds no
-signing capability.** Provision-integration writes its administrator entry with
-an explicit capability list: the admin role less `sign`, `sign-sshsig`,
-`sign-jws`, `sign-csr`, `sign-document` and `sign-trust-task`. The agent signs
-with the keys minted into its own bundle, never as the person through the VTA's
-signing oracle. Grant a signing capability back only for an agent that must
-(`pnm acl update <agent-did> --capabilities …`). A plain `application` entry
-keeps its signing capabilities: openvtc devices and the browser plugin sign as
-personas under that role.
+**This entry can sign.** `application` carries the signing capabilities: openvtc
+devices and the browser plugin sign as personas under that role. An agent signs
+as itself with the keys in its own bundle, so leave them out unless it must sign
+through the VTA, by naming the capabilities it needs (below).
+
+**The entry provisioning does write is for another DID.** It is an administrator
+of the context, held by the key that made the request ("Admin DID … (== client)"
+in the output), or by the administrator DID the VTA mints when the request named
+an `--admin-template`. For the `ai-agent` and `ai-agent-peer` templates that
+entry holds no signing capability: it lists the admin role less `sign`,
+`sign-sshsig`, `sign-jws`, `sign-csr`, `sign-document`, `sign-http-message`,
+`sign-trust-task` and `sign-attestation`. It is still an administrator. If
+nothing is to administer the context with it, remove it
+(`pnm acl delete <admin-did>`); the bundle opens without it.
 
 **Capabilities narrow what a role allows**, and both `pnm acl create` and
 `pnm acl update` set them. They can only narrow: every name must be one the role
@@ -134,10 +148,15 @@ minimum:
 | `ProxyLogin`      | *Only if* the agent must act **as the user** (mints a session).   |
 | `Sign` / `KeyMint`| *Only if* the agent needs the generic signing oracle / to mint keys. |
 
-Avoid `PolicyAdmin` / `DeviceAdmin` for an agent. An `application`-role consumer
-derives `VaultRead` + `ProxyLogin` + `FillRelease` + `Sign` + `SignTrustTask`,
-both memory capabilities and both room capabilities — usually wider than one
-agent needs. Narrow it to exactly what this agent does:
+The table uses the names in the code; `--capabilities` takes them in kebab-case
+(`sign-trust-task`, `vault-read`).
+
+Avoid `PolicyAdmin` / `DeviceAdmin` for an agent; `application` carries neither,
+nor `KeyMint`. An `application`-role consumer derives `VaultRead`, `ProxyLogin`,
+`FillRelease`, `Sign` and the narrow signing capabilities (`SignSshsig`,
+`SignJws`, `SignCsr`, `SignDocument`, `SignHttpMessage`, `SignTrustTask`), both
+memory capabilities, both room capabilities and `ExternalAuthUse` — usually
+wider than one agent needs. Narrow it to exactly what this agent does:
 
 ```bash
 # Narrow at creation — the entry is never briefly wider than intended.
@@ -172,16 +191,19 @@ enroll and manage an agent, and an agent runtime built on the SDK can drive the
 same surface:
 
 ```bash
-# Enroll the agent as an ai-agent Service consumer (DID already in ACL):
+# Enroll as an ai-agent Service consumer. This registers the DID pnm is signed in
+# as, so run it as the agent, not as the operator (its ACL entry must exist):
 pnm device register --service-kind ai-agent --display-name "nano-claw" --platform linux
+
+# As the operator:
 pnm device list --service-kind ai-agent          # see it
 pnm device disable <device-id>                   # soft kill: blocks auth, keeps record
 pnm device wipe <device-id> --reason "stolen" --scope full   # remote wipe for a compromised agent
 
 # Store / read secrets the agent uses (sealed ops need DIDComm transport):
 pnm vault list
-pnm vault upsert --entry-file entry.json --secret-file secret.json   # secret sealed before send
-pnm vault release <entry-id>                     # opens the sealed reply, prints cleartext
+pnm --transport didcomm vault upsert --entry-file entry.json --secret-file secret.json   # secret sealed before send
+pnm --transport didcomm vault release <entry-id> # opens the sealed reply, prints cleartext
 pnm vault sign-trust-task --file envelope.json   # sign as the entry's principal
 
 # What did the agent do? (the agent's DID is the audit actor)
@@ -189,15 +211,17 @@ pnm audit list --actor <agent-did>
 ```
 
 `vault upsert` and `vault release` seal/open `didcomm-authcrypt` envelopes with
-the caller's own keys, so they require the **DIDComm transport** (a REST-only
-client returns a clear `UnsupportedTransport` error).
+the caller's own keys, so they require the **DIDComm transport**. A REST or TSP
+client returns a clear `UnsupportedTransport` error, and `pnm` prefers TSP where
+the VTA advertises it, hence `--transport didcomm`.
 
 **Kill switches actually revoke access.** Both `device disable` and `device wipe`
 set state that the VTA's auth path enforces — a disabled or wiped device's DID is
 rejected at authentication (`check_acl`), not merely hidden from `device list`.
 `wipe` additionally records the reason and marks the binding wiped (`--scope`:
-`cache`, `cache-and-keys`, or `full`); a wiped device shows in `device list` only
-with `--include-wiped --include-disabled`.
+`cache`, `cache-and-keys`, or `full`). `pnm device list` leaves out disabled and
+wiped devices; the `device/list` task returns them when the request sets
+`includeDisabled` and, for a wiped one, `includeWiped` too.
 
 ### Building an agent runtime in Rust (`AgentSession`)
 
@@ -229,8 +253,10 @@ arrives.
 
 ```bash
 # Operator: provision a push gateway (built-in template).
-pnm bootstrap provision-request  --template push-gateway --var URL=https://push.example.com
-pnm bootstrap provision-integration --request <request.json> --out push-bundle.armor
+pnm bootstrap provision-request --template push-gateway \
+  --var URL=https://push.example.com --out push-request.json
+pnm bootstrap provision-integration --request push-request.json \
+  --context <ctx-id> --create-context --out push-bundle.armor
 ```
 
 The gateway also serves Trust Tasks over TSP and HTTPS (transport-agnostic), so
@@ -241,7 +267,8 @@ slot `vtc-host` uses for its messaging transports):
 ```bash
 pnm bootstrap provision-request --template push-gateway \
   --var URL=https://push.example.com \
-  --var SERVICE_TSP='{"id":"{DID}#tsp","type":"TSPTransport","serviceEndpoint":"did:webvh:QmMED:mediator.example.com:mediator"}'
+  --var SERVICE_TSP='{"id":"{DID}#tsp","type":"TSPTransport","serviceEndpoint":"did:webvh:QmMED:mediator.example.com:mediator"}' \
+  --out push-request.json
 ```
 
 Omit `SERVICE_TSP` and the gateway advertises DIDComm alone, unchanged from
@@ -331,7 +358,7 @@ pnm acl update <agent did:key> --purposes taskExecution   # narrowing: applies a
 
 ```bash
 # One context per agent (or per domain) — this is the isolation boundary.
-pnm contexts create --name my-agent-memory
+pnm contexts create --id my-agent-memory --name "Agent memory"
 
 # Least privilege: NOT admin. For `admin` an empty allowed-contexts list means
 # *unrestricted*; for every other role it means authorized nowhere.

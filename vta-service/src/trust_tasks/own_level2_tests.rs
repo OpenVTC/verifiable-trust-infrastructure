@@ -1224,6 +1224,36 @@ mod hybrid_replies {
         );
     }
 
+    /// The own document read with its keys published as JWKs instead of
+    /// Multikeys: the same reply key, whose secret this VTA holds, so replies
+    /// carry both proofs.
+    #[tokio::test]
+    async fn an_own_document_publishing_jwks_still_gives_both_proofs() {
+        use crate::operations::own_identity::ReplyPqKey;
+        let (h, ml_dsa) = H::hybrid().await;
+        let mut doc = h.doc.clone();
+        let mut rewritten = 0;
+        for method in doc["verificationMethod"].as_array_mut().unwrap() {
+            let multikey = method["publicKeyMultibase"].as_str().unwrap().to_string();
+            // Key-agreement keys with no JWK form stay as they are.
+            if let Ok(jwk) = affinidi_crypto::JWK::from_multikey(&multikey) {
+                let method = method.as_object_mut().unwrap();
+                method.remove("publicKeyMultibase");
+                method.insert("type".into(), json!("JsonWebKey"));
+                method.insert("publicKeyJwk".into(), serde_json::to_value(&jwk).unwrap());
+                rewritten += usize::from(method["id"] == json!(ml_dsa));
+            }
+        }
+        assert_eq!(rewritten, 1, "the ML-DSA key became a JWK: {doc}");
+
+        h.state.own_keys.set_reply_pq(ReplyPqKey::None);
+        h.state
+            .own_keys
+            .set_reply_pq(crate::self_keys::reply_pq_key_of(&h.did, &doc));
+        let reply: Value = serde_json::from_slice(&signed_now(&h.state).await.body).unwrap();
+        assert_dual_signed(&reply, &h.operational(), &ml_dsa);
+    }
+
     /// The HCP push's embedded response is signed as every reply is: both
     /// proofs.
     #[cfg(feature = "hcp")]
