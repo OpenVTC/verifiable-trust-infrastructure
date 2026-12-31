@@ -1404,7 +1404,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: requires_bound_step_up(KeyChange::Upgrade, request.to_level),
         authority: EntryAuthority::RaiseFromLevelOne,
-        holder_break: holder_break,
+        holder_break,
     };
     let change = |plan: &Plan| match plan.preview.get("document") {
         Some(doc) if doc.is_object() => Ok(EntryChange {

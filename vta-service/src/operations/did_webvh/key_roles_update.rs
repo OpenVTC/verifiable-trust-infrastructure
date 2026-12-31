@@ -829,7 +829,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: !request.offline() && requires_bound_step_up(KeyChange::Update, level),
         authority: key_role_append::EntryAuthority::RoleKey,
-        holder_break: holder_break,
+        holder_break,
     };
     // The entry publishes the plan's own document, the one the approver was
     // shown (CONVENTIONS §6.1 item 1): the request's, with the VTA's own

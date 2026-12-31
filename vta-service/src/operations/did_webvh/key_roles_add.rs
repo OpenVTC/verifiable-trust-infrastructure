@@ -524,9 +524,11 @@ async fn add(
     refuse_own_identity(deps, &request, &log_did).await?;
     // At the preview and again at the apply. An apply resuming its own signed
     // entry finishes what was checked: that entry may be published already.
-    if !resumes_signed_entry(deps, auth, &request).await? {
-        refuse_held_elsewhere(deps, auth, &request, &log_did, &head.document).await?;
-    }
+    // A break it acknowledged is kept with its plan (`begin_planned_break`).
+    let holder_break = match resumes_signed_entry(deps, auth, &request).await? {
+        true => None,
+        false => refuse_held_elsewhere(deps, auth, &request, &log_did, &head.document).await?,
+    };
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against
@@ -810,7 +812,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: requires_bound_step_up(KeyChange::AddRotateRetire(request.role), level),
         authority: key_role_append::EntryAuthority::RoleKey,
-        holder_break: holder_break,
+        holder_break,
     };
     let change = |plan: &Plan| match plan.preview.get("document") {
         Some(doc) if doc.is_object() => Ok(EntryChange {
