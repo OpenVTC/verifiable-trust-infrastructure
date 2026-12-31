@@ -285,5 +285,6 @@ registry = "https://trusttasks.org"
 "voting/trustees/enrol" = "0.1"
 "voting/trustees/justify" = "0.1"
 "voting/trustees/status" = ["0.1", "0.2"]
+"webvh/witness/sign" = "0.1"
 "witness/session" = "0.2"
 "witness/session/submit" = "0.2"

@@ -70,10 +70,11 @@ pub(crate) async fn export_inner(
 /// is stored then is part of the old community and part of the restored one, and a backup of it
 /// would restore as neither.
 async fn restores_before_export(state: &AppState) -> Result<u64, AppError> {
-    // A restore counts itself and records that it runs under this guard, so it is seen here
-    // either as running or, by `refuse_if_restored_since`, as begun later.
-    let _held = state.elections.hold_issuance().await;
-    if backup::import_in_progress(&state.config_ks).await? {
+    // Counted before the look: a restore is seen here as unfinished, or by
+    // `refuse_if_restored_since` as begun later. Nothing is held, so an export neither waits for a
+    // restore nor holds one up.
+    let restores = state.elections.restores();
+    if state.elections.restore_unfinished() || backup::import_in_progress(&state.config_ks).await? {
         return Err(AppError::Conflict(
             "this community is being restored from a backup, so its state is not whole and no \
              backup was exported. Export again once the import has completed. If it does not \
@@ -81,7 +82,7 @@ async fn restores_before_export(state: &AppState) -> Result<u64, AppError> {
                 .into(),
         ));
     }
-    Ok(state.elections.restores())
+    Ok(restores)
 }
 
 /// Refuse an export that a restore began under: it may have read rows from before and after.
@@ -114,7 +115,7 @@ pub(crate) async fn import_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestVtc;
+    use crate::test_support::{TEST_VTC_DID, TestVtc};
 
     /// An export that a restore began under is refused, whether or not that restore has ended.
     #[tokio::test]
@@ -122,11 +123,68 @@ mod tests {
         let vtc = TestVtc::builder().build().await;
         let before = restores_before_export(&vtc.state).await.unwrap();
         refuse_if_restored_since(&vtc.state, before).unwrap();
-        drop(vtc.state.elections.restore_begins().await);
+        let restore = vtc.state.elections.restore().await;
+        let refused = restores_before_export(&vtc.state).await.unwrap_err();
+        assert!(matches!(refused, AppError::Conflict(_)), "{refused}");
+        // One with other keys is whole once it completed, though elections wait for the restart.
+        restore.other_keys();
+        restore.completed();
+        drop(restore);
+        assert!(vtc.state.elections.restore_pending());
         let refused = refuse_if_restored_since(&vtc.state, before).unwrap_err();
         assert!(matches!(refused, AppError::Conflict(_)), "{refused}");
         // The next export starts afresh.
         let before = restores_before_export(&vtc.state).await.unwrap();
         refuse_if_restored_since(&vtc.state, before).unwrap();
+    }
+
+    /// What an import on the host that failed leaves refused, one that completes opens again, and
+    /// only that one is raised for the administrators (VTI-VOT-022, VTI-VTC-023).
+    #[tokio::test]
+    async fn a_failed_host_import_refuses_exports_and_elections_until_one_completes() {
+        const PASSWORD: &str = "a-long-enough-backup-password";
+        const ADMIN: &str = "did:key:zAdmin";
+        let vtc = TestVtc::builder()
+            .vtc_did(TEST_VTC_DID)
+            .with_audit(true)
+            .build()
+            .await;
+        let state = &vtc.state;
+        {
+            let mut config = state.config.write().await;
+            config.secrets.backend = Some(crate::config::SecretBackend::Plaintext);
+            let store = create_secret_store(&config).unwrap();
+            store.set(b"signing-bundle").await.unwrap();
+            // Its folder does not exist, which nothing finds out before the write.
+            config.config_path = vtc.data_dir().join("missing/config.toml");
+        }
+        let exported = || export_inner(state, ADMIN, PASSWORD, false);
+        let backup = exported().await.unwrap().envelope;
+        let import = || {
+            let by = backup::ImportedBy::Operator;
+            import_inner(state, by, &backup, PASSWORD, true)
+        };
+        let raised = || async {
+            let items = crate::admin_actions::all(state).await.unwrap();
+            let host = items
+                .iter()
+                .filter(|i| i.payload["command"] == "importBackup");
+            host.count()
+        };
+
+        import().await.unwrap_err();
+        let refused = exported().await.unwrap_err().to_string();
+        assert!(
+            refused.contains("being restored from a backup"),
+            "{refused}"
+        );
+        assert!(state.elections.acting().is_err());
+        assert_eq!(raised().await, 0);
+
+        state.config.write().await.config_path = vtc.data_dir().join("config.toml");
+        import().await.unwrap();
+        exported().await.unwrap();
+        assert!(state.elections.acting().is_ok());
+        assert_eq!(raised().await, 1);
     }
 }

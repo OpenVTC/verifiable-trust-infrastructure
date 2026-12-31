@@ -1663,9 +1663,15 @@ async fn vti_brd_007_deleting_a_closed_board_keeps_only_tombstones() {
     assert_eq!(tt_error_code(&doc), DELETE_ERR_ELECTIONS_RUNNING, "{doc}");
 
     // Its election ends.
-    vtc_service::elections::ops::cancel(&tv.state, &e, "ended for the test", SystemTime::now())
-        .await
-        .unwrap();
+    vtc_service::elections::ops::cancel(
+        &tv.state,
+        &tv.state.elections.acting().unwrap(),
+        &e,
+        "ended for the test",
+        SystemTime::now(),
+    )
+    .await
+    .unwrap();
 
     // A facilitator of this one board closes it, but never deletes it.
     let qualified = facilitator_of(&tv, &board).await;
