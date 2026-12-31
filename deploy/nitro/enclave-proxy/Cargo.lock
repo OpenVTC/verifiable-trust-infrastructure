@@ -78,9 +78,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.4"
+version = "0.11.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f281113a5c2ea92b5a4092670b67922b9b1b463f77e011b84fb198faff6fe8d"
+checksum = "8c2d31690e5aea838a4c385620479dbabfaf34e0b90c350c5fd8e5f7a110df54"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
