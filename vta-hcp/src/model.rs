@@ -730,6 +730,13 @@ impl EntryRecord {
         }
     }
 
+    /// Whether `other` is this entry with nothing changed: its version, and
+    /// everything the person may set without making a new one (categories,
+    /// purposes, confirmations, status).
+    pub(crate) fn is_unchanged(&self, other: &Self) -> Result<bool, serde_json::Error> {
+        Ok(serde_json::to_value(self)? == serde_json::to_value(other)?)
+    }
+
     /// Whether the entry may be disclosed for `purpose` (HCP 4.2.6): only
     /// where each list present, the asserter's and the person's, includes it;
     /// an absent list sets no limit.

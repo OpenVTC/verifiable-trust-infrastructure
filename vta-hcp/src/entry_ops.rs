@@ -28,7 +28,9 @@
 //!   the entry ([`crate::check::Demand::write_any`]).
 //! - HCP 5.1, 5.2.4: a revision writes version `expectedVersion + 1` only if
 //!   `expectedVersion` is current (else `hcp:versionConflict`, after the
-//!   authorization checks, nothing changed), keeps the replaced version whole
+//!   authorization checks, nothing changed) and the entry is as it was when
+//!   the revision began, its categories and the person's narrowing included
+//!   (else the same conflict), keeps the replaced version whole
 //!   ([`crate::HcpStores::revise_entry`]), and never changes `schema`,
 //!   `subject` or `classification`. The VTA's write rules for create hold for
 //!   the revised version too, the VC Evidence rules included: a revision
@@ -416,6 +418,32 @@ struct Written<R> {
     until: SystemTime,
 }
 
+/// Whether `now` is the entry a revision was built from, as it was first read.
+/// The next version takes the categories and the person's narrowing from that
+/// first read, and the person changes either without making a new version
+/// ([`crate::entry_governance`]), so the version alone does not tell.
+fn unchanged(first: &EntryRecord, now: &EntryRecord) -> Result<bool, HcpError> {
+    first
+        .is_unchanged(now)
+        .map_err(|e| HcpError::Internal(format!("stored entry: {e}")))
+}
+
+/// Whether `grant` may still revise `now`, an entry read again once another party
+/// has answered, and it is the one first read. The last is said only to a client
+/// that may still see the entry (`hcp/entries/revise`, "Errors").
+fn still_revisable(
+    grant: &VerifiedGrant,
+    first: &EntryRecord,
+    now: &EntryRecord,
+) -> Result<(), HcpError> {
+    writable(grant, now)?;
+    if unchanged(first, now)? {
+        Ok(())
+    } else {
+        Err(HcpError::VersionConflict)
+    }
+}
+
 async fn revise_at(
     ctx: &HcpCtx<'_>,
     grant: &VerifiedGrant,
@@ -463,10 +491,17 @@ async fn revise_at(
         Ok(asked) => asked,
         Err(e) => return refused(ctx, kind, grant, e).await,
     };
-    if asked
-        && let Err(e) = crate::check::recheck(ctx, Some(grant), None, &current.categories()).await
-    {
-        return refused(ctx, kind, grant, e).await;
+    if asked {
+        // As it is classified now, or a rule on its new category is missed.
+        let entry = active_entry(ctx, grant, &r#ref, true).await;
+        let categories = entry.as_ref().unwrap_or(&current).categories();
+        let stands = crate::check::recheck(ctx, Some(grant), None, &categories).await;
+        if let Err(e) = stands
+            .and(entry)
+            .and_then(|e| still_revisable(grant, &current, &e))
+        {
+            return refused(ctx, kind, grant, e).await;
+        }
     }
     // A revoked or suspended entry is left by a revision only with a
     // credential that verified now (HCP 4.2.4, 14.7).
@@ -494,10 +529,7 @@ async fn revise_at(
         let e = HcpError::OutsideGrant(OutsideGrantCause::UndisclosedRef);
         return refused(ctx, kind, grant, e).await;
     };
-    if read_current.record.version != current.version
-        || read_current.record.status != current.status
-        || !read_current.record.is_revisable()
-    {
+    if !unchanged(&current, &read_current.record)? {
         return refused(ctx, kind, grant, HcpError::VersionConflict).await;
     }
     let revised = current.next_version(
@@ -843,7 +875,7 @@ async fn revise_managed_at(
         let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
         return refused_managed(ctx, kind, Some(&id), e).await;
     };
-    if read_current.record.version != current.version || !read_current.record.is_active() {
+    if !unchanged(&current, &read_current.record)? {
         return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
     }
     let revised = current.next_version(
