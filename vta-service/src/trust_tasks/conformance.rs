@@ -4267,6 +4267,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_7,
+            checked!(
+                specs::vta::pcs::vote_encrypted::v0_7::Payload,
+                specs::vta::pcs::vote_encrypted::v0_7::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(),
+                    "manifest": credential_roll(sealed_manifest()), "ceremony": ceremony(), "ballot": voting_ballot() }),
+                json!({ "tag": PCS_B58, "castDocument": {
+                    "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f72",
+                    "type": "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222",
+                    "recipient": VOTING_BOX, "issuedAt": TS, "expiresAt": "2026-11-07T18:00:00Z",
+                    "payload": { "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                        "cast": { "sealed": { "kem": ciphertext(), "body": PCS_B58 }, "tag": PCS_B58, "attestation": PCS_B58 } },
+                    "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "assertionMethod", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_TRUSTEE_ENROL_0_2,
             checked!(
                 specs::vta::pcs::trustee::enrol::v0_2::Payload,

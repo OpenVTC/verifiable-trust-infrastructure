@@ -130,7 +130,7 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
 
 **Elections registered under `voting/election/register/0.5`.** The voter's tasks for these are
 `voter/register/0.7` (or 0.6), `voter/read/0.9` (which signs `vtc/elections/show/0.9`),
-`vote/0.7` (or 0.6), `vote-encrypted/0.6` and `voter/receipt/0.2`.
+`vote/0.7` (or 0.6), `vote-encrypted/0.7` (or 0.6) and `voter/receipt/0.2`.
 
 - **The rules are recorded at registration** and never read from a later request. Such an election
   is known by the digest of its manifest's *projection*, which leaves the texts out (CONVENTIONS
@@ -139,9 +139,9 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
   election is taken for one registered under 0.5, and naming the other digest later is
   `electionChanged`, so a client always names it. A digest of neither form is `manifestMismatch`.
 - **The manifest is passed with its texts** (VTI-VOT-014). The projection has the same digest, so
-  the digest cannot show that they were left out. `voter/register` and `vote` take the whole
-  manifest only: from 0.6 on, one with a digest in place of a text is refused with
-  `malformedRequest`.
+  the digest cannot show that they were left out. `voter/register` and `vote` from 0.6 on, and
+  `vote-encrypted` from 0.7 on, take the whole manifest only: one with a digest in place of a text
+  is refused with `malformedRequest`.
 - **A small group vote** (`smallGroup`, VTI-VOT-067) is registered for only with
   `smallGroupConfirmed: true`: the member was told that others may work out their vote, and
   agreed. Without it the engine refuses `smallGroupNotConfirmed`, and no client may send it on its
@@ -241,7 +241,7 @@ casts and receipts 30 days later (`pcs_voter::RECEIPT_RETENTION`), with the vote
 CONVENTIONS §5 item 3.
 
 In a **sealed** or **tallied-encrypted** election (VTI-VOT-060 – 064, conventions §9) step 4
-is `vta/pcs/vote-encrypted/0.6` (0.5, 0.4 and 0.3 still served), given the ceremony `vtc/elections/show` carries — the
+is `vta/pcs/vote-encrypted/0.7` (0.6, 0.5, 0.4 and 0.3 still served), given the ceremony `vtc/elections/show` carries — the
 trustees' signed steps, from which the VTA forms the election key itself (at least `threshold`
 qualified dealers and confirmations), never a key the ballot box or the community merely
 reports: the ballot is sealed to that key whole, or encrypted option

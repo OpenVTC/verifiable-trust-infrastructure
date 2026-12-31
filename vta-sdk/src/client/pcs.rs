@@ -693,6 +693,7 @@ impl VtaClient {
 
     /// `vta/pcs/vote-encrypted/0.6` — [`Self::pcs_vote_encrypted`] over the voting/_shared/0.5
     /// manifest.
+    #[allow(deprecated)] // superseded by 0.7, which only a newer VTA serves
     pub async fn pcs_vote_encrypted_0_6(
         &self,
         req: &pcs::vote_encrypted::v0_6::Payload,

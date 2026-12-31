@@ -1563,6 +1563,12 @@ type_uri = "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.6"
 digest = "sha256:2e3c8ba28c6c290c2b5ef91ca03707b5f6e7e00ac18b94a3c84d6528de6f0668"
 
 [[task]]
+slug = "vta/pcs/vote-encrypted"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.7"
+digest = "sha256:1733bab2ea18bd08fcd5c0f0c3266a4a522db63f914f8a6cb50995495b58073f"
+
+[[task]]
 slug = "vta/pcs/voter/accept"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/pcs/voter/accept/0.1"
