@@ -8,6 +8,7 @@
 //! deliberate step against its holder (`subject.openWith` sent to `subject.heldBy`), never
 //! taken here (VTI-NTF-053).
 
+use crate::render::shown;
 use serde_json::{Value, json};
 use vta_sdk::prelude::*;
 
@@ -89,10 +90,16 @@ pub async fn cmd_notifications_list(
     }
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
-        println!("No notifications held in context '{context}'.");
+        println!(
+            "No notifications held in context '{context}'.",
+            context = shown(context)
+        );
     } else {
         println!();
-        println!("{BOLD}Notifications in context '{context}'{RESET}");
+        println!(
+            "{BOLD}Notifications in context '{context}'{RESET}",
+            context = shown(context)
+        );
         println!();
         for item in &items {
             println!("  {}", line(item));
@@ -100,7 +107,7 @@ pub async fn cmd_notifications_list(
         println!();
     }
     if let Some(c) = resp["nextCursor"].as_str() {
-        println!("{DIM}More remain: pass --cursor {c}{RESET}");
+        println!("{DIM}More remain: pass --cursor {c}{RESET}", c = shown(c));
     }
     Ok(())
 }
@@ -123,8 +130,8 @@ pub async fn cmd_notifications_show(
     let n = &shown_json(&resp["item"]["notification"]);
     println!(
         "  {DIM}audience {}  open with {}{RESET}",
-        n["audience"].as_str().unwrap_or("?"),
-        n["subject"]["openWith"].as_str().unwrap_or("?")
+        shown(n["audience"].as_str().unwrap_or("?")),
+        shown(n["subject"]["openWith"].as_str().unwrap_or("?"))
     );
     println!();
     println!("{BOLD}Delivering document, as received{RESET}");
@@ -180,8 +187,9 @@ pub async fn cmd_notifications_deposit(
         "{GREEN}\u{2713}{RESET} Deposited {BOLD}{}{RESET} revision {}. Whether the VTA holds it \
          is its acceptance policy's decision: `pnm notifications list --context {context}` shows \
          what it holds.",
-        resp["notificationId"].as_str().unwrap_or("?"),
-        resp["revision"]
+        shown(resp["notificationId"].as_str().unwrap_or("?")),
+        resp["revision"],
+        context = shown(context)
     );
     Ok(())
 }

@@ -19,6 +19,7 @@
 //! this process to a single-use wrapping key from the VTA and never sent in the clear
 //! (VTI-CAL-106, 124).
 
+use crate::render::shown;
 use std::io::{IsTerminal, Read};
 
 use serde_json::{Value, json};
@@ -452,7 +453,7 @@ pub(crate) async fn grant(
         .to_string();
     println!("Open this address in your browser and grant access:");
     println!();
-    println!("  {url}");
+    println!("  {url}", url = shown(url));
     println!();
     if provider == "microsoft" {
         println!(
@@ -466,7 +467,8 @@ pub(crate) async fn grant(
     let Some(listener) = listener else {
         println!(
             "{DIM}When the provider redirects back, relay the code with:{RESET}\n    \
-             pnm calendar connectors complete {id} --state {state} --code <code>"
+             pnm calendar connectors complete {id} --state {state} --code <code>",
+            id = shown(id)
         );
         return Ok(Value::Null);
     };
@@ -493,7 +495,7 @@ pub(crate) async fn grant(
 fn print_connector(c: &Value) {
     let fault = c["lastFault"]["code"]
         .as_str()
-        .map(|f| format!(" · last fault {f}"))
+        .map(|f| format!(" · last fault {}", shown(f)))
         .unwrap_or_default();
     let flow = match c["flow"].as_str() {
         Some("deviceCode") => " (device code)",
@@ -501,14 +503,14 @@ fn print_connector(c: &Value) {
     };
     println!(
         "  {CYAN}{}{RESET}  {BOLD}{}{RESET}  {DIM}{}{} · {} · context {} · {} pending{}{RESET}",
-        c["connectorId"].as_str().unwrap_or("?"),
-        c["label"].as_str().unwrap_or(""),
-        c["provider"].as_str().unwrap_or("?"),
+        shown(c["connectorId"].as_str().unwrap_or("?")),
+        shown(c["label"].as_str().unwrap_or("")),
+        shown(c["provider"].as_str().unwrap_or("?")),
         flow,
-        c["state"].as_str().unwrap_or("?"),
-        c["contextId"].as_str().unwrap_or("?"),
+        shown(c["state"].as_str().unwrap_or("?")),
+        shown(c["contextId"].as_str().unwrap_or("?")),
         c["pendingWrites"].as_u64().unwrap_or(0),
-        fault,
+        fault
     );
     let calendars = c["calendars"].as_array().cloned().unwrap_or_default();
     for cov in c["coverage"].as_array().into_iter().flatten() {
@@ -528,20 +530,22 @@ fn print_connector(c: &Value) {
         let overrides = cov["communities"].as_array().map_or(0, Vec::len);
         println!(
             "      {DIM}context {ctx}: writes {}{cal}{}{RESET}",
-            cov["write"].as_str().unwrap_or("?"),
+            shown(cov["write"].as_str().unwrap_or("?")),
             if overrides > 0 {
                 format!(" · {overrides} community override(s)")
             } else {
                 String::new()
-            }
+            },
+            ctx = shown(ctx),
+            cal = shown(&cal)
         );
     }
     // A context no longer served, its calendar still being deleted (VTI-CAL-129).
     for x in calendars.iter().filter(|x| x["state"] == "removing") {
         println!(
             "      {DIM}context {}: no longer served — deleting \"{}\"{RESET}",
-            x["contextId"].as_str().unwrap_or("?"),
-            x["name"].as_str().unwrap_or("?")
+            shown(x["contextId"].as_str().unwrap_or("?")),
+            shown(x["name"].as_str().unwrap_or("?"))
         );
     }
     if c["busy"]["enabled"].as_bool() == Some(true) {
@@ -560,7 +564,7 @@ fn print_connector(c: &Value) {
             },
             c["lastReadAt"]
                 .as_str()
-                .map(|t| format!(", last {t}"))
+                .map(|t| format!(", last {}", shown(t)))
                 .unwrap_or_default()
         );
     }
@@ -992,7 +996,8 @@ pub async fn cmd_connectors_contexts(
                 println!(
                     "{DIM}The VTA stops writing {context} at once, deletes its calendar at the \
                      provider with everything written there, and stops counting its busy time \
-                     there (VTI-CAL-129).{RESET}"
+                     there (VTI-CAL-129).{RESET}",
+                    context = shown(context)
                 );
             }
         }

@@ -18,6 +18,7 @@
 //!   <text>`: hand the DID's key changes over, or take them back.
 
 use std::path::PathBuf;
+use vti_common::terminal::shown;
 
 use vta_key_roles::plan::PlanSubject;
 
@@ -73,7 +74,11 @@ fn when(at: u64) -> String {
 
 /// One record, as `list` prints it.
 fn describe(r: &HolderRecord) -> String {
-    let mut out = format!("{}\n  owner:      {}", r.did, r.row.owner);
+    let mut out = format!(
+        "{}\n  owner:      {}",
+        shown(&r.did),
+        shown(&r.row.owner.to_string())
+    );
     if let Some(at) = r.row.imported_at {
         out += &format!(
             " (assumed: its log was imported, signed elsewhere, at {}; record who owns it with \
@@ -84,31 +89,36 @@ fn describe(r: &HolderRecord) -> String {
     for h in &r.entries {
         out += &format!(
             "\n  holder:     {} (ACL entry {}, context-secrets-release)",
-            h.subject, h.entry
+            shown(&h.subject),
+            shown(&h.entry)
         );
         if let Some(at) = h.first_released_at {
             out += &format!("\n    since:    {}", when(at));
         }
         out += &match &h.confirmed {
-            Some(c) => format!("\n    proved:   {} at {}", c.keys.join(", "), when(c.at)),
+            Some(c) => format!(
+                "\n    proved:   {} at {}",
+                shown(&c.keys.join(", ")),
+                when(c.at)
+            ),
             None => "\n    proved:   nothing yet".to_string(),
         };
     }
     for t in &r.row.taken {
         out += &format!(
             "\n  took keys:  {}{} (through {}; first {}, last {})",
-            t.credential.as_deref().unwrap_or("an unnamed holder"),
+            shown(t.credential.as_deref().unwrap_or("an unnamed holder")),
             t.kind
                 .as_deref()
-                .map(|k| format!(", a {k}"))
+                .map(|k| format!(", a {}", shown(k)))
                 .unwrap_or_default(),
-            t.through,
+            shown(&t.through),
             when(t.first_at),
             when(t.last_at),
         );
     }
     for e in &r.evidence {
-        out += &format!("\n  evidence:   {}", e.describe());
+        out += &format!("\n  evidence:   {}", shown(&e.describe()));
     }
     if !r.is_held() {
         out += "\n  held:       by nobody outside this VTA, as far as it is recorded";

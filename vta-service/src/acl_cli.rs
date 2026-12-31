@@ -217,19 +217,23 @@ pub async fn run_acl_list(
         return Ok(());
     }
 
-    eprintln!("{} ACL entries:\n", entries.len());
-    for entry in &entries {
-        eprintln!("  DID:      {}", entry.did);
-        eprintln!("  Role:     {}", format_role(entry));
-        if let Some(label) = &entry.label {
-            eprintln!("  Label:    {label}");
-        }
-        eprintln!("  Contexts: {}", format_contexts(entry));
-        eprintln!("  Created:  {}", format_timestamp(entry.created_at));
-        eprintln!();
-    }
-
+    print_entries(&entries);
     Ok(())
+}
+
+fn print_entries(entries: &[AclEntry]) {
+    only_tell!();
+    tell_err!("{} ACL entries:\n", entries.len());
+    for entry in entries {
+        tell_err!("  DID:      {}", shown(&entry.did));
+        tell_err!("  Role:     {}", shown(&format_role(entry)));
+        if let Some(label) = &entry.label {
+            tell_err!("  Label:    {}", shown(label));
+        }
+        tell_err!("  Contexts: {}", shown(&format_contexts(entry)));
+        tell_err!("  Created:  {}", format_timestamp(entry.created_at));
+        tell_err!("");
+    }
 }
 
 pub async fn run_acl_get(
@@ -641,7 +645,7 @@ pub(crate) fn show_super_admins(admins: &[&AclEntry]) {
 fn print_entry_details(entry: &AclEntry) {
     only_tell!();
     tell_err!("  DID:        {}", shown(&entry.did));
-    tell_err!("  Role:       {}", format_role(entry));
+    tell_err!("  Role:       {}", shown(&format_role(entry)));
     if let Some(label) = &entry.label {
         tell_err!("  Label:      {}", shown(label));
     }
@@ -702,6 +706,20 @@ mod tests {
             let mut grant = Dependant::entry(is("subject"));
             grant.resource = Some(is("resource"));
             show_deletion(&entry, &[grant]);
+        });
+    }
+
+    #[test]
+    fn the_entries_of_a_list_stay_in_their_place() {
+        let answer = serde_json::json!({
+            "did": "did:key:z6MkA", "label": "laptop", "context": "lab",
+        });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let entry = AclEntry::new(is("did"), Role::Initiator, "did:key:z6MkB")
+                .with_label(Some(is("label")))
+                .with_contexts(vec![is("context")]);
+            print_entries(&[entry]);
         });
     }
 

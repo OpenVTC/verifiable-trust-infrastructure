@@ -13,6 +13,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use vti_common::terminal::shown;
 
 use vti_common::vault::{
     SecretKind, SiteTarget, StoredVaultEntry, VaultEntry, VaultSecret, VaultStatus,
@@ -101,8 +102,8 @@ pub async fn run_vault_seed(args: VaultSeedArgs) -> Result<(), Box<dyn std::erro
         for r in &records {
             eprintln!(
                 "  {} — {} ({})",
-                r.entry.id,
-                r.entry.label,
+                shown(&r.entry.id),
+                shown(&r.entry.label),
                 secret_kind_label(r.entry.secret_kind)
             );
         }
@@ -111,7 +112,7 @@ pub async fn run_vault_seed(args: VaultSeedArgs) -> Result<(), Box<dyn std::erro
 
     for r in &records {
         put_stored_vault_entry(&vault_ks, r).await?;
-        eprintln!("seeded: {} ({})", r.entry.label, r.entry.id);
+        eprintln!("seeded: {} ({})", shown(&r.entry.label), shown(&r.entry.id));
     }
     cs.persist().await?;
 
@@ -353,7 +354,8 @@ pub async fn run_vault_wipe(args: VaultWipeArgs) -> Result<(), Box<dyn std::erro
     if to_delete.is_empty() {
         if let Some(ctx) = args.context.as_deref() {
             eprintln!(
-                "No rows in context '{ctx}'. {skipped_other_context} row(s) in other contexts, {unreadable_under_filter} unreadable row(s) preserved."
+                "No rows in context '{ctx}'. {skipped_other_context} row(s) in other contexts, {unreadable_under_filter} unreadable row(s) preserved.",
+                ctx = shown(ctx)
             );
         } else {
             eprintln!("Vault keyspace is empty; nothing to wipe.");
@@ -367,7 +369,7 @@ pub async fn run_vault_wipe(args: VaultWipeArgs) -> Result<(), Box<dyn std::erro
             to_delete.len(),
             args.context
                 .as_deref()
-                .map(|c| format!(" in context '{c}'"))
+                .map(|c| format!(" in context '{}'", shown(c)))
                 .unwrap_or_default()
         );
         if args.context.is_some() && unreadable_under_filter > 0 {
@@ -393,7 +395,7 @@ pub async fn run_vault_wipe(args: VaultWipeArgs) -> Result<(), Box<dyn std::erro
         target,
         args.context
             .as_deref()
-            .map(|c| format!(" in context '{c}'"))
+            .map(|c| format!(" in context '{}'", shown(c)))
             .unwrap_or_default()
     );
     if args.context.is_some() && unreadable_under_filter > 0 {

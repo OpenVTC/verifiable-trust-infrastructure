@@ -1735,12 +1735,18 @@ async fn revoke_previous_offline(
             Ok(Some((_, bytes))) => bytes,
             Ok(None) => continue,
             Err(e) => {
-                eprintln!("Could not read the earlier admin entry for {did} ({e}). {fix}");
+                eprintln!(
+                    "Could not read the earlier admin entry for {did} ({e}). {fix}",
+                    e = vti_common::terminal::shown(&e.to_string())
+                );
                 continue;
             }
         };
         if let Err(e) = undo_created_entry(&state.acl_ks, did, written).await {
-            eprintln!("Could not revoke the earlier admin entry for {did} ({e}). {fix}");
+            eprintln!(
+                "Could not revoke the earlier admin entry for {did} ({e}). {fix}",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             continue;
         }
         if let Err(e) = vta_audit::record_with_detail(
@@ -1755,11 +1761,17 @@ async fn revoke_previous_offline(
         )
         .await
         {
-            eprintln!("Revoked the earlier admin entry for {did}, but its audit row failed ({e}).");
+            eprintln!(
+                "Revoked the earlier admin entry for {did}, but its audit row failed ({e}).",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
         }
         match cs.persist().await {
             Ok(()) => eprintln!("Revoked the earlier admin entry for {did}."),
-            Err(e) => eprintln!("The revocation of {did} was not persisted ({e}). {fix}"),
+            Err(e) => eprintln!(
+                "The revocation of {did} was not persisted ({e}). {fix}",
+                e = vti_common::terminal::shown(&e.to_string())
+            ),
         }
     }
 }
@@ -1780,7 +1792,10 @@ async fn withdraw_unissued_admin_entry(
          vta acl delete {admin_did}"
     );
     if let Err(e) = undo_created_entry(&state.acl_ks, admin_did, written).await {
-        eprintln!("The admin entry for {admin_did} could not be removed ({e}). {fix}");
+        eprintln!(
+            "The admin entry for {admin_did} could not be removed ({e}). {fix}",
+            e = vti_common::terminal::shown(&e.to_string())
+        );
         return;
     }
     if let Err(e) = vta_audit::record(
@@ -1794,12 +1809,18 @@ async fn withdraw_unissued_admin_entry(
     )
     .await
     {
-        eprintln!("Removed the admin entry for {admin_did}, but its audit row failed ({e}).");
+        eprintln!(
+            "Removed the admin entry for {admin_did}, but its audit row failed ({e}).",
+            e = vti_common::terminal::shown(&e.to_string())
+        );
     }
     match cs.persist().await {
         Ok(()) => eprintln!("Removed the admin entry for {admin_did}; nothing was left behind."),
         Err(e) => {
-            eprintln!("The removal of {admin_did}'s admin entry was not persisted ({e}). {fix}")
+            eprintln!(
+                "The removal of {admin_did}'s admin entry was not persisted ({e}). {fix}",
+                e = vti_common::terminal::shown(&e.to_string())
+            )
         }
     }
 }

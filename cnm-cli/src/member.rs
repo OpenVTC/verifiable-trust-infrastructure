@@ -14,6 +14,7 @@
 
 use clap::Subcommand;
 use serde_json::Value;
+use vta_cli_common::render::shown;
 use vta_cli_common::render::{DIM, GREEN, RESET, is_json_output, print_json};
 use vta_sdk::session::TransportChoice;
 use vtc_client::{RotationReason, VtcClient, VtcError};
@@ -238,7 +239,10 @@ async fn run_relationships(command: RelationshipCommands, vtc: &VtcClient) -> Cl
                 for r in &items {
                     println!(
                         "{}  {} -> {}  {DIM}({}){RESET}",
-                        r.id, r.issuer_did, r.subject_did, r.created_at
+                        shown(&r.id),
+                        shown(&r.issuer_did),
+                        shown(&r.subject_did),
+                        shown(&r.created_at)
                     );
                 }
             }

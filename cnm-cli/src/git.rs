@@ -24,6 +24,7 @@
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use vta_cli_common::duration::parse_duration_secs;
+use vta_cli_common::render::shown;
 use vta_cli_common::render::{BOLD, DIM, RESET, bin_name, is_json_output, print_json};
 use vtc_client::git_ns::{specs, task_error};
 use vtc_client::{HolderKey, VtcClient, VtcError};
@@ -1123,7 +1124,8 @@ pub(crate) async fn ask_step_up(
     let bound = terminal_safe(req["boundTo"].as_str().unwrap_or_default());
     vta_cli_common::tell_err!(
         "{BOLD}This needs a passkey gesture bound to this one request.{RESET}\n  \
-         {reason}\n  bound to: {bound}"
+         {reason}\n  bound to: {bound}",
+        reason = shown(&reason)
     );
     eprintln!(
         "Open this in a browser and confirm with \
@@ -1438,13 +1440,16 @@ async fn run_task(
                 }
                 println!(
                     "{BOLD}{}/{}{RESET} — {} ({})",
-                    v["namespace"]["forge"].as_str().unwrap_or_default(),
-                    v["namespace"]["owner"].as_str().unwrap_or_default(),
-                    v["namespace"]["state"].as_str().unwrap_or_default(),
-                    v["namespace"]["id"].as_str().unwrap_or_default(),
+                    shown(v["namespace"]["forge"].as_str().unwrap_or_default()),
+                    shown(v["namespace"]["owner"].as_str().unwrap_or_default()),
+                    shown(v["namespace"]["state"].as_str().unwrap_or_default()),
+                    shown(v["namespace"]["id"].as_str().unwrap_or_default())
                 );
                 if let Some(url) = v.pointer("/next/url").and_then(Value::as_str) {
-                    println!("Prove control of the owner on the forge to finish binding:\n  {url}");
+                    println!(
+                        "Prove control of the owner on the forge to finish binding:\n  {url}",
+                        url = shown(url)
+                    );
                 }
                 Ok(())
             }
@@ -1474,15 +1479,15 @@ async fn run_task(
                         "{BOLD}{}{RESET}  {}  {} {}  admins: {}  repos: {}{}",
                         terminal_safe(ns["resource"].as_str().unwrap_or_default()),
                         terminal_safe(ns["id"].as_str().unwrap_or_default()),
-                        ns["mode"].as_str().unwrap_or_default(),
-                        ns["state"].as_str().unwrap_or_default(),
+                        shown(ns["mode"].as_str().unwrap_or_default()),
+                        shown(ns["state"].as_str().unwrap_or_default()),
                         ns["admins"].as_array().map_or(0, Vec::len),
                         ns["repoCount"],
                         if ns["headless"] == true {
                             "  [HEADLESS: no admin]"
                         } else {
                             ""
-                        },
+                        }
                     );
                 }
                 Ok(())
@@ -1591,8 +1596,8 @@ async fn run_task(
             }
             println!(
                 "{BOLD}{}{RESET} — {}",
-                v["repo"]["resource"].as_str().unwrap_or_default(),
-                v["repo"]["state"].as_str().unwrap_or_default()
+                shown(v["repo"]["resource"].as_str().unwrap_or_default()),
+                shown(v["repo"]["state"].as_str().unwrap_or_default())
             );
             for (i, step) in v["manualSteps"]
                 .as_array()
@@ -1600,7 +1605,7 @@ async fn run_task(
                 .flatten()
                 .enumerate()
             {
-                println!("  {}. {}", i + 1, step.as_str().unwrap_or_default());
+                println!("  {}. {}", i + 1, shown(step.as_str().unwrap_or_default()));
             }
             Ok(())
         }
@@ -1638,9 +1643,9 @@ async fn run_task(
                 println!(
                     "{BOLD}{}{RESET}  {}  owners: {}  sync: {}",
                     terminal_safe(r["resource"].as_str().unwrap_or_default()),
-                    r["state"].as_str().unwrap_or_default(),
+                    shown(r["state"].as_str().unwrap_or_default()),
                     r["owners"].as_array().map_or(0, Vec::len),
-                    r["syncState"].as_str().unwrap_or_default(),
+                    shown(r["syncState"].as_str().unwrap_or_default())
                 );
             }
             Ok(())
@@ -1753,8 +1758,8 @@ async fn run_task(
                     terminal_safe(ns["forge"].as_str().unwrap_or_default()),
                     terminal_safe(ns["owner"].as_str().unwrap_or_default()),
                     terminal_safe(ns["id"].as_str().unwrap_or_default()),
-                    ns["mode"].as_str().unwrap_or_default(),
-                    ns["state"].as_str().unwrap_or_default(),
+                    shown(ns["mode"].as_str().unwrap_or_default()),
+                    shown(ns["state"].as_str().unwrap_or_default())
                 );
             }
             for r in &rights {
@@ -1811,7 +1816,8 @@ async fn run_task(
                  minutes; the link is for you alone — do not share it):\n  {}\n{DIM}It will \
                  answer only the step-ups this community asks of {did}, and always beside a \
                  document you sign here.{RESET}",
-                enrol_url(&target.base, &started)
+                enrol_url(&target.base, &started),
+                did = shown(&did)
             );
             Ok(())
         }
@@ -2065,7 +2071,7 @@ async fn run_task(
                     if resp.repos.len() == 1 { "y" } else { "ies" }
                 );
                 for r in &resp.repos {
-                    println!("  {}", r.as_str());
+                    println!("  {}", shown(r.as_str()));
                 }
             }
             Ok(())

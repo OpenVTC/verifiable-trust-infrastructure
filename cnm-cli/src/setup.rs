@@ -123,7 +123,10 @@ async fn prompt_vta_did(label: &str) -> Result<(String, String), Box<dyn std::er
 
     eprintln!("Resolving DID...");
     let url = resolve_vta_url(&did).await?;
-    eprintln!("  REST endpoint: {url}");
+    eprintln!(
+        "  REST endpoint: {url}",
+        url = vta_cli_common::render::shown(&url)
+    );
     Ok((did, url))
 }
 
@@ -519,10 +522,14 @@ fn report_rotation(slug: &str, rotation: &onboard::Rotation) {
         onboard::Rotation::Rotated { from, .. } => {
             eprintln!("  Rotated off the granted key: {from} no longer has standing at the VTC.")
         }
-        onboard::Rotation::Skipped(why) => eprintln!("  Not rotated: {why}."),
+        onboard::Rotation::Skipped(why) => eprintln!(
+            "  Not rotated: {why}.",
+            why = vta_cli_common::render::shown(&why.to_string())
+        ),
         onboard::Rotation::Failed(why) => eprintln!(
             "{YELLOW}  The key was not rotated, and the granted one is still in use:{RESET} \
-             {why}\n  Retry with: cnm community rotate {slug}"
+             {why}\n  Retry with: cnm community rotate {slug}",
+            why = vta_cli_common::render::shown(&why.to_string())
         ),
     }
 }
@@ -634,7 +641,7 @@ async fn community_step_interactive(config: &mut CnmConfig, store: &SessionStore
                     .await?;
             eprintln!(
                 "{BOLD}{GREEN}Community '{community_slug}' ready{RESET} as {}.",
-                confirmed.did
+                vta_cli_common::render::shown(&confirmed.did)
             );
             report_rotation(&community_slug, &confirmed.rotation);
             Ok(())
@@ -675,7 +682,11 @@ async fn generate_from_personal(config: &mut CnmConfig, name: &str, slug: &str) 
     let ctx_req = CreateContextRequest::new(&context_slug, &context_name)
         .description(format!("Community admin identity for {name}"));
     match personal_client.create_context(ctx_req).await {
-        Ok(ctx) => eprintln!("  Context created: {} ({})", ctx.id, ctx.base_path),
+        Ok(ctx) => eprintln!(
+            "  Context created: {} ({})",
+            vta_cli_common::render::shown(&ctx.id),
+            vta_cli_common::render::shown(&ctx.base_path)
+        ),
         Err(ref e) if matches!(e, vta_sdk::error::VtaError::Conflict(_)) => {
             eprintln!("  Context '{context_slug}' already exists, reusing it.");
         }

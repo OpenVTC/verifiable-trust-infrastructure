@@ -3777,9 +3777,9 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
     eprintln!();
 
     for admin in &admins {
-        eprintln!("Admin DID: {}", admin.did);
+        eprintln!("Admin DID: {}", vti_common::terminal::shown(&admin.did));
         if let Some(label) = &admin.label {
-            eprintln!("  Label: {label}");
+            eprintln!("  Label: {}", vti_common::terminal::shown(label));
         }
 
         // For did:key admins, reconstruct the credential
@@ -3792,7 +3792,10 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
                     eprintln!("  {credential}");
                 }
                 Err(e) => {
-                    eprintln!("  Could not reconstruct credential: {e}");
+                    eprintln!(
+                        "  Could not reconstruct credential: {e}",
+                        e = vti_common::terminal::shown(&e.to_string())
+                    );
                 }
             }
         }

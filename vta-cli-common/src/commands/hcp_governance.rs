@@ -13,6 +13,7 @@
 //! An export holds the person's whole context, so it is written owner-only
 //! and never printed to a terminal.
 
+use crate::render::shown;
 use std::path::Path;
 
 use serde::de::DeserializeOwned;
@@ -79,7 +80,10 @@ fn print_json_if_requested<T: serde::Serialize>(
 
 fn next_page(response: &Value, command: &str) {
     if let Some(cursor) = response["nextCursor"].as_str() {
-        println!("{DIM}More: {command} --cursor {cursor}{RESET}");
+        println!(
+            "{DIM}More: {command} --cursor {cursor}{RESET}",
+            cursor = shown(cursor)
+        );
     }
 }
 
@@ -605,7 +609,7 @@ pub async fn cmd_import(
         "{GREEN}{verb}{RESET} {} entr{} {DIM}({}){RESET}",
         outcomes.len(),
         if outcomes.len() == 1 { "y" } else { "ies" },
-        tally.join(", ")
+        shown(&tally.join(", "))
     );
     for o in outcomes.iter().filter(|o| !o["reason"].is_null()) {
         println!(

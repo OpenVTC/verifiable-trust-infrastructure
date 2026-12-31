@@ -1,3 +1,4 @@
+use crate::render::shown;
 use ratatui::{
     layout::Constraint,
     style::{Color, Modifier, Style},
@@ -434,7 +435,10 @@ pub async fn cmd_acl_list(
         // it can equally mean "nothing is granted beneath this context" and
         // "you asked the other direction". Name the question that was asked.
         match context {
-            Some(ctx) => println!("No ACL entries found {}.", describe_filter(ctx, direction)),
+            Some(ctx) => println!(
+                "No ACL entries found {}.",
+                shown(&describe_filter(ctx, direction))
+            ),
             None => println!("No ACL entries found."),
         }
         return Ok(());
@@ -583,45 +587,48 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     // copies an identifier from.
     match book.name_of(&entry.did) {
         Some(name) => {
-            println!("Name:             {name}");
-            println!("DID:              {}", entry.did);
+            println!("Name:             {name}", name = shown(&name));
+            println!("DID:              {}", shown(&entry.did));
         }
-        None => println!("DID:              {}", entry.did),
+        None => println!("DID:              {}", shown(&entry.did)),
     }
     println!(
         "Role:             {}",
-        format_role(&entry.role, &entry.allowed_contexts)
+        shown(&format_role(&entry.role, &entry.allowed_contexts))
     );
     // Normally the Name line above; shown separately only when something
     // higher-ranked (a verified agent name) displaced the operator's label.
     if let Some(label) = entry.label.as_deref()
         && book.name_of(&entry.did).as_deref() != Some(label)
     {
-        println!("Label:            {label}");
+        println!("Label:            {label}", label = shown(label));
     }
     println!(
         "Contexts:         {}",
-        format_contexts(&entry.role, &entry.allowed_contexts)
+        shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(keys) = format_allowed_keys(entry.allowed_keys.as_deref()) {
         println!("Allowed keys:     {keys}");
     }
     println!(
         "Capabilities:     {}",
-        format_capabilities(&entry.role, &entry.capabilities())
+        shown(&format_capabilities(&entry.role, &entry.capabilities()))
     );
     println!(
         "Attestation:      {}",
-        format_entry_attestation_grants(&entry)
+        shown(&format_entry_attestation_grants(&entry))
     );
-    println!("Purposes:         {}", format_purposes(entry.purposes()));
+    println!(
+        "Purposes:         {}",
+        shown(&format_purposes(entry.purposes()))
+    );
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
     {
-        println!("Approve:          {scope}");
+        println!("Approve:          {scope}", scope = shown(&scope));
     }
     println!("Created At:       {}", entry.created_at);
-    println!("Created By:       {}", entry.created_by);
+    println!("Created By:       {}", shown(&entry.created_by));
     if let Some(rooms) = format_rooms(&entry) {
         println!("Rooms:            {rooms}");
     }
@@ -636,7 +643,10 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
             crate::duration::format_remaining(secs),
         ),
         Ok(None) => {}
-        Err(e) => println!("Claim by:         unreadable: {e}"),
+        Err(e) => println!(
+            "Claim by:         unreadable: {e}",
+            e = crate::render::shown(&e.to_string())
+        ),
     }
     Ok(())
 }
@@ -716,17 +726,17 @@ pub async fn cmd_acl_create(
         explain_attestation_grant_refusal(e, &subject, Some(&role_echo), &grants_echo)
     })?;
     println!("ACL entry created:");
-    println!("  DID:        {}", entry.did);
+    println!("  DID:        {}", shown(&entry.did));
     println!(
         "  Role:       {}",
-        format_role(&entry.role, &entry.allowed_contexts)
+        shown(&format_role(&entry.role, &entry.allowed_contexts))
     );
     if let Some(label) = &entry.label {
-        println!("  Label:      {label}");
+        println!("  Label:      {label}", label = shown(label));
     }
     println!(
         "  Contexts:   {}",
-        format_contexts(&entry.role, &entry.allowed_contexts)
+        shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(keys) = format_allowed_keys(entry.allowed_keys.as_deref()) {
         println!("  Allowed keys: {keys}");
@@ -737,22 +747,28 @@ pub async fn cmd_acl_create(
     // is visible here rather than at the gate it was meant to open.
     println!(
         "  Capabilities: {}",
-        format_capabilities(&entry.role, &entry.capabilities())
+        shown(&format_capabilities(&entry.role, &entry.capabilities()))
     );
-    println!("  Purposes:   {}", format_purposes(entry.purposes()));
+    println!(
+        "  Purposes:   {}",
+        shown(&format_purposes(entry.purposes()))
+    );
     if !grants_echo.is_empty() || !entry.attestation_grants().is_empty() {
-        println!("  Attestation: {}", format_entry_attestation_grants(&entry));
+        println!(
+            "  Attestation: {}",
+            shown(&format_entry_attestation_grants(&entry))
+        );
     }
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
     {
-        println!("  Approve:    {scope}");
+        println!("  Approve:    {scope}", scope = shown(&scope));
     }
     if let Some(approver) = &step_up_approver {
-        println!("  Step-up approver: {approver}");
+        println!("  Step-up approver: {approver}", approver = shown(approver));
     }
     if let Some(require) = &step_up_require {
-        println!("  Step-up require:  {require}");
+        println!("  Step-up require:  {require}", require = shown(require));
     }
     match entry.expires_at {
         Some(secs) => println!(
@@ -815,11 +831,11 @@ pub async fn cmd_acl_change_role(
         .await?;
 
     println!("ACL role changed:");
-    println!("  DID:  {}", entry.did);
+    println!("  DID:  {}", shown(&entry.did));
     println!(
         "  Role: {} \u{2192} {}",
-        from_role,
-        format_role(&entry.role, &entry.allowed_contexts)
+        shown(from_role),
+        shown(&format_role(&entry.role, &entry.allowed_contexts))
     );
     Ok(())
 }
@@ -899,30 +915,30 @@ pub async fn cmd_acl_update(
         .await
         .map_err(|e| explain_attestation_grant_refusal(e, did, None, &grants_asked))?;
     println!("ACL entry updated:");
-    println!("  DID:      {}", entry.did);
+    println!("  DID:      {}", shown(&entry.did));
     println!(
         "  Role:     {}",
-        format_role(&entry.role, &entry.allowed_contexts)
+        shown(&format_role(&entry.role, &entry.allowed_contexts))
     );
     if let Some(label) = &entry.label {
-        println!("  Label:    {label}");
+        println!("  Label:    {label}", label = shown(label));
     }
     println!(
         "  Contexts: {}",
-        format_contexts(&entry.role, &entry.allowed_contexts)
+        shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(approver) = &step_up_approver {
         if approver.is_empty() {
             println!("  Step-up approver: (cleared)");
         } else {
-            println!("  Step-up approver: {approver}");
+            println!("  Step-up approver: {approver}", approver = shown(approver));
         }
     }
     if let Some(require) = &step_up_require {
         if require.is_empty() {
             println!("  Step-up require:  (cleared)");
         } else {
-            println!("  Step-up require:  {require}");
+            println!("  Step-up require:  {require}", require = shown(require));
         }
     }
     // Echo the filter only when this call set it — and spell out the two
@@ -959,11 +975,14 @@ pub async fn cmd_acl_update(
         println!("  Capabilities: {rendered}");
     }
     if purposes.is_some() {
-        println!("  Purposes: {}", format_purposes(entry.purposes()));
+        println!("  Purposes: {}", shown(&format_purposes(entry.purposes())));
     }
     // Read back from the entry the VTA returned, like the capabilities.
     if attestation_grants.is_some() {
-        println!("  Attestation: {}", format_entry_attestation_grants(&entry));
+        println!(
+            "  Attestation: {}",
+            shown(&format_entry_attestation_grants(&entry))
+        );
     }
     Ok(())
 }
@@ -982,18 +1001,20 @@ pub async fn cmd_acl_delete(
     let entry = client.get_acl(did).await?;
     eprintln!(
         "ACL entry {did}: role {}, contexts [{}]{}",
-        entry.role,
-        entry.allowed_contexts.join(", "),
+        shown(&entry.role),
+        shown(&entry.allowed_contexts.join(", ")),
         entry
             .label
             .as_deref()
-            .map(|l| format!(", label \"{l}\""))
-            .unwrap_or_default()
+            .map(|l| format!(", label \"{}\"", shown(l)))
+            .unwrap_or_default(),
+        did = shown(did)
     );
     if crate::render::session_did() == Some(did) {
         eprintln!(
             "warning: {did} is the identity this session is signed in as. Deleting it ends \
-             your own access to this VTA."
+             your own access to this VTA.",
+            did = shown(did)
         );
     }
     if !crate::confirm::confirm_or_cancel(&format!("delete the ACL entry for {did}"), yes)? {
@@ -1010,7 +1031,7 @@ pub async fn cmd_acl_delete(
         if crate::render::is_json_output() {
             crate::render::print_json(&serde_json::json!({ "ok": true, "deleted": did }))?;
         } else {
-            println!("ACL entry deleted: {did}");
+            println!("ACL entry deleted: {did}", did = shown(did));
         }
         return Ok(());
     };
@@ -1028,7 +1049,7 @@ pub async fn cmd_acl_delete(
             "dependants": dependants,
         }))?;
     } else {
-        println!("ACL entry deleted: {did}");
+        println!("ACL entry deleted: {did}", did = shown(did));
         let text = |v: &serde_json::Value| v.as_str().unwrap_or("-").to_string();
         for d in &dependants {
             let dep = &d["dependant"];
@@ -1038,7 +1059,7 @@ pub async fn cmd_acl_delete(
                 text(&dep["subject"]),
                 dep["resource"]
                     .as_str()
-                    .map(|r| format!(" ({r})"))
+                    .map(|r| format!(" ({})", shown(r)))
                     .unwrap_or_default(),
                 text(&d["outcome"])
             );

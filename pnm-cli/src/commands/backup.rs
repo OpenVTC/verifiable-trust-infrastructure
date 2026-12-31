@@ -114,7 +114,7 @@ async fn cmd_backup_export_descriptor(
     println!("{GREEN}✓{RESET} Backup saved to {}", path.display());
     println!(
         "  Source DID: {}",
-        envelope.source_did.as_deref().unwrap_or("(none)")
+        shown(envelope.source_did.as_deref().unwrap_or("(none)"))
     );
     println!("  Includes audit: {}", envelope.includes_audit);
     println!("  File size: {} bytes", bytes.len());
@@ -301,7 +301,7 @@ async fn cmd_backup_import_descriptor(
     };
     println!(
         "{GREEN}✓{RESET} {}",
-        result.message.as_deref().unwrap_or("Import complete")
+        shown(result.message.as_deref().unwrap_or("Import complete"))
     );
 
     if result.status == "committed" {

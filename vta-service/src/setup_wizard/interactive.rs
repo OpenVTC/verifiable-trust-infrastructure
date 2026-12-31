@@ -295,7 +295,10 @@ fn keep_tsp_after_mediator_check(
 ) -> Result<bool, DynErr> {
     match verdict {
         super::MediatorTsp::Carried => {
-            eprintln!("  \x1b[2mMediator {did} advertises TSP.\x1b[0m");
+            eprintln!(
+                "  \x1b[2mMediator {did} advertises TSP.\x1b[0m",
+                did = vti_common::terminal::shown(did)
+            );
             Ok(true)
         }
         super::MediatorTsp::NotCarried if !another_transport => {
@@ -305,7 +308,8 @@ fn keep_tsp_after_mediator_check(
             eprintln!(
                 "  \x1b[33mMediator {did} advertises no TSPTransport service, so it does not \
                  route TSP. TSP will not be advertised; add it later with `pnm services tsp \
-                 enable` once the mediator carries it.\x1b[0m"
+                 enable` once the mediator carries it.\x1b[0m",
+                did = vti_common::terminal::shown(did)
             );
             Ok(false)
         }
@@ -313,7 +317,9 @@ fn keep_tsp_after_mediator_check(
             eprintln!(
                 "  \x1b[33mWarning: {why}. Could not confirm that mediator {did} carries TSP; \
                  `#tsp` will be advertised through it regardless. If it does not route TSP, \
-                 run `pnm services tsp disable` once the VTA is up.\x1b[0m"
+                 run `pnm services tsp disable` once the VTA is up.\x1b[0m",
+                why = vti_common::terminal::shown(&why.to_string()),
+                did = vti_common::terminal::shown(did)
             );
             Ok(true)
         }
@@ -605,7 +611,10 @@ async fn pick_or_enter_secret(
             p.text("Secret name", Some("vta-master-seed"), false, None)
         }
         Err(e) => {
-            eprintln!("  Warning: could not list secrets: {e}");
+            eprintln!(
+                "  Warning: could not list secrets: {e}",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             p.text("Secret name", Some("vta-master-seed"), false, None)
         }
     }

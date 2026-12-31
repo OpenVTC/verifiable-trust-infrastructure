@@ -1,4 +1,5 @@
 use ed25519_dalek::{Signer, SigningKey};
+use vta_cli_common::render::shown;
 use vta_sdk::session::{SessionStore, TokenStatus};
 
 pub use vta_sdk::session::SessionInfo;
@@ -86,7 +87,7 @@ pub fn sign_unseal_challenge(
     let signature = signing_key.sign(&challenge_bytes);
 
     eprintln!();
-    eprintln!("  Admin DID: {}", session.client_did);
+    eprintln!("  Admin DID: {}", shown(&session.client_did));
     eprintln!("  Signature (hex):");
     println!("{}", hex::encode(signature.to_bytes()));
     eprintln!();
@@ -176,10 +177,10 @@ pub fn status(keyring_key: &str) {
 
     match store().session_status(keyring_key) {
         Some(status) => {
-            println!("Client DID: {}", status.client_did);
+            println!("Client DID: {}", shown(&status.client_did));
             println!(
                 "VTA DID:    {}",
-                status.vta_did.as_deref().unwrap_or("(pending setup)")
+                shown(status.vta_did.as_deref().unwrap_or("(pending setup)"))
             );
             match status.token_status {
                 TokenStatus::Valid { expires_in_secs } => {
@@ -256,8 +257,8 @@ pub async fn upgrade_pq(
         .upgrade_to_post_quantum_with_transport(keyring_key, url_override, transport)
         .await?;
     println!("Moved this session onto a post-quantum identity.");
-    println!("  previous: {}", upgrade.previous_did);
-    println!("  now:      {}", upgrade.client_did);
+    println!("  previous: {}", shown(&upgrade.previous_did));
+    println!("  now:      {}", shown(&upgrade.client_did));
     println!("Trust Tasks from this session are now signed with an Ed25519 + ML-DSA-65 proof set.");
     if store().has_ml_kem_key(keyring_key) {
         println!(

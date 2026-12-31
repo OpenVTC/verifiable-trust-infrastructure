@@ -186,7 +186,10 @@ async fn main() {
         && match commands::config::check_resolver_url(url) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("warning: ignoring [resolver_url]: {e}");
+                eprintln!(
+                    "warning: ignoring [resolver_url]: {e}",
+                    e = vta_cli_common::render::shown(&e.to_string())
+                );
                 false
             }
         }
@@ -521,7 +524,8 @@ fn apply_mediator_hint(pnm_config: &mut config::PnmConfig, slug: &str, new_hint:
         eprintln!(
             "\n  Warning: could not update the pinned mediator DID for '{slug}': {e}\n  \
              Edit `mediator_did` under [vtas.{slug}] in the PNM config by hand, or \
-             later commands will keep using the old mediator."
+             later commands will keep using the old mediator.",
+            e = vta_cli_common::render::shown(&e.to_string())
         );
         return;
     }

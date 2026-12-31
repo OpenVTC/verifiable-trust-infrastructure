@@ -17,6 +17,7 @@
 //! Offline: run on a **stopped** daemon, which loads the bundle at boot.
 
 use std::path::{Path, PathBuf};
+use vti_common::terminal::shown;
 
 use vta_sdk::sealed_transfer::{
     BootstrapRequest, SealedPayloadV1, armor, ed25519_seed_to_x25519_secret,
@@ -77,12 +78,16 @@ pub async fn run_request(config_path: Option<PathBuf>, out: Option<PathBuf>) -> 
         match &out {
             Some(p) => format!(" to {}", p.display()),
             None => String::new(),
-        }
+        },
+        did = shown(&did)
     );
     eprintln!("Its private half stays here: {}", key_path.display());
     eprintln!();
     eprintln!("On the admin workstation, seal this VTC's current keys to it:");
-    eprintln!("  pnm keys bundle {context} --recipient <this request file> > bundle.armor");
+    eprintln!(
+        "  pnm keys bundle {context} --recipient <this request file> > bundle.armor",
+        context = shown(context)
+    );
     eprintln!();
     eprintln!("Then, with this VTC stopped:");
     eprintln!("  vtc keys refresh --bundle bundle.armor --digest <digest pnm printed>");
@@ -124,7 +129,10 @@ pub async fn run_refresh(
     let next = match successor_bundle(&current, &secrets, &document)? {
         Refresh::Current => {
             let _ = std::fs::remove_file(&key_path);
-            println!("{did}: the stored keys are the ones its document publishes; nothing to do.");
+            println!(
+                "{did}: the stored keys are the ones its document publishes; nothing to do.",
+                did = shown(&did)
+            );
             return Ok(());
         }
         Refresh::Successor(next) => next,
@@ -134,12 +142,13 @@ pub async fn run_refresh(
     // The request is spent: its key opened exactly this bundle.
     let _ = std::fs::remove_file(&key_path);
 
-    println!("Took over the keys of {did}:");
+    println!("Took over the keys of {did}:", did = shown(&did));
     println!(
         "  signing        {} (was {})",
-        next.ed25519_key_id, current.ed25519_key_id
+        shown(&next.ed25519_key_id),
+        shown(&current.ed25519_key_id)
     );
-    println!("  key agreement  {}", next.x25519_key_id);
+    println!("  key agreement  {}", shown(&next.x25519_key_id));
     println!("The at-rest storage, install-token and audit keys are unchanged.");
     println!("Start the VTC to load them.");
     Ok(())

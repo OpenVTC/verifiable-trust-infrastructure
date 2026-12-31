@@ -6,6 +6,7 @@
 //! through to the post-auth main-loop pass ([`run_restart`],
 //! `vta_cli_common::commands::tasks::cmd_vta_tasks`).
 
+use vta_cli_common::render::shown;
 use vta_sdk::client::VtaClient;
 
 use vta_cli_common::commands::contexts;
@@ -59,9 +60,9 @@ pub(crate) async fn run_offline(
                 for (slug, vta) in &pnm_config.vtas {
                     let marker = if slug == default { " (default)" } else { "" };
                     println!("  {slug}{marker}");
-                    println!("    Name: {}", vta.name);
+                    println!("    Name: {}", shown(&vta.name));
                     if let Some(ref did) = vta.vta_did {
-                        println!("    DID:  {did}");
+                        println!("    DID:  {did}", did = shown(did));
                     }
                     println!();
                 }
@@ -72,18 +73,23 @@ pub(crate) async fn run_offline(
             if !pnm_config.vtas.contains_key(slug) {
                 eprintln!(
                     "Error: VTA '{slug}' not found.\n\nConfigured VTAs: {}",
-                    pnm_config
-                        .vtas
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    shown(
+                        &pnm_config
+                            .vtas
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
                 );
                 std::process::exit(crate::exit::NOT_FOUND);
             }
             pnm_config.default_vta = Some(slug.clone());
             if let Err(e) = config::save_config(pnm_config) {
-                eprintln!("Error saving config: {e}");
+                eprintln!(
+                    "Error saving config: {e}",
+                    e = vta_cli_common::render::shown(&e.to_string())
+                );
                 std::process::exit(crate::exit::FAILURE);
             }
             println!("Default VTA set to '{slug}'.");
@@ -104,9 +110,9 @@ pub(crate) async fn run_offline(
             // so show what goes and ask before doing it.
             if !yes {
                 println!("About to delete VTA connection '{slug}':");
-                println!("  Name: {}", vta.name);
+                println!("  Name: {}", shown(&vta.name));
                 if let Some(ref did) = vta.vta_did {
-                    println!("  DID:  {did}");
+                    println!("  DID:  {did}", did = shown(did));
                 }
                 println!("  The stored credential for this VTA will be deleted.");
                 if pnm_config.default_vta.as_deref() == Some(slug.as_str()) {
@@ -117,7 +123,10 @@ pub(crate) async fn run_offline(
                 println!();
                 let proceed = contexts::confirm_destructive("Proceed with deletion?")
                     .unwrap_or_else(|e| {
-                        eprintln!("Error reading confirmation: {e}");
+                        eprintln!(
+                            "Error reading confirmation: {e}",
+                            e = vta_cli_common::render::shown(&e.to_string())
+                        );
                         std::process::exit(crate::exit::FAILURE);
                     });
                 if !proceed {
@@ -141,7 +150,10 @@ pub(crate) async fn run_offline(
             // Clear the keyring entry
             auth::logout(&key);
             if let Err(e) = config::save_config(pnm_config) {
-                eprintln!("Error saving config: {e}");
+                eprintln!(
+                    "Error saving config: {e}",
+                    e = vta_cli_common::render::shown(&e.to_string())
+                );
                 std::process::exit(crate::exit::FAILURE);
             }
             println!("{GREEN}✓{RESET} VTA connection '{slug}' deleted.");
@@ -169,14 +181,14 @@ pub(crate) async fn run_offline(
                         return true;
                     }
                     println!("Active VTA: {slug}");
-                    println!("  Name: {}", vta.name);
+                    println!("  Name: {}", shown(&vta.name));
                     if let Some(ref did) = vta.vta_did {
-                        println!("  DID:  {did}");
+                        println!("  DID:  {did}", did = shown(did));
                         // REST endpoint isn't stored in PNM config —
                         // it lives in the VTA's DID document. Try to
                         // resolve and surface it for the operator.
                         if let Ok(url) = vta_sdk::session::resolve_vta_url(did).await {
-                            println!("  URL:  {url} (from DID)");
+                            println!("  URL:  {url} (from DID)", url = shown(&url));
                         }
                     }
                     let key = config::vta_keyring_key(&slug);
@@ -264,7 +276,7 @@ fn show_qr(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let lines = vta_cli_common::qr::terminal_lines(did)?;
     if let Some(label) = label {
-        println!("{DIM}VTA{RESET}  {label}");
+        println!("{DIM}VTA{RESET}  {label}", label = shown(label));
     }
     println!();
     for line in &lines {
@@ -272,7 +284,7 @@ fn show_qr(
         vta_cli_common::render::write_stdout(&format!("  {line}\n"));
     }
     println!();
-    println!("{DIM}DID{RESET}  {did}");
+    println!("{DIM}DID{RESET}  {did}", did = shown(did));
     println!("{DIM}Scan with Keyring. The code holds only this public DID.{RESET}");
 
     if let Some(path) = out {
@@ -304,7 +316,10 @@ pub(crate) async fn run_restart(client: &VtaClient) -> Result<(), Box<dyn std::e
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
             Err(e) => {
-                println!("{RED}✗{RESET} VTA did not come back after restart: {e}");
+                println!(
+                    "{RED}✗{RESET} VTA did not come back after restart: {e}",
+                    e = vta_cli_common::render::shown(&e.to_string())
+                );
                 println!("  The VTA may still be restarting. Try `pnm health` in a few seconds.");
             }
         }
@@ -325,7 +340,8 @@ fn print_local_only_notice(slug: &str, client_did: Option<&str>) {
         Some(did) => eprintln!(
             "  To revoke the credential on the VTA as well, run this from an admin \
              connection to it{DIM} (not if it is that VTA's only admin){RESET}:\n    \
-             pnm acl delete {did}"
+             pnm acl delete {did}",
+            did = shown(did)
         ),
         None => eprintln!(
             "  To revoke a credential on the VTA as well, run `pnm acl delete <did>` from \

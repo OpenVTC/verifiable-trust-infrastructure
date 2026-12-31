@@ -21,6 +21,7 @@
 //! signer's own ACL entry at the moment it runs.
 
 use std::time::{Duration, SystemTime};
+use vta_cli_common::render::shown;
 
 use clap::Subcommand;
 use serde_json::Value;
@@ -223,7 +224,8 @@ fn confirm_now(subject: &str, action: Option<&str>, given: Option<String>) -> Cl
                     "now, landing the open cooling-off"
                 } else {
                     "now"
-                }
+                },
+                subject = shown(subject)
             );
             dialoguer::Input::<String>::new()
                 .with_prompt(match action {
@@ -290,7 +292,7 @@ pub async fn run(
                     "Authorization for {signing_key_did} to act as {} written to {}.\nHand it to \
                      the key's holder (vtc-mcp: vtc_enrol_signing_key with this file). It is \
                      single-use and only that key can use it.",
-                    key.holder_did(),
+                    shown(key.holder_did()),
                     path.display()
                 );
             }
@@ -448,12 +450,15 @@ async fn run_command(command: AccessCommands, vtc: &Connected, keyring_key: &str
             }
         }
         AccessCommands::Show { subject } => {
-            let shown = vtc.client.acl_show(&subject, &key).await.map_err(fail)?;
-            let shown = serde_json::to_value(&shown)?;
-            if shown["entry"].is_null() && !is_json_output() {
-                println!("{DIM}{subject} holds no entry{RESET}");
+            let entry = vtc.client.acl_show(&subject, &key).await.map_err(fail)?;
+            let entry = serde_json::to_value(&entry)?;
+            if entry["entry"].is_null() && !is_json_output() {
+                println!(
+                    "{DIM}{subject} holds no entry{RESET}",
+                    subject = shown(&subject)
+                );
             } else {
-                report(&shown, "entry")?;
+                report(&entry, "entry")?;
             }
         }
         AccessCommands::Grant {
@@ -559,7 +564,10 @@ async fn run_command(command: AccessCommands, vtc: &Connected, keyring_key: &str
             if is_json_output() {
                 print_json(&v)?;
             } else {
-                println!("{GREEN}revoked{RESET} {subject} — the entry is removed");
+                println!(
+                    "{GREEN}revoked{RESET} {subject} — the entry is removed",
+                    subject = shown(&subject)
+                );
             }
         }
     }
@@ -628,11 +636,14 @@ fn print_entry(e: &Value) {
         .unwrap_or_default();
     println!(
         "  {}  {role}  {scopes}{community}{}{}{suspended}",
-        s("subject").unwrap_or("?"),
-        s("label").map(|l| format!("  \"{l}\"")).unwrap_or_default(),
-        s("expiresAt")
-            .map(|t| format!("  {DIM}expires {t}{RESET}"))
+        shown(s("subject").unwrap_or("?")),
+        s("label")
+            .map(|l| format!("  \"{}\"", shown(l)))
             .unwrap_or_default(),
+        s("expiresAt")
+            .map(|t| format!("  {DIM}expires {}{RESET}", shown(t)))
+            .unwrap_or_default(),
+        role = shown(role)
     );
 }
 

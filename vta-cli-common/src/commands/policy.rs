@@ -11,6 +11,7 @@
 //! surface it replaces was REST-only in the SDK, which meant an operator on a
 //! mediator-only VTA could not read the policy that was blocking them.
 
+use crate::render::shown;
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::policy_management::{
     DeletePolicyBody, ListPoliciesBody, PolicyModuleView, UpsertPolicyBody,
@@ -59,11 +60,11 @@ pub async fn cmd_list(
     for p in &policies {
         println!(
             "{:<24} {:<8} {:<8} {:<7} {}",
-            truncate(&p.id, 24),
+            shown(&truncate(&p.id, 24)),
             p.priority,
             if p.enabled { "yes" } else { "no" },
             p.version,
-            p.name
+            shown(&p.name)
         );
     }
     Ok(())
@@ -121,7 +122,7 @@ pub async fn cmd_upsert(
         } else {
             "updated"
         },
-        result.policy.id
+        shown(&result.policy.id)
     );
     print_header(&result.policy);
     Ok(())
@@ -142,13 +143,17 @@ pub async fn cmd_delete(
             body
         })
         .await?;
-    println!("Deleted policy {} at {}", result.id, result.deleted_at);
+    println!(
+        "Deleted policy {} at {}",
+        shown(&result.id),
+        shown(&result.deleted_at)
+    );
     Ok(())
 }
 
 fn print_header(p: &PolicyModuleView) {
-    println!("  ID:        {}", p.id);
-    println!("  Name:      {}", p.name);
+    println!("  ID:        {}", shown(&p.id));
+    println!("  Name:      {}", shown(&p.name));
     if let Some(d) = &p.description {
         println!("  Purpose:   {d}");
     }
@@ -163,7 +168,7 @@ fn print_header(p: &PolicyModuleView) {
             p.applies_to.join(", ")
         }
     );
-    println!("  Updated:   {}", p.updated_at);
+    println!("  Updated:   {}", shown(&p.updated_at));
 }
 
 fn truncate(s: &str, max: usize) -> String {

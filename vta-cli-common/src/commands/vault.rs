@@ -11,6 +11,7 @@
 //! `VaultWrite`, release → `FillRelease`, proxy-login → `ProxyLogin`,
 //! sign-trust-task → `SignTrustTask`.
 
+use crate::render::shown;
 use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
 
@@ -20,7 +21,7 @@ fn print_result(label: &str, value: &Value) -> Result<(), Box<dyn std::error::Er
     if is_json_output() {
         print_json(value)?;
     } else {
-        println!("{label}");
+        println!("{label}", label = shown(label));
         print_json(value)?;
     }
     Ok(())
@@ -67,20 +68,26 @@ pub async fn cmd_vault_delete(
         .vault_delete(&id, expected_version, force, reason.as_deref())
         .await?;
     if force {
-        println!("{DIM}Vault entry {id} permanently hard-deleted (no recovery).{RESET}");
+        println!(
+            "{DIM}Vault entry {id} permanently hard-deleted (no recovery).{RESET}",
+            id = shown(&id)
+        );
     } else {
         let grace = result.get("graceUntil").and_then(Value::as_str);
         match grace {
             Some(g) => println!(
-                "{DIM}Vault entry {id} moved to trash — recoverable with `vault restore {id}` until {g}.{RESET}"
+                "{DIM}Vault entry {id} moved to trash — recoverable with `vault restore {id}` until {g}.{RESET}",
+                id = shown(&id)
             ),
             None => println!(
-                "{DIM}Vault entry {id} soft-deleted — recoverable with `vault restore {id}`.{RESET}"
+                "{DIM}Vault entry {id} soft-deleted — recoverable with `vault restore {id}`.{RESET}",
+                id = shown(&id)
             ),
         }
         // A soft delete is not a complete delete: say how to finish it.
         println!(
-            "{DIM}To delete it immediately and irreversibly, run `vault purge {id}` (or `vault delete {id} --force`).{RESET}"
+            "{DIM}To delete it immediately and irreversibly, run `vault purge {id}` (or `vault delete {id} --force`).{RESET}",
+            id = shown(&id)
         );
     }
     print_result("Result:", &result)
@@ -96,7 +103,10 @@ pub async fn cmd_vault_archive(
     let result = client
         .vault_archive(&id, expected_version, reason.as_deref())
         .await?;
-    println!("{DIM}Vault entry {id} archived — restore with `vault unarchive {id}`.{RESET}");
+    println!(
+        "{DIM}Vault entry {id} archived — restore with `vault unarchive {id}`.{RESET}",
+        id = shown(&id)
+    );
     print_result("Result:", &result)
 }
 
@@ -110,7 +120,7 @@ pub async fn cmd_vault_unarchive(
     let result = client
         .vault_unarchive(&id, expected_version, reason.as_deref())
         .await?;
-    println!("{DIM}Vault entry {id} unarchived.{RESET}");
+    println!("{DIM}Vault entry {id} unarchived.{RESET}", id = shown(&id));
     print_result("Result:", &result)
 }
 
@@ -125,7 +135,10 @@ pub async fn cmd_vault_restore(
     let result = client
         .vault_restore(&id, expected_version, reason.as_deref())
         .await?;
-    println!("{DIM}Vault entry {id} restored to active.{RESET}");
+    println!(
+        "{DIM}Vault entry {id} restored to active.{RESET}",
+        id = shown(&id)
+    );
     print_result("Result:", &result)
 }
 
@@ -140,7 +153,10 @@ pub async fn cmd_vault_purge(
     let result = client
         .vault_purge(&id, expected_version, reason.as_deref())
         .await?;
-    println!("{DIM}Vault entry {id} permanently purged (no recovery).{RESET}");
+    println!(
+        "{DIM}Vault entry {id} permanently purged (no recovery).{RESET}",
+        id = shown(&id)
+    );
     print_result("Result:", &result)
 }
 

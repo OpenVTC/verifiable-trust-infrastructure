@@ -43,7 +43,10 @@ pub(crate) fn prompt_webvh_url(label: &str) -> Result<WebVHURL, Box<dyn std::err
         let parsed = match Url::parse(&raw) {
             Ok(u) => u,
             Err(e) => {
-                eprintln!("\x1b[31mInvalid URL: {e} — please try again.\x1b[0m");
+                eprintln!(
+                    "\x1b[31mInvalid URL: {e} — please try again.\x1b[0m",
+                    e = vti_common::terminal::shown(&e.to_string())
+                );
                 continue;
             }
         };
@@ -66,7 +69,8 @@ pub(crate) fn prompt_webvh_url(label: &str) -> Result<WebVHURL, Box<dyn std::err
             }
             Err(e) => {
                 eprintln!(
-                    "\x1b[31mCould not convert to a webvh DID: {e} — please try again.\x1b[0m"
+                    "\x1b[31mCould not convert to a webvh DID: {e} — please try again.\x1b[0m",
+                    e = vti_common::terminal::shown(&e.to_string())
                 );
             }
         }

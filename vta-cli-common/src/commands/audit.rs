@@ -1,3 +1,4 @@
+use crate::render::shown;
 use ratatui::layout::Constraint;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -204,7 +205,8 @@ fn detail_str(entry: &AuditEnvelope, key: &str) -> Option<String> {
 fn print_cursor_footer(result: &ListAuditLogsResultBody) {
     if let Some(cursor) = &result.next_cursor {
         println!(
-            "\n  {DIM}More entries \u{2014} fetch the next page with --cursor {cursor}{RESET}"
+            "\n  {DIM}More entries \u{2014} fetch the next page with --cursor {cursor}{RESET}",
+            cursor = shown(cursor)
         );
         println!("  {DIM}(keep the same filters; changing them invalidates the cursor){RESET}");
     }
@@ -248,7 +250,10 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
     println!("  Entries examined: {}", r.entries_examined);
     println!("  Entries verified: {}", r.entries_verified);
     if let Some(head) = &r.head {
-        println!("  Head:             {CYAN}{head}{RESET}");
+        println!(
+            "  Head:             {CYAN}{head}{RESET}",
+            head = shown(head)
+        );
     }
 
     if ext.resumed_from_prune {
@@ -291,9 +296,9 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
             b.index,
             b.event_id
                 .as_deref()
-                .map(|id| format!(" ({id})"))
+                .map(|id| format!(" ({})", shown(id)))
                 .unwrap_or_default(),
-            b.kind
+            shown(&b.kind)
         );
         match b.kind.as_str() {
             "tamperedEntry" => {
@@ -339,7 +344,8 @@ fn print_checkpoints(cp: &vta_sdk::protocols::audit_management::verify::Checkpoi
     };
     println!(
         "  Signed checkpoints: {colour}{mark} {}{RESET} ({} verified)",
-        cp.status, cp.verified_checkpoints
+        shown(&cp.status),
+        cp.verified_checkpoints
     );
     if let Some(n) = cp.attested_entries {
         println!("    Entries attested by the newest: {n}");
@@ -348,7 +354,7 @@ fn print_checkpoints(cp: &vta_sdk::protocols::audit_management::verify::Checkpoi
         println!("    Entries since it (chain only):  {n}");
     }
     if let Some(at) = &cp.newest_checkpoint_at {
-        println!("    Newest signed:                  {at}");
+        println!("    Newest signed:                  {at}", at = shown(at));
     }
     if let Some(detail) = &cp.detail {
         println!("    {colour}{detail}{RESET}");

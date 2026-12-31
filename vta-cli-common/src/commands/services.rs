@@ -14,6 +14,7 @@
 //! see the migration cue in pnm-cli/cnm-cli for the
 //! retired-command UX.
 
+use crate::render::shown;
 use vta_sdk::client::VtaClient;
 use vta_sdk::error::VtaError;
 use vta_sdk::protocol::services::{
@@ -63,21 +64,21 @@ pub async fn cmd_services_list(client: &VtaClient) -> Result<(), Box<dyn std::er
                     println!("    Mediator:     {m}");
                 }
                 if !routing_keys.is_empty() {
-                    println!("    Routing keys: {}", routing_keys.join(", "));
+                    println!("    Routing keys: {}", shown(&routing_keys.join(", ")));
                 }
             }
             vta_sdk::protocol::services::ServiceState::Rest { enabled, url } => {
                 let on = if *enabled { "on" } else { "off" };
                 println!("  REST:     {on}");
                 if let Some(u) = url {
-                    println!("    URL:          {u}");
+                    println!("    URL:          {u}", u = shown(u));
                 }
             }
             vta_sdk::protocol::services::ServiceState::Webauthn { enabled, url } => {
                 let on = if *enabled { "on" } else { "off" };
                 println!("  WebAuthn: {on}");
                 if let Some(u) = url {
-                    println!("    URL:          {u}");
+                    println!("    URL:          {u}", u = shown(u));
                 }
             }
         }
@@ -94,8 +95,8 @@ pub async fn cmd_services_rest_enable(
     let req = EnableRestRequest::new(url);
     let resp = client.enable_rest(req).await?;
     println!("REST enabled.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -107,8 +108,8 @@ pub async fn cmd_services_rest_update(
     let req = UpdateRestRequest::new(url);
     let resp = client.update_rest(req).await?;
     println!("REST URL updated.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -118,8 +119,8 @@ pub async fn cmd_services_rest_disable(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resp = client.disable_rest(DisableRestRequest::default()).await?;
     println!("REST disabled.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -146,8 +147,8 @@ pub async fn cmd_services_tsp_enable(
     let req = EnableTspRequest::new(mediator_did);
     let resp = client.enable_tsp(req).await?;
     println!("TSP enabled.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -159,8 +160,8 @@ pub async fn cmd_services_tsp_update(
     let req = UpdateTspRequest::new(mediator_did);
     let resp = client.update_tsp(req).await?;
     println!("TSP mediator DID updated.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -170,8 +171,8 @@ pub async fn cmd_services_tsp_disable(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resp = client.disable_tsp(DisableTspRequest::default()).await?;
     println!("TSP disabled.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -193,8 +194,8 @@ pub async fn cmd_services_webauthn_enable(
     let req = vta_sdk::protocol::services::EnableWebauthnRequest::new(url);
     let resp = client.enable_webauthn(req).await?;
     println!("WebAuthn enabled.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -206,8 +207,8 @@ pub async fn cmd_services_webauthn_update(
     let req = vta_sdk::protocol::services::UpdateWebauthnRequest::new(url);
     let resp = client.update_webauthn(req).await?;
     println!("WebAuthn URL updated.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -224,8 +225,8 @@ pub async fn cmd_services_webauthn_disable(
         .disable_webauthn(vta_sdk::protocol::services::DisableWebauthnRequest::default())
         .await?;
     println!("WebAuthn disabled.");
-    println!("  New version ID: {}", resp.log_entry_version_id);
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  New version ID: {}", shown(&resp.log_entry_version_id));
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
 }
@@ -268,11 +269,11 @@ pub async fn cmd_services_didcomm_enable(
         Err(e) => return Err(e.into()),
     };
     println!("DIDComm enabled.");
-    println!("  Mediator DID:   {}", resp.mediator_did);
+    println!("  Mediator DID:   {}", shown(&resp.mediator_did));
     if !resp.mediator_endpoint.is_empty() {
-        println!("  Mediator URL:   {}", resp.mediator_endpoint);
+        println!("  Mediator URL:   {}", shown(&resp.mediator_endpoint));
     }
-    println!("  New version ID: {}", resp.new_version_id);
+    println!("  New version ID: {}", shown(&resp.new_version_id));
     if force {
         println!();
         println!("  Note: --force was set; mediator handshake steps 2-5 were bypassed.");
@@ -395,15 +396,18 @@ pub async fn cmd_services_didcomm_update(
     req.handshake_timeout_secs = handshake_timeout_secs;
     let resp = client.update_didcomm(req).await?;
     println!("DIDComm mediator updated.");
-    println!("  Prior mediator:  {}", resp.prior_mediator_did);
-    println!("  Active mediator: {}", resp.active_mediator_did);
+    println!("  Prior mediator:  {}", shown(&resp.prior_mediator_did));
+    println!("  Active mediator: {}", shown(&resp.active_mediator_did));
     if !resp.active_mediator_endpoint.is_empty() {
-        println!("  Active endpoint: {}", resp.active_mediator_endpoint);
+        println!(
+            "  Active endpoint: {}",
+            shown(&resp.active_mediator_endpoint)
+        );
     }
-    println!("  New version ID:  {}", resp.new_version_id);
+    println!("  New version ID:  {}", shown(&resp.new_version_id));
     println!(
         "  Drain deadline:  {} (prior listener stays up until then)",
-        resp.drains_until
+        shown(&resp.drains_until)
     );
     print_serverless_hint(resp.serverless, &resp.vta_did);
     Ok(())
@@ -416,8 +420,8 @@ pub async fn cmd_services_didcomm_disable(
     let req = DisableDidcommRequest::new(drain_ttl_secs);
     let resp = client.disable_didcomm(req).await?;
     println!("DIDComm disabled.");
-    println!("  Prior mediator: {}", resp.prior_mediator_did);
-    println!("  New version ID: {}", resp.new_version_id);
+    println!("  Prior mediator: {}", shown(&resp.prior_mediator_did));
+    println!("  New version ID: {}", shown(&resp.new_version_id));
     match resp.drains_until {
         Some(deadline) => {
             println!("  Drain deadline: {deadline}");
@@ -494,9 +498,14 @@ pub async fn cmd_services_didcomm_drain_list(
             let name = book
                 .name_of(&e.mediator_did)
                 .unwrap_or_else(|| UNNAMED.into());
-            println!("  {:<24}  {:<46}  {}", name, did, e.drains_until);
+            println!(
+                "  {:<24}  {:<46}  {}",
+                shown(&name),
+                shown(&did),
+                shown(&e.drains_until)
+            );
         } else {
-            println!("  {:<46}  {}", did, e.drains_until);
+            println!("  {:<46}  {}", shown(&did), shown(&e.drains_until));
         }
     }
     Ok(())
@@ -508,7 +517,7 @@ pub async fn cmd_services_didcomm_drain_cancel(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let req = vta_sdk::protocol::DrainCancelRequest { mediator_did };
     let resp = client.drain_cancel(req).await?;
-    println!("Drain cancelled for {}.", resp.mediator_did);
+    println!("Drain cancelled for {}.", shown(&resp.mediator_did));
     println!("  Listener was torn down immediately.");
     Ok(())
 }
@@ -539,9 +548,9 @@ pub async fn cmd_services_report(
         ReportFormat::Table => {
             println!("Service-management report");
             if let Some(ref s) = report.since {
-                println!("  Window: {s} → {}", report.until);
+                println!("  Window: {s} → {}", shown(&report.until));
             } else {
-                println!("  Window: (all time) → {}", report.until);
+                println!("  Window: (all time) → {}", shown(&report.until));
             }
             println!();
             // Peer sender DIDs have no label anywhere in our store, so most
@@ -573,10 +582,18 @@ pub async fn cmd_services_report(
                             .unwrap_or_else(|| UNNAMED.into());
                         println!(
                             "    {:<24}  {:<46}  {:>10}  {}",
-                            name, did, m.inbound_count, m.last_seen
+                            shown(&name),
+                            shown(&did),
+                            m.inbound_count,
+                            shown(&m.last_seen)
                         );
                     } else {
-                        println!("    {:<46}  {:>10}  {}", did, m.inbound_count, m.last_seen);
+                        println!(
+                            "    {:<46}  {:>10}  {}",
+                            shown(&did),
+                            m.inbound_count,
+                            shown(&m.last_seen)
+                        );
                     }
                 }
             }
@@ -590,7 +607,7 @@ pub async fn cmd_services_report(
                         "    {} → {} (at {})",
                         inline(&book, &s.sender_did),
                         inline(&book, &s.last_seen_mediator),
-                        s.last_seen_at
+                        shown(&s.last_seen_at)
                     );
                 }
             }
@@ -603,16 +620,16 @@ pub async fn cmd_services_report(
 
 fn print_rollback_result(kind: &str, resp: &vta_sdk::protocol::services::RollbackResponse) {
     if resp.kind == "no_op" {
-        println!("{kind} rollback: no change required.");
+        println!("{kind} rollback: no change required.", kind = shown(kind));
         println!("  Snapshot matches current state — nothing to do.");
         return;
     }
-    println!("{kind} rolled back.");
-    println!("  Action:         {}", resp.kind);
+    println!("{kind} rolled back.", kind = shown(kind));
+    println!("  Action:         {}", shown(&resp.kind));
     if !resp.log_entry_version_id.is_empty() {
-        println!("  New version ID: {}", resp.log_entry_version_id);
+        println!("  New version ID: {}", shown(&resp.log_entry_version_id));
     }
-    println!("  Effective at:   {}", resp.effective_at);
+    println!("  Effective at:   {}", shown(&resp.effective_at));
     if let Some(ref drain_until) = resp.drain_until {
         println!("  Drain deadline: {drain_until}");
     }
@@ -656,7 +673,7 @@ fn print_self_hosted_notice(vta_did: &str, serves: &str) {
     match webvh_log_url(vta_did) {
         Some(url) => {
             println!("  This VTA hosts its own DID, and {serves} the updated log at");
-            println!("    {url}");
+            println!("    {url}", url = shown(&url));
         }
         None => println!("  This VTA hosts its own DID, and {serves} the updated log itself."),
     }
@@ -676,9 +693,15 @@ pub fn print_redeploy_hint(serverless: bool, did: &str) {
     }
     println!();
     println!("  This DID is self-hosted, and not by this VTA. Fetch the updated log:");
-    println!("    pnm did-mgmt dids get-log {did} --out did.jsonl");
+    println!(
+        "    pnm did-mgmt dids get-log {did} --out did.jsonl",
+        did = shown(did)
+    );
     match webvh_log_url(did) {
-        Some(url) => println!("  then install it where {url} is served from."),
+        Some(url) => println!(
+            "  then install it where {url} is served from.",
+            url = shown(&url)
+        ),
         None => println!("  then install it where the DID's log is served from."),
     }
     println!("  For a community that self-hosts its DID, that is:");

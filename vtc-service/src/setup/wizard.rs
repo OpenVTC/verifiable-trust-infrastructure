@@ -602,8 +602,14 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
     println!();
     println!("\x1b[1;32m✅ VTC setup complete.\x1b[0m");
     println!();
-    println!("VTC DID:       {}", outcome.vtc_did);
-    println!("Admin DID:     {}", outcome.admin_did);
+    println!(
+        "VTC DID:       {}",
+        vti_common::terminal::shown(&outcome.vtc_did)
+    );
+    println!(
+        "Admin DID:     {}",
+        vti_common::terminal::shown(&outcome.admin_did)
+    );
     println!("Config:        {}", outcome.config_path.display());
     println!("Data dir:      {}", outcome.data_dir.display());
     if outcome.single_admin_mode {
@@ -630,13 +636,19 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
             println!();
         }
         Some(AttestationGrant::NotWritten { reason, command }) => {
-            println!("\x1b[1;33mThe VTC's entry at the VTA was not written\x1b[0m ({reason}).");
+            println!(
+                "\x1b[1;33mThe VTC's entry at the VTA was not written\x1b[0m ({reason}).",
+                reason = vti_common::terminal::shown(reason)
+            );
             println!("Until it is, the community can issue no credential, invitation or status");
             println!(
                 "list: at level 2 the VTA signs them, and only for an entry holding its seal."
             );
             println!("Run, as an administrator of this context at the VTA:");
-            println!("  {command}");
+            println!(
+                "  {command}",
+                command = vti_common::terminal::shown(command)
+            );
             println!(
                 "(If the entry may already exist, `pnm acl get <vtc-did>` says; then use \
                  `pnm acl update <vtc-did> --attestation-grant <vtc-did>` instead.)"
@@ -1279,7 +1291,7 @@ fn prompt_messaging(
     if let Some(med) = vta_mediator.as_ref() {
         labels.push(format!(
             "Use the VTA's mediator ({}, {})",
-            med.did,
+            one_word(&med.did),
             transport_names(&med.transports)
         ));
         tags.push("vta-mediator");
@@ -1380,7 +1392,10 @@ fn prompt_transports(mediator_did: &str) -> Result<Vec<Transport>, AppError> {
     println!("  Which transports should this community advertise in its DID document?");
     println!();
     println!("  Both entries point at your mediator:");
-    println!("    {mediator_did}");
+    println!(
+        "    {mediator_did}",
+        mediator_did = vti_common::terminal::shown(mediator_did)
+    );
     println!();
     println!("  ⚠ Advertising a transport your mediator does not route makes this");
     println!("    community unreachable on it — clients will prefer it and fail.");
@@ -1497,7 +1512,8 @@ async fn select_webvh_target(
                 warn!(error = %e, "could not connect to the VTA to list did-hosting servers");
                 println!(
                     "  Could not reach the VTA to list did-hosting servers ({e}); for a \
-                     did:webvh the VTA will auto-select one (or self-host)."
+                     did:webvh the VTA will auto-select one (or self-host).",
+                    e = vti_common::terminal::shown(&e.to_string())
                 );
                 None
             }
@@ -1787,7 +1803,10 @@ async fn prompt_webvh_server(
             )));
         }
         Err(e) => {
-            println!("  Could not list did-hosting servers ({e}); defaulting to serverless.");
+            println!(
+                "  Could not list did-hosting servers ({e}); defaulting to serverless.",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             return Ok(None);
         }
     };
@@ -1861,7 +1880,9 @@ async fn prompt_webvh_domain(
             warn!(error = %e, server_id, "could not list hosting domains");
             println!(
                 "  Could not list hosting domains on `{server_id}` ({e}); using the \
-                 server's default domain."
+                 server's default domain.",
+                server_id = vti_common::terminal::shown(server_id),
+                e = vti_common::terminal::shown(&e.to_string())
             );
             return Ok(None);
         }
@@ -2050,7 +2071,10 @@ fn aws_resolver() -> Result<(String, Option<String>), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list AWS secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("AWS Secrets Manager secret name")
                 .default(default_name.into())
@@ -2103,7 +2127,10 @@ fn gcp_resolver() -> Result<(String, String), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list GCP secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("GCP Secret Manager secret name")
                 .default(default_name.into())
@@ -2163,7 +2190,10 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list Azure secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("Azure Key Vault secret name")
                 .default(default_name.into())
