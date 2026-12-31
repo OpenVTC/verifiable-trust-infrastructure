@@ -230,6 +230,30 @@ fn asserted_issuer(claims: &JsonValue) -> Option<&str> {
         .and_then(JsonValue::as_str)
 }
 
+/// Most witness statements one personhood assertion may carry. Each one is
+/// resolved by [`resolve_binding`], a scan of every stored relationship, once
+/// it comes from a trusted witness with its session's evidence.
+const MAX_WITNESS_STATEMENTS_PER_PRESENTATION: usize = 16;
+
+/// Refuse a presentation whose credentials carry more than
+/// [`MAX_WITNESS_STATEMENTS_PER_PRESENTATION`] witness statements, before any
+/// of them is resolved.
+pub(crate) fn refuse_excess_witness_statements<'a>(
+    credentials: impl IntoIterator<Item = &'a JsonValue>,
+) -> Result<(), AppError> {
+    let count = credentials
+        .into_iter()
+        .filter(|c| claims_state_witnessed(c))
+        .count();
+    if count > MAX_WITNESS_STATEMENTS_PER_PRESENTATION {
+        return Err(AppError::Validation(format!(
+            "the presentation carries {count} witness statements; at most \
+             {MAX_WITNESS_STATEMENTS_PER_PRESENTATION} are accepted in one presentation"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve a presented VWC's digest binding against the relationships this
 /// service holds.
 ///

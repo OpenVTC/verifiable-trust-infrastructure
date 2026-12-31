@@ -870,9 +870,14 @@ pub(crate) async fn verify_one_credential(
     .await
     {
         CredentialStatus::Valid => Ok((issuer, concrete)),
+        CredentialStatus::Unknown => Err(STATUS_UNREAD.into()),
         other => Err(format!("its status is {other:?}")),
     }
 }
+
+/// Why [`verify_one_credential`] left out a credential whose status could not be
+/// read.
+pub(crate) const STATUS_UNREAD: &str = "its status could not be read";
 
 /// The claims of a W3C credential's subject, also readable under
 /// `credentialSubject`, where a W3C claim path starts. A claim of that name in
