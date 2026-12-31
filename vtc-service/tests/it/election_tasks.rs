@@ -1549,6 +1549,27 @@ async fn an_approved_election_waits_for_its_ballot_box_and_is_then_created_once(
 }
 
 #[tokio::test]
+async fn every_election_waiting_for_an_answer_is_tried_in_one_pass() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let (chair, approver) = (admin(&tv).await, admin(&tv).await);
+    let elections = ["one", "two", "three", "four", "five"];
+    bx.up.store(false, Ordering::SeqCst);
+    for election in elections {
+        let id = parked_election(&tv, &chair, election).await;
+        decide(&tv, &approver, &id, "approve").await;
+        change_action(&tv, &id, |rec| rec["ballotBoxWait"]["nextAt"] = json!(0)).await;
+    }
+    bx.up.store(true, Ordering::SeqCst);
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+    for election in elections {
+        assert!(is_created(&tv, election).await, "{election}");
+    }
+}
+
+#[tokio::test]
 async fn a_waiting_election_needs_its_approvals_to_count_at_each_attempt() {
     let bx = InProcessBox::new();
     let tv = community(bx.clone()).await;

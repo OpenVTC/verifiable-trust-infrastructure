@@ -179,26 +179,31 @@ describe("CriterionEditor", () => {
   });
 
   it("says that nobody can meet a stored criterion asking for more statements than one application carries", () => {
-    const vetting = {
+    const vetting = (minStatements: number) => ({
       version: "0.1",
       statementType: STATEMENT_TYPE,
-      minStatements: 33,
+      minStatements,
       acceptedMethods: ["inPerson"],
       eligibleVetters: { role: "vetter" },
-    };
-    const editor = (hiddenVetting: boolean) => (
+    });
+    const editor = (hiddenVetting: boolean, minStatements = 33) => (
       <CriterionEditor
-        criterion={stored(vetting)}
+        criterion={stored(vetting(minStatements))}
         existingIds={["kernel-developer"]}
         statementTypes={TYPES}
         hiddenVetting={hiddenVetting}
         onDone={() => {}}
       />
     );
-    // A hidden-vetting proof carries no statements: the number does not bind.
-    const hidden = renderWithProviders(editor(true));
-    expect(screen.queryByText(/nobody can present/)).toBeNull();
-    hidden.unmount();
+    // A hidden-vetting proof carries at most 64.
+    for (const n of [33, 64]) {
+      const hidden = renderWithProviders(editor(true, n));
+      expect(screen.queryByText(/nobody can present/)).toBeNull();
+      hidden.unmount();
+    }
+    const tooMany = renderWithProviders(editor(true, 65));
+    expect(screen.getByText(/at most 64, so nobody can present 65/)).toBeTruthy();
+    tooMany.unmount();
 
     renderWithProviders(editor(false));
     expect(screen.getByText(/nobody can present 33/)).toBeTruthy();

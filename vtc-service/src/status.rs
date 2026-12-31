@@ -223,9 +223,8 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
             eprintln!("  {YELLOW}Note:{RESET} The VTC daemon is running and holds the data store.");
             eprintln!("        Stop the VTC service and re-run `vtc status` for full diagnostics.");
             eprintln!(
-                "        Only then can it name join criteria that nobody can meet (more than {} \
-                 vetting statements).",
-                crate::join::MAX_CREDENTIALS_PER_PRESENTATION
+                "        Only then can it name join criteria that nobody can meet, because they ask \
+                 for too many vetting statements."
             );
             eprintln!();
             return Ok(());
@@ -322,21 +321,33 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
 
     // --- Join criteria nobody can meet ---
     let schemas_ks = store.keyspace(keyspaces::SCHEMAS)?;
-    let unmeetable: Vec<(String, u64)> = crate::schemas::accepts::list_accepts(&schemas_ks)
-        .await?
-        .into_iter()
-        .filter_map(|c| c.unmeetable_statements().map(|n| (c.id, n)))
-        .collect();
-    if !unmeetable.is_empty() {
-        section("Join criteria");
-        for (id, wanted) in unmeetable {
-            eprintln!(
-                "  {YELLOW}!{RESET} {id}: nobody can meet it. It asks for {wanted} vetting \
-                 statements, and an application carries at most {max} credentials; lower the \
-                 number in the console",
-                id = shown(&id),
-                max = crate::join::MAX_CREDENTIALS_PER_PRESENTATION,
-            );
+    match crate::schemas::accepts::readable_accepts(&schemas_ks).await {
+        Ok((criteria, unreadable)) => {
+            let notes: Vec<String> = criteria
+                .into_iter()
+                .filter_map(|c| {
+                    let why = c.unmeetable_statements()?;
+                    Some(format!(
+                        "{}: nobody can meet it: {why}; lower the number in the console",
+                        shown(&c.id)
+                    ))
+                })
+                .chain(
+                    unreadable
+                        .iter()
+                        .map(|id| format!("{}: its stored record could not be read", shown(id))),
+                )
+                .collect();
+            if !notes.is_empty() {
+                section("Join criteria");
+                for note in notes {
+                    eprintln!("  {YELLOW}!{RESET} {note}");
+                }
+            }
+        }
+        Err(e) => {
+            section("Join criteria");
+            eprintln!("  {YELLOW}!{RESET} could not be read: {e}");
         }
     }
 

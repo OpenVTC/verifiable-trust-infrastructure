@@ -1016,19 +1016,18 @@ async fn handle_accepts_register(
         Ok(c) => c,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
-    // A replacement keeps the hidden vetting of the stored criterion, whose
-    // proof carries no statement: only without it does the number bind.
-    if stored.as_ref().is_none_or(|c| c.hidden_vetting.is_none())
-        && let Some(wanted) = criterion.unmeetable_statements()
+    // A replacement keeps the hidden vetting of the stored criterion, and with it
+    // the limit of a hidden-vetting proof.
+    let hidden = stored.as_ref().is_some_and(|c| c.hidden_vetting.is_some());
+    if let Some(why) = criterion
+        .vetting
+        .as_ref()
+        .and_then(|v| crate::schemas::accepts::excess_statements(v, hidden))
     {
         return declared(
             &doc,
             ACCEPTS_REGISTER_ERR_INVALID_VETTING,
-            format!(
-                "vetting: minStatements asks for {wanted} statements, and one submission carries \
-                 at most {} credentials, so nobody could meet it",
-                crate::join::MAX_CREDENTIALS_PER_PRESENTATION
-            ),
+            format!("vetting.minStatements: nobody could meet this criterion: {why}"),
         );
     }
     // VTI-APV-023: a criterion that differs from the one stored under its id —

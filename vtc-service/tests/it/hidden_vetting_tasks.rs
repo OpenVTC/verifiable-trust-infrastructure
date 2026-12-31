@@ -105,6 +105,8 @@ fn identity(seed: u8) -> (String, Secret) {
     (did, secret)
 }
 
+const ACCEPTS_REGISTER: &str = "https://trusttasks.org/spec/vtc/schemas/accepts/register/0.2";
+
 /// A community run in single-administrator mode (VTI-APV-022), so the tasks that change a join
 /// criterion — `vtc/vetting/hidden/{publish,withdraw}` among them (VTI-APV-023) — go through
 /// their gate here: [`Harness::post`] answers the bound step-up each asks for with the signer's
@@ -1093,7 +1095,6 @@ async fn saving_a_criterion_keeps_its_hidden_vetting_until_it_stops_asking_for_v
     use crate::common::second_party::Gesturer;
     use crate::common::signed::{admin, post, signed};
     use vti_rooms_dtg::test_support::Party;
-    const ACCEPTS_REGISTER: &str = "https://trusttasks.org/spec/vtc/schemas/accepts/register/0.2";
     const MANIFEST: &str = "https://trusttasks.org/spec/vtc/join-requests/manifest/0.4";
     let tv = TestVtc::builder()
         .with_signers(true)
@@ -1930,6 +1931,57 @@ async fn vti_apv_023_withdrawing_hidden_vetting_parks_and_a_decline_keeps_it() {
     let (_, ack) = decide(&tv, &b, &id, "deny").await;
     assert_eq!(ack["payload"]["status"], "denied", "{ack}");
     assert!(hidden_on(&tv).await, "a decline withdraws nothing");
+}
+
+/// A criterion with hidden vetting on may ask for as many statements as one proof carries, 64.
+/// While it asks for more than an application carries without it, 32, hidden vetting stays on.
+#[tokio::test]
+async fn hidden_vetting_stays_on_while_the_criterion_asks_for_more_than_an_application_carries() {
+    use crate::common::second_party::{decide, step_up_request};
+    use crate::common::signed::{post, signed};
+    let (tv, mut g, a, b) = two_admins().await;
+    let publish = json!({ "criterionId": "vetted-member" });
+    let id = park_as(&tv, &mut g, &a, pcs_tasks::HIDDEN_PUBLISH_TYPE, publish).await;
+    decide(&tv, &b, &id, "approve").await;
+
+    let asking = |min: u32| {
+        json!({
+            "id": "vetted-member",
+            "admission": "automatic",
+            "vetting": {
+                "version": "0.1",
+                "statementType": "https://registry.trustoverip.org/dtg/vsc/vetted/1",
+                "minStatements": min,
+                "acceptedMethods": ["inPerson", "video"],
+                "eligibleVetters": { "role": "vetter" },
+            },
+        })
+    };
+    let (_, reply) = post(&tv, &signed(&a, ACCEPTS_REGISTER, asking(65)).await).await;
+    assert!(reply.to_string().contains("at most 64"), "{reply}");
+    let id = park_as(&tv, &mut g, &a, ACCEPTS_REGISTER, asking(64)).await;
+    let (_, ack) = decide(&tv, &b, &id, "approve").await;
+    assert_eq!(ack["payload"]["status"], "granted", "{ack}");
+
+    let withdraw = json!({ "criterionId": "vetted-member" });
+    let doc = signed(&a, pcs_tasks::HIDDEN_WITHDRAW_TYPE, withdraw.clone()).await;
+    let (status, reply) = post(&tv, &doc).await;
+    assert!(!status.is_success(), "{reply}");
+    assert!(
+        step_up_request(&reply).is_none(),
+        "refused, not asked: {reply}"
+    );
+    assert!(
+        reply.to_string().contains("Lower its number of statements"),
+        "{reply}"
+    );
+    assert!(hidden_on(&tv).await);
+
+    let id = park_as(&tv, &mut g, &a, ACCEPTS_REGISTER, asking(32)).await;
+    decide(&tv, &b, &id, "approve").await;
+    let id = park_as(&tv, &mut g, &a, pcs_tasks::HIDDEN_WITHDRAW_TYPE, withdraw).await;
+    decide(&tv, &b, &id, "approve").await;
+    assert!(!hidden_on(&tv).await);
 }
 
 /// VTI-APV-022 / VTI-APV-023: in single-administrator mode the publish applies on the

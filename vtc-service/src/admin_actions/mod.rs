@@ -2361,20 +2361,53 @@ pub async fn sweep_once(state: &AppState) -> Result<(), AppError> {
             warn!(action = %id, error = %e, "a cooling-off could not land");
         }
     }
-    let due: Vec<String> = all(state)
+    ask_ballot_boxes(state, now, BALLOT_BOX_PASS).await
+}
+
+/// How many ballot boxes one pass asks at the same time.
+const BALLOT_BOXES_AT_ONCE: usize = 4;
+
+/// How long one pass goes on beginning attempts. One already begun is finished,
+/// and each of its requests ends within the time a ballot box has to reply.
+const BALLOT_BOX_PASS: Duration = Duration::from_secs(20);
+
+/// Ask again each ballot box whose next attempt is due at `now`, the one that has
+/// waited longest first, beginning none after `limit`: the rest of the sweeper's
+/// work does not wait for ballot boxes that stay silent. An action not reached
+/// keeps its state, and so is among the first of the next pass.
+async fn ask_ballot_boxes(state: &AppState, now: u64, limit: Duration) -> Result<(), AppError> {
+    let mut due: Vec<(u64, String)> = all(state)
         .await?
         .into_iter()
-        .filter(|r| {
-            r.status == Status::Open && r.ballot_box_wait.as_ref().is_some_and(|w| w.next_at <= now)
-        })
-        .map(|r| r.id)
+        .filter(|r| r.status == Status::Open)
+        .filter_map(|r| Some((r.ballot_box_wait?.next_at, r.id)))
+        .filter(|(next_at, _)| *next_at <= now)
         .collect();
-    for id in due {
+    due.sort_unstable();
+    let ids = due.into_iter().map(|(_, id)| id);
+    begin_within(limit, BALLOT_BOXES_AT_ONCE, ids, |id| async move {
         if let Err(e) = retry_ballot_box(state, &id).await {
             warn!(action = %id, error = %e, "an election's ballot box could not be asked again");
         }
-    }
+    })
+    .await;
     Ok(())
+}
+
+/// Run `work` on `items` in order, `at_once` at the same time, beginning none
+/// once `limit` has passed and finishing those begun.
+async fn begin_within<T, F: Future<Output = ()>>(
+    limit: Duration,
+    at_once: usize,
+    items: impl Iterator<Item = T>,
+    work: impl FnMut(T) -> F,
+) {
+    use futures_util::StreamExt as _;
+    let begun = tokio::time::Instant::now();
+    futures_util::stream::iter(items)
+        .take_while(|_| std::future::ready(begun.elapsed() < limit))
+        .for_each_concurrent(at_once, work)
+        .await;
 }
 
 /// The expiry and invalidation sweeper, so an action closes on time even when
@@ -2965,7 +2998,8 @@ pub(crate) async fn land_cooling_off(state: &AppState, id: &str) -> Result<(), A
 }
 
 /// Ask the ballot box of an approved election again, once the next attempt is
-/// due. The sweeper is the one caller, so attempts never overlap.
+/// due. The sweeper is the one caller, once per action in a pass, so attempts for
+/// one action never overlap.
 ///
 /// Each attempt is the whole execution, not only the question: the action is
 /// settled first (expiry, the requester's standing), its approvals are counted
@@ -4883,6 +4917,29 @@ pub(crate) fn decode_cursor(cursor: &str, view: &str, since: Option<&str>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Six items of ten seconds, two at a time, none begun after fifteen: the
+    /// first four run, in order, and those begun are finished.
+    #[tokio::test(start_paused = true)]
+    async fn work_is_begun_in_order_a_few_at_a_time_and_only_within_the_limit() {
+        let running = std::cell::Cell::new(0);
+        let begun = std::cell::RefCell::new(Vec::new());
+        let done = std::cell::Cell::new(0);
+        begin_within(Duration::from_secs(15), 2, 1..=6, |n| {
+            let (running, begun, done) = (&running, &begun, &done);
+            async move {
+                running.set(running.get() + 1);
+                assert!(running.get() <= 2);
+                begun.borrow_mut().push(n);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                running.set(running.get() - 1);
+                done.set(done.get() + 1);
+            }
+        })
+        .await;
+        assert_eq!(*begun.borrow(), [1, 2, 3, 4]);
+        assert_eq!(done.get(), 4);
+    }
 
     #[test]
     fn a_cursor_is_bound_to_its_view_and_filter() {

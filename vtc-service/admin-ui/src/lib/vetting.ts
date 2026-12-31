@@ -395,6 +395,9 @@ const isStringArray = (v: unknown): v is string[] =>
  *  a criterion can ask for. */
 const MAX_STATEMENTS = 32;
 
+/** The most statements one hidden-vetting proof may carry. */
+const MAX_HIDDEN_STATEMENTS = 64;
+
 const ROLE = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const TOKEN = /^[a-z][a-zA-Z0-9]*$/;
 
@@ -407,8 +410,8 @@ const DURATION_NAMES = {
 /**
  * Every problem with a `vetting` requirements object, as sentences an admin can
  * act on; empty when the daemon would accept it (bar the endorsement-type
- * registration only the daemon can check). With `hiddenVetting` on, the proof
- * carries no statements, so their number has no upper limit.
+ * registration only the daemon can check). With `hiddenVetting` on, the
+ * number of statements has the limit of one proof instead.
  */
 export function validateRequirements(value: unknown, hiddenVetting = false): string[] {
   if (!isObject(value)) {
@@ -440,6 +443,10 @@ export function validateRequirements(value: unknown, hiddenVetting = false): str
       v.minStatements === 0
         ? "Require at least 1 statement. A criterion that needs no vetting should have no vetting requirements."
         : "Set minStatements to a whole number of at least 1.",
+    );
+  } else if (hiddenVetting && v.minStatements > MAX_HIDDEN_STATEMENTS) {
+    problems.push(
+      `Require at most ${MAX_HIDDEN_STATEMENTS} statements. A hidden-vetting proof carries at most ${MAX_HIDDEN_STATEMENTS}, so nobody can present ${v.minStatements}.`,
     );
   } else if (!hiddenVetting && v.minStatements > MAX_STATEMENTS) {
     problems.push(
