@@ -145,7 +145,7 @@ jobs:
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
       && (inputs.package != '' || needs.release-plz-prepare.outputs.pending != 'false')
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     permissions:
       contents: read
     outputs:
