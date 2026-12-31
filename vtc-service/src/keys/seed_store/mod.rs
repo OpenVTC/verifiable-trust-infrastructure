@@ -53,6 +53,39 @@ const VTC_PLAINTEXT_FILENAME: &str = "secret.plaintext";
 /// `seed.enc`).
 const VTC_ENCRYPTED_FILENAME: &str = "secret.enc";
 
+/// Whether [`create_secret_store`] selects the config backend, whose secret is `secrets.secret`
+/// itself and which refuses a `set`. `secrets.secret` alone does not say so: it is left unread
+/// where another backend is named.
+pub(crate) fn secret_is_in_config(secrets: &crate::config::SecretsConfig) -> bool {
+    use crate::config::SecretBackend;
+    match secrets.backend {
+        Some(backend) => backend == SecretBackend::Config,
+        // The implicit order: every backend with a field of its own comes first.
+        None => {
+            secrets.secret.is_some()
+                && secrets.aws_secret_name.is_none()
+                && secrets.gcp_secret_name.is_none()
+                && secrets.azure_vault_url.is_none()
+                && secrets.vault_addr.is_none()
+                && secrets.k8s_secret_name.is_none()
+        }
+    }
+}
+
+/// Whether a service with `secrets` in its file takes its keys from `variable`, the value of
+/// [`SecretVar::KeyBundle`](crate::config::SecretVar::KeyBundle), at its next start: the variable
+/// stands in for `secrets.secret`, so it counts where that does.
+pub(crate) fn variable_supplies_keys(
+    secrets: &crate::config::SecretsConfig,
+    variable: Option<&str>,
+) -> bool {
+    variable.is_some_and(|value| {
+        let mut started = secrets.clone();
+        started.secret = Some(value.to_string());
+        secret_is_in_config(&started)
+    })
+}
+
 /// Create a secret store backend based on compiled features and configuration.
 ///
 /// **Selection.** If `secrets.backend` is set it wins outright — the named

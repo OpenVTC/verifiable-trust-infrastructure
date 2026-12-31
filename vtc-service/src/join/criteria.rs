@@ -731,6 +731,7 @@ pub async fn verify_embedded_credentials(
     let resolver = crate::credentials::vm_resolver::DidVmResolver::new(state.did_resolver.clone());
     let fetcher = crate::join::ops::present::credential_status_fetcher(state);
     let aliases = type_aliases(state).await?;
+    let statements = crate::credentials::statement_rule::StatementRule::load(state).await?;
     // A VWC counts toward a criterion only on the host's full verdict
     // (`credentials::witness::assess`). The join submission has no carriage
     // for a witnessing session's outcome evidence yet, so none travels here:
@@ -750,9 +751,19 @@ pub async fn verify_embedded_credentials(
     // relationship; past the cap the rest count for nothing (VTI-B128).
     let mut witnesses_resolved = 0usize;
     for vc in vcs.iter().filter(|v| v.is_object()) {
-        match verify_one_credential(vc, applicant_did, &resolver, &fetcher, now).await {
+        let verified = verify_one_credential(vc, applicant_did, &resolver, &fetcher, now).await;
+        if let (Ok((issuer, _)), Some(refusal)) = (&verified, statements.document_refusal(vc)) {
+            warn!(
+                applicant = %applicant_did,
+                %issuer,
+                %refusal,
+                "presented credential does not count here — it meets no join criterion"
+            );
+            continue;
+        }
+        match verified {
             Ok((issuer, _))
-                if crate::credentials::witness::is_witness_statement(vc)
+                if crate::credentials::witness::claims_state_witnessed(vc)
                     && witnesses_resolved
                         >= crate::credentials::witness::MAX_WITNESS_STATEMENTS_PER_PRESENTATION =>
             {
@@ -764,7 +775,7 @@ pub async fn verify_embedded_credentials(
                      join criterion"
                 );
             }
-            Ok((issuer, concrete)) if crate::credentials::witness::is_witness_statement(vc) => {
+            Ok((issuer, concrete)) if crate::credentials::witness::claims_state_witnessed(vc) => {
                 witnesses_resolved += 1;
                 let verdict =
                     crate::credentials::witness::assess_or_unresolved(&witness_ctx, &issuer, vc)
@@ -843,8 +854,10 @@ async fn type_aliases(state: &AppState) -> Result<HashMap<String, Vec<String>>, 
     Ok(aliases)
 }
 
-/// Verify one embedded credential. Returns its issuer and concrete type.
-async fn verify_one_credential(
+/// Verify one embedded credential: its issuer's proof set, its validity window,
+/// its revocation status, and that `applicant_did` is its subject. Returns its
+/// issuer and concrete type. Shared by a join and a personhood assertion.
+pub(crate) async fn verify_one_credential(
     vc: &JsonValue,
     applicant_did: &str,
     resolver: &dyn vti_common::auth::PurposeVmResolver,
@@ -864,7 +877,7 @@ async fn verify_one_credential(
         .pointer("/credentialSubject/id")
         .and_then(JsonValue::as_str)
         .ok_or("no credentialSubject.id")?;
-    if subject.split('#').next().unwrap_or(subject) != applicant_did {
+    if !crate::credentials::exchange::same_did(subject, applicant_did) {
         return Err(format!("its subject ({subject}) is not the applicant"));
     }
     let concrete = crate::credentials::ingress::concrete_type(vc).ok_or("no concrete type")?;
@@ -879,8 +892,24 @@ async fn verify_one_credential(
     .await
     {
         CredentialStatus::Valid => Ok((issuer, concrete)),
+        CredentialStatus::Unknown => Err(STATUS_UNREAD.into()),
         other => Err(format!("its status is {other:?}")),
     }
+}
+
+/// Why [`verify_one_credential`] left out a credential whose status could not be
+/// read.
+pub(crate) const STATUS_UNREAD: &str = "its status could not be read";
+
+/// The claims of a W3C credential's subject, also readable under
+/// `credentialSubject`, where a W3C claim path starts. A claim of that name in
+/// the subject is still read from inside the subject.
+pub(crate) fn with_subject_path(claims: &JsonValue) -> JsonValue {
+    let mut out = claims.clone();
+    if let Some(map) = out.as_object_mut() {
+        map.insert("credentialSubject".into(), claims.clone());
+    }
+    out
 }
 
 /// The credentials a cryptographically verified `vp_token` carried, as a
@@ -888,7 +917,8 @@ async fn verify_one_credential(
 ///
 /// The SD-JWT path's claims are the credential's own; the Data Integrity
 /// path's are its `credentialSubject`, so as an `ldp_vc` they are read from
-/// under that member, where a W3C claim path starts.
+/// under that member, where a W3C claim path starts. The projection does not say
+/// which it was, so each is offered as both, read as that format is.
 ///
 /// `presentation` is the projection of `verified`, one credential per
 /// presentation in order; the certifying authorities are read from the
@@ -913,26 +943,27 @@ pub fn presented_from_verified(
                 .as_ref()
                 .is_none_or(crate::credentials::witness::WitnessBinding::is_bound)
         })
-        .map(|(n, c)| PresentedCredential {
-            formats: vec![SD_JWT_VC_FORMAT, LDP_VC_FORMAT],
-            types: vec![c.credential_type.clone()],
-            claims: match c.claims.get("credentialSubject") {
-                Some(_) => c.claims.clone(),
-                None => {
-                    let mut flat = c.claims.clone();
-                    if let Some(map) = flat.as_object_mut() {
-                        map.insert("credentialSubject".into(), json!(c.claims));
-                    }
-                    flat
+        .flat_map(|(n, c)| {
+            let as_w3c = with_subject_path(&c.claims);
+            let as_sd_jwt = if c.claims.get("credentialSubject").is_some() {
+                c.claims.clone()
+            } else {
+                as_w3c.clone()
+            };
+            [(SD_JWT_VC_FORMAT, as_sd_jwt), (LDP_VC_FORMAT, as_w3c)].map(|(format, claims)| {
+                PresentedCredential {
+                    formats: vec![format],
+                    types: vec![c.credential_type.clone()],
+                    claims,
+                    issuer: c.issuer.clone(),
+                    issuer_authority_key_ids: verified
+                        .get(n)
+                        .filter(|_| aligned)
+                        .map(|p| p.issuer_authority_key_ids.clone())
+                        .unwrap_or_default(),
+                    only_for: None,
                 }
-            },
-            issuer: c.issuer.clone(),
-            issuer_authority_key_ids: verified
-                .get(n)
-                .filter(|_| aligned)
-                .map(|p| p.issuer_authority_key_ids.clone())
-                .unwrap_or_default(),
-            only_for: None,
+            })
         })
         .collect()
 }
@@ -940,6 +971,10 @@ pub fn presented_from_verified(
 /// The credentials a wallet session's verified presentation carried, as a
 /// criterion's query reads them, each counting only toward the criterion the
 /// session was opened for (`requirements_digest`).
+///
+/// A VWC is left out: it counts only on the host's full verdict
+/// (`credentials::witness::assess`), and a wallet session carries no outcome
+/// evidence for one to rest on.
 ///
 /// They are not bound to the applicant by a key — the wallet's holder key is
 /// not theirs (`wallet-session/start/0.1` consumer rule 10) — but by the
@@ -951,6 +986,7 @@ pub fn presented_from_wallet(
 ) -> Vec<PresentedCredential> {
     credentials
         .iter()
+        .filter(|c| !crate::credentials::witness::claims_state_witnessed(&c.claims))
         .filter_map(|c| {
             let format = match c.format.as_str() {
                 SD_JWT_VC_FORMAT => SD_JWT_VC_FORMAT,
@@ -960,7 +996,11 @@ pub fn presented_from_wallet(
             Some(PresentedCredential {
                 formats: vec![format],
                 types: c.vct.iter().cloned().collect(),
-                claims: c.claims.clone(),
+                claims: if format == LDP_VC_FORMAT {
+                    with_subject_path(&c.claims)
+                } else {
+                    c.claims.clone()
+                },
                 issuer: c.issuer.clone(),
                 issuer_authority_key_ids: c.issuer_authority_key_ids.clone(),
                 only_for: Some(requirements_digest.to_string()),
@@ -1257,10 +1297,98 @@ mod tests {
                 credentials: vec![credential(binding.clone())],
             };
             assert_eq!(
-                presented_from_verified(&presentation, &[]).len(),
-                usize::from(counts),
+                !presented_from_verified(&presentation, &[]).is_empty(),
+                counts,
                 "{binding:?}"
             );
         }
+    }
+
+    /// A W3C claim path starts at the credential, so `credentialSubject` is the
+    /// subject, also where the subject has a claim of that name.
+    #[test]
+    fn a_subject_path_reads_the_subject() {
+        for claims in [
+            json!({ "level": "own" }),
+            json!({ "level": "own", "credentialSubject": { "level": "nested" } }),
+            json!({ "level": "own", "credentialSubject": null }),
+        ] {
+            let read = with_subject_path(&claims);
+            assert_eq!(read["credentialSubject"]["level"], "own", "{claims}");
+            assert_eq!(read["level"], "own", "{claims}");
+        }
+    }
+
+    /// An embedded credential is the applicant's whichever form of their DID its
+    /// subject uses (VTI-KEY-160).
+    #[tokio::test]
+    async fn an_embedded_credential_may_name_the_applicant_with_a_source() {
+        let resolver = crate::credentials::vm_resolver::DidVmResolver::new(None);
+        let fetcher = crate::recognition::HttpStatusListFetcher::new();
+        let bare = "did:scid:vh:1:QmScid";
+        for (subject, own) in [
+            ("did:scid:vh:1:QmScid?src=example.com", true),
+            (bare, true),
+            ("did:scid:vh:1:QmOther?src=example.com", false),
+            ("did:webvh:QmScid:example.com", false),
+        ] {
+            // It has no type, which is looked at right after the subject.
+            let vc = json!({ "issuer": "did:key:zIssuer", "credentialSubject": { "id": subject } });
+            let refusal =
+                verify_one_credential(&vc, bare, &resolver, &fetcher, vti_rooms::clock::now())
+                    .await
+                    .unwrap_err();
+            assert_eq!(refusal == "no concrete type", own, "{subject}: {refusal}");
+        }
+    }
+
+    /// VTI-B128: past the cap a join request's witness statements are not looked
+    /// into; those before it are, and other credentials do not count toward it.
+    #[tokio::test]
+    async fn witness_statements_past_the_cap_are_not_looked_into() {
+        use crate::credentials::witness::MAX_WITNESS_STATEMENTS_PER_PRESENTATION as CAP;
+        use vti_rooms_dtg::test_support::{Party, sign_as};
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        crate::endorsement_types::seed_defaults(&vtc.state.endorsement_types_ks)
+            .await
+            .unwrap();
+        let (applicant, issuer) = (Party::new(), Party::new());
+        let credential = |ty: &str, subject: JsonValue| {
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": ["VerifiableCredential", ty],
+                "issuer": issuer.did,
+                "credentialSubject": subject,
+            })
+        };
+        let witnessed = sign_as(
+            &issuer,
+            credential(
+                "StatementCredential",
+                json!({ "id": applicant.did, "predicate": dtg_credentials::WITNESSED_V1 }),
+            ),
+        )
+        .await;
+        let other = sign_as(
+            &issuer,
+            credential("IdentityCredential", json!({ "id": applicant.did })),
+        )
+        .await;
+        let logged = crate::test_support::CapturedWarnings::start();
+        let mut credentials = vec![witnessed; CAP + 2];
+        credentials.push(other);
+        let vp = json!({ "verifiableCredential": credentials });
+        let read = verify_embedded_credentials(&vtc.state, &applicant.did, &vp, SystemTime::now())
+            .await
+            .unwrap();
+        assert_eq!(read.len(), 1, "only the other credential");
+        let text = logged.text();
+        let lines = |of: &str| text.lines().filter(|l| l.contains(of)).count();
+        assert_eq!(
+            lines("presented witness credential does not count here"),
+            CAP,
+            "{text}"
+        );
+        assert_eq!(lines("past the per-presentation cap"), 2, "{text}");
     }
 }

@@ -531,25 +531,32 @@ pub struct RoomSigner<'a> {
 
 /// Strip what could drive a terminal from text another member wrote, or make it read as
 /// something else: control characters, escape sequences among them, except newline and tab,
-/// and the format characters that reorder or hide text, except the two joiners some scripts
-/// and emoji are written with.
+/// and the format characters that reorder or hide text, except the two joiners and the
+/// selector that some scripts and emoji are written with.
 pub(super) fn inert(text: &str) -> String {
     text.chars()
         .filter(|c| {
-            matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}')
+            matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}' | '\u{fe0f}')
                 || !vta_sdk::untrusted_text::is_unsafe_display_char(*c)
         })
         .collect()
 }
 
 /// [`inert`], on one line and with nothing that hides or reorders text: a message that may
-/// quote what another party wrote.
+/// quote what another party wrote. At most 16 blanks in a row stay, so that what follows them is
+/// not moved to where it looks like a line of its own.
 pub(super) fn inert_line(text: &str) -> String {
-    inert(text)
+    let mut blanks = 0;
+    let line: String = inert(text)
         .replace(['\n', '\t'], " ")
         .replace(vta_sdk::untrusted_text::is_unsafe_display_char, "")
-        .trim_end()
-        .to_string()
+        .chars()
+        .filter(|c| {
+            blanks = if c.is_whitespace() { blanks + 1 } else { 0 };
+            blanks <= 16
+        })
+        .collect();
+    line.trim_end().to_string()
 }
 
 /// A fresh opaque record key. On a sealed tier a key MUST say nothing about the record.
@@ -687,5 +694,15 @@ mod newest_version_tests {
             parse_reply::<vtc_client::rooms::files::GetRecordV2Response>("rooms/records/get", v3)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod inert_line_tests {
+    #[test]
+    fn a_line_has_no_long_run_of_blanks() {
+        let said = super::inert_line(&format!("a{}b  c\n ", " \t\u{a0}".repeat(80)));
+        assert_eq!(said.chars().filter(|c| c.is_whitespace()).count(), 18);
+        assert!(said.starts_with('a') && said.ends_with("b  c"), "{said:?}");
     }
 }

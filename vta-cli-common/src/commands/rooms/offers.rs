@@ -1,9 +1,9 @@
 //! Membership offers: listing, renewing and accepting them.
 
 use super::*;
+use crate::render::{OwnText, own_text, print_own};
 // What a host, a community or another member wrote is in what is printed here, so none of
 // it goes to the terminal as it came. JSON goes out through `render::print_json`.
-use crate::{terminal_eprintln as eprintln, terminal_print as print, terminal_println as println};
 
 // ─── A community's offers ────────────────────────────────────────────────
 //
@@ -185,22 +185,22 @@ pub async fn cmd_rooms_offers_list(
         return Ok(());
     }
     for o in &offers {
-        print!("{}", offer_lines(o, &target));
+        print_own(&offer_lines(o, &target));
     }
     for r in &renewals {
-        print!("{}", renewal_lines(r, &target));
+        print_own(&renewal_lines(r, &target));
     }
     Ok(())
 }
 
 /// The lines `pnm rooms offers list` prints for one renewal, with the command that collects
 /// it.
-pub(super) fn renewal_lines(r: &CommunityRenewal, target: &OfferTarget<'_>) -> String {
+pub(super) fn renewal_lines(r: &CommunityRenewal, target: &OfferTarget<'_>) -> OwnText {
     let actions: Vec<String> = r.actions.0.iter().map(ToString::to_string).collect();
-    format!(
+    own_text!(
         "{}  {}  [{}]  {}  renewal  until {} (renews {})\n  renew: {}\n",
         r.room_id.as_str(),
-        inert(r.label.as_str()),
+        inert_line(r.label.as_str()),
         r.visibility,
         actions.join(","),
         crate::time_fmt::display_rfc3339_offset(r.valid_until.system_time()),
@@ -321,23 +321,23 @@ pub async fn cmd_rooms_offers_renew(
 /// The lines `pnm rooms offers list` prints for one offer. The label and description are
 /// the community's text: control characters in them never reach the terminal, and the
 /// description is kept to one line.
-pub(super) fn offer_lines(o: &CommunityOffer, target: &OfferTarget<'_>) -> String {
+pub(super) fn offer_lines(o: &CommunityOffer, target: &OfferTarget<'_>) -> OwnText {
     use vti_specs::vtc::rooms::offers::list::v0_4::OfferV2State;
     let actions: Vec<String> = o.actions.0.iter().map(ToString::to_string).collect();
-    let mut out = format!(
+    let mut out = own_text!(
         "{}  {}  [{}]  {}  {}  until {}\n",
         o.room_id.as_str(),
-        inert(o.label.as_str()),
+        inert_line(o.label.as_str()),
         o.visibility,
         actions.join(","),
         o.state,
         crate::time_fmt::display_rfc3339_offset(o.valid_until.system_time()),
     );
     if let Some(description) = &o.description {
-        out.push_str(&format!("  about: {}\n", one_line(description.as_str())));
+        out.add(&own_text!("  about: {}\n", one_line(description.as_str())));
     }
     if o.state == OfferV2State::Open {
-        out.push_str(&format!(
+        out.add(&own_text!(
             "  accept: {}\n",
             accept_command(o.room_id.as_str(), target)
         ));

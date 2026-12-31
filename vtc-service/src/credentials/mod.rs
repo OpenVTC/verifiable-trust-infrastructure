@@ -66,6 +66,7 @@ pub mod present_challenge;
 pub(crate) mod proof_set;
 pub mod signer;
 pub mod statement;
+pub(crate) mod statement_rule;
 pub mod task_context;
 pub mod trusted_witnesses;
 pub mod vac;

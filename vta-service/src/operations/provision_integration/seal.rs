@@ -24,7 +24,7 @@ use crate::error::AppError;
 use crate::sealed_nonce_store::PersistentNonceStore;
 use vta_sdk::sealed_transfer::{
     AssertionProof, NonceStore, ProducerAssertion, Recipient, SealedPayloadV1, SealedTransferError,
-    armor, bundle_digest, seal_payload_to,
+    armor, bundle_digest, minimum_version, seal_payload_to,
 };
 
 use super::{AssertionMode, ProvisionIntegrationDeps, vta_keys};
@@ -46,9 +46,65 @@ pub(super) struct SealedProvisionBundle {
     pub digest_multibase: String,
 }
 
+/// Refuse a holder whose key is below the suite this VTA seals to (`[crypto]
+/// min_sealed_transfer_version`). The seal refuses it too, but only after an
+/// identity was minted for it.
+pub(super) fn require_suite(recipient: &Recipient) -> Result<(), AppError> {
+    recipient
+        .require_at_least(floor())
+        .map_err(|e| AppError::Validation(format!("no bundle can be sealed to this request: {e}")))
+}
+
+/// The lowest suite this VTA seals to.
+fn floor() -> u8 {
+    #[cfg(test)]
+    if let Ok(floor) = FLOOR.try_with(|floor| *floor) {
+        return floor;
+    }
+    minimum_version()
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The floor for one test: the real one is the whole process's.
+    pub(super) static FLOOR: u8;
+}
+
+/// What a seal needs, asked for before the credential is signed: the request's
+/// nonce is read and not spent yet, and the producer assertion `assertion_mode`
+/// asks for is made. The seal itself records the nonce.
+pub(super) async fn prepare_seal(
+    state: &ProvisionIntegrationDeps,
+    vta_did: &str,
+    assertion_mode: AssertionMode,
+    bundle_id: [u8; 16],
+    client_x25519_pub: &[u8; 32],
+    recipient: &Recipient,
+) -> Result<ProducerAssertion, AppError> {
+    let nonces = PersistentNonceStore::new(state.sealed_nonces_ks.clone());
+    if nonces.is_spent(&bundle_id).await? {
+        return Err(AppError::Conflict(
+            "this provisioning request was already answered with a sealed bundle. Sign a new \
+             request to provision again"
+                .into(),
+        ));
+    }
+    Ok(match assertion_mode {
+        AssertionMode::DidSigned => {
+            let signer = vta_keys::load_vta_sealed_transfer_signer(state, vta_did).await?;
+            vta_keys::build_did_signed_assertion(&signer, client_x25519_pub, recipient, bundle_id)
+                .await?
+        }
+        AssertionMode::PinnedOnly => ProducerAssertion {
+            producer_did: vta_did.to_string(),
+            proof: AssertionProof::PinnedOnly,
+        },
+    })
+}
+
 /// Seal a `SealedPayloadV1` to `recipient` — v2 to the holder's `kemKey`
-/// when its VP carried one, v1 to `client_x25519_pub` otherwise — choosing
-/// the producer assertion mode according to `assertion_mode`.
+/// when its VP carried one, v1 to its X25519 key otherwise — under the
+/// `producer_assertion` that [`prepare_seal`] made.
 ///
 /// Centralises the pattern previously duplicated between
 /// `provision_integration` (TemplateBootstrap) and
@@ -57,19 +113,14 @@ pub(super) struct SealedProvisionBundle {
 /// contract by routing through here.
 pub(super) async fn seal_provision_payload(
     state: &ProvisionIntegrationDeps,
-    vta_did: &str,
-    assertion_mode: AssertionMode,
+    producer_assertion: ProducerAssertion,
     bundle_id: [u8; 16],
-    client_x25519_pub: &[u8; 32],
     recipient: &Recipient,
     payload: SealedPayloadV1,
 ) -> Result<SealedProvisionBundle, AppError> {
     seal_with(
-        state,
-        vta_did,
-        assertion_mode,
+        producer_assertion,
         bundle_id,
-        client_x25519_pub,
         recipient,
         payload,
         &PersistentNonceStore::new(state.sealed_nonces_ks.clone()),
@@ -94,37 +145,22 @@ pub(super) enum SpendNonce {
 /// dying between the seal and the record leaves a request whose nonce is not
 /// spent — resubmitted, it is answered — and one dying after the record
 /// leaves the recorded bundle to return. Never a spent nonce with no bundle.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn seal_provision_payload_spending(
     state: &ProvisionIntegrationDeps,
-    vta_did: &str,
-    assertion_mode: AssertionMode,
+    producer_assertion: ProducerAssertion,
     bundle_id: [u8; 16],
-    client_x25519_pub: &[u8; 32],
     recipient: &Recipient,
     payload: SealedPayloadV1,
     spend: SpendNonce,
 ) -> Result<SealedProvisionBundle, AppError> {
     match spend {
         SpendNonce::AtSeal => {
-            seal_provision_payload(
-                state,
-                vta_did,
-                assertion_mode,
-                bundle_id,
-                client_x25519_pub,
-                recipient,
-                payload,
-            )
-            .await
+            seal_provision_payload(state, producer_assertion, bundle_id, recipient, payload).await
         }
         SpendNonce::AfterRecording => {
             seal_with(
-                state,
-                vta_did,
-                assertion_mode,
+                producer_assertion,
                 bundle_id,
-                client_x25519_pub,
                 recipient,
                 payload,
                 &RefuseSpent(PersistentNonceStore::new(state.sealed_nonces_ks.clone())),
@@ -173,29 +209,13 @@ impl NonceStore for RefuseSpent {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn seal_with(
-    state: &ProvisionIntegrationDeps,
-    vta_did: &str,
-    assertion_mode: AssertionMode,
+    producer_assertion: ProducerAssertion,
     bundle_id: [u8; 16],
-    client_x25519_pub: &[u8; 32],
     recipient: &Recipient,
     payload: SealedPayloadV1,
     nonce_store: &dyn NonceStore,
 ) -> Result<SealedProvisionBundle, AppError> {
-    let producer_assertion = match assertion_mode {
-        AssertionMode::DidSigned => {
-            let signer = vta_keys::load_vta_sealed_transfer_signer(state, vta_did).await?;
-            vta_keys::build_did_signed_assertion(&signer, client_x25519_pub, recipient, bundle_id)
-                .await?
-        }
-        AssertionMode::PinnedOnly => ProducerAssertion {
-            producer_did: vta_did.to_string(),
-            proof: AssertionProof::PinnedOnly,
-        },
-    };
-
     let bundle = seal_payload_to(
         recipient,
         bundle_id,

@@ -10,6 +10,11 @@
 //! a heavier integration (affinidi-vc, affinidi-data-integrity)
 //! that the Phase 2 MVP intentionally defers.
 //!
+//! A caller whose policy decides on the projection hands in only what it has
+//! verified: the personhood assertion leaves out every credential that does not
+//! verify before it projects (`members::ops::personhood`). The join path stores
+//! the projection for display and decides on verified facts instead.
+//!
 //! The extracted shape is stable wire — operator-uploaded
 //! `join.rego` modules read off it:
 //!

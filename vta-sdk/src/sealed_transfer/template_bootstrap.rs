@@ -771,21 +771,22 @@ pub enum TemplateOutput {
 /// VTA identity material an integration needs to verify the returned
 /// sealed bundle's contents offline.
 ///
-/// Shipped *inside* every provisioning bundle. On first boot the
-/// integration:
-///   1. Takes `vta_did_document` as the trust anchor.
-///   2. If `vta_did_log` is present, replays the log and confirms the
-///      rendered doc matches — cross-verifying the shipped doc.
-///   3. Extracts the `assertionMethod` verification method from the doc
-///      and uses it to verify the authorization VC's proof.
+/// Shipped *inside* every provisioning bundle, so by itself it proves
+/// nothing: whoever makes a bundle chooses all three values. What makes them
+/// trustworthy is the VTA's DID, known to the reader from elsewhere, or the
+/// bundle's out-of-band digest.
+///
+/// `verify_template_bootstrap` (feature `provision-integration`) takes that
+/// DID and accepts `vta_did_document` only if `vta_did_log`, replayed, gives
+/// the same document, or if the DID is a `did:key`. It cannot see offline
+/// that the log is an old one, which ends before a later key change.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VtaTrustBundle {
     pub vta_did: String,
     pub vta_did_document: serde_json::Value,
-    /// Raw `did.jsonl` for `did:webvh` VTAs — lets the integration
-    /// verify the doc independently. None for self-resolving methods
-    /// like `did:key`.
+    /// Raw `did.jsonl` for `did:webvh` VTAs, which the document is verified
+    /// by. None for self-resolving methods like `did:key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vta_did_log: Option<String>,
 }

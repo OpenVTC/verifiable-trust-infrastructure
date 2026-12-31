@@ -14,6 +14,7 @@
 //! acted, *when*, *how* (put, delete, list, get) and *how many* items a read
 //! returned, but not which key was read.
 
+use crate::render::shown;
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::audit_management::list::{AuditEnvelope, ListAuditLogsBody};
 
@@ -74,19 +75,25 @@ pub async fn cmd_memory_history(
         return Ok(());
     }
     if rows.is_empty() {
-        println!("No memory activity recorded for context '{context}'.");
+        println!(
+            "No memory activity recorded for context '{context}'.",
+            context = shown(context)
+        );
         return Ok(());
     }
     println!();
-    println!("{BOLD}Memory activity in context '{context}'{RESET} {DIM}(newest first){RESET}");
+    println!(
+        "{BOLD}Memory activity in context '{context}'{RESET} {DIM}(newest first){RESET}",
+        context = shown(context)
+    );
     println!();
     for r in &rows {
         println!(
             "  {DIM}{}{RESET}  {CYAN}{:<13}{RESET} {}  {}",
-            r.recorded_at,
-            r.action,
-            r.actor.as_deref().unwrap_or("(erased)"),
-            summary(r),
+            shown(&r.recorded_at),
+            shown(&r.action),
+            shown(r.actor.as_deref().unwrap_or("(erased)")),
+            summary(r)
         );
     }
     println!();

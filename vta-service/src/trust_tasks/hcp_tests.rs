@@ -1140,6 +1140,62 @@ async fn management_token(vta: &Vta) -> String {
     issued.token.expose().to_owned()
 }
 
+/// hcp.md §4.4: an act of the Management Client that waited for another party is
+/// finished only while that client is the one enrolled.
+#[tokio::test]
+async fn hcp_4_4_a_management_client_enrolled_no_more_finishes_nothing() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use vta_hcp::error::NotPermittedCause;
+    use vta_hcp::{HcpError, Standing};
+    const OTHER_ADMIN: u8 = 0xC3;
+    let vta = vta().await;
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(OTHER_ADMIN),
+        crate::acl::Role::Admin,
+        Vec::new(),
+    )
+    .await;
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+    let origin = vta_hcp::RequestOrigin::new(
+        vta_hcp::Vid::new(did(ADMIN)),
+        Some(vta_hcp::Vid::new(did(ADMIN))),
+        vta_hcp::Transport::Didcomm,
+        "urn:uuid:00000000-0000-4000-8000-0000000000ae",
+        None,
+    );
+    let enrolled = hcp::enrolled(&vta.state).await.unwrap();
+    let by =
+        vta_hcp::ManagementAuthority::from_listed_key(&origin, &enrolled.listed, &enrolled.person)
+            .unwrap();
+    let auth = crate::messaging::auth::auth_from_did(
+        &did(ADMIN),
+        &vta.state.acl_ks,
+        &vta.state.sessions_ks,
+    )
+    .await
+    .unwrap();
+    let act = async {
+        let sender = hcp::SenderStanding {
+            state: &vta.state,
+            auth: &auth,
+        };
+        sender.recheck(Some(&by)).await.unwrap();
+        vta.state.config.write().await.hcp.management_client = Some(did(OTHER_ADMIN));
+        // Its own access is as it was.
+        sender.recheck(None).await.unwrap();
+        sender.recheck(Some(&by)).await
+    };
+    let done = with_dispatch(&vta.state, ClaimsSource::Sender, &auth, Vec::new(), act).await;
+    assert!(
+        matches!(
+            done,
+            Err(HcpError::NotPermitted(NotPermittedCause::AccessChanged))
+        ),
+        "{done:?}"
+    );
+}
+
 /// HCP 3.2.3, 5.2.2, 5.2.4, 5.2.5, 9.4.2 (hcp.md §4.4, "Management tokens"):
 /// Keyring, presenting a Management Client token, gets, revises and withdraws
 /// the person's entry by its `entryId` over DIDComm, and receives the whole
