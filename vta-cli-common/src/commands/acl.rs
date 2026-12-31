@@ -643,12 +643,21 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// The warning for an operator who has just made a second admin unrestricted
-/// in scope while no HCP Management Client is named. `reason` is
-/// `readiness.reason` from `hcp/management-client/get`: only `ambiguous`
-/// (several candidates, none chosen) warns.
-fn unnamed_management_client_warning(reason: &str) -> Option<&'static str> {
-    (reason == "ambiguous").then_some(
+/// Whether `entry` is one that could leave the HCP Management Client undecided:
+/// an admin unrestricted in scope.
+fn is_unrestricted_admin(entry: &AclEntryResponse) -> bool {
+    entry.role == "admin" && *entry.act() == ActScope::All
+}
+
+/// The warning for an operator who has just written `entry`, given the VTA's
+/// answer to `hcp/management-client/get`: only an admin unrestricted in scope
+/// warns, and only when `readiness.reason` is `ambiguous` (several candidates,
+/// none chosen).
+fn management_client_warning(
+    entry: &AclEntryResponse,
+    answer: &serde_json::Value,
+) -> Option<&'static str> {
+    (is_unrestricted_admin(entry) && answer["readiness"]["reason"] == "ambiguous").then_some(
         "this VTA has more than one unrestricted admin and no HCP Management Client is named, \
          so new HCP grant requests are refused and no admin can revoke or govern grants until \
          one is (VTI-HCP-021).\n  Run: pnm hcp management-client set <did>   (the unrestricted \
@@ -656,24 +665,41 @@ fn unnamed_management_client_warning(reason: &str) -> Option<&'static str> {
     )
 }
 
-/// After creating `entry`: if it is an admin unrestricted in scope, ask the VTA
-/// whether that leaves the HCP Management Client undecided, and say so on
-/// stderr. Advice only: a VTA without HCP refuses the question, and no answer
-/// here fails the command that already succeeded. Only `acl create` asks: a
-/// role change carries the act scope across, and `acl update --contexts`
-/// cannot send an empty list.
+/// How long [`warn_if_management_client_unnamed`] waits for the VTA: it is
+/// advice after a command that has already succeeded.
+const MANAGEMENT_CLIENT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// After `acl create` or `acl change-role` wrote `entry`: if it is an admin
+/// unrestricted in scope, ask the VTA whether that leaves the HCP Management
+/// Client undecided, and say so on stderr. `acl update --contexts` cannot send
+/// an empty list, so it makes no such admin.
+///
+/// The question is a Trust Task the VTA serves over TSP or DIDComm only, so a
+/// REST session is refused it and gets no warning. So is a VTA without HCP. No
+/// answer here fails the command.
 async fn warn_if_management_client_unnamed(client: &VtaClient, entry: &AclEntryResponse) {
-    if entry.role != "admin" || *entry.act() != ActScope::All {
+    if !is_unrestricted_admin(entry) {
         return;
     }
-    let Ok(answer) = client.hcp_management_client_get().await else {
-        return;
+    let asked = tokio::time::timeout(
+        MANAGEMENT_CLIENT_CHECK_TIMEOUT,
+        client.hcp_management_client_get(),
+    );
+    let answer = match asked.await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            eprintln!(
+                "{YELLOW}note:{RESET} could not check the HCP Management Client in time; run \
+                 `pnm hcp management-client get`"
+            );
+            return;
+        }
     };
     let Ok(answer) = serde_json::to_value(answer) else {
         return;
     };
-    let reason = answer["readiness"]["reason"].as_str().unwrap_or_default();
-    if let Some(warning) = unnamed_management_client_warning(reason) {
+    if let Some(warning) = management_client_warning(entry, &answer) {
         eprintln!("{YELLOW}warning:{RESET} {warning}");
     }
 }
@@ -859,6 +885,8 @@ pub async fn cmd_acl_change_role(
         from_role,
         format_role(&entry.role, &entry.allowed_contexts)
     );
+    // Promoting an entry with no contexts to admin makes it unrestricted.
+    warn_if_management_client_unnamed(client, &entry).await;
     Ok(())
 }
 
@@ -1105,16 +1133,45 @@ fn name_the_disposition_flags(e: vta_sdk::error::VtaError) -> Box<dyn std::error
 mod tests {
     use super::*;
 
-    /// Only an undecided choice warns, and the warning names the command.
+    /// Only an unrestricted admin with an undecided choice warns, and the
+    /// warning names the command.
     #[test]
-    fn only_an_ambiguous_management_client_warns() {
-        let warning = unnamed_management_client_warning("ambiguous").expect("warns");
+    fn only_a_second_unrestricted_admin_warns_about_the_management_client() {
+        let entry = |role: &str, scopes: &[&str]| -> AclEntryResponse {
+            serde_json::from_value(serde_json::json!({
+                "subject": "did:key:z6MkAdmin",
+                "role": role,
+                "scopes": scopes,
+            }))
+            .expect("an ACL entry")
+        };
+        let answer = |reason: &str| serde_json::json!({ "readiness": { "reason": reason } });
+
+        let warning =
+            management_client_warning(&entry("admin", &[]), &answer("ambiguous")).expect("warns");
         assert!(
             warning.contains("pnm hcp management-client set <did>"),
             "{warning}"
         );
+        for other in [
+            entry("admin", &["general"]),
+            entry("reader", &[]),
+            entry("application", &["general"]),
+        ] {
+            assert_eq!(
+                management_client_warning(&other, &answer("ambiguous")),
+                None,
+                "{} {:?}",
+                other.role,
+                other.allowed_contexts
+            );
+        }
         for reason in ["ready", "notSeen", "noCandidate", ""] {
-            assert_eq!(unnamed_management_client_warning(reason), None, "{reason}");
+            assert_eq!(
+                management_client_warning(&entry("admin", &[]), &answer(reason)),
+                None,
+                "{reason}"
+            );
         }
     }
 
