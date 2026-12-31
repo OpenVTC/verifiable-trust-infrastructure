@@ -491,6 +491,7 @@ pub use dids::{
     DidListFilter, DidListing, PostureRequest, RotateRoleRequest, UNREADABLE_DIDS_EXT,
     UnreadableDid, UpgradeRequest,
 };
+pub use role_keys::{AddRoleKeyRequest, RetireRoleKeyRequest, RevokeRoleKeyRequest};
 pub use types::*;
 
 // ── Per-domain impl blocks ─────────────────────────────────────────
@@ -509,6 +510,7 @@ mod credentials;
 mod did_templates;
 mod dids;
 mod keys;
+mod role_keys;
 pub use keys::KEYS_LIST_MAX_LIMIT;
 // Consumed from `vta-service`'s dev-dependency, which enables the feature the
 // ordinary way. `cargo -p vta-sdk --features test-loopback` does *not* rebuild
@@ -2479,11 +2481,6 @@ impl VtaClient {
         // real error arrived — every time, on every attempt, so the operator
         // saw a bare timeout and no diagnosis. Every other webvh verb carried
         // the same latent inversion at 30s or 60s.
-        // Read only by the TSP and DIDComm arms below.
-        #[cfg_attr(
-            not(any(feature = "tsp", feature = "session")),
-            allow(unused_variables)
-        )]
         let timeout = crate::budget::client_budget_secs(type_uri, timeout);
 
         match &self.transport {
@@ -2504,6 +2501,8 @@ impl VtaClient {
                     // has taken it, and the legacy path is marked superseded so
                     // the usual metric decides when it goes.
                     .post(format!("{base_url}/trust-tasks"))
+                    // In place of the client's own, which knows no task.
+                    .timeout(crate::http::call_timeout(timeout))
                     .json(&doc);
                 let resp = Self::send_authed(client, base_url, auth, req).await?;
                 if !resp.status().is_success() {
@@ -4892,6 +4891,40 @@ mod tests {
             Transport::Rest { auth, .. } => assert!(auth.lock().await.token.is_none()),
             #[cfg(feature = "session")]
             _ => panic!("expected REST transport"),
+        }
+    }
+
+    /// Over REST a call waits as long as it allows itself, whatever the time of the
+    /// HTTP client, and one that allows less is not cut short.
+    #[tokio::test]
+    async fn a_rest_call_waits_as_long_as_it_allows_itself() {
+        use std::time::Duration;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/trust-tasks"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(500).set_delay(Duration::from_millis(2500)),
+            )
+            .mount(&server)
+            .await;
+        for (of_the_client, of_the_call) in [(1, 60), (30, 1)] {
+            let mut vta = VtaClient::new(&server.uri());
+            #[allow(irrefutable_let_patterns)]
+            if let Transport::Rest { client, .. } = &mut vta.transport {
+                *client = Client::builder()
+                    .timeout(Duration::from_secs(of_the_client))
+                    .build()
+                    .unwrap();
+            }
+            let refused = vta
+                .exchange_signed_document(
+                    crate::trust_tasks::TASK_CONTEXTS_DELETE_1_2,
+                    serde_json::json!({}),
+                    of_the_call,
+                )
+                .await
+                .unwrap_err();
+            let timed_out = matches!(&refused, VtaError::Network(e) if e.is_timeout());
+            assert!(!timed_out, "{of_the_call}s: {refused:?}");
         }
     }
 
