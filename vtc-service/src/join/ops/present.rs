@@ -159,15 +159,18 @@ pub(crate) async fn present_and_decide_join_from(
     //    credential the specification requires a `taskContext` on and that does
     //    not carry one is refused here, before any decision is taken.
     let presentation = presentation_from_verified_set(state, &set, thread_id).await?;
+    let counted: Vec<VerifiedPresentation> = set
+        .presentations
+        .iter()
+        .filter(|p| is_about_presenter(p))
+        .cloned()
+        .collect();
 
     // Which criterion governs, and whether these credentials meet it. This path
     // carries no invitation and no vetting statements, so a criterion asking
     // for either is not met by it.
     let presented = crate::join::criteria::Presented {
-        credentials: crate::join::criteria::presented_from_verified(
-            &presentation,
-            &set.presentations,
-        ),
+        credentials: crate::join::criteria::presented_from_verified(&presentation, &counted),
         ..Default::default()
     };
     let governing =
@@ -376,6 +379,10 @@ async fn push_credential_query(
 /// issuer's status list ([`resolve_presented_status`]). The credential `type` is
 /// the SD-JWT-VC `vct`.
 ///
+/// A credential about somebody else, or about nobody named, is left out
+/// ([`is_about_presenter`]): it is no evidence for this applicant, whatever a
+/// community's own policy asks of the ones it sees.
+///
 /// `exchange_thread` is the thread the presentation arrived on, against which
 /// each credential's `taskContext` is resolved.
 ///
@@ -427,6 +434,9 @@ async fn presentation_from_verified_set(
                 "presented credential from {} {refusal}",
                 p.issuer_did
             )));
+        }
+        if !is_about_presenter(p) {
+            continue;
         }
         let trusted = issuer_trusted(registry, own_did.as_deref(), &p.issuer_did).await;
         let status = resolve_presented_status(
@@ -483,6 +493,12 @@ async fn presentation_from_verified_set(
         holder: set.holder.clone(),
         credentials,
     })
+}
+
+/// Whether a verified credential is about the one who presents it: bound to the
+/// holder's key, or naming the holder as its subject.
+fn is_about_presenter(p: &VerifiedPresentation) -> bool {
+    p.holder_bound || crate::credentials::exchange::subject_is(&p.claims, &p.holder_did)
 }
 
 /// Pure projection of a single [`VerifiedPresentation`] into a ceremony

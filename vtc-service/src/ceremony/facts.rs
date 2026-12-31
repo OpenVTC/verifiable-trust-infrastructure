@@ -317,7 +317,9 @@ pub struct Credential {
     /// (holder proof), and a **bbs-2023 pseudonym** proof in a document its
     /// subject signed; false for a basic, possession-based bbs-2023 derived
     /// proof. A policy can `require` this for sensitive communities
-    /// (low-assurance flows may accept possession-based holdership).
+    /// (low-assurance flows may accept possession-based holdership). Never
+    /// false here because a presented credential is about somebody else: one
+    /// that is not about its presenter is left out of the facts.
     #[serde(default)]
     pub holder_bound: bool,
     /// The credential's subject claims, verbatim. Free-form; policies
