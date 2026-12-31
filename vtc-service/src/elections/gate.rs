@@ -15,7 +15,7 @@
 //! An act of several steps takes one guard before the first and hands it on ([`Acting`]): taken
 //! again halfway it could be refused, and leave the act half done.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::{MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -41,6 +41,8 @@ pub(super) struct Gate {
     restoring: AtomicUsize,
     /// A restore began and none has completed since.
     unresolved: AtomicBool,
+    /// How many restores have begun. Raised before a restore replaces anything.
+    begun: AtomicU64,
     /// A restore brought other keys than this process signs with. Never cleared: only a restart
     /// loads them.
     other_keys: AtomicBool,
@@ -119,16 +121,28 @@ impl Elections {
     /// complete, or one brought keys that only a restart loads.
     #[must_use]
     pub fn restore_pending(&self) -> bool {
+        self.restore_unfinished() || self.gate.other_keys.load(Ordering::SeqCst)
+    }
+
+    /// Whether a restore waits or runs, or the last one did not complete: what is stored may be
+    /// part of the old community and part of the restored one.
+    #[must_use]
+    pub fn restore_unfinished(&self) -> bool {
         self.gate.restoring.load(Ordering::SeqCst) > 0
             || self.gate.unresolved.load(Ordering::SeqCst)
-            || self.gate.other_keys.load(Ordering::SeqCst)
+    }
+
+    /// How many restores have begun since this service started, for work that must not wait for a
+    /// restore nor hold one up: where this is another number afterwards, one began meanwhile.
+    #[must_use]
+    pub fn restores(&self) -> u64 {
+        self.gate.begun.load(Ordering::SeqCst)
     }
 
     /// What whoever is refused is told.
     fn refused(&self) -> AppError {
-        let restoring = self.gate.restoring.load(Ordering::SeqCst) > 0
-            || self.gate.unresolved.load(Ordering::SeqCst);
-        AppError::Conflict(if restoring { RESTORING } else { RESTART }.into())
+        let unfinished = self.restore_unfinished();
+        AppError::Conflict(if unfinished { RESTORING } else { RESTART }.into())
     }
 
     /// Begin an act on elections, holding what is returned until it is done. Never waits.
@@ -153,6 +167,7 @@ impl Elections {
         let acts = self.gate.acts.write().await;
         let issuing = self.issue_lock.lock().await;
         let unresolved_before = self.gate.unresolved.swap(true, Ordering::SeqCst);
+        self.gate.begun.fetch_add(1, Ordering::SeqCst);
         Restore {
             elections: self,
             _restoring: restoring,

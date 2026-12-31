@@ -23,7 +23,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use affinidi_messaging_core::{Inbound, InboundKind, MessageTransport, Protocol, ReceivedMessage};
+#[cfg(feature = "didcomm")]
+use affinidi_messaging_core::ReceivedMessage;
+use affinidi_messaging_core::{Inbound, InboundKind, MessageTransport, Protocol};
 #[cfg(feature = "didcomm")]
 use affinidi_messaging_delivery::Delivery;
 use affinidi_messaging_delivery::{MessagingService, OutboxStore};

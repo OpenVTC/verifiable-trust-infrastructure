@@ -37,7 +37,6 @@ pub use orchestrate::{
     supplement_inner,
 };
 pub use retention::{JoinRequestsConfig, RetentionSweeper, default_retention_days};
-pub(crate) use storage::refuse_excess_credentials;
 pub use storage::{
     CredentialResends, JOIN_REQUEST_EXTENSIONS_MAX_BYTES, JOIN_REQUEST_VP_MAX_BYTES,
     StoredCriterion, StoredVettingFacts, delete_join_request, get_credential_resends,
@@ -45,6 +44,7 @@ pub use storage::{
     list_join_requests_filtered, list_join_requests_paginated, store_credential_resends,
     store_criterion, store_join_request, store_vetting_facts,
 };
+pub(crate) use storage::{MAX_CREDENTIALS_PER_PRESENTATION, refuse_excess_credentials};
 
 /// State of a join request through its lifecycle.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

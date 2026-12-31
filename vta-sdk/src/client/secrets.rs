@@ -100,10 +100,12 @@ impl VtaClient {
     ///
     /// Then the caller's own duties (producer items 7 and 8): on loading a
     /// release whose [`bundle_version`](super::ContextSecretsRelease::bundle_version)
-    /// is higher than the one it holds, destroy every key of the DID the new
-    /// release does not carry — at once, whatever `holdUntil` an earlier
-    /// bundle or notice gave; and install the keys in key storage, then drop
-    /// the release, never keeping or writing its cleartext anywhere else.
+    /// is higher than the one it holds, destroy every key of the DID that
+    /// [`withdrawn`](super::ContextSecretsRelease::withdrawn) names — at once,
+    /// whatever `holdUntil` an earlier bundle or notice gave, and none when it
+    /// says that the release is incomplete; and install the keys in key
+    /// storage, then drop the release, never keeping or writing its cleartext
+    /// anywhere else.
     ///
     /// The result carries each key's state, so the holder can honour a
     /// `staged` key (decrypt only, no signing) and a `retiring` key's

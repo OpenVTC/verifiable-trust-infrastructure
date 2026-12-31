@@ -90,6 +90,16 @@ impl DidUpdateLocks {
         };
         lock.lock_owned().await
     }
+
+    /// How many hold or wait for the lock of `did`.
+    #[cfg(test)]
+    pub(crate) fn users(&self, did: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(did)
+            .map_or(0, Weak::strong_count)
+    }
 }
 
 /// Process-wide registry shared by every WebVH update entry point, including

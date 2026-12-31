@@ -488,6 +488,9 @@ async fn handle_create(
                 )
                 .await;
             }
+            if matches!(e, CreateError::BallotBoxUnanswered(_)) {
+                crate::admin_actions::note_ballot_box_unanswered();
+            }
             return refuse(e);
         }
     };

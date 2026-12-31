@@ -720,6 +720,88 @@ async fn conventions_6_1_a_replaced_plans_keys_are_destroyed() {
     assert_eq!(kept.pending_keys, second);
 }
 
+/// CONVENTIONS §6.1, §12: the entry that publishes a key delivered to a holder
+/// has a plan of its own, which names that key. Such a plan that lapsed or was
+/// replaced goes, with the key only it had. The delivered key stays, published
+/// or not, and no audit row says it was destroyed.
+#[tokio::test]
+async fn conventions_6_1_a_key_recorded_by_another_plan_is_not_audited_as_destroyed() {
+    let of_vtc = |var: &str, pending: Vec<PendingKey>| PlanDraft {
+        subject: PlanSubject::Identity { did: VTC.into() },
+        base_version_id: Some("1-QmBase".into()),
+        ..draft(ALICE, var, pending)
+    };
+    for (replaced, live) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("replaced={replaced} live={live}");
+        let h = H::new().await;
+        let requests = [req(IdentityKeyRole::Messaging, KeyType::X25519)];
+        let level = KeyAssuranceLevel::RoleSeparated;
+        let mut delivered = h.mint(level, &requests).await.unwrap();
+        delivered[0].switch = Some(vta_key_roles::rotate::Switch {
+            replaces: format!("{VTC}#zOld"),
+            activates_at: None,
+            overlap_until: None,
+            horizon_secs: 3600,
+            auto_retire: true,
+        });
+        let rotation = h
+            .plans()
+            .preview(of_vtc("rotation", delivered.clone()), NOW, 3600)
+            .await
+            .unwrap();
+        let key_id = stage_for_holder(&h.keys_ks, &rotation, VTC).await.unwrap()[0]
+            .key_id
+            .clone();
+        if live {
+            let mut row = schedule(&h.keys_ks, &key_id).await.unwrap().unwrap();
+            row.started_in_version_id = "2-QmPublished".into();
+            row.cache_horizon_at = NOW;
+            row.switch_at = NOW;
+            row.overlap_until = NOW + 3600;
+            h.keys_ks.insert(schedule_key(&key_id), &row).await.unwrap();
+        }
+
+        // Beside the rotation's plan, as another caller's: its own is spent
+        // when the change is opened.
+        let mut pending = delivered.clone();
+        pending.extend(h.mint(level, &requests).await.unwrap());
+        let before = h.keys_ks.prefix_iter_raw("").await.unwrap();
+        let publishing = |var: &str, pending| PlanDraft {
+            caller: BOB.into(),
+            ..of_vtc(var, pending)
+        };
+        let entry = h
+            .plans()
+            .preview(publishing("entry", pending.clone()), NOW, 1800)
+            .await
+            .unwrap();
+        let at = if replaced {
+            h.plans()
+                .preview(publishing("next", delivered.clone()), NOW + 1, 1800)
+                .await
+                .unwrap();
+            NOW + 2
+        } else {
+            NOW + 1800
+        };
+        let report = sweep(&h.plans_ks, &h.keys_ks, &h.audit, at).await.unwrap();
+        assert_eq!(report.reaped, [(entry.preview_id, !replaced)], "{case}");
+        assert!(report.kept.is_empty(), "{case}: {report:?}");
+        let rows = h
+            .recording
+            .actions(key_custody::PENDING_KEY_DESTROYED_ACTION);
+        let details: Vec<_> = rows.iter().map(|r| r.detail.as_deref().unwrap()).collect();
+        assert_eq!(details.len(), 1, "{case}: {details:?}");
+        assert_eq!(rows[0].outcome, "success", "{case}");
+        assert!(
+            details[0].contains(&pending[1].public_key_multibase),
+            "{case}: {details:?}"
+        );
+        let after = h.keys_ks.prefix_iter_raw("").await.unwrap();
+        assert!(after == before, "{case}: the delivered key was changed");
+    }
+}
+
 /// CONVENTIONS §6.1, R2.1: a plan an apply holds is never reaped, even past
 /// its lapse — whether its keys were published is the applying request's to
 /// say — and its keys are not destroyed.

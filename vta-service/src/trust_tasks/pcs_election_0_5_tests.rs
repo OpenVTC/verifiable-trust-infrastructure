@@ -1383,6 +1383,16 @@ async fn trustees_decrypt_a_sealed_election_once_the_count_reaches_the_floor() {
     other["manifest"]["questions"][0]["options"][1]["key"] = json!("never");
     let out = t.vta.send(sealed_vote, other).await;
     assert_eq!(code(&out), "vta/pcs/vote-encrypted:manifestMismatch");
+    // Voting parameters that do not decode, and those of another key than the ticket's.
+    let mut undecodable = vote(&t.v, "yes");
+    undecodable["parameters"]["votingKey"] = json!("z3ZeMb8yW1fRq2Rr5b6tHn7Kx9Lp2Vd");
+    let mut another = vote(&t.v, "yes");
+    let other_key = Registrar::generate(&t.v.community.0, &mut t.v.rng).unwrap();
+    another["parameters"]["votingKey"] = json!(other_key.public_text(&t.v.election()).unwrap());
+    for request in [undecodable, another] {
+        let out = t.vta.send(sealed_vote, request).await;
+        assert_eq!(code(&out), "vta/pcs/vote-encrypted:parametersInvalid");
+    }
     let mut receipts = Vec::new();
     for choice in ["no", "yes"] {
         let voted = ok(&t.vta.send(sealed_vote, vote(&t.v, choice)).await);

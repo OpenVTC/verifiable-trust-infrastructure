@@ -530,7 +530,7 @@ async fn handle_finalize_import(
     }
     let result = match crate::backup::ops::import_inner(
         state,
-        &actor.did,
+        crate::backup::ImportedBy::Administrator(&actor.did),
         &envelope,
         req.password.as_str(),
         confirm,
@@ -617,8 +617,14 @@ async fn restore_consent(
 ) -> Result<bool, RestoreGate> {
     use crate::acl::admin_consent::{self, Act, Operation, SignedGate};
     if crate::admin_actions::executing().is_none()
-        && let Err(e) =
-            crate::backup::ops::import_inner(state, &actor.did, envelope, password, false).await
+        && let Err(e) = crate::backup::ops::import_inner(
+            state,
+            crate::backup::ImportedBy::Administrator(&actor.did),
+            envelope,
+            password,
+            false,
+        )
+        .await
     {
         return Err(RestoreGate::Refused(task_error_reject(doc, e)));
     }

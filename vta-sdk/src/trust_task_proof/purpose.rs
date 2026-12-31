@@ -340,18 +340,77 @@ pub trait PurposeVmResolver: Send + Sync {
 
 /// The key algorithms `doc` binds to `purpose` for `did`, each once: the
 /// methods listed under that relationship (by reference or embedded) whose
-/// controller is `did` and which it does not mark as ended. A method whose
-/// algorithm this build cannot read is left out — no requirement can be stated
-/// for a suite it does not implement.
+/// controller is `did` and which it does not mark as ended.
+///
+/// A method this build cannot read is an error, never left out: what it holds
+/// is unknown, so an answer without it would say "no key of that algorithm"
+/// about a document that may list one. A well-formed key of a type this build
+/// does not implement is left out and logged — no requirement can be stated for
+/// a suite it does not implement, and a DID that lists one beside the keys it
+/// signs with is not refused for it ([`super::method_key`]).
+pub fn read_published_key_types(
+    doc: &Document,
+    did: &str,
+    purpose: ProofPurpose,
+) -> Result<Vec<KeyType>, DataIntegrityError> {
+    use super::method_key::{MethodKeyType, method_key_type};
+    let mut out: Vec<KeyType> = Vec::new();
+    for method in own_methods(doc, did, purpose) {
+        let id = method.id.as_str();
+        match method_key_type(&method) {
+            Ok(MethodKeyType::Known(key_type)) => {
+                if !out.contains(&key_type) {
+                    out.push(key_type);
+                }
+            }
+            Ok(MethodKeyType::Unknown(what)) => tracing::info!(
+                method = %id, purpose = purpose.as_str(), key = %what,
+                "a DID document lists a key of a type this build does not implement; it is \
+                 left out of the algorithms the DID publishes"
+            ),
+            Err(unreadable) => {
+                return Err(DataIntegrityError::Resolver(format!(
+                    "the key types {did} publishes under {} cannot be established: {id}: \
+                     {unreadable}",
+                    purpose.as_str()
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// [`read_published_key_types`] with an unreadable method left out.
+#[deprecated(
+    note = "an unreadable method is silently left out, so a key the document may list reads as \
+            absent; use `read_published_key_types`"
+)]
 pub fn published_key_types(doc: &Document, did: &str, purpose: ProofPurpose) -> Vec<KeyType> {
+    let mut out: Vec<KeyType> = Vec::new();
+    for method in own_methods(doc, did, purpose) {
+        if let Ok(super::method_key::MethodKeyType::Known(key_type)) =
+            super::method_key::method_key_type(&method)
+            && !out.contains(&key_type)
+        {
+            out.push(key_type);
+        }
+    }
+    out
+}
+
+/// The methods `doc` lists under `purpose` whose controller is `did` and which
+/// it does not mark as ended; none when `doc` is another DID's document. A
+/// reference to a method the document does not define names no key, and none
+/// can sign as it ([`authorised_method`]), so it is left out.
+fn own_methods(doc: &Document, did: &str, purpose: ProofPurpose) -> Vec<VerificationMethod> {
     let did = crate::did_scid::strip_src(did);
     let did = did.as_ref();
     if doc.id.as_str() != did {
         return Vec::new();
     }
-    let mut out: Vec<KeyType> = Vec::new();
-    for r in relationship(doc, purpose) {
-        let method = match r {
+    relationship(doc, purpose)
+        .iter()
+        .filter_map(|r| match r {
             VerificationRelationship::Reference(id) => {
                 let absolute = match id.strip_prefix('#') {
                     Some(fragment) => format!("{did}#{fragment}"),
@@ -364,19 +423,9 @@ pub fn published_key_types(doc: &Document, did: &str, purpose: ProofPurpose) -> 
             }
             VerificationRelationship::VerificationMethod(m) => Some((**m).clone()),
             _ => None,
-        };
-        let Some(method) = method else { continue };
-        if method.controller.as_str() != did || has_ended(&method) {
-            continue;
-        }
-        let id = method.id.as_str().to_string();
-        if let Ok(kt) = super::vm_resolver::declared_key_type(&method, &id)
-            && !out.contains(&kt)
-        {
-            out.push(kt);
-        }
-    }
-    out
+        })
+        .filter(|m| m.controller.as_str() == did && !has_ended(m))
+        .collect()
 }
 
 #[async_trait::async_trait]
@@ -665,6 +714,61 @@ mod tests {
         );
     }
 
+    /// The document publishes what it lists under the relationship asked about.
+    /// A well-formed key of an unimplemented type changes nothing; a method that
+    /// cannot be read there, and only there, is an error.
+    #[test]
+    fn published_key_types_refuse_a_method_that_cannot_be_read() {
+        use affinidi_crypto::ml_dsa::{ParameterSet, public_jwk};
+        let kp = ParameterSet::MlDsa65.generate(Some(&[0x5a; 32]));
+        let jwk =
+            serde_json::to_value(public_jwk(ParameterSet::MlDsa65, &kp.public_bytes).unwrap())
+                .unwrap();
+        let with = |controller: &str, jwk: serde_json::Value| {
+            doc(json!({
+                "id": DID,
+                "verificationMethod": [
+                    method(&vm(), DID),
+                    { "id": format!("{DID}#other"), "type": "JsonWebKey",
+                      "controller": controller, "publicKeyJwk": jwk },
+                ],
+                "authentication": [vm(), "#other"],
+                "assertionMethod": [vm()],
+            }))
+        };
+        let authentication =
+            |d: &Document| read_published_key_types(d, DID, ProofPurpose::Authentication);
+
+        assert_eq!(
+            authentication(&with(DID, jwk.clone())).unwrap(),
+            [KeyType::Ed25519, KeyType::MlDsa65]
+        );
+        assert_eq!(
+            authentication(&with(
+                DID,
+                json!({ "kty": "RSA", "n": "AQAB", "e": "AQAB" })
+            ))
+            .unwrap(),
+            [KeyType::Ed25519]
+        );
+
+        let mut short = jwk;
+        short.as_object_mut().unwrap().remove("pub");
+        let d = with(DID, short.clone());
+        let err = authentication(&d).unwrap_err().to_string();
+        assert!(err.contains(&format!("{DID}#other")), "{err}");
+        assert_eq!(
+            read_published_key_types(&d, DID, ProofPurpose::AssertionMethod).unwrap(),
+            [KeyType::Ed25519],
+            "not listed under assertionMethod"
+        );
+        assert_eq!(
+            authentication(&with("did:web:someone.example", short)).unwrap(),
+            [KeyType::Ed25519],
+            "another controller's method is not the DID's"
+        );
+    }
+
     #[test]
     fn a_method_in_the_wrong_relationship_is_refused() {
         let d = doc(
@@ -759,7 +863,9 @@ mod tests {
                 assert_eq!(refused, ended, "{member} {at} {p}");
             }
             assert_eq!(
-                published_key_types(&d, DID, ProofPurpose::Authentication).is_empty(),
+                read_published_key_types(&d, DID, ProofPurpose::Authentication)
+                    .expect("readable")
+                    .is_empty(),
                 ended,
                 "{member} {at}"
             );

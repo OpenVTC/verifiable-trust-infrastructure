@@ -369,6 +369,27 @@ pub(super) async fn handle_decision(
                 json!({ "approvals": approvals, "ext": { "org.openvtc": ext } }),
             )
         }
+        // `granted`: the threshold is met, and the community is carrying it out.
+        Ok(Decided::WaitingForBallotBox {
+            action_id,
+            payload_digest,
+            approvals,
+            next_attempt_at,
+        }) => answer(
+            "granted",
+            &payload_digest,
+            &action_id,
+            json!({
+                "approvals": approvals,
+                "ext": { "org.openvtc": {
+                    "actionStatus": "waiting",
+                    "waitingOn": {
+                        "reason": "ballotBoxUnanswered",
+                        "nextAttemptAt": admin_actions::rfc3339(next_attempt_at),
+                    },
+                } },
+            }),
+        ),
         Ok(Decided::Pending {
             action_id,
             payload_digest,

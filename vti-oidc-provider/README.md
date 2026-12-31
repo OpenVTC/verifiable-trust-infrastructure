@@ -253,8 +253,10 @@ Instead of an allow list, the members of one community can sign in. Set `[admiss
 advertises; it never replaces a messaging session that fails with HTTPS. Set `"tsp"`, `"didcomm"` or `"https"` to use only
 that one. Over TSP and DIDComm the session authenticates the VTC's reply. Over HTTPS every reply must carry a proof by the
 VTC's DID for the request that was sent, or it is refused, so a VTC that answers unsigned (one not yet provisioned) admits
-nobody. **Known limit:** for a VTC whose DID separates its keys by role (key level 2 or 3), `vtc-client` does not yet
-require the `operational` key on a reply (VTI-KEY-087). For a client that picks "the best transport both documents
+nobody. With `"https"` the provider signs with the key its own DID document lists for authentication, so it resolves its own
+DID first. That lookup uses the resolver named in the environment variable `PNM_RESOLVER_URL`, or resolves by itself; it
+does not use `[identity.did_resolver]`. If the provider's DID is hosted at a private address, set
+`VTA_ALLOW_PRIVATE_ENDPOINTS=1` for the provider. For a client that picks "the best transport both documents
 advertise" to find the provider, set `mediator_did` in the setup file so the provider's own DID document lists
 `TSPTransport` and `DIDCommMessaging` (only for a mediator that routes both protocols to the provider).
 

@@ -132,9 +132,10 @@ fn provisioning_refusal(
                  hold sign-attestation for it (vta/dids/attest/0.1, VTI-VTA-009): an administrator \
                  with unrestricted act scope whose capabilities include sign-attestation. {} does \
                  not. Run the provisioning from a super-admin's session; for a setup DID \
-                 scoped to one context, replace its grant with the super-admin form (no \
-                 --contexts): `pnm acl delete {did}` then `pnm acl create --did {did} --role \
-                 admin --claim-by 1h`; or have a super-admin restore the capability \
+                 scoped to one context, remove its grant (`pnm acl delete {did}`), start the \
+                 setup again with a new setup key, since a DID whose grant was removed cannot be \
+                 granted again, and give the new DID the super-admin form (no --contexts): `pnm \
+                 acl create --did <new setup DID> --role admin --claim-by 1h`; or have a super-admin restore the capability \
                  to an entry it narrowed: `pnm acl update {did} --capabilities-all`. \
                  {SUPER_ADMIN_GRANT_RISK}",
                 auth.did,
@@ -868,11 +869,12 @@ mod tests {
 
     /// VTI-VTA-009: the holder of a setup key hands its entry on as part of its
     /// own provisioning, and the authorization credential is signed on its
-    /// authority: at level 2 it is given its bundle, whether its entry has a
-    /// claim window or not, for a rotation and for an integration alike.
+    /// authority: at level 2 it is given its bundle, for a rotation and for an
+    /// integration alike. VTI-CLT-014: only an entry with a claim window can be
+    /// handed on; any other is refused before anything is made.
     #[tokio::test]
     async fn vti_vta_009_a_holder_that_hands_its_entry_on_is_given_the_bundle_at_level_2() {
-        use crate::acl::{AclEntry, Role, get_acl_entry, store_acl_entry};
+        use crate::acl::{AclEntry, Role, get_acl_entry, list_acl_entries, store_acl_entry};
         use crate::auth::standing::{ClaimsSource, with_dispatch};
         use vta_sdk::provision_integration::{
             AdminRotationAsk, BootstrapAsk, BootstrapRequest, DidTemplateRef, TemplateBootstrapAsk,
@@ -941,16 +943,37 @@ mod tests {
                         vc_validity: None,
                     },
                 );
-                let given = with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+                let entries = list_acl_entries(&deps.acl_ks).await.unwrap().len();
+                let given =
+                    with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), asked).await;
+                let signed = deps
+                    .issued_credentials_ks
+                    .prefix_keys("attest:")
                     .await
-                    .expect("the holder is given its bundle");
+                    .unwrap();
+                // Without a claim window the entry cannot be handed on: refused
+                // before anything is made, and the holder keeps it.
+                if !claim_window {
+                    let refused = given.err().expect("refused");
+                    assert!(
+                        matches!(&refused, AppError::Forbidden(m) if m.contains("--claim-by")),
+                        "{refused:?}"
+                    );
+                    assert!(signed.is_empty());
+                    let kept = get_acl_entry(&deps.acl_ks, &holder).await.unwrap();
+                    assert!(kept.is_some());
+                    let now = list_acl_entries(&deps.acl_ks).await.unwrap().len();
+                    assert_eq!(now, entries, "no administrator was added");
+                    continue;
+                }
+                let given = given.expect("the holder is given its bundle");
                 assert!(!given.armored.is_empty());
                 let mine = get_acl_entry(&deps.acl_ks, &holder).await.unwrap();
                 assert!(mine.is_none(), "its entry went to the new administrator");
                 let admin = get_acl_entry(&deps.acl_ks, &given.summary.admin_did).await;
-                assert!(admin.unwrap().is_some());
-                let signed = deps.issued_credentials_ks.prefix_keys("attest:").await;
-                assert_eq!(signed.unwrap().len(), 1, "one credential, signed once");
+                let admin = admin.unwrap().expect("the new administrator has an entry");
+                assert!(!admin.is_suspended(), "and it confers authority");
+                assert_eq!(signed.len(), 1, "one credential, signed once");
             }
         }
     }

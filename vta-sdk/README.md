@@ -108,19 +108,23 @@ The `integration` module provides a one-call startup pattern for services
 that delegate key management to a VTA:
 
 ```rust,ignore
-use vta_sdk::integration::{startup, VtaServiceConfig, SecretCache};
+use vta_sdk::integration::{startup, KeptSecrets, KeyRelease, SecretCache, VtaServiceConfig};
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 // 1. Implement SecretCache for your storage backend
 struct MyCache;
 impl SecretCache for MyCache {
-    async fn store(&self, bundle: &DidSecretsBundle) -> Result<(), Box<dyn Error>> { /* ... */ }
-    async fn load(&self) -> Result<Option<DidSecretsBundle>, Box<dyn Error>> { /* ... */ }
+    async fn store(&self, secrets: &KeptSecrets) -> Result<(), BoxError> { /* ... */ }
+    async fn load(&self) -> Result<Option<KeptSecrets>, BoxError> { /* ... */ }
+    async fn clear(&self) -> Result<(), BoxError> { /* ... */ }
 }
 
 // 2. Configure and start. The VTA is reached over TSP, then DIDComm, then REST;
-//    `config.context.transport_preference` narrows that.
+//    `config.context.transport_preference` narrows that. The keys come sealed; the
+//    guide says when a service that serves its own DID document chooses otherwise.
 let credential = serde_json::from_str(&std::fs::read_to_string("credential.json")?)?;
-let config = VtaServiceConfig::new(credential, "my-service");
+let config = VtaServiceConfig::new(credential, "my-service", KeyRelease::Sealed);
 
 let result = startup(&config, &MyCache).await?;
 // result.did      — your service's DID
@@ -174,19 +178,23 @@ a classical proof alone is `VtaError::ClassicalReplyProof`.
 > public half, derived from the released private key, is its method's. Opening
 > the bundle does not resolve the DID.
 
-Two duties stay with the holder:
+These duties stay with the holder (`integration::startup` with
+`KeyRelease::Sealed` does them for you):
 
-- **A newer bundle supersedes the older one.** On loading a release whose
-  `bundle_version()` is higher than the one you hold, destroy at once every key
-  of the DID it shows to be withdrawn, and no other —
-  `release.shows_withdrawn(key_id, held_as)` (producer item 7). A release that
-  carries a `staged` or `retiring` key was made to the holder of record
-  (`shows_holder_of_record()`): every key it leaves out is withdrawn, a
-  `retiring` key before its `holdUntil` included. Any other release shows only
-  which keys are `active`: destroy a held `active` key it leaves out, and keep
-  a `staged` key, and a `retiring` key to decrypt until its `holdUntil`.
-  `bundleVersion` counts the DID's whole key set, so it can rise while your
-  keys and `bundle_digest()` stay the same.
+- **A newer bundle supersedes the older one** (producer item 7). For a release
+  whose `bundle_version()` is higher than the one you hold, pass every key you
+  hold of the DID, with its state, and the DID's document, **resolved afresh**,
+  to `release.withdrawn(&held, Some(&document))`. `Ok` names the keys to destroy
+  at once, whatever `holdUntil` an earlier bundle or a
+  `vta/contexts/secrets/changed` notice gave; destroy no other. A release with a
+  lower version is not installed.
+- **A bundle can be incomplete** (2.0 "An incomplete bundle"). `withdrawn`
+  returns `Err(IncompleteRelease)` when the release lacks a key that the
+  document still lists, or when you have no current document (`None`). Then
+  destroy nothing, change the state of no key, do not record the
+  `bundle_version()`, and send no `adopted`. Tell the operator which keys are
+  `missing`, and ask again after a delay. Do install the `active` keys it
+  carries, after `check_against`, beside those you hold.
 - **Install, then drop.** Copy the keys into your key storage
   (`key.private_key_zeroizing()` gives a copy that is zeroized on drop, and
   `key.sdk_key_type()` the type as `vta_sdk::keys::KeyType`) and drop the
@@ -215,7 +223,7 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
                 _ => { /* a state this build does not know: do not install */ }
             }
         }
-        // Item 7: a higher bundle_version() destroys every held key it omits.
+        // Item 7: for a higher bundle_version(), destroy what release.withdrawn() names.
         // Item 8: `release` is zeroized when it drops; keep no copy of it.
     }
     // failedPrecondition: stop operating as the DID and destroy its keys.

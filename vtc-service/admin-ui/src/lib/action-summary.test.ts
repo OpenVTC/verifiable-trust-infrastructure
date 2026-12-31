@@ -214,7 +214,7 @@ describe("refusal", () => {
 });
 
 // The operator's offline writes (VTI-VTC-023): one template over the
-// `vtc/operator/offline-write/0.2` record, exactly as
+// `vtc/operator/offline-write/0.3` record, exactly as
 // `vtc-service/src/admin_actions/summary.rs` declares it. Its digest is
 // recomputed here, so a pin that drifted from the template text fails.
 describe("operator offline-write template", () => {

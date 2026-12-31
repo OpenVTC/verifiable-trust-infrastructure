@@ -837,7 +837,7 @@ async fn the_trustee_tasks_refuse_with_the_codes_their_specifications_declare() 
     )
     .await);
     // Parameters that do not decode, or of another community: the caller's fault, and a code of
-    // the framework's, as the task declares none.
+    // the framework's, as the task declares none before 0.6.
     let mut undecodable = ve(&m, &fake_steps, ballot("ana"));
     undecodable.payload["parameters"]["votingKey"] = json!("z3ZeMb8yW1fRq2Rr5b6tHn7Kx9Lp2Vd");
     let other = Registrar::generate(community(), &mut rng).unwrap();

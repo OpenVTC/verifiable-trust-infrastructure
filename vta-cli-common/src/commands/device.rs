@@ -58,7 +58,8 @@ pub async fn cmd_device_list(
 }
 
 /// `device register` — claim a `DeviceBinding` for the authenticated DID. The
-/// DID must already be in the ACL (provision the `ai-agent` template first).
+/// DID needs an ACL entry of its own first (`acl create`): provisioning the
+/// `ai-agent` template mints the agent's DID and does not write that entry.
 pub async fn cmd_device_register(
     client: &VtaClient,
     service_kind: String,
