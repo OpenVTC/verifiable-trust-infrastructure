@@ -18,6 +18,7 @@ pub mod credentials;
 pub mod device;
 pub mod did_key_changes;
 pub mod did_raise;
+pub mod did_role_keys;
 pub mod did_templates;
 pub mod dids;
 pub mod elections;

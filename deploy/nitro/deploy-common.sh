@@ -86,6 +86,15 @@ pid_alive() {
     return 0
 }
 
+# Whether any of the given PIDs is a live process.
+any_alive() {
+    local pid
+    for pid in "$@"; do
+        kill -0 "$pid" 2>/dev/null && return 0
+    done
+    return 1
+}
+
 # Compose the parent-proxy routing signature from the effective envelope path,
 # KMS region, and mediator DID. Recorded when the proxy starts; a change in any
 # field on a later deploy means the running proxy is on stale routing and must be
