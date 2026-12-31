@@ -2552,9 +2552,21 @@ fn vti_vot_067_two_members_hold_a_small_group_vote_from_pnm() {
     vote_from_pnm(Rules::SmallGroup);
 }
 
-/// [`a_member_votes_from_pnm`], on a thread with the 8 MiB stack a program's main thread has. The
-/// test calls the clients, the community and the ballot box from one frame, which without
-/// optimization outgrows the 2 MiB of a test thread.
+/// One pass over the elections, as a task of its own like the service's, on a worker's stack.
+async fn sweeper_pass(tv: &TestVtc) {
+    let state = tv.state.clone();
+    tokio::spawn(
+        async move { vtc_service::elections::sweeper::pass(&state, SystemTime::now()).await },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// [`a_member_votes_from_pnm`], on a thread with the 8 MiB stack a program's main thread has on
+/// Linux and macOS, as `pnm` has: without optimization, this test's own frames outgrow the 2 MiB of
+/// a test thread. The runtime's workers keep the default, 2 MiB as in the
+/// services, and the agent, the community and the ballot box answer on them.
 fn vote_from_pnm(rules: Rules) {
     const STACK: usize = 8 * 1024 * 1024;
     let run = move || {
@@ -2800,9 +2812,7 @@ async fn a_member_votes_from_pnm(rules: Rules) {
             "never registered: {shown}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
-            .await
-            .unwrap();
+        sweeper_pass(tv).await;
     }
 
     let target = || VoteTarget {
@@ -2963,9 +2973,7 @@ async fn a_member_votes_from_pnm(rules: Rules) {
     if crowd_floor {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
-            vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
-                .await
-                .unwrap();
+            sweeper_pass(tv).await;
             let count = record(tv, "e2e-member").await.ticket_count;
             if count.as_ref().is_some_and(|c| c.accepted_at.is_some()) {
                 break;
