@@ -892,9 +892,14 @@ pub(crate) async fn verify_one_credential(
     .await
     {
         CredentialStatus::Valid => Ok((issuer, concrete)),
+        CredentialStatus::Unknown => Err(STATUS_UNREAD.into()),
         other => Err(format!("its status is {other:?}")),
     }
 }
+
+/// Why [`verify_one_credential`] left out a credential whose status could not be
+/// read.
+pub(crate) const STATUS_UNREAD: &str = "its status could not be read";
 
 /// The claims of a W3C credential's subject, also readable under
 /// `credentialSubject`, where a W3C claim path starts. A claim of that name in
@@ -1335,5 +1340,55 @@ mod tests {
                     .unwrap_err();
             assert_eq!(refusal == "no concrete type", own, "{subject}: {refusal}");
         }
+    }
+
+    /// VTI-B128: past the cap a join request's witness statements are not looked
+    /// into; those before it are, and other credentials do not count toward it.
+    #[tokio::test]
+    async fn witness_statements_past_the_cap_are_not_looked_into() {
+        use crate::credentials::witness::MAX_WITNESS_STATEMENTS_PER_PRESENTATION as CAP;
+        use vti_rooms_dtg::test_support::{Party, sign_as};
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        crate::endorsement_types::seed_defaults(&vtc.state.endorsement_types_ks)
+            .await
+            .unwrap();
+        let (applicant, issuer) = (Party::new(), Party::new());
+        let credential = |ty: &str, subject: JsonValue| {
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": ["VerifiableCredential", ty],
+                "issuer": issuer.did,
+                "credentialSubject": subject,
+            })
+        };
+        let witnessed = sign_as(
+            &issuer,
+            credential(
+                "StatementCredential",
+                json!({ "id": applicant.did, "predicate": dtg_credentials::WITNESSED_V1 }),
+            ),
+        )
+        .await;
+        let other = sign_as(
+            &issuer,
+            credential("IdentityCredential", json!({ "id": applicant.did })),
+        )
+        .await;
+        let logged = crate::test_support::CapturedWarnings::start();
+        let mut credentials = vec![witnessed; CAP + 2];
+        credentials.push(other);
+        let vp = json!({ "verifiableCredential": credentials });
+        let read = verify_embedded_credentials(&vtc.state, &applicant.did, &vp, SystemTime::now())
+            .await
+            .unwrap();
+        assert_eq!(read.len(), 1, "only the other credential");
+        let text = logged.text();
+        let lines = |of: &str| text.lines().filter(|l| l.contains(of)).count();
+        assert_eq!(
+            lines("presented witness credential does not count here"),
+            CAP,
+            "{text}"
+        );
+        assert_eq!(lines("past the per-presentation cap"), 2, "{text}");
     }
 }

@@ -72,7 +72,7 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_vc::VerifiableCredential;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 use vtc_audit::{AuditEvent, PersonhoodAssertedData, PersonhoodRevokedData};
 use vti_common::error::AppError;
@@ -147,17 +147,18 @@ async fn store_challenge(
     state.passkey_ks.insert(key, challenge).await
 }
 
+/// Read and remove a challenge in one step: of any number of assertions made
+/// with it at once, one gets it.
 async fn take_challenge(
     state: &AppState,
     id: Uuid,
 ) -> Result<Option<PersonhoodChallenge>, AppError> {
-    let key = challenge_key(id);
-    let raw = state.passkey_ks.get_raw(key.clone()).await?;
-    let Some(bytes) = raw else { return Ok(None) };
-    let challenge: PersonhoodChallenge = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Internal(format!("PersonhoodChallenge decode: {e}")))?;
-    state.passkey_ks.remove(key).await?;
-    Ok(Some(challenge))
+    let Some(bytes) = state.passkey_ks.take_raw(challenge_key(id)).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| AppError::Internal(format!("PersonhoodChallenge decode: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +331,10 @@ pub(crate) async fn assert_inner(
         ))
         .into());
     }
+    // 1b. Its size, before anything it names is fetched and before the
+    //     challenge is spent, so a smaller one can be sent with the same.
+    refuse_oversized(presentation)
+        .map_err(|e| TaskError::declared(ASSERT_ERR_PRESENTATION_INVALID, e))?;
     // Unknown (or already spent) and expired are both `challengeExpired`: the
     // remedy is the same — open a new personhood/challenge.
     let chal = take_challenge(state, challenge_id).await?.ok_or_else(|| {
@@ -410,7 +415,14 @@ pub(crate) async fn assert_inner(
     // 5a. The policy input: the credentials that verify, with the host's
     //     witness binding verdict attached. Everything below reads this, never
     //     the presentation.
-    let vp_claims = policy_projection(state, member_did, presentation, evidence).await;
+    let vp_claims = policy_projection(
+        state,
+        member_did,
+        signer.issuer_did(),
+        presentation,
+        evidence,
+    )
+    .await;
 
     // 6. Run personhood.rego.
     let allow =
@@ -805,6 +817,48 @@ async fn reject_unaccepted_statements(
     Ok(())
 }
 
+/// The most credentials one assertion may carry. Each can cost a DID resolution
+/// and a status list fetch; an honest assertion carries a few.
+const MAX_CREDENTIALS_PER_ASSERTION: usize = 32;
+
+/// Refuse a presentation past what one assertion may carry: the size and the
+/// number of witness statements a join presentation is held to, and
+/// [`MAX_CREDENTIALS_PER_ASSERTION`]. Reads the document only.
+fn refuse_oversized(presentation: &JsonValue) -> Result<(), AppError> {
+    let size = serde_json::to_vec(presentation)
+        .map_err(|e| AppError::Internal(format!("presentation serialize: {e}")))?
+        .len();
+    if size > crate::join::JOIN_REQUEST_VP_MAX_BYTES {
+        return Err(AppError::Validation(format!(
+            "the presentation exceeds {} bytes (got {size})",
+            crate::join::JOIN_REQUEST_VP_MAX_BYTES
+        )));
+    }
+    let Some(credentials) = presentation
+        .get("verifiableCredential")
+        .and_then(JsonValue::as_array)
+    else {
+        return Ok(());
+    };
+    if credentials.len() > MAX_CREDENTIALS_PER_ASSERTION {
+        return Err(AppError::Validation(format!(
+            "the presentation carries {} credentials; at most {MAX_CREDENTIALS_PER_ASSERTION} \
+             are accepted in one assertion",
+            credentials.len()
+        )));
+    }
+    crate::credentials::witness::refuse_excess_witness_statements(credentials)
+}
+
+/// Whether `vc` names this community as its issuer and was left out because
+/// its status could not be read: the VTC cannot reach its own status list, and
+/// no member can mend that.
+fn own_status_unread(vc: &JsonValue, community_did: &str, reason: &str) -> bool {
+    let issuer = &vc["issuer"];
+    reason == crate::join::criteria::STATUS_UNREAD
+        && issuer.as_str().or_else(|| issuer["id"].as_str()) == Some(community_did)
+}
+
 /// `presentation` with only the credentials that verify, each held to what a
 /// credential in a join request is held to
 /// ([`verify_one_credential`](crate::join::criteria::verify_one_credential)):
@@ -815,6 +869,7 @@ async fn reject_unaccepted_statements(
 /// the rest: the decision is made on what did verify.
 async fn verified_presentation(
     member_did: &str,
+    community_did: &str,
     presentation: &JsonValue,
     resolver: &dyn vti_common::auth::PurposeVmResolver,
     fetcher: &dyn crate::recognition::StatusListFetcher,
@@ -832,12 +887,26 @@ async fn verified_presentation(
             .await
         {
             Ok(_) => verified.push(vc.clone()),
-            Err(reason) => warn!(
-                member = %member_did,
-                credential = vc.get("id").and_then(JsonValue::as_str).unwrap_or("<no id>"),
-                %reason,
-                "presented credential did not verify — it is no personhood evidence"
-            ),
+            Err(reason) => {
+                warn!(
+                    member = %member_did,
+                    credential = vc.get("id").and_then(JsonValue::as_str).unwrap_or("<no id>"),
+                    %reason,
+                    "presented credential did not verify — it is no personhood evidence"
+                );
+                if own_status_unread(vc, community_did, &reason) {
+                    error!(
+                        list = vc
+                            .pointer("/credentialStatus/statusListCredential")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("<none>"),
+                        "this community's own status list could not be read, so no identity \
+                         check it issued counts and members see only a refusal: this host must \
+                         reach the list's address over https, at a public IP address — check its \
+                         DNS and outbound access"
+                    );
+                }
+            }
         }
     }
     let mut out = presentation.clone();
@@ -871,11 +940,13 @@ async fn verified_presentation(
 async fn policy_projection(
     state: &AppState,
     member_did: &str,
+    community_did: &str,
     presentation: &JsonValue,
     evidence: &[crate::credentials::witness::OutcomeEvidence],
 ) -> JsonValue {
     let verified = verified_presentation(
         member_did,
+        community_did,
         presentation,
         &crate::credentials::vm_resolver::DidVmResolver::new(state.did_resolver.clone()),
         &crate::join::ops::present::credential_status_fetcher(state),
@@ -1415,13 +1486,14 @@ mod witness_binding_tests {
         presentation: &JsonValue,
         evidence: &[OutcomeEvidence],
     ) -> JsonValue {
-        policy_projection(&vtc.state, ALICE, presentation, evidence).await["credentials"][0]
-            ["witness_binding"]
+        policy_projection(&vtc.state, ALICE, COMMUNITY, presentation, evidence).await["credentials"]
+            [0]["witness_binding"]
             .clone()
     }
 
     async fn decide(vtc: &TestVtc, presentation: &JsonValue, evidence: &[OutcomeEvidence]) -> bool {
-        let vp_claims = policy_projection(&vtc.state, ALICE, presentation, evidence).await;
+        let vp_claims =
+            policy_projection(&vtc.state, ALICE, COMMUNITY, presentation, evidence).await;
         evaluate_personhood_assert(&vtc.state, ALICE, COMMUNITY, &vp_claims)
             .await
             .expect("evaluate")
@@ -1579,7 +1651,8 @@ mod witness_binding_tests {
             (ALICE, &unsigned, false),
             (BOB, &vp, false),
         ] {
-            let claims = policy_projection(&vtc.state, member, presented, &evidence).await;
+            let claims =
+                policy_projection(&vtc.state, member, COMMUNITY, presented, &evidence).await;
             assert_eq!(
                 claims["credentials"].as_array().unwrap().len(),
                 usize::from(counts),
@@ -1695,7 +1768,21 @@ mod evidence_tests {
         async fn asserts(&self, credentials: &[JsonValue]) -> Result<(), String> {
             let state = &self.vtc.state;
             let did = &self.member.did;
-            let challenge = challenge_inner(state, did)
+            let vp = self.presents(credentials).await;
+            let answer = assert_inner(state, did, &vp, &[]).await;
+            let marked = get_member(&state.members_ks, did)
+                .await
+                .unwrap()
+                .unwrap()
+                .personhood;
+            assert_eq!(answer.is_ok(), marked, "{:?}", answer.err());
+            answer.map(|_| ()).map_err(|e| format!("{e:?}"))
+        }
+
+        /// `credentials` presented by the member for a fresh challenge.
+        async fn presents(&self, credentials: &[JsonValue]) -> JsonValue {
+            let did = &self.member.did;
+            let challenge = challenge_inner(&self.vtc.state, did)
                 .await
                 .unwrap()
                 .challenge_id
@@ -1717,14 +1804,7 @@ mod evidence_tests {
             .await
             .unwrap();
             vp["proof"] = serde_json::to_value(proof).unwrap();
-            let answer = assert_inner(state, did, &vp, &[]).await;
-            let marked = get_member(&state.members_ks, did)
-                .await
-                .unwrap()
-                .unwrap()
-                .personhood;
-            assert_eq!(answer.is_ok(), marked, "{:?}", answer.err());
-            answer.map(|_| ()).map_err(|e| format!("{e:?}"))
+            vp
         }
 
         async fn activate(&self, rego: &str) {
@@ -1874,6 +1954,7 @@ mod evidence_tests {
         for (revoked, counts) in [(false, true), (true, false)] {
             let read = verified_presentation(
                 &fix.member.did,
+                &fix.community.did,
                 &vp,
                 &resolver,
                 &Listed(revoked),
@@ -1966,5 +2047,136 @@ mod evidence_tests {
             .await
             .expect("signed by the accepted provider");
         assert_eq!(holder().await.unwrap().member_did, fix.member.did);
+    }
+
+    /// A challenge is good for one assertion, however many arrive at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_challenge_is_spent_by_one_assertion() {
+        let fix = fixture().await;
+        let check = sign_as(&fix.community, fix.check_of(&fix.member.did)).await;
+        let vp = fix.presents(&[check]).await;
+        let answers = futures_util::future::join_all((0..16).map(|_| {
+            let (state, did, vp) = (fix.vtc.state.clone(), fix.member.did.clone(), vp.clone());
+            tokio::spawn(async move { assert_inner(&state, &did, &vp, &[]).await.is_ok() })
+        }))
+        .await;
+        let accepted = answers.into_iter().filter(|a| *a.as_ref().unwrap()).count();
+        assert_eq!(accepted, 1);
+    }
+
+    /// An assertion past its limits is refused before a credential is looked
+    /// at, and its challenge is still good for a smaller one.
+    #[tokio::test]
+    async fn an_oversized_assertion_is_refused_unread() {
+        let fix = fixture().await;
+        let check = sign_as(&fix.community, fix.check_of(&fix.member.did)).await;
+        let mut witnessed = fix.check_of(&fix.member.did);
+        witnessed["credentialSubject"]["predicate"] = json!(dtg_credentials::WITNESSED_V1);
+        let mut large = check.clone();
+        large["note"] = json!("a".repeat(crate::join::JOIN_REQUEST_VP_MAX_BYTES));
+        for (credentials, names) in [
+            (
+                vec![check.clone(); MAX_CREDENTIALS_PER_ASSERTION + 1],
+                "33 credentials",
+            ),
+            (vec![witnessed; 17], "17 witness statements"),
+            (vec![large], "exceeds 262144 bytes"),
+        ] {
+            let mut vp = fix.presents(&credentials).await;
+            // Not signed any more, which would be found out only later.
+            vp["proof"]["proofValue"] = json!("z1");
+            let refusal = assert_inner(&fix.vtc.state, &fix.member.did, &vp, &[])
+                .await
+                .err()
+                .map(|e| format!("{e:?}"))
+                .unwrap_or_default();
+            assert!(refusal.contains(names), "{names}: {refusal}");
+            let challenge = vp["nonce"].as_str().unwrap().parse().unwrap();
+            assert!(
+                take_challenge(&fix.vtc.state, challenge)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{names}: the challenge is not spent"
+            );
+        }
+        fix.asserts(&vec![check; MAX_CREDENTIALS_PER_ASSERTION])
+            .await
+            .expect("at the limit");
+    }
+
+    /// The operator is told when the community cannot read its own status list,
+    /// and not when it is another issuer's.
+    #[tokio::test]
+    async fn an_unreadable_status_list_of_our_own_is_named_in_the_log() {
+        let fix = fixture().await;
+        let own = format!("{}-own", LIST.replace("https", "http"));
+        let other = Party::new();
+        for (issuer, told) in [(&fix.community, true), (&other, false)] {
+            let mut check = fix.check_of(&fix.member.did);
+            check["issuer"] = json!(issuer.did);
+            check["credentialStatus"] = json!({
+                "type": "BitstringStatusListEntry",
+                "statusPurpose": "revocation",
+                "statusListIndex": "4",
+                "statusListCredential": own,
+            });
+            let check = sign_as(issuer, check).await;
+            let logged = crate::test_support::CapturedWarnings::start();
+            fix.asserts(&[check]).await.unwrap_err();
+            let text = logged.text();
+            let line = text
+                .lines()
+                .find(|l| l.contains("this community's own status list could not be read"));
+            assert_eq!(line.is_some_and(|l| l.contains(&own)), told, "{text}");
+        }
+    }
+
+    /// Once its binding is released, a member needs a new one: a community that
+    /// admits a person once does not take the check alone.
+    #[tokio::test]
+    async fn a_released_binding_no_longer_stands_for_a_member() {
+        let fix = fixture().await;
+        let mut profile = CommunityProfile::new(&fix.community.did, "Acme");
+        profile.personhood = PersonhoodGovernance {
+            real_human: true,
+            single_membership: true,
+            accepted_idvps: vec!["did:web:provider.example".into()],
+            governance_framework_url: None,
+        };
+        let state = &fix.vtc.state;
+        store_profile(&state.community_ks, &profile).await.unwrap();
+        crate::members::pseudonym::claim(
+            &state.members_ks,
+            &fix.community.did,
+            "person-1",
+            &fix.member.did,
+        )
+        .await
+        .unwrap();
+        let check = sign_as(&fix.community, fix.check_of(&fix.member.did)).await;
+        fix.asserts(std::slice::from_ref(&check))
+            .await
+            .expect("the check, and a binding");
+        for binding in crate::members::pseudonym::bindings(&state.members_ks)
+            .await
+            .unwrap()
+        {
+            assert!(
+                crate::members::pseudonym::release_binding(&state.members_ks, binding)
+                    .await
+                    .unwrap()
+            );
+        }
+        let vp = fix.presents(&[check]).await;
+        let refusal = assert_inner(state, &fix.member.did, &vp, &[])
+            .await
+            .err()
+            .map(|e| format!("{e:?}"))
+            .unwrap_or_default();
+        assert!(
+            refusal.contains("personhood-pseudonym-missing"),
+            "{refusal}"
+        );
     }
 }
