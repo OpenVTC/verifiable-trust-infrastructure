@@ -59,7 +59,7 @@ const MESSAGE_PICKUP_STATUS_TYPE: &str = vti_common::inbox::PICKUP_STATUS_TYPE;
 // connected, which is the VTC receiving nothing, it reconnects the socket
 // (bounded by a `ReconnectGovernor`). Frames the VTC cannot unpack are deleted
 // by the messaging SDK (`with_delete_unprocessable`), which keeps one sent to
-// a key the VTC has not loaded; the VTC only counts them.
+// a key the VTC has not loaded for an hour; the VTC only counts them.
 
 /// Capacity of the SDK's unprocessable-frame channel. Reports only — the SDK
 /// decides each frame's fate whether or not anyone reads this, and a lagging
@@ -273,10 +273,10 @@ async fn build_messaging(
     // configure; the shared adapter lives in `vti_common::relationship_store`.
     // Frames the SDK cannot unpack are deleted by the SDK itself — the one
     // owner of that decision (see `vti_common::inbox`): at once when the bytes
-    // are bad, after an hour of repeats when the failure looked transient, and
-    // never when the frame was sent to a key the VTC has not loaded. Stated
-    // here rather than left to the default because the VTC relies on it. The
-    // channel only feeds the count `/diagnostics` reports.
+    // are bad, and after an hour of repeats when the failure looked transient or
+    // the frame was sent to a key the VTC has not loaded. Stated here rather
+    // than left to the default because the VTC relies on it. The channel only
+    // feeds the count `/diagnostics` reports.
     let atm_config_builder = ATMConfig::builder()
         .with_delete_unprocessable(true)
         .with_unprocessable_message_channel(UNPROCESSABLE_CHANNEL_CAPACITY);

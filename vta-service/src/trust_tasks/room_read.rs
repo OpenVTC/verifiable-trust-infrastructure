@@ -399,6 +399,10 @@ async fn read(
     match keys {
         Keys::One(key) => {
             let mut results = reader.read_all(&[key], None).await;
+            // The host was asked, and the room looked up: before it is recorded as read.
+            if let Err(e) = crate::auth::standing::recheck(auth).await {
+                return app_error_to_reject(doc, e);
+            }
             match results.pop() {
                 Some(Answer::Read { mut fields, ext }) => {
                     super::room_group::record_purpose(
@@ -430,6 +434,9 @@ async fn read(
         }
         Keys::Many(keys) => {
             let answers = reader.read_all(&keys, Some(budget)).await;
+            if let Err(e) = crate::auth::standing::recheck(auth).await {
+                return app_error_to_reject(doc, e);
+            }
             let not_attempted = {
                 use vti_specs::rooms::keys::read::v0_2::error_codes::NOT_ATTEMPTED;
                 json!({

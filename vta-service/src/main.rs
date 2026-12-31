@@ -1,3 +1,8 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -47,6 +52,7 @@ mod import_did;
 mod key_roles_cli;
 mod keys_cli;
 mod proof_sets_cli;
+mod room_floors_cli;
 mod services_cli;
 #[cfg(feature = "setup")]
 mod setup_wizard;
@@ -439,6 +445,50 @@ enum Commands {
     ProofSets {
         #[command(subcommand)]
         command: ProofSetsCommands,
+    },
+    /// Find and repair a room epoch floor that keeps a member from reading what
+    /// it writes, offline.
+    ///
+    /// Earlier versions took a floor from the member's own client. One
+    /// above the epoch the member's group is at refuses even the room's current
+    /// records, and nothing online lowers a floor.
+    /// Daemon must be stopped; `repair` is refused when sealed.
+    RoomFloors {
+        #[command(subcommand)]
+        command: RoomFloorsCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoomFloorsCommands {
+    /// List the members whose floor is above the epoch their group is at.
+    List,
+    /// Lower one member's floor (audited).
+    ///
+    /// Only a floor above the epoch the member's group is at, and not of a
+    /// member that was removed from the room: any other may be the room
+    /// administrator's prune, which is not undone here. A member that is only
+    /// behind its room needs no repair: let it catch up first. Until the VTA
+    /// fetches from the room's host again, it no longer knows of a
+    /// prune. Key links the floor discarded are not restored by this.
+    Repair {
+        /// The room's DID (`vta room-floors list`).
+        #[arg(long)]
+        room: String,
+        /// The member's DID in the room (`vta room-floors list`).
+        #[arg(long)]
+        member: String,
+        /// The new floor, below the epoch the group is at. 0, no floor, lets
+        /// the host serve all it still has; give the room's own floor if you
+        /// know it.
+        #[arg(long, default_value_t = 0, value_name = "EPOCH")]
+        to: u32,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -2162,7 +2212,7 @@ async fn main() {
                     None => setup_wizard::run_setup_wizard(cli.config).await,
                 };
                 if let Err(e) = result {
-                    eprintln!("Setup failed: {e}");
+                    vti_common::terminal::report_failure(&format!("Setup failed: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2427,7 +2477,7 @@ async fn main() {
                     scid_also_known_as,
                 };
                 if let Err(e) = did_webvh::run_create_did_webvh(args).await {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2460,7 +2510,7 @@ async fn main() {
                     admin,
                 };
                 if let Err(e) = did_peer::run_create_did_peer(args).await {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2872,6 +2922,26 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Some(Commands::RoomFloors { command }) => {
+            // SEALED CHECK: repair writes the member's floor.
+            if !matches!(command, RoomFloorsCommands::List) {
+                check_seal(&cli.config).await;
+            }
+            let result = match command {
+                RoomFloorsCommands::List => room_floors_cli::run_list(cli.config).await,
+                RoomFloorsCommands::Repair {
+                    room,
+                    member,
+                    to,
+                    reason,
+                    yes,
+                } => room_floors_cli::run_repair(cli.config, room, member, to, reason, yes).await,
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
         Some(Commands::ProofSets { command }) => {
             let result = match command {
                 ProofSetsCommands::List => proof_sets_cli::run_list(cli.config).await,
@@ -3038,7 +3108,7 @@ async fn main() {
             let mut config = match AppConfig::load(cli.config) {
                 Ok(config) => config,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     eprintln!();
                     eprintln!("To set up a new VTA instance, run:");
                     eprintln!("  vta setup");
@@ -3312,7 +3382,7 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
         }
     };
     if let Err(e) = result {
-        eprintln!("Error: {e}");
+        vti_common::terminal::report_failure(&format!("Error: {e}"));
         std::process::exit(1);
     }
 }
@@ -3466,18 +3536,7 @@ async fn run_bootstrap_admin(
     let existing_super_admins: Vec<_> = entries.iter().filter(|e| e.is_super_admin()).collect();
 
     if !existing_super_admins.is_empty() {
-        eprintln!(
-            "WARNING: {} existing super admin(s) found:",
-            existing_super_admins.len()
-        );
-        for admin in &existing_super_admins {
-            eprintln!(
-                "  - {} ({})",
-                admin.did,
-                admin.label.as_deref().unwrap_or("no label")
-            );
-        }
-        eprintln!();
+        acl_cli::show_super_admins(&existing_super_admins);
         eprintln!("Proceeding will add another super admin and seal the VTA.");
         eprintln!("Press Ctrl+C to cancel, or Enter to continue...");
         let mut buf = String::new();
@@ -3718,9 +3777,9 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
     eprintln!();
 
     for admin in &admins {
-        eprintln!("Admin DID: {}", admin.did);
+        eprintln!("Admin DID: {}", vti_common::terminal::shown(&admin.did));
         if let Some(label) = &admin.label {
-            eprintln!("  Label: {label}");
+            eprintln!("  Label: {}", vti_common::terminal::shown(label));
         }
 
         // For did:key admins, reconstruct the credential
@@ -3733,7 +3792,10 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
                     eprintln!("  {credential}");
                 }
                 Err(e) => {
-                    eprintln!("  Could not reconstruct credential: {e}");
+                    eprintln!(
+                        "  Could not reconstruct credential: {e}",
+                        e = vti_common::terminal::shown(&e.to_string())
+                    );
                 }
             }
         }

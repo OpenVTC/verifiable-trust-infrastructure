@@ -13,6 +13,7 @@ use super::*;
 use crate::operations::findtime as ftop;
 use crate::operations::notifications::{HeldRecord, HeldState};
 use crate::operations::persona::test_fixture as personas;
+use crate::operations::poll_answering::{self as polls, POLL_ANSWER_TYPE, POLL_SHOW_TYPE};
 use crate::test_support::admin_claims_for_context;
 
 const CTX: &str = "friends";
@@ -479,6 +480,13 @@ async fn vti_pev_060_the_choice_per_host() {
 
 // ─── end to end: two VTAs ────────────────────────────────────────────────
 
+/// Something done at one moment of a test.
+type Done = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// What happens once the host has decided on its next request of this type, before its
+/// answer arrives.
+type Meanwhile = Arc<Mutex<Option<(&'static str, Done)>>>;
+
 /// The host VTA behind a loopback port, answering `vta/findtime/invitee/*` with its own handlers
 /// as the collector would — the sender taken as proven — signed as the host persona.
 struct HostVta {
@@ -487,6 +495,34 @@ struct HostVta {
     did: String,
     doc: Value,
     received: Arc<Mutex<Vec<Value>>>,
+    meanwhile: Meanwhile,
+}
+
+impl HostVta {
+    fn meanwhile(&self, ty: &'static str, done: impl Future<Output = ()> + Send + 'static) {
+        *self.meanwhile.lock().unwrap() = Some((ty, Box::pin(done)));
+    }
+
+    fn sent(&self, ty: &str) -> usize {
+        let received = self.received.lock().unwrap();
+        received.iter().filter(|d| d["type"] == ty).count()
+    }
+}
+
+/// A community's answer about a poll, open with one time; it takes any answer.
+fn about_a_poll(got: &Value) -> Value {
+    let payload = if got["type"] == POLL_SHOW_TYPE {
+        json!({ "poll": { "pollId": got["payload"]["pollId"], "state": "open",
+                          "slots": [slot("sat-am", &day(4, 10))] } })
+    } else {
+        json!({})
+    };
+    json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": format!("{}#response", got["type"].as_str().unwrap()),
+        "issuer": got["recipient"], "threadId": got["id"],
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(), "payload": payload,
+    })
 }
 
 async fn start_host() -> HostVta {
@@ -495,6 +531,8 @@ async fn start_host() -> HostVta {
     let port = listener.local_addr().unwrap().port();
     let received = Arc::new(Mutex::new(Vec::new()));
     let log = received.clone();
+    let meanwhile = Meanwhile::default();
+    let happens = meanwhile.clone();
     let host_state = state.clone();
     let host_did = did.clone();
     let app = axum::Router::new().route(
@@ -503,6 +541,7 @@ async fn start_host() -> HostVta {
             let state = host_state.clone();
             let host = host_did.clone();
             let log = log.clone();
+            let happens = happens.clone();
             async move {
                 let got: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                 log.lock().unwrap().push(got.clone());
@@ -514,12 +553,20 @@ async fn start_host() -> HostVta {
                     sender: &sender,
                 };
                 let ty = got["type"].as_str().unwrap_or_default();
-                let out = if ty == uris::TASK_VTA_FINDTIME_INVITEE_SHOW_0_1 {
-                    handle_invitee_show(&state, &c, doc).await
+                let mut reply = if ty == uris::TASK_VTA_FINDTIME_INVITEE_SHOW_0_1 {
+                    body(&handle_invitee_show(&state, &c, doc).await)
+                } else if [POLL_SHOW_TYPE, POLL_ANSWER_TYPE].contains(&ty) {
+                    about_a_poll(&got)
                 } else {
-                    handle_invitee_answer(&state, &c, doc).await
+                    body(&handle_invitee_answer(&state, &c, doc).await)
                 };
-                let mut reply: Value = serde_json::from_slice(&out.body).unwrap();
+                let now = {
+                    let mut happens = happens.lock().unwrap();
+                    happens.take_if(|(at, _)| *at == ty)
+                };
+                if let Some((_, done)) = now {
+                    done.await;
+                }
                 reply["recipient"] = json!(sender);
                 let signed = crate::operations::room_act::sign_as(
                     &state,
@@ -555,6 +602,7 @@ async fn start_host() -> HostVta {
         did,
         doc,
         received,
+        meanwhile,
     }
 }
 
@@ -913,4 +961,153 @@ async fn vti_pev_063_what_cannot_be_read_or_answered() {
     )
     .await;
     assert_eq!(code(&out), "vta/findtime/invited/answer:hostRefused");
+}
+
+/// VTI-PEV-060, 062: what the principal does while the agent asks the host stands. An answer
+/// of their own stops the agent, and a choice turned off is obeyed from then on.
+#[tokio::test]
+async fn vti_pev_062_what_the_principal_does_meanwhile_stands() {
+    let show = uris::TASK_VTA_FINDTIME_INVITEE_SHOW_0_1;
+    let answer = uris::TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1;
+    // (while the host is asked for, the principal, answers the agent sends)
+    for (at, does, sends) in [
+        (show, "nothing", 1),
+        (show, "answers", 0),
+        (show, "turns it off", 0),
+        (answer, "answers", 1),
+    ] {
+        let host = start_host().await;
+        let (guest, _gd, me) = invitee_vta(&host).await;
+        befriend(&host.state, &host.did, &me).await;
+        let made = ok(&create(&host.state, &host.did, &[&me], "visible").await);
+        let id = made["request"]["requestId"].as_str().unwrap().to_string();
+        let r = ftop::get(&host.state.calendar_ks, CTX, &id).await;
+        hold(&guest, &r.unwrap().unwrap(), &me).await;
+        let choice = |enabled| ftop::Setting {
+            context_id: CTX.into(),
+            host: host.did.clone(),
+            enabled,
+            also_count: Vec::new(),
+            updated_by: "test".into(),
+            updated_at: crate::clock::now(),
+        };
+        ftop::set_setting(&guest.calendar_ks, &choice(true))
+            .await
+            .unwrap();
+        let (state, off) = (guest.clone(), choice(false));
+        let answers = task(
+            uris::TASK_VTA_FINDTIME_INVITED_ANSWER_0_1,
+            json!({ "contextId": CTX, "host": host.did, "requestId": id,
+                    "answers": [{ "slotId": "sat-am", "choice": "no" }] }),
+        );
+        host.meanwhile(at, async move {
+            match does {
+                "answers" => {
+                    let auth = admin_claims_for_context(CTX);
+                    ok(&handle_invited_answer(&state, &auth, answers).await);
+                }
+                "turns it off" => ftop::set_setting(&state.calendar_ks, &off).await.unwrap(),
+                _ => {}
+            }
+        });
+        let now = crate::clock::now();
+        ftop::settle_invitee(&guest, CTX, now).await.unwrap();
+
+        let own = usize::from(does == "answers");
+        assert_eq!(host.sent(answer), sends + own, "{does} at {at}");
+        let by = ftop::held(&guest, CTX).await.unwrap()[0]
+            .answered_by
+            .clone();
+        let expected = match does {
+            "answers" => "invitee",
+            "turns it off" => "none",
+            _ => "agent",
+        };
+        assert_eq!(by, expected, "{does} at {at}");
+        // Nor is it answered at the next pass, whatever that finds.
+        ftop::settle_invitee(&guest, CTX, now).await.unwrap();
+        assert_eq!(host.sent(answer), sends + own, "{does} at {at}");
+    }
+}
+
+/// VTI-CAL-062: a poll is answered as the principal chose when the community has shown it,
+/// not as they had chosen before it was asked.
+#[tokio::test]
+async fn vti_cal_062_a_choice_turned_off_meanwhile_answers_no_poll() {
+    use vta_vault::model::{CredentialFormat, CredentialStatus, StoredCredential};
+    for turned_off in [false, true] {
+        let host = start_host().await;
+        let (guest, _gd, me) = invitee_vta(&host).await;
+        let membership = StoredCredential {
+            id: "membership".into(),
+            format: CredentialFormat::EddsaJcs2022,
+            types: vec!["MembershipCredential".into()],
+            schema_id: None,
+            community_did: Some(host.did.clone()),
+            context_id: Some(CTX.into()),
+            subject_did: Some(me.clone()),
+            issuer_did: Some(host.did.clone()),
+            purpose: None,
+            status: CredentialStatus::Valid,
+            valid_from: None,
+            valid_until: None,
+            received_at: "2026-01-01T00:00:00Z".into(),
+            source: None,
+            tags: Default::default(),
+            body: b"{}".to_vec(),
+            lifecycle: vti_common::vault::VaultStatus::Active,
+            archived_at: None,
+            deleted_at: None,
+            grace_until: None,
+        };
+        vta_vault::storage::put(&guest.vault_ks, &membership)
+            .await
+            .unwrap();
+        let held = HeldRecord {
+            record_id: "rec_poll".into(),
+            context_id: CTX.into(),
+            addressee: me.clone(),
+            originator: host.did.clone(),
+            relayed_by: Vec::new(),
+            delivered_by: host.did.clone(),
+            notification: json!({ "subject": { "heldBy": host.did,
+                                               "id": "pol_TheGardenPoll0000001" } }),
+            revision: 1,
+            kind: vta_sdk::notifications::KIND_SCHEDULING_POLL.into(),
+            held_by: host.did.clone(),
+            withdrawn: false,
+            valid_until: None,
+            state: HeldState::Active,
+            received_at: crate::clock::now(),
+            dismissed_at: None,
+            lapsed_at: None,
+            document: json!({}),
+        };
+        guest
+            .notifications_ks
+            .insert(format!("held:{CTX}\0rec_poll"), &held)
+            .await
+            .unwrap();
+        let choice = |enabled| polls::PollChoice {
+            context_id: CTX.into(),
+            community: host.did.clone(),
+            enabled,
+            also_count: Vec::new(),
+            updated_by: "test".into(),
+            updated_at: crate::clock::now(),
+        };
+        polls::set_choice(&guest.calendar_ks, &choice(true))
+            .await
+            .unwrap();
+        let (state, now_chosen) = (guest.clone(), choice(!turned_off));
+        host.meanwhile(POLL_SHOW_TYPE, async move {
+            polls::set_choice(&state.calendar_ks, &now_chosen)
+                .await
+                .unwrap();
+        });
+        let answered = polls::settle(&guest, CTX, crate::clock::now()).await;
+        assert_eq!(host.sent(POLL_SHOW_TYPE), 1);
+        assert_eq!(answered.unwrap(), usize::from(!turned_off));
+        assert_eq!(host.sent(POLL_ANSWER_TYPE), usize::from(!turned_off));
+    }
 }

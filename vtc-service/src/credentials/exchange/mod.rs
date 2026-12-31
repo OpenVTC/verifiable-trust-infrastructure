@@ -44,3 +44,4 @@ pub use verify::{
     parse_sd_jwt_presentation, verify_presentation, verify_presentation_entry,
     verify_presentation_with_anchors, verify_vp_token, verify_vp_token_with_anchors,
 };
+pub(crate) use verify::{is_bbs_2023_presentation, same_did, subject_is, verify_vp_token_from};

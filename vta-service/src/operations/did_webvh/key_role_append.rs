@@ -1507,15 +1507,22 @@ pub async fn apply_for(
                     // serves publicly, unsigned: a `did/info` would be signed
                     // with the level-1 key, which a host serving the raise no
                     // longer lists (#3342 review, L1).
-                    let confirmed = if own_ask.is_some() {
-                        super::own_raise::host_serves_log(&head.record.did, &head.log, &full_log)
-                            .await
-                    } else {
-                        matches!(
+                    // Any other identity's host is asked first, and its public
+                    // log read when it does not name the entry: a hosting
+                    // service whose own DID this entry changes can serve the
+                    // entry and yet sign no answer with a key it lists.
+                    let named = own_ask.is_none()
+                        && matches!(
                             host_head(deps, &head.record).await,
                             Ok(Some(v)) if v == entry.version_id
+                        );
+                    let confirmed = named
+                        || super::own_raise::host_serves_log(
+                            &head.record.did,
+                            &head.log,
+                            &full_log,
                         )
-                    };
+                        .await;
                     if !confirmed {
                         return Err(AppendError::PublishUnconfirmed(e));
                     }

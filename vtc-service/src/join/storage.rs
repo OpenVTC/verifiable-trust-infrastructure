@@ -21,6 +21,34 @@ pub const JOIN_REQUEST_VP_MAX_BYTES: usize = 256 * 1024;
 /// Hard cap on `JoinRequest.extensions`.
 pub const JOIN_REQUEST_EXTENSIONS_MAX_BYTES: usize = 16 * 1024;
 
+/// The most credentials one presentation may carry, in a join request and in a
+/// personhood assertion. Each can cost a DID resolution and a status list
+/// fetch; an honest presentation carries a few.
+pub(crate) const MAX_CREDENTIALS_PER_PRESENTATION: usize = 32;
+
+/// Refuse `presentations`, the parts of one answer, when together they carry
+/// more than [`MAX_CREDENTIALS_PER_PRESENTATION`] credentials. Reads the
+/// documents only: one with no `verifiableCredential` list is one credential.
+pub(crate) fn refuse_excess_credentials<'a>(
+    presentations: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Result<(), String> {
+    let count: usize = presentations
+        .into_iter()
+        .map(|p| {
+            p.get("verifiableCredential")
+                .and_then(serde_json::Value::as_array)
+                .map_or(1, Vec::len)
+        })
+        .sum();
+    if count > MAX_CREDENTIALS_PER_PRESENTATION {
+        return Err(format!(
+            "the presentation carries {count} credentials; at most \
+             {MAX_CREDENTIALS_PER_PRESENTATION} are accepted"
+        ));
+    }
+    Ok(())
+}
+
 const PREFIX: &[u8] = b"join_requests:";
 
 fn key(id: Uuid) -> Vec<u8> {
@@ -191,12 +219,24 @@ pub struct StoredWalletEvidence {
 }
 
 impl StoredWalletEvidence {
-    /// Every recorded credential, each scoped to its own criterion.
+    /// Every recorded credential, each scoped to its own criterion. An
+    /// `ldp_vc` whose subject is not the holder that presented it is left out:
+    /// a session answered today refuses one, and evidence recorded earlier is
+    /// read by the same rule.
     pub fn presented(&self) -> Vec<crate::join::criteria::PresentedCredential> {
         self.items
             .iter()
             .flat_map(|i| {
-                crate::join::criteria::presented_from_wallet(&i.requirements_digest, &i.credentials)
+                let own: Vec<_> = i
+                    .credentials
+                    .iter()
+                    .filter(|c| {
+                        c.format != crate::join::criteria::LDP_VC_FORMAT
+                            || crate::credentials::exchange::subject_is(&c.claims, &i.holder)
+                    })
+                    .cloned()
+                    .collect();
+                crate::join::criteria::presented_from_wallet(&i.requirements_digest, &own)
             })
             .collect()
     }
@@ -421,6 +461,49 @@ mod tests {
 
     fn fresh(applicant: &str) -> JoinRequest {
         JoinRequest::new(applicant, serde_json::json!({"vp":"placeholder"}))
+    }
+
+    /// Recorded evidence is read by the rule a session answers under: an
+    /// `ldp_vc` counts when its subject is the holder that presented it. An
+    /// SD-JWT VC is bound by its confirmation key, whatever its claims say.
+    #[test]
+    fn recorded_wallet_evidence_counts_only_for_its_subject() {
+        use crate::join::criteria::{LDP_VC_FORMAT, SD_JWT_VC_FORMAT};
+        let credential = |format: &str, claims| crate::oid4vp::session::EvidenceCredential {
+            credential_query_id: "q".into(),
+            format: format.into(),
+            issuer: "did:web:issuer.example".into(),
+            vct: Some("EmployeeCredential".into()),
+            claims,
+            issuer_authority_key_ids: Vec::new(),
+        };
+        let counted = |c| {
+            StoredWalletEvidence {
+                items: vec![WalletEvidenceItem {
+                    session_id: "s".into(),
+                    requirements_digest: "zD".into(),
+                    holder: "did:key:zHolder".into(),
+                    credentials: vec![c],
+                    presented_at: vti_rooms::clock::now(),
+                }],
+            }
+            .presented()
+            .len()
+        };
+        let about = |id: &str| serde_json::json!({ "id": id });
+        for (format, claims, expected) in [
+            (LDP_VC_FORMAT, about("did:key:zHolder"), 1),
+            (LDP_VC_FORMAT, about("did:key:zHolder#zHolder"), 1),
+            (LDP_VC_FORMAT, about("did:key:zOther"), 0),
+            (LDP_VC_FORMAT, serde_json::json!({}), 0),
+            (SD_JWT_VC_FORMAT, serde_json::json!({}), 1),
+        ] {
+            assert_eq!(
+                counted(credential(format, claims.clone())),
+                expected,
+                "{format} {claims}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -25,7 +25,7 @@ use std::time::SystemTime;
 use clap::Subcommand;
 use serde_json::{Value, json};
 use vta_cli_common::render::{
-    BOLD, DIM, GREEN, RESET, YELLOW, bin_name, is_json_output, print_json,
+    BOLD, DIM, GREEN, RESET, YELLOW, bin_name, is_json_output, print_json, print_json_text,
 };
 use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
@@ -245,9 +245,7 @@ pub fn run_init(command: BoardsCommands) -> CliResult {
     wire::checked(task::CREATE, board.clone())?;
     let text = serde_json::to_string_pretty(&board)? + "\n";
     match out {
-        // This program's own file, to redirect or copy: as written.
-        #[allow(clippy::print_stdout)]
-        None => print!("{text}"),
+        None => print_json_text(&text),
         Some(path) => {
             if path.exists() && !force {
                 return Err(

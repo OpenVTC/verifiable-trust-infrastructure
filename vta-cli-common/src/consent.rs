@@ -35,6 +35,7 @@
 
 use std::time::Duration;
 
+use crate::render::{OwnText, eprint_own, own_text};
 use vta_sdk::error::VtaError;
 use vta_sdk::untrusted_text::sanitize_display;
 
@@ -65,15 +66,12 @@ pub enum ConsentOutcome {
 
 /// Print the approval prompt for a freshly raised consent request.
 fn announce(payload_digest: &str, approver_set: &str, min_approvals: u32, exclude_requester: bool) {
-    eprint!(
-        "{}",
-        announcement(
-            payload_digest,
-            approver_set,
-            min_approvals,
-            exclude_requester
-        )
-    );
+    eprint_own(&announcement(
+        payload_digest,
+        approver_set,
+        min_approvals,
+        exclude_requester,
+    ));
 }
 
 /// The text [`announce`] prints.
@@ -82,7 +80,7 @@ fn announcement(
     approver_set: &str,
     min_approvals: u32,
     exclude_requester: bool,
-) -> String {
+) -> OwnText {
     // The code the approving device shows: derived from the decoded digest,
     // exactly as every approver surface derives it. Printing the digest itself
     // left the operator comparing a `zQm…` string against six hex characters.
@@ -92,31 +90,37 @@ fn announcement(
     let code = vta_sdk::task_consent::match_code(payload_digest)
         .unwrap_or_else(|_| sanitize_display(payload_digest));
     let approver_set = sanitize_display(approver_set);
-    let mut t = String::new();
-    t.push('\n');
-    t.push_str("  Approval required before this can run.\n\n");
-    t.push_str(&format!("      code: {code}\n\n"));
+    let mut t = OwnText::default();
+    t.add(&own_text!("\n"));
+    t.add(&own_text!("  Approval required before this can run.\n\n"));
+    t.add(&own_text!("      code: {code}\n\n"));
     if exclude_requester {
-        t.push_str(&format!(
+        t.add(&own_text!(
             "  {min_approvals} approval(s) needed from `{approver_set}`, and this device is not \
              eligible to give them — your policy requires a different device.\n"
         ));
-        t.push_str(
-            "  Check the code above matches the one on your approving device, then approve\n",
-        );
-        t.push_str("  it there. Do not approve a code that differs: a mismatch means the change\n");
-        t.push_str("  being shown is not the change that would be made.\n");
+        t.add(&own_text!(
+            "  Check the code above matches the one on your approving device, then approve\n"
+        ));
+        t.add(&own_text!(
+            "  it there. Do not approve a code that differs: a mismatch means the change\n"
+        ));
+        t.add(&own_text!(
+            "  being shown is not the change that would be made.\n"
+        ));
     } else {
-        t.push_str(&format!(
+        t.add(&own_text!(
             "  {min_approvals} approval(s) needed from `{approver_set}`. This device may give \
              one if its DID is a member of that set.\n"
         ));
-        t.push_str("  Approve on whichever enrolled device is showing this code.\n");
+        t.add(&own_text!(
+            "  Approve on whichever enrolled device is showing this code.\n"
+        ));
     }
-    t.push('\n');
-    t.push_str(
-        "  Waiting… (Ctrl-C to stop; the request stays pending and re-running resumes it)\n",
-    );
+    t.add(&own_text!("\n"));
+    t.add(&own_text!(
+        "  Waiting… (Ctrl-C to stop; the request stays pending and re-running resumes it)\n"
+    ));
     t
 }
 
