@@ -42,6 +42,15 @@ fn state(dir: &std::path::Path) -> Arc<AppState> {
 }
 
 fn state_serving(dir: &std::path::Path, communities: CommunitiesConfig) -> Arc<AppState> {
+    let resolver = vti_common::auth::TrustTaskVmResolver::did_key_only();
+    state_resolving(dir, communities, resolver)
+}
+
+fn state_resolving(
+    dir: &std::path::Path,
+    communities: CommunitiesConfig,
+    resolver: vti_common::auth::TrustTaskVmResolver,
+) -> Arc<AppState> {
     let identity = Identity::load_or_mint(dir).unwrap();
     let journal = Arc::new(FileJournal::open(&dir.join("journal")).unwrap());
     let restored = journal.load().unwrap();
@@ -49,7 +58,7 @@ fn state_serving(dir: &std::path::Path, communities: CommunitiesConfig) -> Arc<A
     Arc::new(AppState::new(
         bb,
         identity,
-        vti_common::auth::TrustTaskVmResolver::did_key_only(),
+        resolver,
         communities,
         accepted_ids(dir),
     ))
@@ -1179,18 +1188,41 @@ async fn the_https_door_resolves_only_a_signer_it_has_a_reason_to_know() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A community with an Ed25519 and an ML-DSA key, and a resolver that holds its document. The
+/// keys are those of a `did:peer`, under a DID short enough for an election to name.
+async fn two_key_community() -> (Identity, vti_common::auth::TrustTaskVmResolver) {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    let did = "did:web:community.example";
+    let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    let mut bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+    let peer = std::mem::replace(&mut bundle.did, did.to_string());
+    for secret in &mut bundle.secrets {
+        secret.key_id = secret.key_id.replace(&peer, did);
+    }
+    let document = serde_json::to_string(&cache.resolve(&peer).await.unwrap().doc).unwrap();
+    let document = serde_json::from_str(&document.replace(&peer, did)).unwrap();
+    cache.add_did_document(did, document).await;
+    let community = Identity {
+        did: did.to_string(),
+        key: vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap(),
+    };
+    (community, vti_common::auth::TrustTaskVmResolver::new(cache))
+}
+
 /// A community with an Ed25519 and an ML-DSA key signs each request with both. The set is
 /// accepted only when every proof is the community's and verifies.
 #[tokio::test]
 async fn a_community_that_signs_with_two_keys_is_served() {
     let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
-    let svc = state(&dir);
-    let service_did = svc.identity.did.clone();
-    let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
-    let community = Identity {
-        did: bundle.did.clone(),
-        key: vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap(),
+    let (community, resolver) = two_key_community().await;
+    let communities = CommunitiesConfig {
+        allowed: vec![community.did.clone()],
+        ..Default::default()
     };
+    let svc = state_resolving(&dir, communities, resolver);
+    let service_did = svc.identity.did.clone();
 
     let register = doc(
         "election/register",
