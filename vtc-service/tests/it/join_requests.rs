@@ -1401,6 +1401,90 @@ async fn credential_exchange_present_auto_admits_under_allow_policy() {
     );
 }
 
+/// A `witnessed/1` statement is one by its predicate alone, and counts only on
+/// the host's verdict. The claims a presentation is read by are the
+/// credential's subject, where a `type` or a `credentialSubject` is a claim like
+/// any other.
+#[tokio::test]
+async fn a_witness_credential_is_known_by_its_predicate_alone() {
+    use vtc_service::join::JoinTransport;
+    use vtc_service::join::ops::present::present_and_decide_join;
+    use vtc_service::schemas::accepts::{
+        AcceptsCriterion, Admission, CredentialIssuers, store_accepts,
+    };
+
+    let mut admitted = Vec::new();
+    for (n, extra) in [
+        json!({}),
+        json!({ "type": "Other" }),
+        json!({ "credentialSubject": { "id": "did:example:x" } }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fix = build_fixture().await;
+        vtc_service::endorsement_types::seed_defaults(&fix.state.endorsement_types_ks)
+            .await
+            .unwrap();
+        vtc_service::schemas::defaults::seed_default_issues(&fix.state.schemas_ks)
+            .await
+            .unwrap();
+        let mut criterion =
+            AcceptsCriterion::new("witnessed", Admission::Automatic, "did:key:zAdmin");
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "membership",
+                "format": "dc+sd-jwt",
+                "meta": { "vct_values": ["StatementCredential"] },
+                "claims": [{ "path": ["predicate"], "values": [dtg_credentials::WITNESSED_V1] }]
+            }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        store_accepts(&fix.state.schemas_ks, &criterion)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let mut claims = vec![
+            ("predicate", json!(dtg_credentials::WITNESSED_V1)),
+            ("object", json!({ "digestMultibase": "zQmNoEdgeHeldHere" })),
+            ("taskContext", json!("query-thread")),
+            ("taskDigestMultibase", json!("zQmSessionDigest")),
+        ];
+        claims.extend(
+            extra
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone())),
+        );
+        let (_, vp_token) = build_vp_token(
+            0x60 + n as u8,
+            VTC_AUD,
+            "n",
+            now.timestamp(),
+            "StatementCredential",
+            &claims,
+        );
+        let outcome = present_and_decide_join(
+            &fix.state,
+            &vp_token,
+            VTC_AUD,
+            "n",
+            "query-thread",
+            Some("witnessed"),
+            JoinTransport::DIDComm,
+            now,
+        )
+        .await
+        .expect("present and decide");
+        if outcome.admit.is_some() {
+            admitted.push(extra);
+        }
+    }
+    assert!(admitted.is_empty(), "admitted by {admitted:?}");
+}
+
 /// Under the default join policy a verified presentation lands `pending` (the
 /// decision pipeline routed it; no auto-admit).
 #[tokio::test]

@@ -410,7 +410,7 @@ async fn presentation_from_verified_set(
         // whole presentation: one unreadable keyspace must not decide a
         // ceremony, and `Unresolved` is the honest answer — we could not find
         // the edge. The policy still sees an unbound witness.
-        let is_witness = witness::is_witness_statement(&p.claims);
+        let is_witness = witness::claims_state_witnessed(&p.claims);
         let witness_binding = if is_witness {
             Some(witness::assess_or_unresolved(&witness_ctx, &p.issuer_did, &p.claims).await)
         } else {

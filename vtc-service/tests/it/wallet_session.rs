@@ -125,6 +125,36 @@ async fn fixture() -> Fixture {
     fixture_with(vec![oid4vp_test_identity("swiyu", 0x31)]).await
 }
 
+/// [`fixture`], over a VTC that can issue what an admission earns, with the
+/// credential types a VTC registers at boot.
+async fn admitting_fixture() -> Fixture {
+    let signer = vtc_service::credentials::LocalSigner::from_ed25519_seed(
+        "did:webvh:vtc.example.com:abc".into(),
+        &[0xCC; 32],
+    );
+    let f = fixture_built(
+        TestVtc::builder()
+            .with_audit(true)
+            .with_public_url(PUBLIC_URL)
+            .with_oid4vp_identity(oid4vp_test_identity("swiyu", 0x31))
+            .with_credential_signer(std::sync::Arc::new(signer)),
+    )
+    .await;
+    for purpose in [
+        affinidi_status_list::StatusPurpose::Revocation,
+        affinidi_status_list::StatusPurpose::Suspension,
+    ] {
+        let url = format!("{PUBLIC_URL}/v1/status-lists/{purpose}");
+        vtc_service::status_list::ensure_initial(&f.vtc.state.status_lists_ks, purpose, url)
+            .await
+            .unwrap();
+    }
+    vtc_service::schemas::defaults::seed_default_issues(&f.vtc.state.schemas_ks)
+        .await
+        .unwrap();
+    f
+}
+
 /// A signed Trust Task document from the applicant key `seed`.
 async fn signed(seed: &[u8; 32], typ: &str, payload: Value) -> Value {
     let mut secret = Secret::generate_ed25519(None, Some(seed));
@@ -271,16 +301,31 @@ fn presentation_by(
     iss: &str,
     x5c: Option<Vec<String>>,
 ) -> (String, String) {
+    presentation_claiming(vct, aud, nonce, iss, x5c, &json!({}))
+}
+
+/// [`presentation_by`], the credential also stating `extra`'s members.
+fn presentation_claiming(
+    vct: &str,
+    aud: &str,
+    nonce: &str,
+    iss: &str,
+    x5c: Option<Vec<String>>,
+    extra: &Value,
+) -> (String, String) {
     use affinidi_sd_jwt::holder::{KbJwtInput, present, select_disclosures};
     let now = Utc::now();
     let iat = now.timestamp() as u64;
     let (issuer_priv, _, _) = p256(0x51);
     let issuer_did = iss;
     let (holder_priv, holder_jwk, holder_did) = p256(0x52);
-    let claims = json!({
+    let mut claims = json!({
         "iss": issuer_did, "vct": vct, "iat": iat,
         "exp": (now + Duration::hours(1)).timestamp(), "givenName": "Alice"
     });
+    if let (Some(claims), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
+        claims.extend(extra.clone());
+    }
     let hasher = Sha256Hasher;
     let sd = affinidi_sd_jwt::issuer::issue(
         &claims,
@@ -1112,4 +1157,94 @@ async fn wallet_evidence_on_a_pending_request_is_recorded_not_decided() {
     assert_eq!(request_status(&f, id).await, JoinStatus::Pending);
     assert_eq!(recorded_wallet_items(&f, id).await, 1);
     assert!(!recorded_criterion(&f, id).await.met, "not re-decided");
+}
+
+/// A witness credential counts toward a join criterion only on the host's full
+/// verdict (a trusted witness, a completed session, an edge held here), and a
+/// wallet session carries nothing that could give it one. So one meets no
+/// criterion, however its claims are laid out, while another statement does.
+#[tokio::test]
+async fn a_witness_credential_from_a_wallet_meets_no_criterion() {
+    const STATEMENT: &str = "StatementCredential";
+    let witnessed = dtg_credentials::WITNESSED_V1;
+    let endorses = dtg_credentials::ENDORSES_V1;
+    // (what the criterion reads the predicate from, what the credential
+    // states, whether it may count)
+    let cases = [
+        (
+            json!(["predicate"]),
+            json!({ "predicate": witnessed }),
+            false,
+        ),
+        (
+            json!(["predicate"]),
+            json!({ "predicate": witnessed, "type": "Other" }),
+            false,
+        ),
+        (
+            json!(["predicate"]),
+            json!({ "predicate": witnessed, "credentialSubject": { "id": "did:example:x" } }),
+            false,
+        ),
+        (
+            json!(["credentialSubject", "predicate"]),
+            json!({ "credentialSubject": { "predicate": witnessed } }),
+            false,
+        ),
+        (json!(["predicate"]), json!({ "predicate": endorses }), true),
+    ];
+    let mut wrong = Vec::new();
+    for (path, stated, counts) in cases {
+        let f = admitting_fixture().await;
+        let mut criterion =
+            AcceptsCriterion::new("statement", Admission::Automatic, "did:key:zAdmin");
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "statement",
+                "format": "dc+sd-jwt",
+                "meta": { "vct_values": [STATEMENT] },
+                "claims": [{ "path": path }]
+            }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        let stored =
+            vtc_service::schemas::accepts::store_accepts(&f.vtc.state.schemas_ks, &criterion)
+                .await
+                .unwrap();
+        let digest = vtc_service::join::ops::manifest::manifest_criterion(stored)
+            .unwrap()
+            .digest;
+
+        let (code, body) = start_session(&f, &APPLICANT_SEED, json!({ "criterion": digest })).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+        let (_, _, bytes) = get_request_object(&f, &session_id).await;
+        let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+        let (_, _, self_issued) = p256(0x51);
+        let (_, vp) = presentation_claiming(
+            STATEMENT,
+            request["client_id"].as_str().unwrap(),
+            request["nonce"].as_str().unwrap(),
+            &self_issued,
+            None,
+            &stated,
+        );
+        let form = encrypted_response(
+            &request,
+            &json!({ "vp_token": { "statement": [vp] }, "state": request["state"] }),
+        );
+        let (_, _) = post_response(&f, &session_id, form).await;
+        let (_, body) = session_status(&f, &APPLICANT_SEED, &session_id).await;
+        let presented = body["payload"]["state"] == "presented";
+
+        let (code, body) = submit(&f, &APPLICANT_SEED, &digest).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let admitted = body["payload"]["verdict"]["effect"] == "allow";
+        if (presented, admitted) != (counts, counts) {
+            wrong.push(format!(
+                "{stated}: presented {presented}, admitted {admitted}, expected {counts}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

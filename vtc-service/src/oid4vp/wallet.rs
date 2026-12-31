@@ -563,7 +563,9 @@ async fn verify_answer(
 
     // 6. The criterion's query, satisfied by what verified — each credential
     //    certified by an authority its query's `trusted_authorities` names,
-    //    which the matcher does not read.
+    //    which the matcher does not read. A VWC answers no query here: nothing
+    //    a wallet session carries could give it the host's verdict, so
+    //    `join::criteria::presented_from_wallet` would not count it either.
     let query =
         DcqlQuery::from_json(&session.dcql_query).map_err(|e| invalid("stored query", &e))?;
     for (query_id, _, p) in &verified {
@@ -585,6 +587,11 @@ async fn verify_answer(
     }
     let mut answered: BTreeMap<String, Vec<CandidateCredential>> = BTreeMap::new();
     for (n, (query_id, format, p)) in verified.iter().enumerate() {
+        if crate::credentials::witness::claims_state_witnessed(&p.claims) {
+            warn!(session = %session.id, witness = %p.issuer_did,
+                "presented witness credential does not count here — it answers no query");
+            continue;
+        }
         answered
             .entry(query_id.clone())
             .or_default()
