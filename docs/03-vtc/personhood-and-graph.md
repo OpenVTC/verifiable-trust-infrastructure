@@ -456,6 +456,19 @@ by revoking and rejoining under a fresh DID. The one other release is
 revoking the community's own `vetted/1` statement, which withdraws the check
 the binding was made on.
 
+**A binding follows its member to a new DID** (`vtc/members/rotate`,
+`acl/swap-key`), so the person stays known as one member and the next holder of
+the old DID has nothing of theirs. A statement names the old DID, though: to
+assert again under the new one, the member needs a new one, issued with the same
+pseudonym.
+
+A member who changed their DID under a release that did not do this has the
+binding left with the old DID, and their next assertion is refused as a
+conflict. `vtc personhood list` shows it: the old DID with a binding and no
+mark. Release it there (`vtc personhood release --did <old did> --all`), then
+issue the statement again, or have the member assert again. Do both soon: until
+then nothing keeps the person from being bound to another member.
+
 **An operator can release a binding on the host**, for one that was made in
 error. With the daemon stopped:
 

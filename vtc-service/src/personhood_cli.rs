@@ -74,9 +74,13 @@ async fn standings(
             .bindings
             .push(b);
     }
+    // A statement names the DID the member had when it was made.
+    let moves = crate::members::moves::Moves::of_members(members_ks).await?;
+    let names = out.keys().cloned().collect();
     for ty in IDENTITY_CHECK_TYPES {
         for row in crate::endorsements::endorsements_by_type(endorsements_ks, ty).await? {
-            if let Some(s) = out.get_mut(&row.subject_did) {
+            let member = moves.now(&row.subject_did, row.created_at, &names);
+            if let Some(s) = out.get_mut(&member) {
                 s.checks.push(row);
             }
         }
@@ -293,5 +297,32 @@ mod tests {
             .unwrap();
         let all = standings(members, rows).await.unwrap();
         assert!(!all["did:key:zMember"].check_in_force());
+    }
+
+    /// A member's checks stay theirs when they change their DID.
+    #[tokio::test]
+    async fn a_mark_is_matched_with_a_check_made_under_an_earlier_did() {
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        let (members, rows) = (&vtc.state.members_ks, &vtc.state.endorsements_ks);
+        let asserted = Utc::now() - chrono::Duration::days(1);
+        let mut member = Member::fresh("did:key:zMember");
+        member.personhood = true;
+        member.personhood_asserted_at = Some(asserted);
+        crate::members::store_member(members, &member)
+            .await
+            .unwrap();
+        let row = check(
+            dtg_credentials::VETTED_V1,
+            Utc::now() - chrono::Duration::days(2),
+        );
+        crate::endorsements::store_endorsement(rows, &row)
+            .await
+            .unwrap();
+        crate::members::storage::move_member(members, "did:key:zMember", "did:key:zMoved")
+            .await
+            .unwrap();
+        let all = standings(members, rows).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all["did:key:zMoved"].check_in_force());
     }
 }

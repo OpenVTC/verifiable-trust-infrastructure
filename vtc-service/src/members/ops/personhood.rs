@@ -971,6 +971,14 @@ async fn enforce_single_membership(
     // legitimately present two accepted IDVCs; if either names a person
     // already here, they are that person — and then none is claimed.
     let pseudonyms: Vec<&str> = pseudonyms.iter().map(String::as_str).collect();
+    // For a member who is still here under this DID, which none leaves meanwhile
+    // (`crate::members::storage::move_member`).
+    let _edit = crate::members::storage::edit_lock().await;
+    if get_member(&state.members_ks, member_did).await?.is_none() {
+        return Err(AppError::Conflict(
+            "the member left, or moved to another DID, while this was in progress".into(),
+        ));
+    }
     crate::members::pseudonym::claim_all(&state.members_ks, community_did, &pseudonyms, member_did)
         .await
 }
@@ -1066,7 +1074,35 @@ mod single_membership_tests {
         store_profile(&vtc.state.community_ks, &profile)
             .await
             .expect("seed profile");
+        for did in [ALICE, BOB] {
+            crate::members::store_member(
+                &vtc.state.members_ks,
+                &crate::members::Member::fresh(did),
+            )
+            .await
+            .expect("seed member");
+        }
         vtc
+    }
+
+    /// A pseudonym is not bound to a DID its member is just leaving.
+    #[tokio::test]
+    async fn no_pseudonym_is_bound_to_a_did_a_member_left_meanwhile() {
+        let vtc = vtc_with(enforcing()).await;
+        let members = &vtc.state.members_ks;
+        let edit = crate::members::storage::edit_lock().await;
+        let claims = claims_with_pseudonym(IDVP, "person-1");
+        let asserting = enforce_single_membership(&vtc.state, ALICE, COMMUNITY, &claims);
+        let leaving = async {
+            // The assertion runs until it waits for the member's record.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            members.remove(format!("members:{ALICE}")).await.unwrap();
+            drop(edit);
+        };
+        let (answer, ()) = tokio::join!(asserting, leaving);
+        assert!(matches!(answer, Err(AppError::Conflict(_))), "{answer:?}");
+        let held = crate::members::pseudonym::holder(members, COMMUNITY, "person-1").await;
+        assert!(held.unwrap().is_none());
     }
 
     fn claims_with_pseudonym(issuer: &str, pseudonym: &str) -> JsonValue {
