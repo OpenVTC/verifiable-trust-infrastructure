@@ -562,22 +562,20 @@ mod tests {
         let back = creds.get("r2-archive").await.unwrap().unwrap();
         assert_eq!(back.cleartext, s3("r2-archive"));
 
-        // On disk: the secret appears nowhere in the clear.
-        let raw = vti_common::store::test_fixture::open_with_keyspaces(
-            &dir.path().join("db"),
-            &["storage_credentials"],
-        );
-        drop(raw);
+        // On disk: the record is there, and the secret nowhere in the clear. The files are read
+        // as they are, under the open store.
+        let holds = |bytes: &[u8], text: &[u8]| bytes.windows(text.len()).any(|w| w == text);
+        let mut stored_on_disk = false;
         for entry in walk(&dir.path().join("db")) {
             let bytes = std::fs::read(&entry).unwrap_or_default();
+            stored_on_disk |= holds(&bytes, b"r2-archive");
             assert!(
-                !bytes
-                    .windows(b"example-secret".len())
-                    .any(|w| w == b"example-secret"),
+                !holds(&bytes, b"example-secret"),
                 "{} holds the secret in the clear",
                 entry.display()
             );
         }
+        assert!(stored_on_disk, "no file holds the record");
 
         // Replaced whole; and the fingerprint is keyed, not a hash anyone can compute.
         let mut other = s3("r2-archive");
