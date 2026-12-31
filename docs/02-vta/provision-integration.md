@@ -372,11 +372,11 @@ What it does:
    store and the operator publishes it wherever (S3, nginx, GitHub
    Pages) later.
 5. Mints the long-term admin DID if `adminTemplate` is set.
-6. Writes the admin ACL row.
-7. Issues a `VtaAuthorizationCredential` signed with the VTA's key.
-8. HPKE-seals a `TemplateBootstrapPayload` (integration keys, admin
+6. Issues a `VtaAuthorizationCredential` signed with the VTA's key.
+7. HPKE-seals a `TemplateBootstrapPayload` (integration keys, admin
    keys, webvh log, VTA trust bundle, VC) to the VP holder's X25519
    derivation.
+8. Writes the admin ACL row, once the bundle is sealed.
 9. Writes the armored bundle to `--out` and prints the SHA-256 digest
    plus provisioning summary.
 
@@ -1287,8 +1287,8 @@ Inside:
    store to prevent replay.
 9. Armor, digest, return.
 
-Persistence: admin ACL row written atomically with the seal (same
-pattern as `vta context provision`). Integration DID + log cached in
+Persistence: the admin ACL row is written once the bundle is sealed, so a
+run that fails before then leaves the caller's own entry as it was. Integration DID + log cached in
 the VTA's webvh store (existing schema) so `GET /did/{did}/log` can
 serve it later.
 

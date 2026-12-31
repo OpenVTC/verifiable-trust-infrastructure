@@ -42,8 +42,38 @@ pub(super) struct SealedProvisionBundle {
     pub digest_multibase: String,
 }
 
-/// Seal a `SealedPayloadV1` for the consumer's HPKE pubkey, choosing
-/// the producer assertion mode according to `assertion_mode`.
+/// What a seal needs, asked for before the credential is signed: the request's
+/// nonce is read and not spent yet, and the producer assertion `assertion_mode`
+/// asks for is made. The seal itself records the nonce.
+pub(super) async fn prepare_seal(
+    state: &ProvisionIntegrationDeps,
+    vta_did: &str,
+    assertion_mode: AssertionMode,
+    bundle_id: [u8; 16],
+    client_x25519_pub: &[u8; 32],
+) -> Result<ProducerAssertion, AppError> {
+    let nonces = PersistentNonceStore::new(state.sealed_nonces_ks.clone());
+    if nonces.is_spent(&bundle_id).await? {
+        return Err(AppError::Conflict(
+            "this provisioning request was already answered with a sealed bundle. Sign a new \
+             request to provision again"
+                .into(),
+        ));
+    }
+    Ok(match assertion_mode {
+        AssertionMode::DidSigned => {
+            let secret = vta_keys::load_vta_sealed_transfer_secret(state, vta_did).await?;
+            vta_keys::build_did_signed_assertion(&secret, client_x25519_pub, bundle_id)?
+        }
+        AssertionMode::PinnedOnly => ProducerAssertion {
+            producer_did: vta_did.to_string(),
+            proof: AssertionProof::PinnedOnly,
+        },
+    })
+}
+
+/// Seal a `SealedPayloadV1` for the consumer's HPKE pubkey, under the
+/// `producer_assertion` that [`prepare_seal`] made.
 ///
 /// Centralises the pattern previously duplicated between
 /// `provision_integration` (TemplateBootstrap) and
@@ -52,28 +82,11 @@ pub(super) struct SealedProvisionBundle {
 /// contract by routing through here.
 pub(super) async fn seal_provision_payload(
     state: &ProvisionIntegrationDeps,
-    vta_did: &str,
-    assertion_mode: AssertionMode,
+    producer_assertion: ProducerAssertion,
     bundle_id: [u8; 16],
     client_x25519_pub: &[u8; 32],
     payload: SealedPayloadV1,
 ) -> Result<SealedProvisionBundle, AppError> {
-    let producer_assertion = match assertion_mode {
-        AssertionMode::DidSigned => {
-            let sealed_transfer_secret =
-                vta_keys::load_vta_sealed_transfer_secret(state, vta_did).await?;
-            vta_keys::build_did_signed_assertion(
-                &sealed_transfer_secret,
-                client_x25519_pub,
-                bundle_id,
-            )?
-        }
-        AssertionMode::PinnedOnly => ProducerAssertion {
-            producer_did: vta_did.to_string(),
-            proof: AssertionProof::PinnedOnly,
-        },
-    };
-
     let nonce_store = PersistentNonceStore::new(state.sealed_nonces_ks.clone());
     let bundle = seal_payload(
         client_x25519_pub,
