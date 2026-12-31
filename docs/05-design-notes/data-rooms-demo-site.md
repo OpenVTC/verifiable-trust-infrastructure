@@ -116,7 +116,7 @@ Three facts worth not re-deriving:
   elliptic-curve stack, so no feature the crate declares can reach it — it needs
   a direct `features = ["js"]` shim. Every failure here reports as a
   `compile_error!` naming one version, which reads like an unsupported target and
-  is not.
+  is not. (Since `openmls` 0.10 the provider is on 0.4 too, and the shim is gone.)
 - **No `RUSTFLAGS` are needed.** An early probe set
   `--cfg getrandom_backend="wasm_js"` and it was never removed to check; with
   both getrandoms declared per-target with their features, the build is clean

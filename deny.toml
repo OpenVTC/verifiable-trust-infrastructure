@@ -37,18 +37,6 @@ all-features = true
 version = 2
 ignore = [
 
-  { id = "RUSTSEC-2026-0620", reason = """
-  curve25519-dalek 1.1.0 - 5.0.0: wrong scalar multiplication results in the
-  AVX-512 backend only. The 5.x line is on 5.1.0, the fix. 4.1.3 stays, through
-  ed25519-dalek 2.2, x25519-dalek 2.0 and pgp 0.21, which require ^4 and have
-  no release on 5.1. In 4.x the AVX-512 backend exists only on nightly with
-  `--cfg curve25519_dalek_backend="unstable_avx512"`; this workspace builds
-  with the stable toolchain pinned in rust-toolchain.toml and sets that cfg
-  nowhere (no RUSTFLAGS, `.cargo/config.toml` or Dockerfile names it), so the
-  serial or AVX2 backend the advisory clears is the one compiled. Drop when
-  nothing resolves curve25519-dalek 4.
-  """ },
-
   { id = "RUSTSEC-2026-0367", reason = """
   zip 2.x: ZIP extraction preserves SUID/SGID bits. Patched only in >= 9.0.
 
@@ -136,25 +124,6 @@ ignore = [
   `ZipArchive` (central directory), never `ZipStreamReader`; drop with it.
   """ },
 
-  { id = "RUSTSEC-2026-0387", reason = """
-  crypto-bigint: secret-dependent branches in operations meant to be
-  constant-time. Patched only in >= 0.7.6; there is no fixed 0.5 release.
-
-  Cargo.lock pins the 0.7 line at 0.7.11 (0.7.6 was yanked), and that
-  line is what the workspace's own P-256 / secp256k1 keys run on (p256 /
-  k256 0.14). The
-  residue is 0.5.5, reached only through elliptic-curve 0.13: OpenMLS's
-  provider (vti-rooms, whose ciphersuite is X25519 / Ed25519), rPGP (cnm's
-  web-of-trust reader, verify-only), and bls12_381_plus under affinidi-bbs,
-  which uses it for byte encoding and wide scalar reduction while doing its
-  field arithmetic itself. The findings the advisory names — `UintRef`
-  equality, `BoxedMontyForm::invert` and the `ctutils` masks — are 0.7 APIs
-  that 0.5 does not have.
-
-  This ignore matches by ID, so it would also hide a 0.7 regression: keep
-  Cargo.lock at >= 0.7.6. Drop when elliptic-curve 0.13 leaves the graph.
-  """ },
-
   { id = "RUSTSEC-2026-0374", reason = """
   basic-toml is unmaintained. Build-time only: askama_derive reads its
   template configuration with it, under uniffi_bindgen, for vta-mobile-core's
@@ -212,17 +181,18 @@ ignore = [
   recommends migrating away. Build-time only, and twice removed from
   anything we ship: it is a proc-macro, so it runs in the compiler and
   links into no artifact, and its only path into this workspace is
-  vtc-client's optional, off-by-default `mls` feature —
-  openmls_rust_crypto -> hpke-rs -> libcrux-sha3 -> hax-lib ->
-  hax-lib-macros. A default build of every crate here does not resolve
-  it at all.
+  `vti-rooms`' `mls` feature — openmls_rust_crypto -> hpke-rs ->
+  libcrux-sha3 -> libcrux-intrinsics -> core-models -> hax-lib 0.3 ->
+  hax-lib-macros. libcrux depends on core-models only under `cfg(hax)`,
+  which no build here sets, so it is in the lock file and never compiled.
 
-  There is no version of this we can pick differently. OpenMLS 0.9 has
+  There is no version of this we can pick differently. OpenMLS has
   one production crypto provider and this is what it depends on; the
   alternative is not a cleaner MLS but a hand-rolled group-key scheme,
   which the data-rooms design note explicitly declines.
 
-  Drop when hax-lib moves off proc-macro-error2, or when OpenMLS's
+  Drop when core-models moves to hax-lib 0.4, which left
+  proc-macro-error2, or when OpenMLS's
   provider stack stops reaching libcrux.
   """ },
 
@@ -312,63 +282,39 @@ skip = [
   # The previous RustCrypto generation (digest 0.10, cipher 0.4, aead 0.5,
   # elliptic-curve 0.13, signature 2, rand_core 0.6) beside the workspace's own
   # (digest 0.11, elliptic-curve 0.14, ed25519-dalek 3). Pulled by crates that
-  # have not moved yet: rPGP 0.21 (`cnm`'s web-of-trust reader), OpenMLS's
-  # provider (`openmls_rust_crypto` / `openmls_basic_credential` 0.6 and
-  # `hpke-rs-rust-crypto` 0.7, for `vti-rooms`), `bls12_381_plus` 0.9 under
+  # have not moved yet: `bls12_381_plus` 0.9 under
   # affinidi-bbs, arkworks 0.6 (PCS), `affinidi-keri-crypto`,
   # `predicate-credential-system`, `dbus-secret-service` (the Linux keyring),
-  # and in the enclave proxy `affinidi-crypto` 0.2. Drops as each moves; rPGP
-  # and OpenMLS are the long poles.
+  # and in the enclave proxy `affinidi-crypto` 0.2. Drops as each moves.
   { crate = "aead:<0.6", reason = "via aes-gcm, chacha20poly1305, crypto_secretbox, eax, …" },
   { crate = "aes:<0.9", reason = "via aes-gcm, aes-kw, dbus-secret-service, pgp" },
-  { crate = "aes-gcm:<0.11", reason = "via hpke-rs-rust-crypto, openmls_rust_crypto, pgp" },
   { crate = "argon2:<0.6", reason = "via affinidi-keri-crypto, pgp" },
-  { crate = "base16ct:<1", reason = "via elliptic-curve, p521, sec1, serdect" },
   { crate = "blake2:<0.11", reason = "via affinidi-keri-crypto, argon2" },
   { crate = "block-buffer:<0.12", reason = "via digest" },
   { crate = "block-padding:<0.4", reason = "via dbus-secret-service, inout, pgp" },
   { crate = "cbc:<0.2", reason = "via dbus-secret-service" },
-  { crate = "chacha20:<0.10", reason = "via chacha20poly1305" },
-  { crate = "chacha20poly1305:<0.11", reason = "via hpke-rs-rust-crypto, openmls_rust_crypto" },
   { crate = "cipher:<0.5", reason = "via aes, aes-gcm, blowfish, camellia, …" },
-  { crate = "const-oid:<0.10", reason = "via der, digest, pgp, rsa" },
   { crate = "cpufeatures:<0.3", reason = "via aes, argon2, chacha20, curve25519-dalek, …" },
-  { crate = "crypto-bigint:<0.7", reason = "via cx448, elliptic-curve" },
   { crate = "crypto-common:<0.2", reason = "via aead, cipher, digest, universal-hash" },
-  { crate = "ctr:<0.10", reason = "via aes-gcm, eax, ocb3" },
-  { crate = "curve25519-dalek:<5", reason = "via ed25519-dalek, pgp, x25519-dalek" },
-  { crate = "der:<0.8", reason = "via ecdsa, pkcs1, pkcs8, sec1, …" },
   { crate = "digest:<0.11", reason = "via ark-ff, ark-serialize, blake2, cmac, …" },
-  { crate = "ecdsa:<0.17", reason = "via k256, p256, p384, p521, …" },
-  { crate = "ed25519:<3", reason = "via ed25519-dalek" },
-  { crate = "ed25519-dalek:<3", reason = "via openmls_basic_credential, openmls_rust_crypto, pgp" },
-  { crate = "elliptic-curve:<0.14", reason = "via bls12_381_plus, cx448, ecdsa, k256, …" },
   { crate = "ff:<0.14", reason = "via bls12_381_plus, elliptic-curve, elliptic-curve-tools, group" },
-  { crate = "fiat-crypto:<0.3", reason = "via curve25519-dalek" },
-  { crate = "ghash:<0.6", reason = "via aes-gcm" },
   { crate = "group:<0.14", reason = "via bls12_381_plus, elliptic-curve, elliptic-curve-tools, pairing" },
   { crate = "hkdf:<0.13", reason = "via dbus-secret-service, elliptic-curve, pgp" },
   { crate = "hmac:<0.13", reason = "via hkdf, rfc6979" },
   { crate = "inout:<0.2", reason = "via cipher" },
-  { crate = "k256:<0.14", reason = "via hpke-rs-rust-crypto, pgp, affinidi-crypto" },
-  { crate = "p256:<0.14", reason = "via hpke-rs-rust-crypto, openmls_basic_credential, openmls_rust_crypto, pgp, …" },
-  { crate = "p384:<0.14", reason = "via hpke-rs-rust-crypto, openmls_basic_credential, openmls_rust_crypto, pgp" },
   { crate = "password-hash:<0.6", reason = "via argon2" },
-  { crate = "pem-rfc7468:<1", reason = "via der, elliptic-curve" },
-  { crate = "pkcs8:<0.11", reason = "via cx448, dsa, elliptic-curve, pkcs1, …" },
   { crate = "poly1305:<0.9", reason = "via chacha20poly1305, crypto_secretbox" },
-  { crate = "polyval:<0.7", reason = "via ghash" },
-  { crate = "primeorder:<0.14", reason = "via p256, p384, p521" },
-  { crate = "rfc6979:<0.6", reason = "via dsa, ecdsa" },
   { crate = "salsa20:<0.11", reason = "via crypto_secretbox" },
-  { crate = "sec1:<0.8", reason = "via elliptic-curve" },
   { crate = "sha1:<0.11", reason = "via aws-config, axum, headers, pgp, …" },
   { crate = "sha2:<0.11", reason = "via affinidi-bbs, affinidi-rdf-encoding, bls12_381_plus, dbus-secret-service, …" },
   { crate = "sha3:<0.12", reason = "via cx448, pgp, ml-kem" },
-  { crate = "signature:<3", reason = "via cx448, dsa, ecdsa, ed25519, …" },
-  { crate = "spki:<0.8", reason = "via ecdsa, pkcs1, pkcs8, rsa" },
   { crate = "universal-hash:<0.6", reason = "via poly1305, polyval" },
-  { crate = "x25519-dalek:<3", reason = "via hpke-rs-rust-crypto, pgp" },
+
+  # libcrux (OpenMLS's crypto provider) is on hax-lib 0.4 and its core-models
+  # still on 0.3. Both only under `cfg(hax)`: in the lock file, never compiled.
+  { crate = "hax-lib:<0.4", reason = "via core-models" },
+  { crate = "hax-lib-macros:<0.4", reason = "via hax-lib 0.3" },
+  { crate = "hax-lib-macros-types:<0.4", reason = "via hax-lib-macros 0.3" },
 
   # rand 0.8 and 0.9 beside the workspace's 0.10, with their rand_core /
   # rand_chacha / getrandom lines. rand 0.8 is a direct dependency of
@@ -378,7 +324,7 @@ skip = [
   # 0.2 is ring's, jsonwebtoken's and `vti-rooms`' wasm32 shim; 0.3 is
   # jsonschema's, tempfile's and governor's.
   { crate = "rand:<0.10", reason = "via ark-std, cnm-cli, num-bigint-dig, pgp, …" },
-  { crate = "rand_chacha:<0.10", reason = "via openmls_rust_crypto, rand, vti-vetting-pcs, vti-voting, …" },
+  { crate = "rand_chacha:<0.10", reason = "via rand, vti-vetting-pcs, vti-voting, …" },
   { crate = "rand_core:<0.10", reason = "via bls12_381_plus, crypto-bigint, crypto-common, cx448, …" },
   { crate = "getrandom:<0.4", reason = "via jsonwebtoken, rand_core, redox_users, ring, …" },
   { crate = "r-efi:<6", reason = "via getrandom" },
