@@ -128,6 +128,14 @@ export interface ApproverInviteResult {
   expiresAt: string;
 }
 
+/** What an approved action waits for before it can run: an election whose
+ *  ballot box did not answer. The community asks again by itself. */
+export interface WaitingOn {
+  reason: "ballotBoxUnanswered";
+  attempts?: number;
+  nextAttemptAt: string;
+}
+
 export interface ActionExt {
   approverCount?: number;
   /** The administrators who may decide this open action. */
@@ -151,6 +159,8 @@ export interface ActionExt {
   /** An open cooling-off suspends its subject until it lands or is
    *  cancelled (vtc-action-list.md §8.2). */
   subjectSuspended?: { subject: string; until: string };
+  /** Present while the action is approved and cannot run yet. */
+  waitingOn?: WaitingOn;
   /** Landed now, without (the rest of) its cooling-off, in
    *  single-administrator mode (vtc-action-list.md §8.5). */
   landedNow?: LandedNow;
@@ -338,7 +348,11 @@ export interface DecisionResponse {
   needed?: number;
   actionId: string;
   ext?: {
-    "org.openvtc"?: { actionStatus?: "completed" | "failed"; closedMessage?: string };
+    "org.openvtc"?: {
+      actionStatus?: "completed" | "failed" | "waiting";
+      closedMessage?: string;
+      waitingOn?: WaitingOn;
+    };
   };
 }
 
@@ -688,6 +702,9 @@ export function describeDecision(resp: DecisionResponse): string {
   if (ext?.closedMessage) return ext.closedMessage;
   switch (resp.status) {
     case "granted":
+      if (ext?.actionStatus === "waiting") {
+        return "Approved — the ballot box did not answer, so the election is not created yet. The community asks it again by itself.";
+      }
       return ext?.actionStatus === "failed"
         ? "Approved, but the action failed when it ran."
         : "Approved — the action has completed.";
