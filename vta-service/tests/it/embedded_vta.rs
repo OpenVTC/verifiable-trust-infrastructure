@@ -237,3 +237,87 @@ async fn an_embedded_vta_exports_a_backup_of_itself() {
             .is_err()
     );
 }
+
+/// A VTA whose store holds a PIN set with browser plugin 0.2.0 converts it when it
+/// starts, before it serves anything: once, and not again at the next start. The
+/// store is written while the VTA is stopped, encrypted as the VTA left it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_converts_the_pins_of_an_old_store_once() {
+    use vta_sdk::protocols::device_management::{PinVerifier, UvKeyEnrolment, UvKeyMaterial};
+    use vta_service::{cli_store::CliStore, keyspaces};
+    use vti_common::acl::{AclEntry, DeviceBinding, Role, UvKey, get_acl_entry, store_acl_entry};
+
+    const DEVICE: &str = "did:key:z6MkOldBrowser";
+    // `operations::uv_pin`'s vector: the salt, K, and the key derived from K.
+    const SALT: &str = "OXO3IPXNqiuEjMJvOv1Xyw";
+    const K: &str = "nscw9OqciJT_bmfM1zrOTMJbYnz9xxsoY9njj5Smq2o";
+    const KEY: &str = "sM_axsV8PYiHctJ4CYoV7B1zW8BC3mZUgksg3cec9po";
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let (admin, admin_key, _) = vta_sdk::did_key::generate_did_key().expect("admin did:key");
+    let config = set_up(root.path(), &admin).await;
+    let vta_did = config.vta_did.clone().expect("a VTA DID");
+    let run = async || {
+        let vta = EmbeddedVta::start(config.clone(), None)
+            .await
+            .expect("start");
+        let client = connect(&vta, &vta_did, &admin, &admin_key).await;
+        client.list_contexts().await.expect("it serves its owner");
+        vta.shutdown().await.expect("shutdown");
+    };
+    run().await;
+
+    let store = CliStore::open(&config).await.expect("open the store");
+    let acl_ks = store.keyspace(keyspaces::ACL).unwrap();
+    let mut entry = AclEntry::new(DEVICE, Role::Reader, "test");
+    entry.device = Some(DeviceBinding {
+        device_id: DEVICE.into(),
+        display_name: "old browser".into(),
+        platform: None,
+        registered_at: "2026-11-01T00:00:00Z".into(),
+        last_seen_at: None,
+        disabled_at: None,
+        wiped_at: None,
+        hpke_public_key: None,
+        wake: None,
+        uv_key: Some(UvKey {
+            enrolment: UvKeyEnrolment {
+                key: UvKeyMaterial::VtaPin {
+                    salt: SALT.into(),
+                    iterations: 600_000,
+                    verifier: PinVerifier(K.into()),
+                },
+                hardware_backed: false,
+                biometric_gated: false,
+                attestation: None,
+            },
+            enrolled_at: "2026-11-01T00:00:00Z".into(),
+        }),
+    });
+    store_acl_entry(&acl_ks, &entry).await.unwrap();
+    store.persist().await.unwrap();
+    drop(acl_ks);
+    drop(store);
+
+    for start in 1..=2 {
+        run().await;
+        let store = CliStore::open(&config).await.expect("open the store");
+        let acl_ks = store.keyspace(keyspaces::ACL).unwrap();
+        let entry = get_acl_entry(&acl_ks, DEVICE).await.unwrap().unwrap();
+        let UvKeyMaterial::VtaPin { salt, verifier, .. } =
+            entry.device.unwrap().uv_key.unwrap().enrolment.key
+        else {
+            panic!("still a PIN");
+        };
+        assert_eq!((salt.as_str(), verifier.0.as_str()), (SALT, KEY), "{start}");
+        let audit = store.keyspace(keyspaces::AUDIT).unwrap();
+        let recorded = audit
+            .prefix_iter_raw(Vec::new())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, v)| String::from_utf8_lossy(v).contains("device.uv-pin.converted"))
+            .count();
+        assert_eq!(recorded, 1, "after start {start}");
+    }
+}

@@ -192,6 +192,11 @@ pub(in crate::trust_tasks) async fn handle_agenda_add(
             }
         }
     }
+    // The community has been asked, more than once perhaps: what follows is done for the
+    // caller. Once a seat is reserved the item is recorded whatever changes after it.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
     // Item 3.
     let mut seat = Seat::None;
     let mut session_now = read;
@@ -231,9 +236,10 @@ pub(in crate::trust_tasks) async fn handle_agenda_add(
                 "this session has no seats: anyone going to the event may come",
             );
         }
-        match ag::ask(
+        match ag::ask_for(
             state,
             &auth_bg,
+            auth,
             &m,
             ag::SEAT_RESERVE_TYPE,
             json!({ "sessionId": session }),
@@ -311,6 +317,7 @@ async fn anonymous_seat(
     operation: Operation,
 ) -> Result<Value, vti_common::error::AppError> {
     let caller = crate::operations::pcs::Caller {
+        auth,
         did: &auth.did,
         channel: super::TRANSPORT_TRUST_TASK,
     };
@@ -386,9 +393,10 @@ pub(in crate::trust_tasks) async fn handle_agenda_remove(
             community: item.community.clone(),
             identifier: item.identifier.clone(),
         };
-        match ag::ask(
+        match ag::ask_for(
             state,
             &ag::acting_as(&ctx),
+            auth,
             &m,
             ag::SEAT_RELEASE_TYPE,
             json!({ "sessionId": session }),
@@ -435,6 +443,10 @@ pub(in crate::trust_tasks) async fn handle_agenda_remove(
                 );
             }
         };
+        // The community was asked for the event.
+        if let Err(e) = crate::auth::standing::recheck(auth).await {
+            return app_error_to_reject(&doc, e);
+        }
         match anonymous_seat(
             state,
             auth,

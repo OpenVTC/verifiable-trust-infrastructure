@@ -35,7 +35,7 @@
 //! | `ftrun:<ctx>\0<host>\0<requestId>` | [`Run`] (invitee) |
 //! | `ftout:<ctx>\0<key>` | [`super::invited_events::Outgoing`]: a principal's answer kept for a resend |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -699,15 +699,9 @@ async fn send_revision(state: &AppState, r: &FindTime, i: &Invitee) -> Result<()
     });
     // VTI-NTF-006 / VTI-NTF-021: signed as the host. The authority is an administrator of
     // exactly the request's context, carrying on a request a party with standing there made.
-    let auth = AuthClaims {
-        did: ACTOR.to_string(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![r.context_id.clone()],
-        session_id: ACTOR.to_string(),
-        ..Default::default()
-    };
+    let auth = crate::operations::internal_authority::claims_in(ACTOR, &r.context_id);
     let doc = super::room_act::sign_as(state, &auth, &r.host, doc).await?;
-    super::send_as::send_as(state, &r.context_id, &r.host, &i.invitee, &doc).await?;
+    super::send_as::send_as(state, &auth, &r.context_id, &r.host, &i.invitee, &doc).await?;
     Ok(())
 }
 
@@ -980,9 +974,16 @@ async fn read_as(
         json!({ "requestId": id }),
     );
     let signed = super::room_act::sign_as(state, auth, invited, doc).await?;
-    let reply =
-        super::invited_events::exchange(state, ctx, invited, host, &signed, INVITEE_SHOW_TYPE)
-            .await?;
+    let reply = super::invited_events::exchange(
+        state,
+        auth,
+        ctx,
+        invited,
+        host,
+        &signed,
+        INVITEE_SHOW_TYPE,
+    )
+    .await?;
     view_of(&reply, INVITEE_SHOW_TYPE)
 }
 
@@ -1053,6 +1054,13 @@ pub async fn answer(
         return view_of(reply, INVITEE_ANSWER_TYPE);
     }
     let h = held_one(state, ctx, host, id).await?;
+    // The host is looked up before anything is recorded, so that a request refused because its
+    // caller's access changed meanwhile leaves the agent answering. One that does not resolve
+    // is reported by the send.
+    if let Some(resolver) = &state.did_resolver {
+        let _ = resolver.resolve(&h.host).await;
+    }
+    crate::auth::standing::recheck(auth).await?;
     let signed = match prior {
         Some(o) => o.document,
         None => {
@@ -1096,6 +1104,7 @@ pub async fn answer(
     put_run(&state.calendar_ks, &r).await?;
     let reply = super::invited_events::exchange(
         state,
+        auth,
         ctx,
         &h.invited,
         &h.host,
@@ -1122,11 +1131,11 @@ pub async fn settle_invitee(
     now: SystemTime,
 ) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
-    let enabled: BTreeMap<String, Setting> = settings(ks, ctx)
+    let enabled: BTreeSet<String> = settings(ks, ctx)
         .await?
         .into_iter()
         .filter(|s| s.enabled)
-        .map(|s| (identity(&s.host).to_string(), s))
+        .map(|s| identity(&s.host).to_string())
         .collect();
     if enabled.is_empty() || !cal::settings(ks, ctx).await?.sync {
         return Ok(0);
@@ -1134,9 +1143,9 @@ pub async fn settle_invitee(
     let auth = super::poll_answering::acting_as(ctx);
     let mut answered = 0;
     for h in held(state, ctx).await? {
-        let Some(choice) = enabled.get(&identity(&h.host)) else {
+        if !enabled.contains(&identity(&h.host)) {
             continue;
-        };
+        }
         if h.status != "open" {
             continue;
         }
@@ -1159,6 +1168,19 @@ pub async fn settle_invitee(
                 continue;
             }
         };
+        // The host was read. By now the principal may have answered, or no longer want this
+        // host answered (VTI-PEV-060, VTI-PEV-062).
+        r = run(ks, ctx, &h.host, &h.request_id).await?;
+        let chosen = settings(ks, ctx).await?;
+        let Some(choice) = chosen
+            .iter()
+            .find(|s| s.enabled && identity(&s.host) == identity(&h.host))
+        else {
+            continue;
+        };
+        if r.stopped.is_some() {
+            continue;
+        }
         if view.get("myAnswersBy").and_then(Value::as_str) == Some("invitee") {
             r.answered_by = Some("invitee".into());
             r.stopped = Some("inviteeAnswered".into());
@@ -1214,19 +1236,24 @@ pub async fn settle_invitee(
                 continue;
             }
         };
-        match super::invited_events::exchange(
+        let sent = super::invited_events::exchange(
             state,
+            &auth,
             ctx,
             &h.invited,
             &h.host,
             &signed,
             INVITEE_ANSWER_TYPE,
         )
-        .await
-        {
+        .await;
+        // What the principal did while the host answered stands.
+        r = run(ks, ctx, &h.host, &h.request_id).await?;
+        match sent {
             Ok(_) => {
                 r.sent = answers;
-                r.answered_by = Some("agent".into());
+                if r.stopped.is_none() {
+                    r.answered_by = Some("agent".into());
+                }
                 put_run(ks, &r).await?;
                 answered += 1;
             }

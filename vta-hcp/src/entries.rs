@@ -713,13 +713,14 @@ async fn create_at(
     payload: entries_create::Payload,
     purpose: Option<String>,
 ) -> Result<Created, HcpError> {
-    let (author_rec, grant, person) = match author {
+    let (author_rec, grant, person, by) = match author {
         EntryAuthor::Grant(g) => (
             EntryAuthorRecord::Client {
                 client: g.client().clone(),
                 grant_id: g.grant_id(),
             },
             Some(*g),
+            None,
             None,
         ),
         EntryAuthor::Person(m) => (
@@ -728,6 +729,7 @@ async fn create_at(
             },
             None,
             Some(person_subject_id(ctx, &m).await?),
+            Some(m),
         ),
         #[allow(unreachable_patterns)]
         _ => return Err(HcpError::Internal("unknown entry author".into())),
@@ -822,7 +824,13 @@ async fn create_at(
         Some(g) => vc_evidence::Writer::Client(g.client()),
         None => vc_evidence::Writer::Person,
     };
-    if let Err(e) = vc_evidence::verify_evidence(ctx, &mut write_json, &shape, writer).await {
+    let asked = match vc_evidence::verify_evidence(ctx, &mut write_json, &shape, writer).await {
+        Ok(asked) => asked,
+        Err(e) => return refuse(e).await,
+    };
+    if asked
+        && let Err(e) = crate::check::recheck(ctx, grant.as_ref(), by.as_ref(), &categories).await
+    {
         return refuse(e).await;
     }
     let write: entries_create::Payload = match serde_json::from_value(write_json) {

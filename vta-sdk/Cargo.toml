@@ -2,7 +2,7 @@
 name = "vta-sdk"
 description = "SDK for Verifiable Trust Agents operating in Verifiable Trust Communities"
 readme = "README.md"
-version = "0.122.0"
+version = "0.123.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -241,6 +241,8 @@ sealed-transfer = [
 # everything the flow needs (HPKE, did:key helpers, ed25519↔x25519) is
 # available to a single feature.
 provision-integration = [
+  # `template_verify` replays the did:webvh log of the VTA that made a bundle.
+  "dep:didwebvh-rs",
   "sealed-transfer",
   "dep:affinidi-vc",
   "dep:affinidi-data-integrity",
@@ -421,7 +423,7 @@ vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.17.1", optional = 
 # The same, for the `vta` family: the client calls `vta/pcs/voter/register/0.6`
 # and its siblings (#3554), new in 0.28.1, and the published `vti-specs` 0.39.0
 # only asks for `0.28`.
-vti-specs-vta = { path = "../vti-specs-vta", version = "0.28.2", optional = true }
+vti-specs-vta = { path = "../vti-specs-vta", version = "0.28.3", optional = true }
 # The same, for the `vtc` family: `vta-service` reads `vtc/elections/show/0.8`
 # (#3554) through this crate, new in 0.19.1, and `vti-specs` 0.39.0 only asks
 # for `0.19`.

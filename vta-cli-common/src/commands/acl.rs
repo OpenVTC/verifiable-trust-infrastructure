@@ -1,3 +1,5 @@
+use crate::render::shown;
+use crate::render::{OwnText, own_text, print_own};
 use ratatui::{
     layout::Constraint,
     style::{Color, Modifier, Style},
@@ -142,8 +144,8 @@ pub fn service_grant_notice(capabilities: &[String], contexts: &[String]) -> Opt
     if names("context-did-create") {
         notice.push_str(
             " With context-did-create it can give any context in reach that has no DID a new \
-             did:webvh or did:scid identity of the VTA's minting as its primary DID; changing \
-             that DID later stays with an administrator (VTI-CTX-043).",
+             did:webvh or did:scid identity of the VTA's minting as its primary DID, with no \
+             further approval of each; changing that DID later stays with an administrator (VTI-CTX-043).",
         );
     }
     Some(notice)
@@ -261,31 +263,40 @@ pub fn format_attestation_grants(role: &str, grants: &[String]) -> String {
     }
 }
 
-/// An entry's grants for display, as [`format_attestation_grants`], with each
-/// grant the VTA marked as having no writing entry — never honoured
-/// (VTI-ACL-112) — named, and the two commands that restore it: stating a
-/// grant the entry already holds keeps it unchanged, so it is removed and then
-/// granted again. A grant whose writer lapsed later is not marked by the VTA;
-/// `vta/dids/attest` is what refuses it.
-pub fn format_entry_attestation_grants(entry: &AclEntryResponse) -> String {
-    let base = format_attestation_grants(&entry.role, entry.attestation_grants());
-    let unbound = entry.unbound_attestation_grants();
-    if unbound.is_empty() {
-        return base;
-    }
+/// Each grant of an entry that the VTA marked as having no writing entry, never honoured
+/// (VTI-ACL-112), and the two commands that restore it: stating a grant the entry already holds
+/// keeps it unchanged, so it is removed and then granted again. A grant whose writer lapsed later
+/// is not marked by the VTA; `vta/dids/attest` is what refuses it.
+fn unhonoured_grants(entry: &AclEntryResponse) -> OwnText {
     let bin = crate::render::bin_name();
-    let mut out = base;
-    for did in unbound {
-        out.push_str(&format!(
-            "\n    NOT HONOURED: the grant for {did} has no writing entry (VTI-ACL-112). An \
+    let subject = shown(&entry.did);
+    let mut out = OwnText::default();
+    for did in &entry.unbound_attestation_grants() {
+        out.add(&own_text!(
+            "    NOT HONOURED: the grant for {did} has no writing entry (VTI-ACL-112). An \
              administrator holding sign-attestation for it restores it in two writes:\n      \
              {bin} acl update {subject} --remove-attestation-grant {did}\n      \
              {bin} acl update {subject} --attestation-grant {did}   (name every other grant \
-             the entry keeps too)",
-            subject = entry.did
+             the entry keeps too)\n",
+            did = shown(did)
         ));
     }
     out
+}
+
+/// An entry's grants under `label`, and what [`unhonoured_grants`] says of them.
+fn print_attestation_grants(label: &str, entry: &AclEntryResponse) {
+    println!(
+        "{label}{}",
+        shown(&format_attestation_grants(
+            &entry.role,
+            entry.attestation_grants()
+        ))
+    );
+    let unhonoured = unhonoured_grants(entry);
+    if !unhonoured.is_empty() {
+        print_own(&unhonoured);
+    }
 }
 
 /// A refusal of a write that carried `sign-attestation` grants, with the
@@ -434,7 +445,10 @@ pub async fn cmd_acl_list(
         // it can equally mean "nothing is granted beneath this context" and
         // "you asked the other direction". Name the question that was asked.
         match context {
-            Some(ctx) => println!("No ACL entries found {}.", describe_filter(ctx, direction)),
+            Some(ctx) => println!(
+                "No ACL entries found {}.",
+                shown(&describe_filter(ctx, direction))
+            ),
             None => println!("No ACL entries found."),
         }
         return Ok(());
@@ -491,7 +505,10 @@ pub async fn cmd_acl_list(
                 fields.push(("Approve", a));
             }
             if !entry.attestation_grants().is_empty() {
-                fields.push(("Attestation", format_entry_attestation_grants(entry)));
+                fields.push((
+                    "Attestation",
+                    format_attestation_grants(&entry.role, entry.attestation_grants()),
+                ));
             }
             if let Some(rooms) = format_rooms(entry) {
                 fields.push(("Rooms", rooms));
@@ -501,6 +518,11 @@ pub async fn cmd_acl_list(
             }
             fields.push(("Created By", book.render_inline(&entry.created_by)));
             print_full_entry_owned(&fields);
+            let unhonoured = unhonoured_grants(entry);
+            if !unhonoured.is_empty() {
+                print_own(&unhonoured);
+                println!();
+            }
         }
         return Ok(());
     }
@@ -583,50 +605,50 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     // copies an identifier from.
     match book.name_of(&entry.did) {
         Some(name) => {
-            println!("Name:             {name}");
-            println!("DID:              {}", entry.did);
+            println!("Name:             {name}", name = shown(&name));
+            println!("DID:              {}", shown(&entry.did));
         }
-        None => println!("DID:              {}", entry.did),
+        None => println!("DID:              {}", shown(&entry.did)),
     }
     println!(
         "Role:             {}",
-        format_role(&entry.role, &entry.allowed_contexts)
+        shown(&format_role(&entry.role, &entry.allowed_contexts))
     );
     // Normally the Name line above; shown separately only when something
     // higher-ranked (a verified agent name) displaced the operator's label.
     if let Some(label) = entry.label.as_deref()
         && book.name_of(&entry.did).as_deref() != Some(label)
     {
-        println!("Label:            {label}");
+        println!("Label:            {label}", label = shown(label));
     }
     println!(
         "Contexts:         {}",
-        format_contexts(&entry.role, &entry.allowed_contexts)
+        shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(keys) = format_allowed_keys(entry.allowed_keys.as_deref()) {
-        println!("Allowed keys:     {keys}");
+        println!("Allowed keys:     {keys}", keys = shown(&keys));
     }
     println!(
         "Capabilities:     {}",
-        format_capabilities(&entry.role, &entry.capabilities())
+        shown(&format_capabilities(&entry.role, &entry.capabilities()))
     );
+    print_attestation_grants("Attestation:      ", &entry);
     println!(
-        "Attestation:      {}",
-        format_entry_attestation_grants(&entry)
+        "Purposes:         {}",
+        shown(&format_purposes(entry.purposes()))
     );
-    println!("Purposes:         {}", format_purposes(entry.purposes()));
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
     {
-        println!("Approve:          {scope}");
+        println!("Approve:          {scope}", scope = shown(&scope));
     }
     println!("Created At:       {}", entry.created_at);
-    println!("Created By:       {}", entry.created_by);
+    println!("Created By:       {}", shown(&entry.created_by));
     if let Some(rooms) = format_rooms(&entry) {
-        println!("Rooms:            {rooms}");
+        println!("Rooms:            {rooms}", rooms = shown(&rooms));
     }
     if let Some(cap) = format_leaf_lifetime(&entry) {
-        println!("Leaf lifetime:    at most {cap}");
+        println!("Leaf lifetime:    at most {cap}", cap = shown(&cap));
     }
     match entry.claim_by() {
         Ok(Some(secs)) => println!(
@@ -636,7 +658,10 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
             crate::duration::format_remaining(secs),
         ),
         Ok(None) => {}
-        Err(e) => println!("Claim by:         unreadable: {e}"),
+        Err(e) => println!(
+            "Claim by:         unreadable: {e}",
+            e = crate::render::shown(&e.to_string())
+        ),
     }
     Ok(())
 }
@@ -716,20 +741,20 @@ pub async fn cmd_acl_create(
         explain_attestation_grant_refusal(e, &subject, Some(&role_echo), &grants_echo)
     })?;
     println!("ACL entry created:");
-    println!("  DID:        {}", entry.did);
+    println!("  DID:        {}", shown(&entry.did));
     println!(
         "  Role:       {}",
-        format_role(&entry.role, &entry.allowed_contexts)
+        shown(&format_role(&entry.role, &entry.allowed_contexts))
     );
     if let Some(label) = &entry.label {
-        println!("  Label:      {label}");
+        println!("  Label:      {label}", label = shown(label));
     }
     println!(
         "  Contexts:   {}",
-        format_contexts(&entry.role, &entry.allowed_contexts)
+        shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(keys) = format_allowed_keys(entry.allowed_keys.as_deref()) {
-        println!("  Allowed keys: {keys}");
+        println!("  Allowed keys: {keys}", keys = shown(&keys));
     }
     // Echoed from the entry the VTA stored, so an operator sees the narrowing
     // that actually took effect rather than the one they asked for — and shown
@@ -737,22 +762,25 @@ pub async fn cmd_acl_create(
     // is visible here rather than at the gate it was meant to open.
     println!(
         "  Capabilities: {}",
-        format_capabilities(&entry.role, &entry.capabilities())
+        shown(&format_capabilities(&entry.role, &entry.capabilities()))
     );
-    println!("  Purposes:   {}", format_purposes(entry.purposes()));
+    println!(
+        "  Purposes:   {}",
+        shown(&format_purposes(entry.purposes()))
+    );
     if !grants_echo.is_empty() || !entry.attestation_grants().is_empty() {
-        println!("  Attestation: {}", format_entry_attestation_grants(&entry));
+        print_attestation_grants("  Attestation: ", &entry);
     }
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
     {
-        println!("  Approve:    {scope}");
+        println!("  Approve:    {scope}", scope = shown(&scope));
     }
     if let Some(approver) = &step_up_approver {
-        println!("  Step-up approver: {approver}");
+        println!("  Step-up approver: {approver}", approver = shown(approver));
     }
     if let Some(require) = &step_up_require {
-        println!("  Step-up require:  {require}");
+        println!("  Step-up require:  {require}", require = shown(require));
     }
     match entry.expires_at {
         Some(secs) => println!(
@@ -815,11 +843,11 @@ pub async fn cmd_acl_change_role(
         .await?;
 
     println!("ACL role changed:");
-    println!("  DID:  {}", entry.did);
+    println!("  DID:  {}", shown(&entry.did));
     println!(
         "  Role: {} \u{2192} {}",
-        from_role,
-        format_role(&entry.role, &entry.allowed_contexts)
+        shown(from_role),
+        shown(&format_role(&entry.role, &entry.allowed_contexts))
     );
     Ok(())
 }
@@ -899,30 +927,30 @@ pub async fn cmd_acl_update(
         .await
         .map_err(|e| explain_attestation_grant_refusal(e, did, None, &grants_asked))?;
     println!("ACL entry updated:");
-    println!("  DID:      {}", entry.did);
+    println!("  DID:      {}", shown(&entry.did));
     println!(
         "  Role:     {}",
-        format_role(&entry.role, &entry.allowed_contexts)
+        shown(&format_role(&entry.role, &entry.allowed_contexts))
     );
     if let Some(label) = &entry.label {
-        println!("  Label:    {label}");
+        println!("  Label:    {label}", label = shown(label));
     }
     println!(
         "  Contexts: {}",
-        format_contexts(&entry.role, &entry.allowed_contexts)
+        shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(approver) = &step_up_approver {
         if approver.is_empty() {
             println!("  Step-up approver: (cleared)");
         } else {
-            println!("  Step-up approver: {approver}");
+            println!("  Step-up approver: {approver}", approver = shown(approver));
         }
     }
     if let Some(require) = &step_up_require {
         if require.is_empty() {
             println!("  Step-up require:  (cleared)");
         } else {
-            println!("  Step-up require:  {require}");
+            println!("  Step-up require:  {require}", require = shown(require));
         }
     }
     // Echo the filter only when this call set it — and spell out the two
@@ -934,7 +962,7 @@ pub async fn cmd_acl_update(
             Some([]) => "(none — may invoke the signing oracle on no keys)".to_string(),
             Some(keys) => format!("keys [{}]", keys.join(", ")),
         };
-        println!("  Allowed keys: {rendered}");
+        println!("  Allowed keys: {rendered}", rendered = shown(&rendered));
     }
     // Echo the scope only when this call set it, so "unchanged" is visibly
     // different from "set to confer nothing".
@@ -944,7 +972,7 @@ pub async fn cmd_acl_update(
             ApproveScope::All => "all contexts".to_string(),
             ApproveScope::Contexts(cs) => format!("contexts [{}]", cs.join(", ")),
         };
-        println!("  Approve:  {rendered}");
+        println!("  Approve:  {rendered}", rendered = shown(&rendered));
     }
     // Echoed from the entry the VTA returned, not from the flags: a narrowing
     // an operator cannot read back is one they cannot verify, and the whole
@@ -956,14 +984,14 @@ pub async fn cmd_acl_update(
         } else {
             held.join(", ")
         };
-        println!("  Capabilities: {rendered}");
+        println!("  Capabilities: {rendered}", rendered = shown(&rendered));
     }
     if purposes.is_some() {
-        println!("  Purposes: {}", format_purposes(entry.purposes()));
+        println!("  Purposes: {}", shown(&format_purposes(entry.purposes())));
     }
     // Read back from the entry the VTA returned, like the capabilities.
     if attestation_grants.is_some() {
-        println!("  Attestation: {}", format_entry_attestation_grants(&entry));
+        print_attestation_grants("  Attestation: ", &entry);
     }
     Ok(())
 }
@@ -982,18 +1010,20 @@ pub async fn cmd_acl_delete(
     let entry = client.get_acl(did).await?;
     eprintln!(
         "ACL entry {did}: role {}, contexts [{}]{}",
-        entry.role,
-        entry.allowed_contexts.join(", "),
+        shown(&entry.role),
+        shown(&entry.allowed_contexts.join(", ")),
         entry
             .label
             .as_deref()
-            .map(|l| format!(", label \"{l}\""))
-            .unwrap_or_default()
+            .map(|l| format!(", label \"{}\"", shown(l)))
+            .unwrap_or_default(),
+        did = shown(did)
     );
     if crate::render::session_did() == Some(did) {
         eprintln!(
             "warning: {did} is the identity this session is signed in as. Deleting it ends \
-             your own access to this VTA."
+             your own access to this VTA.",
+            did = shown(did)
         );
     }
     if !crate::confirm::confirm_or_cancel(&format!("delete the ACL entry for {did}"), yes)? {
@@ -1010,7 +1040,7 @@ pub async fn cmd_acl_delete(
         if crate::render::is_json_output() {
             crate::render::print_json(&serde_json::json!({ "ok": true, "deleted": did }))?;
         } else {
-            println!("ACL entry deleted: {did}");
+            println!("ACL entry deleted: {did}", did = shown(did));
         }
         return Ok(());
     };
@@ -1028,7 +1058,7 @@ pub async fn cmd_acl_delete(
             "dependants": dependants,
         }))?;
     } else {
-        println!("ACL entry deleted: {did}");
+        println!("ACL entry deleted: {did}", did = shown(did));
         let text = |v: &serde_json::Value| v.as_str().unwrap_or("-").to_string();
         for d in &dependants {
             let dep = &d["dependant"];
@@ -1038,7 +1068,7 @@ pub async fn cmd_acl_delete(
                 text(&dep["subject"]),
                 dep["resource"]
                     .as_str()
-                    .map(|r| format!(" ({r})"))
+                    .map(|r| format!(" ({})", shown(r)))
                     .unwrap_or_default(),
                 text(&d["outcome"])
             );
@@ -1365,6 +1395,155 @@ mod tests {
     #[test]
     fn test_validate_role_empty_fails() {
         assert!(validate_role("").is_err());
+    }
+}
+
+/// The `acl/update/0.3` payload that states everything `entry` (an `AclEntry`
+/// 0.2, as `acl/show/0.3` answers) may do and changes none of it.
+pub fn vouch_payload(
+    entry: &serde_json::Value,
+    reason: Option<&str>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut payload = serde_json::Map::new();
+    for name in ["subject", "act", "keys", "capabilities", "purposes"] {
+        let stated = entry
+            .get(name)
+            .ok_or_else(|| format!("the VTA's answer does not state the entry's `{name}`"))?;
+        payload.insert(name.into(), stated.clone());
+    }
+    // Absent confers nothing.
+    for name in ["approve", "approveCapabilities"] {
+        let none = || serde_json::json!({ "scope": "none" });
+        payload.insert(name.into(), entry.get(name).cloned().unwrap_or_else(none));
+    }
+    if let Some(reason) = reason {
+        payload.insert("reason".into(), reason.into());
+    }
+    Ok(payload.into())
+}
+
+/// What the caller vouches for: who made `entry`, whether that one still has an
+/// entry (`maker_there`), and what `entry` may do.
+pub fn vouch_notice(entry: &serde_json::Value, maker_there: bool) -> String {
+    let member = |name: &str| match entry.get(name) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Null) | None => "(none)".to_string(),
+        Some(other) => other.to_string(),
+    };
+    let maker = match entry.get("createdBy").and_then(|v| v.as_str()) {
+        None => "(not stated by this VTA)".to_string(),
+        Some(by) if !by.starts_with("did:") => format!("{by} (on the VTA's host)"),
+        Some(by) if maker_there => {
+            format!("{by}\n                (still has an entry, and stays its maker)")
+        }
+        Some(by) => format!("{by}\n                (no entry any more)"),
+    };
+    let rows = [
+        ("Entry", member("subject")),
+        ("Made by", maker),
+        ("Role", member("role")),
+        ("Acts in", member("act")),
+        ("Keys", member("keys")),
+        ("Capabilities", member("capabilities")),
+        ("Approves in", member("approve")),
+        ("Purposes", member("purposes")),
+        ("Expires", member("expiresAt")),
+    ];
+    let mut out = String::from("You vouch for this entry as it stands:\n");
+    for (name, value) in rows {
+        out.push_str(&format!("  {name:<13} {value}\n"));
+    }
+    out.push_str(
+        "You answer for it as if you had made it: an approval by it, or for it, then counts \
+         where it would not now. Vouch only if you know whose it is.",
+    );
+    out
+}
+
+/// `pnm acl update --vouch`: state an entry as it stands, so that the caller
+/// counts as its maker where that one is gone. Shows the entry and asks first.
+pub async fn cmd_acl_vouch(
+    client: &VtaClient,
+    did: &str,
+    reason: Option<&str>,
+    yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use vta_sdk::trust_tasks::{TASK_ACL_SHOW_0_3, TASK_ACL_UPDATE_0_3};
+    let show = async |did: &str| {
+        let ask = serde_json::json!({ "subject": did });
+        client.dispatch_trust_task(TASK_ACL_SHOW_0_3, ask, 30).await
+    };
+    let shown = show(did).await?;
+    let entry = shown
+        .get("entry")
+        .ok_or("the VTA answered without the entry")?;
+    let payload = vouch_payload(entry, reason)?;
+    let maker_there = match entry.get("createdBy").and_then(|v| v.as_str()) {
+        Some(by) if by.starts_with("did:") => match show(by).await {
+            Ok(_) => true,
+            Err(e) if e.is_not_found() => false,
+            Err(e) => return Err(e.into()),
+        },
+        _ => true,
+    };
+    eprintln!("{}", vouch_notice(entry, maker_there));
+    if !crate::confirm::confirm_grant(&format!("vouch for {did}"), yes)? {
+        eprintln!("Cancelled. Nothing was sent.");
+        return Ok(());
+    }
+    let answer = client
+        .dispatch_trust_task(TASK_ACL_UPDATE_0_3, payload, 30)
+        .await?;
+    // An update states neither of these.
+    for name in ["role", "expiresAt"] {
+        let (was, is) = (entry.get(name), answer["entry"].get(name));
+        if was != is {
+            return Err(format!(
+                "the entry's {name} changed while you vouched for it, from {was:?} to {is:?}. \
+                 Check it with `pnm acl get {did}`"
+            )
+            .into());
+        }
+    }
+    println!("{did}: stated as it stands. Nothing it may do has changed.");
+    println!(
+        "If its maker is gone, you count as its maker while your own entry carries key-mint and \
+         key-export."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod vouch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_notice_names_the_maker_and_what_the_entry_may_do() {
+        let mut entry = json!({
+            "subject": "did:key:zAgent", "role": "admin", "createdBy": "did:key:zMaker",
+            "act": { "scope": "contexts", "contexts": ["team"] }, "keys": { "scope": "all" },
+            "capabilities": { "scope": "ceiling" }, "purposes": { "scope": "any" },
+        });
+        let gone = vouch_notice(&entry, false);
+        for part in [
+            "zAgent",
+            "zMaker",
+            "no entry any more",
+            "admin",
+            "team",
+            "ceiling",
+        ] {
+            assert!(gone.contains(part), "{part}: {gone}");
+        }
+        assert!(vouch_notice(&entry, true).contains("stays its maker"));
+        entry["createdBy"] = json!("cli");
+        assert!(vouch_notice(&entry, true).contains("on the VTA's host"));
+        let stated = vouch_payload(&entry, None).unwrap();
+        assert_eq!(stated["approve"], json!({ "scope": "none" }));
+        assert!(stated.get("role").is_none());
+        entry.as_object_mut().unwrap().remove("purposes");
+        assert!(vouch_payload(&entry, None).is_err());
     }
 }
 

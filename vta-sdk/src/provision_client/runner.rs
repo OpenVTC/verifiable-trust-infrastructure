@@ -560,6 +560,30 @@ async fn dispatch_rest_leg(
     }
 }
 
+/// The registered server [`run_provision`] adds to an ask that names none:
+/// the only one there is, or none without any. `None` too when the ask holds a
+/// `WEBVH_SERVER` already, which then stands: a server id, or JSON null for an
+/// integration that serves its own log.
+fn pick_webvh_server(
+    ask: &ProvisionAsk,
+    servers: &[crate::webvh::WebvhServerRecord],
+) -> Result<Option<String>, String> {
+    if ask.integration_template_vars.contains_key("WEBVH_SERVER") {
+        return Ok(None);
+    }
+    match servers {
+        [] => Ok(None),
+        [one] => Ok(Some(one.id.clone())),
+        many => Err(format!(
+            "VTA has {} registered webvh servers; auto-pick is ambiguous. Set `WEBVH_SERVER` in \
+             the ask's integration_template_vars to the id you want, or to null to serve the \
+             DID's log yourself, or use run_connection_test + run_provision_flight directly to \
+             drive an interactive picker.",
+            many.len()
+        )),
+    }
+}
+
 /// Drive the full provisioning workflow and return the terminal reply.
 ///
 /// Forwards every [`VtaEvent`] to the caller-owned `events` channel for
@@ -569,7 +593,9 @@ async fn dispatch_rest_leg(
 /// transition automatically by auto-picking the webvh server when the
 /// catalogue has 0 or 1 entries; bails with `WorkflowFailed` when there
 /// are 2+ (interactive consumers should drive `run_connection_test` +
-/// `run_provision_flight` directly to surface a picker).
+/// `run_provision_flight` directly to surface a picker). A `WEBVH_SERVER`
+/// already in the ask's `integration_template_vars` wins over both: a server
+/// id, or JSON null for an integration that serves its own log.
 ///
 /// The DID path is governed solely by `WEBVH_PATH`; the service `URL` (the
 /// integration's DIDComm endpoint) never influences the DID name. When this
@@ -635,15 +661,9 @@ pub async fn run_provision(
                 mediator_did,
                 servers,
             } => {
-                let webvh_server_id = match servers.len() {
-                    0 => None,
-                    1 => Some(servers[0].id.clone()),
-                    n => {
-                        let msg = format!(
-                            "VTA has {n} registered webvh servers; auto-pick is \
-                             ambiguous. Use run_connection_test + run_provision_flight \
-                             directly to drive an interactive picker."
-                        );
+                let webvh_server_id = match pick_webvh_server(&ask, &servers) {
+                    Ok(id) => id,
+                    Err(msg) => {
                         let _ = events.send(VtaEvent::Failed(msg.clone()));
                         return Err(ProvisionError::WorkflowFailed(msg));
                     }
@@ -808,6 +828,33 @@ mod tests {
             tsp_mediator_did: tsp.map(str::to_string),
             mediator_did: mediator_did.map(str::to_string),
             rest_url: rest_url.map(str::to_string),
+        }
+    }
+
+    /// A `WEBVH_SERVER` in the ask is never replaced: not a server id, and not
+    /// the null that says the integration serves its own log. Without one, the
+    /// only registered server is taken and several are refused.
+    #[test]
+    fn a_choice_in_the_ask_stands() {
+        let server = |id: &str| -> crate::webvh::WebvhServerRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "did": "did:webvh:Qm:host.test",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let (one, two) = ([server("a")], [server("a"), server("b")]);
+        let mut ask = ProvisionAsk::did_host_http("ctx", "https://self.test".to_string());
+        assert_eq!(pick_webvh_server(&ask, &[]), Ok(None));
+        assert_eq!(pick_webvh_server(&ask, &one), Ok(Some("a".into())));
+        assert!(pick_webvh_server(&ask, &two).is_err());
+        for choice in [serde_json::Value::Null, serde_json::json!("b")] {
+            ask.integration_template_vars
+                .insert("WEBVH_SERVER".into(), choice);
+            assert_eq!(pick_webvh_server(&ask, &one), Ok(None));
+            assert_eq!(pick_webvh_server(&ask, &two), Ok(None));
         }
     }
 

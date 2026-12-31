@@ -1319,10 +1319,16 @@ fn build_vp_token(
     // Issuer-protected and always disclosed — `taskContext` rides here, not in
     // the `_sd` frame, because a selectively-disclosable binding is one the
     // holder can withhold from the verifier that has to enforce it.
+    // A claim named `~key` is selectively disclosable, and left out.
+    let mut hidden = vec!["givenName"];
     for (key, value) in extra_claims {
-        claims[*key] = value.clone();
+        let name = key.trim_start_matches('~');
+        claims[name] = value.clone();
+        if name != *key {
+            hidden.push(name);
+        }
     }
-    let frame = json!({ "_sd": ["givenName"] });
+    let frame = json!({ "_sd": hidden });
     let hasher = Sha256Hasher;
     let holder_jwk = json!({
         "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(holder_vk.to_bytes())
@@ -1445,6 +1451,561 @@ async fn credential_exchange_present_auto_admits_under_allow_policy() {
             .is_some(),
         "auto-admitted holder has a Member row"
     );
+}
+
+/// A `witnessed/1` statement is one by its predicate alone, and counts only on
+/// the host's verdict. The claims a presentation is read by are the
+/// credential's subject, where a `type` or a `credentialSubject` is a claim like
+/// any other.
+#[tokio::test]
+async fn a_witness_credential_is_known_by_its_predicate_alone() {
+    use vtc_service::join::JoinTransport;
+    use vtc_service::join::ops::present::present_and_decide_join;
+    use vtc_service::schemas::accepts::{
+        AcceptsCriterion, Admission, CredentialIssuers, store_accepts,
+    };
+
+    let mut admitted = Vec::new();
+    for (n, extra) in [
+        json!({}),
+        json!({ "type": "Other" }),
+        json!({ "credentialSubject": { "id": "did:example:x" } }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fix = build_fixture().await;
+        vtc_service::endorsement_types::seed_defaults(&fix.state.endorsement_types_ks)
+            .await
+            .unwrap();
+        vtc_service::schemas::defaults::seed_default_issues(&fix.state.schemas_ks)
+            .await
+            .unwrap();
+        let mut criterion =
+            AcceptsCriterion::new("witnessed", Admission::Automatic, "did:key:zAdmin");
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "membership",
+                "format": "dc+sd-jwt",
+                "meta": { "vct_values": ["StatementCredential"] },
+                "claims": [{ "path": ["predicate"], "values": [dtg_credentials::WITNESSED_V1] }]
+            }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        store_accepts(&fix.state.schemas_ks, &criterion)
+            .await
+            .unwrap();
+
+        let now = vti_rooms::clock::now();
+        let mut claims = vec![
+            ("predicate", json!(dtg_credentials::WITNESSED_V1)),
+            ("object", json!({ "digestMultibase": "zQmNoEdgeHeldHere" })),
+            ("taskContext", json!("query-thread")),
+            ("taskDigestMultibase", json!("zQmSessionDigest")),
+        ];
+        claims.extend(
+            extra
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone())),
+        );
+        let (_, vp_token) = build_vp_token(
+            0x60 + n as u8,
+            VTC_AUD,
+            "n",
+            affinidi_time::unix_seconds(now),
+            "StatementCredential",
+            &claims,
+        );
+        let outcome = present_and_decide_join(
+            &fix.state,
+            &vp_token,
+            VTC_AUD,
+            "n",
+            "query-thread",
+            Some("witnessed"),
+            JoinTransport::DIDComm,
+            now,
+        )
+        .await
+        .expect("present and decide");
+        if outcome.admit.is_some() {
+            admitted.push(extra);
+        }
+    }
+    assert!(admitted.is_empty(), "admitted by {admitted:?}");
+}
+
+/// A Data Integrity credential counts toward a criterion only for its subject:
+/// the holder proof says who presents it, the credential whom it is about, and
+/// the applicant must be both — as an embedded credential's subject must be on
+/// `join-requests/submit`.
+#[tokio::test]
+async fn a_presented_credential_counts_only_for_its_subject() {
+    use crate::common::signed::data_integrity_vp;
+    use vtc_service::join::JoinTransport;
+    use vtc_service::join::ops::present::present_and_decide_join;
+    use vtc_service::schemas::accepts::{
+        AcceptsCriterion, Admission, CredentialIssuers, store_accepts,
+    };
+    use vti_rooms_dtg::test_support::Party;
+    const CREDENTIAL: &str = "MembershipCredential";
+
+    let (issuer, holder, other) = (Party::new(), Party::new(), Party::new());
+    let mut wrong = Vec::new();
+    for (subject, counts) in [
+        (json!({ "id": holder.did, "givenName": "Alice" }), true),
+        (json!({ "id": other.did, "givenName": "Alice" }), false),
+        (json!({ "givenName": "Alice" }), false),
+        (json!([{ "id": other.did, "givenName": "Alice" }]), false),
+    ] {
+        let fix = build_fixture().await;
+        clear_criteria(&fix).await;
+        vtc_service::schemas::defaults::seed_default_issues(&fix.state.schemas_ks)
+            .await
+            .unwrap();
+        let mut criterion = AcceptsCriterion::new("employee", Admission::Automatic, ADMIN_DID);
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "employee",
+                "format": "ldp_vc",
+                "meta": { "type_values": [CREDENTIAL] }
+            }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        store_accepts(&fix.state.schemas_ks, &criterion)
+            .await
+            .unwrap();
+
+        let now = vti_rooms::clock::now();
+        let vp = data_integrity_vp(&issuer, &holder, CREDENTIAL, &subject, "n", VTC_AUD).await;
+
+        let outcome = present_and_decide_join(
+            &fix.state,
+            &json!({ "employee": vp }),
+            VTC_AUD,
+            "n",
+            "query-thread",
+            Some("employee"),
+            JoinTransport::DIDComm,
+            now,
+        )
+        .await
+        .expect("present and decide");
+        let member = get_acl_entry(&fix.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_some();
+        if (outcome.admit.is_some(), member) != (counts, counts) {
+            wrong.push(format!("{subject}: member {member}, expected {counts}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A statement is read by every predicate its claims state: beside them, or in a
+/// `credentialSubject` among them. One the community has not registered, or one
+/// whose profile requires a `taskContext` the credential lacks, is refused
+/// wherever it is stated. A credential of another type may state none.
+#[tokio::test]
+async fn a_presented_statement_is_read_by_every_predicate_it_states() {
+    use vtc_service::join::JoinTransport;
+    use vtc_service::join::ops::present::present_and_decide_join;
+
+    let unregistered = "https://community.example/predicates/unregistered/1";
+    let endorses = dtg_credentials::ENDORSES_V1;
+    let vetted = dtg_credentials::VETTED_V1;
+    let mut wrong = Vec::new();
+    let of_a_statement = [
+        (json!({ "predicate": endorses }), true),
+        (
+            json!({ "predicate": endorses, "credentialSubject": { "id": "did:example:x" } }),
+            true,
+        ),
+        (json!({ "predicate": unregistered }), false),
+        (
+            json!({ "predicate": unregistered, "credentialSubject": { "id": "did:example:x" } }),
+            false,
+        ),
+        (
+            json!({ "predicate": unregistered, "credentialSubject": { "predicate": endorses } }),
+            false,
+        ),
+        (
+            json!({ "credentialSubject": [{ "predicate": unregistered }] }),
+            false,
+        ),
+        (
+            json!({ "predicate": vetted, "credentialSubject": { "id": "did:example:x" } }),
+            false,
+        ),
+        (
+            json!({ "vc": { "credentialSubject": { "predicate": endorses } } }),
+            true,
+        ),
+        (
+            json!({ "vc": { "credentialSubject": { "predicate": unregistered } } }),
+            false,
+        ),
+        // No predicate that can be read: as a list, left out, or none at all.
+        (json!({ "predicate": [endorses] }), false),
+        (json!({ "~predicate": endorses }), false),
+        (json!({}), false),
+    ];
+    let of_another_type = [
+        (json!({ "predicate": endorses }), true),
+        (json!({ "predicate": unregistered }), false),
+        (
+            json!({ "credentialSubject": { "predicate": unregistered } }),
+            false,
+        ),
+        (json!({ "predicate": { "op": "gte" } }), false),
+        (json!({ "~predicate": unregistered }), true),
+        (json!({}), true),
+    ];
+    for (n, (vct, (stated, accepted))) in of_a_statement
+        .into_iter()
+        .map(|case| ("StatementCredential", case))
+        .chain(of_another_type.into_iter().map(|case| ("Permit", case)))
+        .enumerate()
+    {
+        let fix = build_fixture().await;
+        admit_automatically(&fix).await;
+        let now = vti_rooms::clock::now();
+        let claims: Vec<(&str, Value)> = stated
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let (_, vp_token) = build_vp_token(
+            0x70 + n as u8,
+            VTC_AUD,
+            "n",
+            affinidi_time::unix_seconds(now),
+            vct,
+            &claims,
+        );
+        let outcome = present_and_decide_join(
+            &fix.state,
+            &vp_token,
+            VTC_AUD,
+            "n",
+            "query-thread",
+            None,
+            JoinTransport::DIDComm,
+            now,
+        )
+        .await;
+        if outcome.is_ok() != accepted {
+            wrong.push(format!(
+                "{vct} {stated}: accepted {}, expected {accepted}",
+                outcome.is_ok()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A community's own policy is shown only the credentials that are about the
+/// one who presents them: the policy builder's questions about a credential
+/// don't ask whom it is about.
+#[tokio::test]
+async fn a_policy_sees_only_credentials_about_their_presenter() {
+    use crate::common::signed::data_integrity_vp;
+    use vtc_service::join::JoinTransport;
+    use vtc_service::join::ops::present::present_and_decide_join;
+    use vti_rooms_dtg::test_support::Party;
+    // As `admin-ui/src/lib/rule-ir.ts` writes them.
+    const HELPERS: &str = "cred_held(t) if {\n\tsome c in input.evidence.presentation.credentials\n\tc.type == t\n\tc.status == \"valid\"\n}\n\
+        cred_trusted(t) if {\n\tsome c in input.evidence.presentation.credentials\n\tc.type == t\n\tc.issuer_trusted\n\tc.status == \"valid\"\n}\n\
+        statement_trusted(p) if {\n\tsome c in input.evidence.presentation.credentials\n\tc.type == \"StatementCredential\"\n\tc.predicate == p\n\tc.issuer_trusted\n\tc.status == \"valid\"\n}\n\
+        cred_any_trusted if {\n\tsome c in input.evidence.presentation.credentials\n\tc.issuer_trusted\n\tc.status == \"valid\"\n}\n";
+
+    let (issuer, holder, other) = (Party::new(), Party::new(), Party::new());
+    let endorses = dtg_credentials::ENDORSES_V1;
+    let mut wrong = Vec::new();
+    for (question, credential, stated) in [
+        (
+            "cred_held(\"MembershipCredential\")".to_string(),
+            "MembershipCredential",
+            json!({}),
+        ),
+        (
+            "cred_trusted(\"MembershipCredential\")".to_string(),
+            "MembershipCredential",
+            json!({}),
+        ),
+        (
+            "cred_any_trusted".to_string(),
+            "MembershipCredential",
+            json!({}),
+        ),
+        (
+            format!("statement_trusted(\"{endorses}\")"),
+            "StatementCredential",
+            json!({ "predicate": endorses }),
+        ),
+    ] {
+        for (id, admitted) in [
+            (Some(&holder.did), true),
+            (Some(&other.did), false),
+            (None, false),
+        ] {
+            let fix = build_fixture().await;
+            vtc_service::endorsement_types::seed_defaults(&fix.state.endorsement_types_ks)
+                .await
+                .unwrap();
+            // The community's own credentials are trusted without a registry.
+            fix.state.config.write().await.vtc_did = Some(issuer.did.clone());
+            activate_join_policy(
+                &fix,
+                &format!(
+                    "package vtc.join\nimport rego.v1\n\n\
+                     default decision := {{\"effect\": \"deny\", \"with\": {{\"code\": \"closed\"}}}}\n\
+                     decision := {{\"effect\": \"allow\", \"with\": {{\"role\": \"member\"}}}} if {question}\n\
+                     {HELPERS}"
+                ),
+            )
+            .await;
+            admit_automatically(&fix).await;
+            let mut subject = stated.clone();
+            subject["givenName"] = json!("Alice");
+            if let Some(id) = id {
+                subject["id"] = json!(id);
+            }
+            let vp = data_integrity_vp(&issuer, &holder, credential, &subject, "n", VTC_AUD).await;
+            let outcome = present_and_decide_join(
+                &fix.state,
+                &json!({ "any": vp }),
+                VTC_AUD,
+                "n",
+                "query-thread",
+                None,
+                JoinTransport::DIDComm,
+                vti_rooms::clock::now(),
+            )
+            .await
+            .expect("present and decide");
+            if outcome.admit.is_some() != admitted {
+                wrong.push(format!("{question} {id:?}: expected {admitted}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A witness statement embedded in a submission counts only on the host's
+/// verdict, whatever type it names and wherever it states its predicate.
+#[tokio::test]
+async fn an_embedded_witness_statement_is_known_by_its_predicate() {
+    use vtc_service::schemas::accepts::{
+        AcceptsCriterion, Admission, CredentialIssuers, store_accepts,
+    };
+    use vti_rooms_dtg::test_support::{Party, sign_as};
+
+    let witnessed = dtg_credentials::WITNESSED_V1;
+    let endorses = dtg_credentials::ENDORSES_V1;
+    let iri = "https://example.org/t#StatementCredential";
+    let (_sk, me) = applicant_pair();
+    let mut wrong = Vec::new();
+    for (types, predicate, counts) in [
+        (
+            json!([
+                "VerifiableCredential",
+                "DTGCredential",
+                "StatementCredential"
+            ]),
+            json!(witnessed),
+            false,
+        ),
+        (
+            json!(["VerifiableCredential", "Other"]),
+            json!(witnessed),
+            false,
+        ),
+        (
+            json!(["VerifiableCredential", "Other", "StatementCredential"]),
+            json!([witnessed]),
+            false,
+        ),
+        (
+            json!(["VerifiableCredential", iri]),
+            json!(witnessed),
+            false,
+        ),
+        (
+            json!(["VerifiableCredential", "Other"]),
+            json!(endorses),
+            true,
+        ),
+    ] {
+        let fix = build_fixture().await;
+        clear_criteria(&fix).await;
+        vtc_service::schemas::defaults::seed_default_issues(&fix.state.schemas_ks)
+            .await
+            .unwrap();
+        let mut c = AcceptsCriterion::new("statement", Admission::Automatic, ADMIN_DID);
+        c.query = Some(json!({
+            "credentials": [{
+                "id": "statement",
+                "format": "ldp_vc",
+                "claims": [{ "path": ["credentialSubject", "predicate"] }]
+            }]
+        }));
+        c.credential_issuers = Some(CredentialIssuers::Any);
+        store_accepts(&fix.state.schemas_ks, &c).await.unwrap();
+        let issuer = Party::new();
+        let vc = sign_as(
+            &issuer,
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": types,
+                "issuer": issuer.did,
+                "validFrom": "2026-01-01T00:00:00Z",
+                "taskContext": "session",
+                "credentialSubject": { "id": me, "predicate": predicate }
+            }),
+        )
+        .await;
+        let vp = json!({
+            "type": "VerifiablePresentation", "holder": me, "verifiableCredential": [vc]
+        });
+        let (_, doc) = submit_doc(&vp).await;
+        let (status, body) = post_tt(&fix.router, doc).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let member = get_acl_entry(&fix.acl_ks, &me).await.unwrap().is_some();
+        if member != counts {
+            wrong.push(format!(
+                "{types} {predicate}: admitted {member}, expected {counts}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A credential embedded in a join request is held to the community's list of
+/// predicates as one presented any other way: on submit, on a supplement and
+/// again once the list has changed.
+#[tokio::test]
+async fn an_embedded_credential_counts_only_under_a_registered_predicate() {
+    use vtc_service::join::{JoinStatus, JoinTransport, supplement_inner};
+    use vtc_service::schemas::accepts::{
+        AcceptsCriterion, Admission, CredentialIssuers, store_accepts,
+    };
+    use vti_rooms_dtg::test_support::{Party, sign_as};
+
+    let own = "https://community.example/predicates/resident/1";
+    let endorses = dtg_credentials::ENDORSES_V1;
+    let statement = json!(["VerifiableCredential", "StatementCredential"]);
+    let other = json!(["VerifiableCredential", "Permit"]);
+    let (_sk, me) = applicant_pair();
+    let mut wrong = Vec::new();
+    // Whether it counts, and whether it does once `own` is registered.
+    for (types, stated, counts, later) in [
+        (&statement, json!({ "predicate": endorses }), true, true),
+        (&statement, json!({ "predicate": own }), false, true),
+        (&statement, json!({}), false, false),
+        (&other, json!({ "predicate": endorses }), true, true),
+        (&other, json!({ "predicate": own }), false, true),
+        (&other, json!({ "predicate": [endorses, own] }), false, true),
+        (
+            &other,
+            json!({ "predicate": { "op": "gte" } }),
+            false,
+            false,
+        ),
+        (&other, json!({}), true, true),
+    ] {
+        let fix = build_fixture().await;
+        clear_criteria(&fix).await;
+        let mut c = AcceptsCriterion::new("credential", Admission::Automatic, ADMIN_DID);
+        c.query = Some(json!({
+            "credentials": [{
+                "id": "credential",
+                "format": "ldp_vc",
+                "claims": [{ "path": ["credentialSubject", "id"] }]
+            }]
+        }));
+        c.credential_issuers = Some(CredentialIssuers::Any);
+        store_accepts(&fix.state.schemas_ks, &c).await.unwrap();
+        let issuer = Party::new();
+        let mut subject = stated.clone();
+        subject["id"] = json!(me);
+        let vc = sign_as(
+            &issuer,
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": types,
+                "issuer": issuer.did,
+                "validFrom": "2026-01-01T00:00:00Z",
+                "credentialSubject": subject
+            }),
+        )
+        .await;
+        let vp = json!({
+            "type": "VerifiablePresentation", "holder": me, "verifiableCredential": [vc]
+        });
+        let (_, doc) = submit_doc(&vp).await;
+        let (status, body) = post_tt(&fix.router, doc).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut got = vec![get_acl_entry(&fix.acl_ks, &me).await.unwrap().is_some()];
+        let mut expected = vec![counts];
+        if !got[0] {
+            let request: uuid::Uuid = body["payload"]["requestId"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            for registered in [false, true] {
+                if registered {
+                    register_predicate(&fix, own).await;
+                }
+                supplement_inner(
+                    &fix.state,
+                    &me,
+                    Some(request),
+                    vp.clone(),
+                    json!({}),
+                    JoinTransport::Rest,
+                )
+                .await
+                .expect("a deferred request accepts a supplement");
+                let stored =
+                    vtc_service::join::get_join_request(&fix.state.join_requests_ks, request)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                got.push(stored.status == JoinStatus::Approved);
+                expected.push(registered && later);
+                if got.last() == Some(&true) {
+                    break;
+                }
+            }
+        }
+        if got != expected {
+            wrong.push(format!(
+                "{types} {stated}: counted {got:?}, expected {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+async fn register_predicate(fix: &Fixture, iri: &str) {
+    vtc_service::endorsement_types::storage::store_type(
+        &fix.state.endorsement_types_ks,
+        &vtc_service::endorsement_types::EndorsementType {
+            type_uri: iri.to_string(),
+            claim_schema: None,
+            description: None,
+            created_at: std::time::SystemTime::now(),
+            created_by_did: "did:key:zAdmin".into(),
+        },
+    )
+    .await
+    .unwrap();
 }
 
 /// Under the default join policy a verified presentation lands `pending` (the
@@ -2297,6 +2858,22 @@ async fn seed_member(fix: &Fixture, did: &str) {
     )
     .await
     .expect("store acl");
+    // As an administrator's direct admission leaves on record.
+    fix.state
+        .audit_writer
+        .as_ref()
+        .expect("audit writer")
+        .write(
+            ADMIN_DID,
+            Some(did),
+            AuditEvent::MemberAdmittedDirectly(vtc_audit::MemberAdmittedDirectlyData::new(
+                "add",
+                "member",
+                "policyAllowed",
+            )),
+        )
+        .await
+        .expect("audit the admission");
 }
 
 /// Two distinct eligible vetters, video or in person, `name.legal` verified —
@@ -3542,6 +4119,308 @@ async fn admins_see_the_vetting_facts_and_the_withdrawals_that_touch_a_membershi
 }
 
 // ---------------------------------------------------------------------------
+// Automatic vetter grants and a member who moves to a new key
+// ---------------------------------------------------------------------------
+
+/// A community that admits whoever asks.
+async fn open_community() -> Fixture {
+    let fix = build_fixture().await;
+    admit_automatically(&fix).await;
+    fix
+}
+
+/// The holder of `from` moves their own entry to the key of `to`, by
+/// `acl/swap-key` or by `vtc/members/rotate`.
+async fn change_key(fix: &Fixture, swapped: bool, from: [u8; 32], to: [u8; 32]) {
+    let (old, new) = (did_key_secret(from).0, did_key_secret(to).0);
+    let key = SigningKey::from_bytes;
+    let (typ, body) = if swapped {
+        let proof = vta_sdk::protocols::acl_management::swap::build_swap_presentation(
+            &key(&to),
+            &new,
+            vtc_service::test_support::TEST_VTC_DID,
+            vtc_service::auth::session::now_epoch(),
+            300,
+            None,
+        );
+        (
+            "https://trusttasks.org/spec/acl/swap-key/0.1",
+            json!({ "currentSubject": old, "newSubject": new, "linkProof": proof }),
+        )
+    } else {
+        let (_, doc) = signed_trust_task_seed(
+            &from,
+            "https://trusttasks.org/spec/vtc/members/rotate-challenge/0.1",
+            json!({}),
+        )
+        .await;
+        let (status, reply) = post_tt(&fix.router, doc).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let id = reply["payload"]["rotationId"].as_str().unwrap();
+        let expires_at = vtc_service::clock::unix_secs(
+            affinidi_time::parse_rfc3339(reply["payload"]["expiresAt"].as_str().unwrap()).unwrap(),
+        );
+        let mut signed = b"vtc-did-rotation/v1\0".to_vec();
+        signed.extend_from_slice(
+            format!(
+                r#"{{"rotationId":"{id}","oldDid":"{old}","newDid":"{new}","expiresAt":{expires_at}}}"#
+            )
+            .as_bytes(),
+        );
+        let sig = |seed: &[u8; 32]| hex::encode(key(seed).sign(&signed).to_bytes());
+        (
+            "https://trusttasks.org/spec/vtc/members/rotate/0.1",
+            json!({
+                "rotationId": id,
+                "oldDid": old,
+                "newDid": new,
+                "oldSignature": sig(&from),
+                "newSignature": sig(&to),
+            }),
+        )
+    };
+    let (_, doc) = signed_trust_task_seed(&from, typ, body).await;
+    let (_, reply) = post_tt(&fix.router, doc).await;
+    // Read from what is stored, not from the reply: a seeded member has no
+    // status slot, so a rotation cannot issue them new credentials.
+    assert!(
+        get_member(&fix.members_ks, &new).await.unwrap().is_some(),
+        "the member record followed: {reply}"
+    );
+}
+
+/// `seed` asks to join with `vp` and is answered with this verdict.
+async fn join(fix: &Fixture, seed: [u8; 32], statements: Vec<Value>) -> String {
+    let did = did_key_secret(seed).0;
+    let (_, doc) = signed_trust_task_seed(
+        &seed,
+        SUBMIT_TASK,
+        json!({ "vp": vetting_vp(&did, statements), "registryConsent": false, "extensions": null }),
+    )
+    .await;
+    let (status, body) = post_tt(&fix.router, doc).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    verdict_effect(&body)
+}
+
+/// What the automatic grants know about the member who holds `seed`.
+async fn eligibility_of(
+    fix: &Fixture,
+    seed: [u8; 32],
+) -> vtc_service::vetting::auto_grant::EligibilityFacts {
+    let did = did_key_secret(seed).0;
+    vtc_service::vetting::auto_grant::eligibility_facts(&fix.state, SystemTime::now())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.did == did)
+        .expect("a current member")
+}
+
+/// How a member was admitted is a fact about the member, not about the key they
+/// used that day: it is the same after every key change.
+#[tokio::test]
+async fn a_key_change_makes_no_member_a_founder() {
+    use vtc_service::vetting::auto_grant::{AdmittedVia, run_sweep};
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        let (first, second, third) = ([0x61; 32], [0x62; 32], [0x63; 32]);
+        assert_eq!(join(&fix, first, vec![]).await, "allow");
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 0);
+
+        for (from, to) in [(first, second), (second, third)] {
+            change_key(&fix, swapped, from, to).await;
+            let facts = eligibility_of(&fix, to).await;
+            assert_eq!(facts.admitted_via, AdmittedVia::Open, "swapped {swapped}");
+            assert_eq!(facts.depth, None);
+            let sweep = run_sweep(&fix.state).await.unwrap();
+            assert_eq!((sweep.granted, sweep.errors), (0, 0), "swapped {swapped}");
+            assert!(grants_of(&fix, &facts.did).await.is_empty());
+        }
+    }
+}
+
+/// A founder is one under every key.
+#[tokio::test]
+async fn a_founder_stays_one_after_a_key_change() {
+    use vtc_service::vetting::auto_grant::{AdmittedVia, run_sweep};
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        let (first, second) = ([0x64; 32], [0x65; 32]);
+        // Someone else joined by request, and moved: it says nothing of the founder.
+        assert_eq!(join(&fix, [0x66; 32], vec![]).await, "allow");
+        change_key(&fix, swapped, [0x66; 32], [0x67; 32]).await;
+        seed_member(&fix, &did_key_secret(first).0).await;
+
+        change_key(&fix, swapped, first, second).await;
+        let facts = eligibility_of(&fix, second).await;
+        assert_eq!(facts.admitted_via, AdmittedVia::Genesis);
+        assert_eq!(facts.depth, Some(0));
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+        assert_eq!(grants_of(&fix, &facts.did).await.len(), 1);
+    }
+}
+
+/// A statement withdrawn from under an admission is in question under the
+/// member's new key too.
+#[tokio::test]
+async fn a_member_under_review_stays_so_after_a_key_change() {
+    use vtc_service::vetting::auto_grant::{AdmittedVia, run_sweep};
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        store_vetting_criterion(&fix).await;
+        let (applicant, _) = did_key_secret(MEMBER_SEED);
+        let (carol, carol_key) = did_key_secret([0x11; 32]);
+        let (dave, dave_key) = did_key_secret([0x22; 32]);
+        seed_vetter(&fix, &carol).await;
+        seed_vetter(&fix, &dave).await;
+        let from_carol = vetting_statement(&carol_key, &applicant, 1).await;
+        let from_dave = vetting_statement(&dave_key, &applicant, 2).await;
+        let verdict = join(&fix, MEMBER_SEED, vec![from_carol.clone(), from_dave]).await;
+        assert_eq!(verdict, "allow");
+        let doc = withdrawal_doc([0x11; 32], &from_carol).await;
+        assert_eq!(post_tt(&fix.router, doc).await.0, StatusCode::OK);
+
+        change_key(&fix, swapped, MEMBER_SEED, [0x68; 32]).await;
+        let facts = eligibility_of(&fix, [0x68; 32]).await;
+        assert_eq!(
+            facts.admitted_via,
+            AdmittedVia::Vetting,
+            "swapped {swapped}"
+        );
+        assert!(facts.under_review);
+        run_sweep(&fix.state).await.unwrap();
+        assert!(grants_of(&fix, &facts.did).await.is_empty());
+    }
+}
+
+/// Without the record of an admission nobody is taken for a founder: not one
+/// who was admitted by request and moved, and not a founder either. An
+/// administrator can still name them.
+#[tokio::test]
+async fn an_origin_that_is_not_on_record_is_unknown() {
+    use vtc_service::vetting::auto_grant::run_sweep;
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        let (founder, joined, moved) = ([0x69; 32], [0x6A; 32], [0x6B; 32]);
+        seed_member(&fix, &did_key_secret(founder).0).await;
+        assert_eq!(join(&fix, joined, vec![]).await, "allow");
+        change_key(&fix, swapped, joined, moved).await;
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+
+        // A restore without the audit log.
+        for ks in [&fix.state.audit_ks, &fix.state.audit_index_ks] {
+            for key in ks.prefix_keys(Vec::new()).await.unwrap() {
+                ks.remove(key).await.unwrap();
+            }
+        }
+        // The move itself is on record beside the member records.
+        for (seed, via) in [(founder, "unknown"), (moved, "open")] {
+            let facts = eligibility_of(&fix, seed).await;
+            assert_eq!(serde_json::to_value(&facts).unwrap()["admittedVia"], via);
+            assert_eq!(facts.depth, None);
+        }
+        let sweep = run_sweep(&fix.state).await.unwrap();
+        assert_eq!((sweep.granted, sweep.revoked, sweep.errors), (0, 1, 0));
+
+        // The one who was a vetter is put to the administrators, once: also when
+        // the question could not be stored at first.
+        let asked = fix.state.admin_actions_ks.prefix_keys(b"action:".to_vec());
+        for key in asked.await.unwrap() {
+            fix.state.admin_actions_ks.remove(key).await.unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 0);
+        }
+        let review = async || {
+            let items = fix
+                .state
+                .admin_actions_ks
+                .prefix_iter_raw(b"action:".to_vec());
+            let mut reviews: Vec<Value> = items
+                .await
+                .unwrap()
+                .iter()
+                .map(|(_, v)| serde_json::from_slice(v).unwrap())
+                .filter(|r: &Value| r["kind"] == "vetting.vetter.review")
+                .collect();
+            assert_eq!(reviews.len(), 1, "{reviews:?}");
+            reviews.remove(0)
+        };
+        let item = review().await;
+        assert_eq!(item["subject"], did_key_secret(founder).0);
+        assert_eq!(item["status"], "open");
+
+        let (status, body) = grant_vetter(&fix, &did_key_secret(founder).0).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 0);
+    }
+}
+
+/// What an administrator took back the sweep does not give again: not at the
+/// next sweep, not after a key change, and not to one it had named itself. Only
+/// an administrator's new grant ends that.
+#[tokio::test]
+async fn a_vetter_grant_taken_back_by_hand_stays_taken_back() {
+    use vtc_service::vetting::auto_grant::run_sweep;
+    let live = async |fix: &Fixture, seed: [u8; 32]| {
+        let grants = grants_of(fix, &did_key_secret(seed).0).await;
+        grants.into_iter().find(|g| !g.is_revoked())
+    };
+    for (swapped, by_hand) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fix = open_community().await;
+        let (first, second) = ([0x6C; 32], [0x6D; 32]);
+        let did = did_key_secret(first).0;
+        seed_member(&fix, &did).await;
+        if by_hand {
+            assert_eq!(grant_vetter(&fix, &did).await.0, StatusCode::CREATED);
+        } else {
+            assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+        }
+        let id = live(&fix, first).await.expect("a vetter").id.to_string();
+        let (status, body) = admin_document(
+            &fix,
+            ENDORSEMENT_REVOKE_TASK,
+            json!({ "endorsementId": id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 0);
+        change_key(&fix, swapped, first, second).await;
+        assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 0);
+        assert!(live(&fix, second).await.is_none(), "swapped {swapped}");
+
+        // An administrator thinks again: from here the sweep decides as before.
+        let did = did_key_secret(second).0;
+        assert_eq!(grant_vetter(&fix, &did).await.0, StatusCode::CREATED);
+        let sweep = run_sweep(&fix.state).await.unwrap();
+        assert_eq!((sweep.granted, sweep.revoked), (0, 0));
+        assert!(live(&fix, second).await.is_some());
+    }
+}
+
+/// What the sweep itself revoked it may give again.
+#[tokio::test]
+async fn a_vetter_grant_the_sweep_revoked_it_may_give_again() {
+    use vtc_service::vetting::auto_grant::run_sweep;
+    let fix = open_community().await;
+    let founder = did_key_secret([0x6E; 32]).0;
+    seed_member(&fix, &founder).await;
+    assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+    activate_vetter_policy(&fix, DENY_ALL_VETTERS).await;
+    assert_eq!(run_sweep(&fix.state).await.unwrap().revoked, 1);
+    activate_vetter_policy(
+        &fix,
+        vtc_service::policy::default::default_source(
+            vtc_service::policy::PolicyPurpose::VetterEligibility,
+        ),
+    )
+    .await;
+    assert_eq!(run_sweep(&fix.state).await.unwrap().granted, 1);
+}
+
+// ---------------------------------------------------------------------------
 // Status — applicant poll (join-requests/status/1.0)
 // ---------------------------------------------------------------------------
 
@@ -4210,6 +5089,104 @@ async fn supplementing_a_deferred_request_re_decides_it_in_place() {
         serde_json::json!({ "type": ["VerifiablePresentation"] }),
         "the presentation is replaced, and the replacement is what persisted"
     );
+}
+
+/// A presentation carries at most 32 credentials, however it reaches a join
+/// decision, and is counted before any of them is looked at.
+#[tokio::test]
+async fn a_presentation_past_the_credential_limit_is_refused_unread() {
+    use vtc_service::join::ops::present::present_and_decide_join;
+    use vtc_service::join::{JoinTransport, submit_inner, supplement_inner};
+    use vti_common::error::AppError;
+
+    let f = build_fixture().await;
+    let refused = |e: AppError| e.to_string().contains("carries 33 credentials");
+    // No one signed it, which an invitation is refused for when it is read.
+    let invitation = json!({
+        "type": ["VerifiableCredential", "InvitationCredential"],
+        "issuer": "did:key:zNobody",
+    });
+    let unsigned = json!({ "type": ["VerifiableCredential"], "issuer": "did:key:zNobody" });
+    let vp = |credentials: Vec<Value>| json!({ "type": ["VerifiablePresentation"], "verifiableCredential": credentials });
+    let mut over = vec![unsigned.clone(); 32];
+    over.push(invitation);
+    let over = vp(over);
+    let at_limit = vp(vec![unsigned.clone(); 32]);
+
+    let submit = |vp: Value| {
+        let state = f.state.clone();
+        async move {
+            submit_inner(
+                &state,
+                "did:key:zLimitApplicant".into(),
+                vp,
+                false,
+                json!({}),
+                Vec::new(),
+                None,
+                None,
+                JoinTransport::DIDComm,
+            )
+            .await
+            .map(|out| out.request.id)
+            .map_err(AppError::from)
+        }
+    };
+    assert!(refused(submit(over.clone()).await.unwrap_err()));
+    submit(at_limit.clone()).await.expect("at the limit");
+
+    let applicant = "did:key:zLimitSupplement";
+    let id = seed_request(&f, applicant, JoinStatus::Deferred).await;
+    let supplement = |vp: Value| {
+        let state = f.state.clone();
+        async move {
+            supplement_inner(
+                &state,
+                applicant,
+                Some(id),
+                vp,
+                json!({}),
+                JoinTransport::Rest,
+            )
+            .await
+            .map(|out| out.request.id)
+            .map_err(AppError::from)
+        }
+    };
+    assert!(refused(supplement(over.clone()).await.unwrap_err()));
+    let stored = get_join_request(&f.state.join_requests_ks, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, JoinStatus::Deferred);
+    assert_ne!(stored.vp, over, "the request keeps the presentation it had");
+    supplement(at_limit.clone()).await.expect("at the limit");
+
+    let present = |vp_token: Value| {
+        let state = f.state.clone();
+        async move {
+            present_and_decide_join(
+                &state,
+                &vp_token,
+                VTC_AUD,
+                "nonce",
+                "query-thread",
+                None,
+                JoinTransport::DIDComm,
+                vti_rooms::clock::now(),
+            )
+            .await
+            .map(|out| out.request.id)
+            .unwrap_err()
+        }
+    };
+    assert!(refused(present(json!({ "q": over })).await));
+    assert!(refused(
+        present(json!({ "q": at_limit, "r": ["eyJ.not.read"] })).await
+    ));
+    // At the limit it is read, and found to be nobody's.
+    let read = present(json!({ "q": at_limit })).await;
+    assert!(!read.to_string().contains("credentials; at most"), "{read}");
 }
 
 /// The precondition that is not an authorization rule. A `Pending` request
@@ -5108,4 +6085,82 @@ async fn a_review_only_community_admits_nobody_on_submission_even_under_an_allow
     let (_did, doc) = submit_under(&[0x57; 32], None).await;
     let (_status, body) = post_tt(&fix.router, doc).await;
     assert_eq!(verdict_effect(&body), "refer", "{body}");
+}
+
+/// A founder whose key change was interrupted stays one: the change is carried
+/// to its end, its audit row included.
+#[tokio::test]
+async fn a_founder_whose_key_change_was_interrupted_stays_one() {
+    use vtc_service::acl::{get_acl_entry, move_acl_entry};
+    let fix = open_community().await;
+    let (old, new) = (did_key_secret([0x70; 32]).0, did_key_secret([0x71; 32]).0);
+    seed_member(&fix, &old).await;
+    let acl_ks = &fix.state.acl_ks;
+    let mut entry = get_acl_entry(acl_ks, &old).await.unwrap().unwrap();
+    entry.did = new.clone();
+    move_acl_entry(acl_ks, &old, None, &entry).await.unwrap();
+    // Longer ago than a move takes.
+    let rows = acl_ks.prefix_iter_raw(b"move-pending:".to_vec()).await;
+    for (key, raw) in rows.unwrap() {
+        let mut row: Value = serde_json::from_slice(&raw).unwrap();
+        row["at"] = json!(row["at"].as_u64().unwrap() - 600);
+        let raw = serde_json::to_vec(&row).unwrap();
+        acl_ks.insert_raw(key, raw).await.unwrap();
+    }
+    vtc_service::admin_actions::sweep_once(&fix.state)
+        .await
+        .unwrap();
+    let facts = eligibility_of(&fix, [0x71; 32]).await;
+    assert_eq!(
+        serde_json::to_value(&facts).unwrap()["admittedVia"],
+        "genesis"
+    );
+}
+
+/// A grant taken back holds under a policy that asks nothing about how a
+/// member came in, also when another swap was audited and never made, and when
+/// the audit log is lost.
+#[tokio::test]
+async fn a_vetter_grant_taken_back_holds_under_any_policy() {
+    use vtc_service::vetting::auto_grant::run_sweep;
+    const ALLOW_ALL: &str =
+        "package vtc.vetter_eligibility\nimport rego.v1\ndecision := {\"effect\": \"allow\"}\n";
+    for swapped in [true, false] {
+        let fix = open_community().await;
+        let (first, second) = ([0x72; 32], [0x73; 32]);
+        let (old, new) = (did_key_secret(first).0, did_key_secret(second).0);
+        assert_eq!(join(&fix, first, vec![]).await, "allow");
+        assert_eq!(grant_vetter(&fix, &old).await.0, StatusCode::CREATED);
+        let id = grants_of(&fix, &old).await[0].id.to_string();
+        let (status, body) = admin_document(
+            &fix,
+            ENDORSEMENT_REVOKE_TASK,
+            json!({ "endorsementId": id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        activate_vetter_policy(&fix, ALLOW_ALL).await;
+
+        let writer = fix.state.audit_writer.as_ref().unwrap();
+        let elsewhere = did_key_secret([0x74; 32]).0;
+        let data = vtc_audit::AclKeyRotatedData {
+            old_did: old.clone(),
+            new_did: elsewhere.clone(),
+            role: "member".into(),
+            reason: None,
+        };
+        let event = vtc_audit::AuditEvent::AclKeyRotated(data);
+        writer.write(&old, Some(&elsewhere), event).await.unwrap();
+        change_key(&fix, swapped, first, second).await;
+
+        run_sweep(&fix.state).await.unwrap();
+        assert!(grants_of(&fix, &new).await.is_empty(), "swapped {swapped}");
+        for ks in [&fix.state.audit_ks, &fix.state.audit_index_ks] {
+            for key in ks.prefix_keys(Vec::new()).await.unwrap() {
+                ks.remove(key).await.unwrap();
+            }
+        }
+        run_sweep(&fix.state).await.unwrap();
+        assert!(grants_of(&fix, &new).await.is_empty(), "swapped {swapped}");
+    }
 }

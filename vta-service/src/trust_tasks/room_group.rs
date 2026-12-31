@@ -652,10 +652,16 @@ async fn chain_at(
     // (`rooms/keys/chain/0.3`: a recipient implementing 0.3 MUST NOT raise its floor on a 0.2
     // `epochFloor`). With no group, `store_links` refuses as before: never keep a floor for a
     // room this key holder holds nothing for.
-    if v0_3
-        && let Some(floor) =
-            verified_floor(state, &member, doc.payload.get("epochFloorAuthority")).await
-    {
+    let floor = if v0_3 {
+        verified_floor(state, &member, doc.payload.get("epochFloorAuthority")).await
+    } else {
+        None
+    };
+    // Whoever signed the floor was looked up: before anything is kept.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
+    if let Some(floor) = floor {
         let held = match room_groups::load(&state.room_groups_ks, &member).await {
             Ok(held) => held,
             Err(e) => return app_error_to_reject(&doc, e),
@@ -820,7 +826,11 @@ async fn backfill_at(
     // Item 2: the floor the host served, applied before anything is stored or answered — and
     // only on the room's authority for it, verified. The host is the caller's choice, so its
     // bare `epochFloor` is no evidence of the room's decision.
-    if let Some(floor) = verified_floor(state, &member, reply.get("epochFloorAuthority")).await
+    let floor = verified_floor(state, &member, reply.get("epochFloorAuthority")).await;
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
+    if let Some(floor) = floor
         && let Err(e) =
             room_groups::apply_epoch_floor(&state.room_groups_ks, &member, floor, now()).await
     {
@@ -935,7 +945,8 @@ pub(super) async fn send_as_member(
 
 /// Why [`send_as_member_typed`] got no answer: something here, or the host.
 pub(super) enum MemberSendError {
-    /// Building or signing the request failed before anything was sent.
+    /// This agent's: the request was not built or signed, and nothing was sent; or the
+    /// caller no longer stands, which is asked again once the host has answered.
     Local(vti_common::error::AppError),
     /// The host refused, could not be reached, or answered unusably.
     Host(crate::operations::room_host::RoomTaskError),
@@ -951,7 +962,9 @@ impl MemberSendError {
 }
 
 /// [`send_as_member`], keeping the host's failures apart from this agent's, so a task that
-/// declares `hostUnreachable` / `hostRefused` can say which.
+/// declares `hostUnreachable` / `hostRefused` can say which. The caller is asked about again
+/// once the host has answered: what is done with the answer (opened, stored, handed back)
+/// is done for them.
 pub(super) async fn send_as_member_typed(
     state: &AppState,
     auth: &AuthClaims,
@@ -967,16 +980,20 @@ pub(super) async fn send_as_member_typed(
     let document = crate::operations::room_act::sign_as(state, auth, &member.did, document)
         .await
         .map_err(MemberSendError::Local)?;
-    crate::operations::room_host::send_signed_room_task_typed(
+    let answer = crate::operations::room_host::send_signed_room_task_typed(
         &state.room_groups_ks,
         &member.member,
-        &crate::operations::outbound::Outbound::from_app_state(state, resolver),
+        &crate::operations::outbound::Outbound::from_app_state(state, resolver, auth),
         host,
         document,
         &format!("{task}#response"),
     )
     .await
-    .map_err(MemberSendError::Host)
+    .map_err(MemberSendError::Host)?;
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(MemberSendError::Local)?;
+    Ok(answer)
 }
 
 /// A failed send as the task's declared `hostUnreachable` / `hostRefused` (`rooms/keys/read`
@@ -1799,6 +1816,10 @@ async fn browse_at(
         verification["head"] = h;
     }
 
+    // The room was looked up last: before the listing is recorded as read.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
     record(state, "rooms.keys.browse", auth, &req.room_id).await;
     let mut body = serde_json::json!({
         "roomId": req.room_id,
@@ -1980,7 +2001,7 @@ async fn open_record(
     // predates `sealed.version` opens at neither, so earlier versions are searched — and the
     // answer says which opened, because the caller verifies the author's signed location
     // against it (rooms `_shared/0.1` `SealedRecordBody`).
-    let (plaintext, opened_at) = match room_groups::open_record_at(
+    let (plaintext, opened_at) = match room_groups::open_record_within(
         &state.room_groups_ks,
         &member,
         req.key.as_str(),
@@ -1989,6 +2010,7 @@ async fn open_record(
         req.sealed.nonce.as_str(),
         u32::try_from(u64::from(req.sealed.epoch)).unwrap_or(u32::MAX),
         room_groups::Search::Earlier,
+        &room_groups::SearchBudget::for_request(&auth.did),
     )
     .await
     {
@@ -2292,8 +2314,22 @@ fn open_refused(doc: &TrustTask<Value>, e: room_groups::OpenError) -> TrustTaskO
             message,
             Some(serde_json::json!({ "reason": "beyondChain", "earliestEpoch": earliest })),
         ),
+        room_groups::OpenError::Busy => open_busy(doc),
         room_groups::OpenError::App(e) => app_error_to_reject(doc, e),
     }
+}
+
+/// [`room_groups::OpenError::Busy`], as the framework's retryable refusal.
+pub(super) fn open_busy(doc: &TrustTask<Value>) -> TrustTaskOutcome {
+    super::helpers::reject_with(
+        doc,
+        trust_tasks_rs::RejectReason::Unavailable {
+            retry_after: Some(vta_sdk::tt_time::stamp(crate::clock::add(
+                crate::clock::now(),
+                std::time::Duration::from_secs(5),
+            ))),
+        },
+    )
 }
 
 /// A declared code, as the framework's extended form.
@@ -2364,6 +2400,8 @@ async fn verify_invitation(
         &keys,
     )
     .await?;
+    // Its issuers were looked up meanwhile.
+    crate::auth::standing::recheck(auth).await?;
     Ok(invitation)
 }
 

@@ -313,13 +313,14 @@ pub(crate) fn invitee_doc(ty: &str, host: &str, invitee: &str, id: &str, payload
 /// `ty`: the payload of its `#response`, or the refusal it gave.
 pub(crate) async fn exchange(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     invitee: &str,
     host: &str,
     doc: &Value,
     ty: &str,
 ) -> Result<Value, InvitedError> {
-    let reply = match super::send_as::send_as_and_wait(state, ctx, invitee, host, doc).await {
+    let reply = match super::send_as::send_as_and_wait(state, auth, ctx, invitee, host, doc).await {
         Ok(r) => r,
         Err(AppError::NoMatchingProtocol(refusal)) => {
             return Err(InvitedError::NoMatchingProtocol(format!("{refusal:?}")));
@@ -328,6 +329,9 @@ pub(crate) async fn exchange(
         // host's — is the host out of reach: nothing believable came back.
         Err(e) => return Err(InvitedError::HostUnreachable(e.to_string())),
     };
+    // The host was looked up and has answered. An answer not kept for this is asked for
+    // again by the request sent again, as one lost on the way is.
+    crate::auth::standing::recheck(auth).await?;
     let reply_type = reply
         .get("type")
         .and_then(Value::as_str)
@@ -408,7 +412,7 @@ async fn show_as(
         json!({ "eventId": event_id }),
     );
     let signed = super::room_act::sign_as(state, auth, invitee, doc).await?;
-    let reply = exchange(state, ctx, invitee, host, &signed, INVITEE_SHOW_TYPE).await?;
+    let reply = exchange(state, auth, ctx, invitee, host, &signed, INVITEE_SHOW_TYPE).await?;
     let p = reply.get("payload").cloned().unwrap_or(Value::Null);
     let typed: vti_specs::vta::events::invitee::show::v0_1::Response =
         serde_json::from_value(p.clone()).map_err(|e| {
@@ -514,7 +518,15 @@ pub async fn respond(
         ..
     }) = &prior
     {
-        return finish(state, ctx, reply, view.clone().unwrap_or(Value::Null), now).await;
+        return finish(
+            state,
+            auth,
+            ctx,
+            reply,
+            view.clone().unwrap_or(Value::Null),
+            now,
+        )
+        .await;
     }
     let invitee = match &prior {
         Some(o) => o
@@ -577,7 +589,7 @@ pub async fn respond(
             signed
         }
     };
-    let reply = exchange(state, ctx, &invitee, host, &signed, ty).await?;
+    let reply = exchange(state, auth, ctx, &invitee, host, &signed, ty).await?;
     let mut kept = state
         .calendar_ks
         .get::<Outgoing>(key.clone())
@@ -585,22 +597,24 @@ pub async fn respond(
         .ok_or_else(|| AppError::Internal("the outgoing record vanished".into()))?;
     kept.reply = Some(reply.clone());
     state.calendar_ks.insert(key, &kept).await?;
-    finish(state, ctx, &reply, view, now).await
+    finish(state, auth, ctx, &reply, view, now).await
 }
 
 /// Keep the host's reply as a receipt and state the registration and event from it, laid over
 /// the invitee's view of the event.
 async fn finish(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     reply: &Value,
     view: Value,
     now: SystemTime,
 ) -> Result<Responded, InvitedError> {
-    let (receipt, _) = super::calendar::deposit_host_receipt(state, ctx, reply, now)
+    let (receipt, _) = super::calendar::deposit_host_receipt(state, auth, ctx, reply, now)
         .await
-        .map_err(|e| {
-            InvitedError::HostUnreachable(format!("the host's reply cannot be kept: {e:?}"))
+        .map_err(|e| match e {
+            super::calendar::ReceiptError::Store(e) => InvitedError::Store(e),
+            e => InvitedError::HostUnreachable(format!("the host's reply cannot be kept: {e:?}")),
         })?;
     let p = reply.get("payload").cloned().unwrap_or(Value::Null);
     let registration = p.get("registration").cloned().unwrap_or(Value::Null);

@@ -1,3 +1,7 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -32,6 +36,7 @@ pub static MALLOC_CONF: &[u8; 63] =
     b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000\0";
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use vti_voting_service::{config::VotingConfig, run, setup};
@@ -75,14 +80,33 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "vti_voting_service=info,vti_common=info".into()),
         )
+        .with_ansi(false)
+        .with_writer(|| vti_common::terminal::LogWriter::new(std::io::stdout()))
         .init();
-    match Args::parse().command {
+    let command = Args::parse().command;
+    let running = matches!(command, Command::Run { .. });
+    match start(command).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // A service's last word is for its log, which its journal keeps.
+            if running {
+                tracing::error!("{e:#}");
+            } else {
+                eprintln!("error: {e:#}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn start(command: Command) -> anyhow::Result<()> {
+    match command {
         Command::Setup {
             setup_key_out: Some(out),
             context,

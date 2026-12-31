@@ -35,6 +35,7 @@ import {
   KIND_BREAK_GLASS_REVIEW,
   KIND_GRANTS_REVIEW,
   KIND_JOIN_REVIEW,
+  KIND_VETTER_REVIEW,
   KIND_VETTING_REVIEW,
   KIND_EVENT_REPORT_REVIEW,
   KIND_ROOM_DID_RETIREMENT_REVIEW,
@@ -622,6 +623,13 @@ export function decisionLabels(action: Pick<Action, "kind">): DecisionLabels {
         approve: "Keep member",
         decline: "Start removal",
         declineReason: "Why remove them? (optional; recorded with the removal)",
+        declineReasonRequired: false,
+      };
+    case KIND_VETTER_REVIEW:
+      return {
+        approve: "Name a vetter",
+        decline: "Leave revoked",
+        declineReason: "Why not? (optional; kept in the action list)",
         declineReasonRequired: false,
       };
     case KIND_EVENT_REPORT_REVIEW:

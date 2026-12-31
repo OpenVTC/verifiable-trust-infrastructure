@@ -8,8 +8,9 @@
 // the VTC filled in. It:
 //
 //  1. checks the template is the one pinned for the action's `(kind, typeUri)`
-//     in this build ([`PINNED_TEMPLATE_DIGESTS`]) — a template the VTC could
-//     rewrite per action could say anything;
+//     in this build ([`PINNED_TEMPLATE_DIGESTS`]), by taking the digest of the
+//     words and pointers it received, not by reading the digest sent with them
+//     — a template the VTC could rewrite per action could say anything;
 //  2. recomputes the payload digest (multibase sha2-256 multihash of
 //     JCS(payload)) and compares it with the action's `payloadDigest` — the
 //     digest is what an approval is bound to, so a summary of other bytes is a
@@ -66,6 +67,10 @@ export const JOIN_REVIEW_URI = "urn:openvtc:vtc:join:review";
  *  member, decline starts their removal. */
 export const KIND_VETTING_REVIEW = "vetting.withdrawal.review";
 export const VETTING_REVIEW_URI = "urn:openvtc:vtc:vetting:withdrawal-review";
+/** An automatic vetter grant revoked for want of any record of the member's
+ *  admission: approve grants it by hand, decline leaves it revoked. */
+export const KIND_VETTER_REVIEW = "vetting.vetter.review";
+export const VETTER_REVIEW_URI = "urn:openvtc:vtc:vetting:vetter-review";
 /** A member's report of a community event (VTI-EVT-081): approve cancels the
  *  event, decline dismisses the report. */
 export const KIND_EVENT_REPORT_REVIEW = "events.report.review";
@@ -216,6 +221,8 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmaxhUVhRYpEsMxfAzJWuoHvzVKmcbKSmZ2JjG8kQaHzW1",
   [pinKey(KIND_VETTING_REVIEW, VETTING_REVIEW_URI)]:
     "zQmcUNShH782uKh8YFnXsQ322vCS2Hs6U9tJv8SLABeKmBV",
+  [pinKey(KIND_VETTER_REVIEW, VETTER_REVIEW_URI)]:
+    "zQmUkpqTHxwn2uZT9kkTSeBKfqt3z1JmGzCs8dornfjabMw",
   // A member's report of a community event (VTI-EVT-081).
   [pinKey(KIND_EVENT_REPORT_REVIEW, EVENT_REPORT_REVIEW_URI)]:
     "zQmVyH2yStmxBktDuF8xcNy6hLhZXBuHAYF39fivkCqryRh",
@@ -345,6 +352,7 @@ export class VerifiedSummary {
 
 export type SummaryRefusalReason =
   | "unpinnedTemplate"
+  | "templateMismatch"
   | "payloadDigestMismatch"
   | "fieldMismatch"
   | "badFormat"
@@ -358,7 +366,11 @@ export class SummaryRefusal {
   ) {}
 }
 
-/** The single sentence a refused summary is shown as. */
+/** Shown for a template this console has no pin for, above the payload itself. */
+export const SUMMARY_UNKNOWN_MESSAGE =
+  "This console does not know the description the community sent for this kind of action, so it cannot check it, and does not offer to approve. Reload the page to get the community's current console. The payload below is what would run.";
+
+/** The sentence any other refused summary is shown as. */
 export const SUMMARY_REFUSED_MESSAGE =
   "This action's summary does not match its payload — do not approve it.";
 
@@ -377,6 +389,13 @@ export async function verifySummary(
     return new SummaryRefusal(
       "unpinnedTemplate",
       `template ${String(summary.templateDigest)} is not pinned for ${kind} / ${typeUri}`,
+    );
+  }
+  const received = await templateDigestOf(kind, typeUri, summary);
+  if (received !== pinned) {
+    return new SummaryRefusal(
+      "templateMismatch",
+      `the title, effect and fields received digest to ${received}, not to the pinned ${pinned}`,
     );
   }
 
@@ -417,8 +436,8 @@ export async function verifySummary(
     if (text === null || short === null) {
       return new SummaryRefusal("badFormat", `field ${name}: not a ${field.format}`);
     }
-    rendered.push({ name, format: field.format, text });
-    inline[name] = short;
+    rendered.push({ name, format: field.format, text: visible(text, true) });
+    inline[name] = visible(short);
   }
 
   const title = fill(summary.title, inline);
@@ -434,6 +453,22 @@ export async function verifySummary(
     effect = filled;
   }
   return VerifiedSummary.create(title, effect, rendered);
+}
+
+// What shows nothing, looks blank or changes the order text is read in (as `election-shown.ts`). Not
+// the two joiners and the selector that some scripts and emoji are written with.
+const UNPRINTED =
+  /(?!\u200c|\u200d|\ufe0f)[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800\u{1d159}]/gu;
+
+/**
+ * `text` with the characters that print as nothing, break the line or reorder what follows
+ * written out (`\u{202e}`), so that what is approved reads as it is. `lines` keeps a field's own
+ * line breaks and tabs.
+ */
+export function visible(text: string, lines = false): string {
+  return text.replace(UNPRINTED, (c) =>
+    lines && (c === "\n" || c === "\t") ? c : `\\u{${c.codePointAt(0)!.toString(16)}}`,
+  );
 }
 
 /** Replace each `{name}` with `values[name]`; `null` when one is unknown. */
@@ -613,6 +648,44 @@ function multibaseSha256(digest: Uint8Array): string {
   mh.set(SHA256_MULTIHASH, 0);
   mh.set(digest, 2);
   return `z${base58btcEncode(mh)}`;
+}
+
+/**
+ * The digest of the template a summary was made from, over what is read from it:
+ * the title, the effect, and each field's name, pointer and format.
+ */
+async function templateDigestOf(
+  kind: string,
+  typeUri: string,
+  summary: ActionSummaryWire,
+): Promise<string> {
+  const fields = Object.fromEntries(
+    Object.entries(summary.fields ?? {}).map(([name, f]) => [
+      name,
+      { pointer: f?.pointer ?? null, format: f?.format ?? null },
+    ]),
+  );
+  return payloadDigestOf({
+    kind,
+    typeUri,
+    title: summary.title,
+    effect: summary.effect ?? "",
+    fields,
+  });
+}
+
+/**
+ * A payload as JSON for a reader: characters that show nothing or reorder the text
+ * around them are written as escapes.
+ */
+export function payloadText(payload: unknown): string {
+  return (JSON.stringify(payload, null, 2) ?? "").replace(
+    /[^\n\P{C}]|[\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu,
+    (c) =>
+      Array.from({ length: c.length }, (_, i) =>
+        `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`,
+      ).join(""),
+  );
 }
 
 /** An action's `payloadDigest`: multibase sha2-256 multihash of JCS(payload). */

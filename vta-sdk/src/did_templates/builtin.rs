@@ -14,6 +14,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "ai-agent",
     "ai-agent-peer",
     "ballot-box",
+    "context-signer-ml-dsa-87",
     "did-host-didcomm",
     "did-host-http",
     "did-host-http-didcomm",
@@ -68,6 +69,8 @@ const DID_HOST_DIDCOMM: &str = include_str!("../../templates/did-host-didcomm.js
 const DID_HOST_HTTP_TSP: &str = include_str!("../../templates/did-host-http-tsp.json");
 const DID_HOST_TSP: &str = include_str!("../../templates/did-host-tsp.json");
 const DTG_WITNESS: &str = include_str!("../../templates/dtg-witness.json");
+const CONTEXT_SIGNER_ML_DSA_87: &str =
+    include_str!("../../templates/context-signer-ml-dsa-87.json");
 const BALLOT_BOX: &str = include_str!("../../templates/ballot-box.json");
 
 /// Load a built-in template by name. Returns [`TemplateError::BuiltinNotFound`]
@@ -95,6 +98,7 @@ pub fn load_embedded(name: &str) -> Result<DidTemplate, TemplateError> {
         "did-host-tsp" => DID_HOST_TSP,
         "dtg-witness" => DTG_WITNESS,
         "ballot-box" => BALLOT_BOX,
+        "context-signer-ml-dsa-87" => CONTEXT_SIGNER_ML_DSA_87,
         "vtc-host-classical" => return vtc_host_classical(),
         "persona-key-roles" => PERSONA_KEY_ROLES,
         "vta-key-roles" => VTA_KEY_ROLES,

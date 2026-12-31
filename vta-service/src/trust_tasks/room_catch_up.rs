@@ -64,7 +64,7 @@ fn lock_for(member: &room_groups::Member) -> Arc<tokio::sync::Mutex<()>> {
 ///
 /// Returns why the repair did not complete, for the refusal's message; `Ok(())` means it
 /// did what it could and the caller should open the record again. Never repairs
-/// [`OpenError::Removed`] or [`OpenError::App`].
+/// [`OpenError::Removed`], [`OpenError::Busy`] or [`OpenError::App`].
 pub(super) async fn repair(
     state: &AppState,
     auth: &AuthClaims,
@@ -80,7 +80,9 @@ pub(super) async fn repair(
 
     let epoch = match *refused {
         OpenError::NotDelivered { epoch, .. } | OpenError::BeyondChain { epoch, .. } => epoch,
-        OpenError::Removed { .. } | OpenError::App(_) => return Err("nothing to repair".into()),
+        OpenError::Removed { .. } | OpenError::Busy | OpenError::App(_) => {
+            return Err("nothing to repair".into());
+        }
     };
     // Which state the record's epoch chooses, read under the lock: another request may have
     // repaired it while we waited, or fixed a prior membership's removal.
@@ -239,13 +241,17 @@ async fn extend_chain(
         // below the floor held is kept, and a repair never restores what lies below it
         // (`rooms/keys/read/0.1`). The host is whichever the caller named, so its bare number
         // is no evidence.
-        if let Some(f) = super::room_group::verified_floor(
+        let floor = super::room_group::verified_floor(
             state,
             &member.member,
             reply.get("epochFloorAuthority"),
         )
-        .await
-        {
+        .await;
+        // Whoever signed it was looked up.
+        crate::auth::standing::recheck(auth)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(f) = floor {
             room_groups::apply_epoch_floor(
                 &state.room_groups_ks,
                 &member.member,

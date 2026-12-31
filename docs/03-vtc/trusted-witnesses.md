@@ -35,6 +35,19 @@ A listed witness is necessary, not sufficient. A VWC also counts only when:
 The default personhood policy accepts only `bound`, which now means all three:
 a trusted witness, a completed session, and a held edge.
 
+## Which DID the witness must name
+
+A VWC's subject is the DID that side of the relationship was held under, and it
+counts only when that is the DID the member is known by here. A member who used
+a **relationship DID** of its own for the relationship, which `openvtc` does
+unless told otherwise, holds a VWC about that DID. The VTC keeps no
+record of whose it is, so it does not count, at a join or for personhood.
+
+The way out is the member's: form the relationship under the persona DID they
+are a member with (in `openvtc`: *Contact you as* → *Your persona DID*, or `p`
+when accepting), publish it, and have it witnessed again. That relationship is
+then linked to the member's persona, which is what the statement is to show.
+
 ## Setting the list
 
 In `config.toml`:
@@ -163,7 +176,8 @@ The VTC pairs an entry with the VWC whose `taskContext` is the entry's session
    witness and every VTA serves only 0.2;
 4. the response's proof verifies under the session's `recipient`, and that
    recipient is the VWC's issuer;
-5. the session was opened by, and the response addressed to, the VWC's subject;
+5. the session was opened by, and the response addressed to, the VWC's subject
+   — which must be the DID the member asserts with;
 6. the response's `vwcDigestMultibase` is the digest of the VWC it delivers,
    proof included, and that VWC is the one presented.
 

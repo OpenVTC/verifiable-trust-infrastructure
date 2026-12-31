@@ -606,6 +606,16 @@ async fn mint<H: WebsHost>(
             None => refuse_service_context(deps.config, &ctx)?,
             Some(class) => check_primary_class(deps, &ctx, class).await?,
         }
+        if let Minter::Caller(auth) = &minter {
+            crate::operations::key_authority::require_context_did(
+                auth,
+                &ctx,
+                None,
+                crate::operations::key_authority::Change::Other,
+                "a new DID for a context",
+            )
+            .await?;
+        }
     }
 
     // ── The template, checked before anything is derived (§9.1, §9.2) ──
@@ -803,6 +813,9 @@ async fn mint<H: WebsHost>(
     // Deferred, nothing exists outside this VTA until first boot publishes
     // it, so the commit below is the whole of the effect.
     if !params.defer_publish {
+        if let Minter::Caller(auth) = &minter {
+            crate::auth::standing::recheck(auth).await?;
+        }
         let published = host
             .publish(&mnemonic, &keri_cesr, Some(&domain))
             .await

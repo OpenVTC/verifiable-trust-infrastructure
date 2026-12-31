@@ -82,6 +82,7 @@ use crate::operations::dids::role_keys::{
     MintError, bindings_for, mint_pending, schedule, schedules_for,
 };
 use crate::operations::dids::{self, DidStores};
+use crate::operations::key_authority;
 use crate::webvh_store;
 
 /// The audit action of a rotation (CONVENTIONS §12).
@@ -560,6 +561,17 @@ async fn rotate(
             }
         )));
     }
+    if let Some(why) = key_authority::refusal(
+        auth,
+        Some(&context_id),
+        Some(did),
+        key_authority::Change::Other,
+        "a change to a DID's keys",
+    )
+    .await?
+    {
+        return Err(KeyRoleRotateError::Denied(why));
+    }
     vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {
         return Err(KeyRoleRefusal::MethodNotEligible {
@@ -632,6 +644,8 @@ async fn rotate(
         return if holders.is_empty() {
             apply(deps, auth, &request, &head, preview_id, level).await
         } else {
+            // Directly before its new keys are staged.
+            crate::auth::standing::recheck(auth).await?;
             deliver(deps, auth, &request, &head, preview_id, level, holders).await
         };
     }

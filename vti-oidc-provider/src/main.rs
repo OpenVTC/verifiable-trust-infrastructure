@@ -1,10 +1,16 @@
 //! `vti-oidc-provider`: the optional OIDC provider binary.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
+use vti_common::terminal::{OwnText, print_own};
 use vti_oidc_provider::{check, config, keys_cli, op, serve, setup};
 
 #[derive(Parser)]
@@ -89,6 +95,11 @@ enum KeysCommand {
         /// compromised) instead of keeping them until their tokens expire.
         #[arg(long)]
         drop_old_keys: bool,
+        /// The DID's current log (`pnm did-mgmt dids get-log <did> --out <file>`).
+        /// Needed when `serve` answers the log and the one it has does not list
+        /// the new keys.
+        #[arg(long)]
+        did_log: Option<PathBuf>,
     },
 }
 
@@ -110,6 +121,8 @@ struct SetupArgs {
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(false)
+        .with_writer(|| vti_common::terminal::LogWriter::new(std::io::stdout()))
         .init();
     // rustls cannot pick a provider on its own with two compiled in.
     vta_sdk::crypto_init::install_default_crypto_provider();
@@ -117,6 +130,7 @@ async fn main() -> ExitCode {
     vta_sdk::keyring_init::warn_store_unavailable("vti-oidc-provider");
 
     let cli = Cli::parse();
+    let running = matches!(cli.command, Command::Serve { .. });
     let result = match cli.command {
         Command::Setup(args) => match (args.setup_key_out, args.from) {
             (Some(out), None) => setup::run_phase1(&out, &args.context).await,
@@ -154,7 +168,7 @@ async fn main() -> ExitCode {
         }
         Command::Serve { config } => serve::run(&config).await,
         Command::Template => {
-            print!("{}", setup::TEMPLATE_JSON);
+            print_own(&OwnText::of(setup::TEMPLATE_JSON, usize::MAX));
             Ok(())
         }
         Command::Clients { command } => match command {
@@ -170,13 +184,22 @@ async fn main() -> ExitCode {
                 bundle,
                 digest,
                 drop_old_keys,
-            } => keys_cli::run_import(&config, &bundle, &digest, drop_old_keys).await,
+                did_log,
+            } => {
+                keys_cli::run_import(&config, &bundle, &digest, drop_old_keys, did_log.as_deref())
+                    .await
+            }
         },
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            // A service's last word is for its log, which its journal keeps.
+            if running {
+                tracing::error!("{e:#}");
+            } else {
+                eprintln!("error: {e:#}");
+            }
             ExitCode::FAILURE
         }
     }

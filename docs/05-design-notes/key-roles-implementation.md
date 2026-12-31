@@ -254,7 +254,8 @@ attestation door, from their caller, rather than the self-key signer
   a path at preview; an abandoned preview leaves that reservation to the host's
   own expiry.
 - The apply (same request plus `previewId`) is held for the plan-bound step-up
-  at level 2 (`dids_step_up::hold_for_step_up`); once approved it claims the
+  at level 2 (`dids_step_up::hold_for_step_up`), except under a service's
+  `context-did-create` (decision D5 below); once approved it claims the
   plan, **publishes first** (hosting service, or `selfPublish` artefacts), then
   commits locally — DID record and log, the update-key handles, then the keys'
   records with the plan spent (`activate_and_complete`) — and audits
@@ -296,7 +297,12 @@ and commit. No wire member changes; `DID_METHOD=webs`, `DID_METHOD=scid` and
   which holds for the step-up. (The provisioning wire has no step-up hold, so
   a relayed request cannot take one; the offline `vta bootstrap
   provision-integration`, which relays as the local CLI principal, is refused
-  the same way.) Only provision-integration can claim this way —
+  the same way.) `vta/dids/create` waives the step-up in one case, a service
+  entry whose `context-did-create` makes the identity the primary DID of a
+  context that has none (VTI-CTX-043; `key_roles::service_grant`): the
+  capability is for opening contexts unattended. The claim records the entry
+  (`Plan::service_entry`), so a resend or the reconciler finishes under it. Relaying a
+  holder's request stays with provision-integration —
   `create_provisioned_identity` takes a
   `provision_integration::ProvisioningGrant`, made only by
   `ProvisioningGrant::for_holder`, whose field is private to that module.

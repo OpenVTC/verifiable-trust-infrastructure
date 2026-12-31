@@ -49,6 +49,7 @@
 //! but stop the daemon anyway, because the lock will refuse you otherwise.
 
 use std::path::PathBuf;
+use vti_common::terminal::shown;
 
 use vta_cli_common::commands::approvals::render_model;
 use vta_sdk::approvals::{DECLARATIVE_POLICY_ID, synthesize_rego, validate};
@@ -114,7 +115,7 @@ async fn list_on(ks: &vti_common::store::KeyspaceHandle) -> CliResult {
         for p in &others {
             println!(
                 "  {}{}  priority {}",
-                p.id,
+                shown(&p.id),
                 if p.enabled { "" } else { "  (disabled)" },
                 p.priority
             );
@@ -158,7 +159,8 @@ async fn remove_on(
     write_model(ks, &model, existing.as_ref()).await?;
     println!(
         "Removed the approval rule for {task_type}. {} rule(s) remain.",
-        model.rules.len()
+        model.rules.len(),
+        task_type = shown(&task_type)
     );
     Ok(())
 }
@@ -223,7 +225,7 @@ pub async fn run_policy_list(config_path: Option<PathBuf>, show_module: bool) ->
     let policies = storage::list_policies(&ks).await?;
 
     if vta_cli_common::render::is_json_output() {
-        println!("{}", serde_json::to_string_pretty(&policies)?);
+        vta_cli_common::render::print_json(&policies)?;
         return Ok(());
     }
     if policies.is_empty() {
@@ -233,20 +235,20 @@ pub async fn run_policy_list(config_path: Option<PathBuf>, show_module: bool) ->
     for p in &policies {
         println!(
             "{}{}  priority {}  v{}",
-            p.id,
+            shown(&p.id),
             if p.enabled { "" } else { "  (disabled)" },
             p.priority,
             p.version
         );
         if let Some(d) = &p.description {
-            println!("    {d}");
+            println!("    {d}", d = shown(d));
         }
         if !p.applies_to.is_empty() {
-            println!("    contexts  {}", p.applies_to.join(", "));
+            println!("    contexts  {}", shown(&p.applies_to.join(", ")));
         }
         if show_module {
             for line in p.module.lines() {
-                println!("    | {line}");
+                println!("    | {line}", line = shown(line));
             }
         }
     }
@@ -279,7 +281,7 @@ async fn policy_delete_on(ks: &vti_common::store::KeyspaceHandle, id: String) ->
         return Err(format!("no policy module `{id}` — run `vta policy list` to see them").into());
     }
     storage::delete_policy(ks, &id).await?;
-    println!("Deleted policy module `{id}`.");
+    println!("Deleted policy module `{id}`.", id = shown(&id));
     Ok(())
 }
 

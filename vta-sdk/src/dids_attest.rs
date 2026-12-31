@@ -219,7 +219,7 @@ impl VerifiedAttestation {
 ///   cached copy the last refresh fetched: at most about 5 s old. A key change
 ///   in those seconds is not seen.
 /// - **With a remote resolver** (`resolver_url`, the DID cache's network
-///   mode), the eviction clears only this process's cache; the remote resolver
+///   mode), the refresh reaches only this process's cache; the remote resolver
 ///   answers from its own until that entry expires. The guarantee is then only
 ///   as fresh as the remote copy. A caller that needs it must resolve locally.
 #[cfg(feature = "proof-verify")]

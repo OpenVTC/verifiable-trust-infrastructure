@@ -41,17 +41,16 @@
 //!
 //! # Who deletes a frame this node cannot unpack
 //!
-//! The messaging SDK, and only the SDK. From `affinidi-messaging-sdk` 0.33.2
-//! its live stream deletes a DIDComm frame that cannot be unpacked by the same
-//! rule its pickup drain already used: a failure that is a property of the
-//! bytes is deleted at once, a transient one only after three failures over at
-//! least an hour, and one for want of this node's own key (`SecretsError`)
-//! **never**. TSP frames were already deleted by its TSP adapter. This module
-//! used to delete such frames itself on their second delivery, which would now
-//! be a second owner with a weaker rule — it would delete a `SecretsError`
-//! frame, and a transient failure after a minute. So
-//! [`run_unprocessable_report`] only counts what the SDK reports; it is given
-//! no handle that could delete anything.
+//! The messaging SDK, and only the SDK, by one rule for DIDComm and TSP, on the
+//! live stream and on a pickup drain (`affinidi-messaging-sdk` 0.61): a frame
+//! whose bytes are bad is deleted at once; one that may still become readable
+//! stays at the mediator and is deleted after an hour and at least three
+//! attempts. A frame may become readable when its sender's DID document could
+//! not be fetched, or when it is sealed to a key this node's own DID document
+//! lists and the node has not loaded. This module used to delete such frames
+//! itself on their second delivery, which would be a second owner with a weaker
+//! rule. So [`run_unprocessable_report`] only counts what the SDK reports; it
+//! is given no handle that could delete anything.
 //!
 //! Peers that do the same to *us* are handled by [`UncollectedPeers`]: a send
 //! refused `limits.queue.peer` means the recipient is not collecting, and it is

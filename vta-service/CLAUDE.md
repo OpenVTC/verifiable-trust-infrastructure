@@ -868,7 +868,9 @@ When adding a flow, add it here and a line to the root index.
 - **SSHSIG**: `keys/sign-sshsig/0.1` (git commit signing, `did-git-sign`) —
   the VTA builds the PROTOCOL.sshsig signed data from a digest + namespace and
   signs it as `SigningDomain::ProtocolDefined`, so it is not a general oracle
-  and is gated on its own `sign-sshsig` capability (`sign` also accepted).
+  and is gated on its own `sign-sshsig` capability. `sign` alone is still accepted
+  for a transition period, with a warning a day per caller and `capability=sign`
+  in the audit row; a later release refuses it.
   Never let it sign caller-supplied bytes; that would make the narrow grant
   equal to `sign`.
 - **JWS and certificate requests** (the VTC's VTA-held verifier identities,
@@ -1353,7 +1355,12 @@ When adding a flow, add it here and a line to the root index.
 - **Invariants to preserve**: authority is the room's own chain — `credentialWrite`, the
   room scope, a key the caller may name and the owner persona's `admin` grant
   (`HostCall::as_owner`), exactly as `revoke` — **never** delete-identifier or
-  context-admin authority over the room's DID (VTI-VTA-021), and nothing in
+  context-admin authority over the room's DID (VTI-VTA-021). That is for a data room,
+  known by the document in its first log entry (`operations::room_retirement_rights`):
+  any other DID, one a context acts as and the VTA's own ask for what a change to them
+  does, on every request with a step left, and the retry owner carries on only a record
+  whose `asked` covers what the DID asks for now. A new way to end a DID asks the same.
+  Nothing in
   `did_webvh::deactivation` checks who asks, so no other caller may reach it without
   deciding that itself. Order is the spec's: `noSigningKey`, `noAuthority`,
   `notDeactivatable` before anything is signed (a serverless log under pre-rotation is
@@ -1692,7 +1699,7 @@ When adding a flow, add it here and a line to the root index.
   `contextId`).
 - **Built-ins** (`vta_sdk::did_templates::BUILTIN_NAMES`, shipped with
   the SDK, always available): `ai-agent`, `ai-agent-peer`,
-  `ballot-box`, `did-host-didcomm`, `did-host-http`, `did-host-http-didcomm`,
+  `ballot-box`, `context-signer-ml-dsa-87`, `did-host-didcomm`, `did-host-http`, `did-host-http-didcomm`,
   `did-host-http-tsp`, `did-host-tsp`, `didcomm-mediator`,
   `dtg-witness`, `push-gateway`, `room`, `room-host`, `swiyu-verifier`, `trust-registry`, `vta-admin`, `vtc-group`, `vtc-host`, `vtc-host-classical` (`vtc-host` less its post-quantum slot, derived at load: a did:webs VTC's template). The `did-host-*` names encode
   the DID-document **shape** (`http` = WebVHHosting, `didcomm` =

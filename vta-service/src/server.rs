@@ -1969,6 +1969,20 @@ pub async fn run_with_poison_exit(
         #[cfg(feature = "webs")]
         publish_own_webs_identity(&app_state).await;
 
+        // Sessions a passkey raised under an earlier version end here,
+        // once, before anything is served: that version took any P-256 key for a
+        // passkey. A start that cannot end them does not go on to serve them.
+        match crate::operations::passkey_login::end_earlier_passkey_sessions(&app_state.sessions_ks)
+            .await?
+        {
+            0 => {}
+            ended => info!(
+                ended,
+                "ended the sessions raised by a passkey before this version; \
+                 their holders sign in again"
+            ),
+        }
+
         // Agent memory written by `vta/memory/*/0.1` before the store was
         // versioned (#2115) moves into the versioned layout before anything is
         // served, so both versions read one store from the first request.
@@ -2005,6 +2019,25 @@ pub async fn run_with_poison_exit(
             ),
             Err(e) => {
                 warn!(error = %e, "uv-pin: could not claim enrolled PIN salts; those PINs are refused until a later boot claims them")
+            }
+        }
+
+        // PINs set with browser plugin 0.2.0 get the form today's plugin
+        // proves, before anything is served, and after their salts are
+        // claimed: the salt's record says how far each one got. Runs at every
+        // boot, so a restored older backup is covered.
+        match crate::operations::uv_pin::convert_old_pins(&app_state.acl_ks, &app_state.audit_sink)
+            .await
+        {
+            Ok(c) if c == Default::default() => {}
+            Ok(c) => info!(
+                converted = c.converted,
+                undecided = c.undecided,
+                unfinished = c.unfinished,
+                "uv-pin: looked for PINs set with browser plugin 0.2.0 to convert"
+            ),
+            Err(e) => {
+                warn!(error = %e, "uv-pin: could not convert the PINs set with browser plugin 0.2.0; those PINs are refused until a later boot converts them")
             }
         }
 
@@ -2379,6 +2412,7 @@ pub async fn run_with_poison_exit(
             if !enforcement {
                 warn_if_policies_unenforced(&app_state.policy_ks).await;
             }
+            crate::operations::key_authority::note_limited_administrators(&app_state).await;
         }
 
         // Fail-closed on missing identity (P0.9b). `init_auth` (inside
@@ -2839,11 +2873,15 @@ pub async fn run_with_poison_exit(
             info!("server shut down");
             return Ok(());
         }
+        // Whatever became of a staged restore, only a boot applies or discards it.
+        if crate::restore::stage_is_there(&store).await {
+            crate::restore::request_reboot();
+        }
         if crate::restore::reboot_requested() {
-            // A committed restore: a soft restart would keep this process's
+            // A staged restore: a soft restart would keep this process's
             // storage key, which the restore may have changed. Return, and let
             // the binary boot again from the top (`restore::reexec`).
-            info!("server stopped for a reboot to apply a committed restore");
+            info!("server stopped for a reboot to settle a staged restore");
             return Ok(());
         }
 
@@ -5695,6 +5733,9 @@ fn claim_startup_recovery(claimed: &mut bool, may_run: impl FnOnce() -> bool) ->
 /// fetches the queued messages over REST and deletes them, clearing the wedge
 /// before the live listener starts. Each cleared message is logged; a batch that
 /// can't be fetched is logged loudly and stops the drain (so it can't spin).
+/// A message that may still become readable, such as one sealed to a key not
+/// loaded yet, is left at the mediator and not returned by the SDK: it waits for
+/// an hour at most, so an ended drain does not mean an empty inbox.
 /// Returns how many were cleared. Never panics — a failure just skips the drain.
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 async fn drain_mediator_inbox(atm: &ATM, mediator_did: &str, vta_did: &str) -> usize {

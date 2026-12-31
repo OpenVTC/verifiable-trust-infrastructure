@@ -57,6 +57,8 @@ pub mod standing_cache;
 pub mod store;
 pub mod task_consent;
 pub mod telemetry;
+/// Text for the terminal of a service's own command line, shared by `vta` and `vtc`.
+pub mod terminal;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub(crate) mod time;

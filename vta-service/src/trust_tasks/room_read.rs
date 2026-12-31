@@ -393,11 +393,16 @@ async fn read(
         ask_v4: AtomicBool::new(
             matches!(version, Version::V0_3 | Version::V0_4) && requested.is_some(),
         ),
+        searches: room_groups::SearchBudget::for_request(&auth.did),
     };
 
     match keys {
         Keys::One(key) => {
             let mut results = reader.read_all(&[key], None).await;
+            // The host was asked, and the room looked up: before it is recorded as read.
+            if let Err(e) = crate::auth::standing::recheck(auth).await {
+                return app_error_to_reject(doc, e);
+            }
             match results.pop() {
                 Some(Answer::Read { mut fields, ext }) => {
                     super::room_group::record_purpose(
@@ -429,6 +434,9 @@ async fn read(
         }
         Keys::Many(keys) => {
             let answers = reader.read_all(&keys, Some(budget)).await;
+            if let Err(e) = crate::auth::standing::recheck(auth).await {
+                return app_error_to_reject(doc, e);
+            }
             let not_attempted = {
                 use vti_specs::rooms::keys::read::v0_2::error_codes::NOT_ATTEMPTED;
                 json!({
@@ -604,6 +612,8 @@ struct Reader<'a> {
     purpose: Option<String>,
     /// Ask get/0.4 first: a purpose was named and the host has not refused the version.
     ask_v4: AtomicBool,
+    /// What the request may spend on searches, over all its keys and both passes.
+    searches: room_groups::SearchBudget,
 }
 
 impl Reader<'_> {
@@ -850,7 +860,7 @@ impl Reader<'_> {
                 "no sealed body to open".into(),
             )));
         };
-        room_groups::open_record_at(
+        room_groups::open_record_within(
             &self.state.room_groups_ks,
             &self.presenting.member,
             &served.record.key,
@@ -859,6 +869,7 @@ impl Reader<'_> {
             &sealed.nonce,
             sealed.epoch,
             search,
+            &self.searches,
         )
         .await
     }
@@ -1043,6 +1054,7 @@ impl Reader<'_> {
             OpenError::Removed { removed_at, .. } => {
                 json!({ "reason": "removed", "removedAtEpoch": removed_at })
             }
+            OpenError::Busy => return super::room_group::open_busy(self.doc),
             OpenError::App(e) => return app_error_to_reject(self.doc, e),
         };
         details["epoch"] = json!(epoch);

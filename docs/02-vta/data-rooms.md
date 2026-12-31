@@ -1452,10 +1452,12 @@ community's ACL or a session.
   file of a few chunks used to exhaust, for everyone behind the same address. A
   `rooms/*` document is charged on what it proves:
   1. **Before anything is verified**, to its address's room ceiling
-     (limiter `room-address`). A document that then fails to verify, or that its
-     room does not authorize, costs that ceiling 25 more, so an address sending
-     documents nothing authorizes is held to about four a second once its burst
-     is spent.
+     (limiter `room-address`). A document whose signer no room here has authorized
+     from that address in the last hour is charged to the address's budget for
+     strangers instead, of the same size and with the same limiter name. If it then fails
+     to verify, or its room does not authorize it, it costs that budget 25 more. So
+     an address sending documents nothing authorizes is held to about four a second
+     once its burst is spent, and the members behind the same address go on.
   2. **Once the room has authorized it**, before the work, to the presenter's
      budget in that room (`room-presenter`) — or, for an upload or download
      chunk, once the presenter is shown to hold that transfer, to its transfer
@@ -2519,6 +2521,28 @@ What it does, and what it does not:
   (`vti-rooms-wasm`) applies it with `applyEpochFloor` and keeps it in its
   snapshot.
 - **It cannot be undone.** No party keeps a copy that brings the rungs back.
+- **A floor too high for the member to read at all is repaired offline.** VTAs released before the
+  rule above took a floor from the member's own client. One above the epoch
+  the member's group is at makes the VTA refuse the room's current records: the
+  member writes and cannot read (`beyondChain`). Stop the VTA, then
+  `vta room-floors list` names such members. **Catch up first** where it says that
+  the member may only be behind its room: start the VTA, run `pnm rooms keys
+  commit --room <did> --host <url> --host-did <did>`, and list again; a floor the
+  group has reached needs no repair. Without `--host-did` a VTC refuses the request,
+  which says nothing about the member; refused under the host's right DID, the member
+  may have been removed. Where it may have been, also when the floor is a number no
+  room reaches, ask the room's administrator before a repair. Otherwise `vta room-floors repair --room
+  <did> --member <did> --reason <text>` removes the floor (`--to <epoch>` sets a
+  lower one). It says what it gives up and asks; it is audited
+  (`rooms.keys.floorRepaired`), and refused on a sealed VTA (`vta unseal` first). The member reads the
+  current epoch at once. Start the VTA and run `pnm rooms keys backfill --room
+  <did> --host-did <did>`: it fetches the older links the host still has, and the
+  room's real floor with them if the administrator pruned it. Until then the VTA
+  does not know of a prune. (To a VTA that was behind the room, the number
+  relayed may have been the room's real floor; the backfill brings that back.) A floor
+  that is not above the group's epoch is left alone, and so is that of a member
+  removed from the room, which the list shows as removed: it may be the
+  administrator's. There is no such command for a VTA in an enclave.
 
 `pnm rooms prune` reads the room first (its epoch and retention policy), prints
 what becomes unreadable, and asks before sending; without a terminal it refuses
@@ -2654,6 +2678,19 @@ because you may update or delete identifiers in the room's trust context, which
 retiring does not need. Nothing the room issued keeps working, at any host you
 name, and the room can never issue, sign or be updated again.
 
+Your VTA knows a data room by the document its DID was made with, the one the `room`
+template renders. Retiring any other DID is a change to that DID, and asks for what
+such a change does: `key-mint`, as an administrator of the DID's trust context
+(`permissionDenied`, and the answer says so). A room made without the template, or
+from another DID you already had, is one of those. So is a room whose DID a trust
+context acts as. Your VTA's own DID asks for an administrator of the whole VTA whose
+entry is not narrowed. If the DID has an access-control entry, you must be able to write
+that entry too, as to delete the DID. That is asked when you request the retirement: an
+entry the DID is given after that does not stop it. An approval does not stand in for any of this:
+whoever asks for the retirement holds it. A retirement that stopped part way asks again when you repeat
+it, and your VTA carries it on by itself only if whoever asked for it held this. Such
+a retirement recorded by an earlier version waits for a repeat by somebody who does.
+
 ```bash
 pnm rooms retire <room-did> --signing-key <room's key> \
     --host <host-did> [--host <mirror-did>]... [--reason "the deal closed"]
@@ -2711,7 +2748,8 @@ It asks first; without a terminal it refuses unless `--yes` is given. In order:
    its identifier or in its owner namespace, found by reading them all rather than
    by name — only once the list and the deactivation are kept, and their
    derivation paths are refused from then on, so no key of the room is derived
-   again. The identifier's record and log stay on your VTA: withdrawing them is an
+   again. A key of another context is that context's and is kept, whatever its name.
+   The identifier's record and log stay on your VTA: withdrawing them is an
    administrator's act.
 
 The answer is success whatever the deliveries did; each host is reported
@@ -2756,6 +2794,7 @@ happened. `reason` is yours alone: it is never kept, signed or published.
 | `this VTA holds N AuthorityCredentials issued by room …` | Two credentials of one kind for one room; the oracle will not guess which to attenuate |
 | record "does not open", VTA reports an older epoch | A missed commit (§6). A read fetches it from the host itself; still refused (`cannotOpen`, `notDelivered`) means the host does not have it — the owner re-delivers it |
 | `rooms/keys/read:cannotOpen`, `beyondChain` | Written before the member joined, and the host keeps no epoch link that far back (§6). Nothing on the member's side recovers it |
+| `rooms/keys/open:unknownEpoch`, `beyondChain`, for a record just sealed at the current epoch | The member's VTA holds an epoch floor that is too high, taken from its client by an earlier version. Repair it offline with `vta room-floors repair` (§10.4) |
 | `an authority credential must name \`validUntil\`` | `rooms/owner/issue-authority` with no expiry. There is no default and no revocation — pick a window (§5.3) |
 | `no invitation presented for room …` | `key-package`/`welcome` without the VIC |
 | `the invitation names …, which is not a persona you may act as here` | The VIC names a DID this VTA does not hold for you — another context's persona, a DID it holds nothing for (the two read alike), or your client's own `did:key`. Invite the persona, and call from its context |
