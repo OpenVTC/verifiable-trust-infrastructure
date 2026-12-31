@@ -53,11 +53,13 @@ pub fn wire_digest(type_uri: &str, payload: &Value, challenge: &str) -> Result<S
 /// An action whose summary was re-derived from its payload.
 #[derive(Debug, Clone)]
 pub struct VerifiedAction {
-    /// The title, its placeholders filled from the re-derived fields.
+    /// The title, its placeholders filled from the re-derived fields. One line of plain text:
+    /// control, line-break and format characters are escaped, here and in the effect.
     pub title: String,
     /// The effect, likewise.
     pub effect: Option<String>,
-    /// Each field's name and re-derived value, in name order.
+    /// Each field's name and re-derived value, in name order. As they are in the payload: escape
+    /// them before showing them.
     pub fields: Vec<(String, Value)>,
     /// The action as the VTC sent it.
     pub action: Value,
@@ -71,6 +73,34 @@ fn display(v: &Value) -> String {
         Value::Array(items) => items.iter().map(display).collect::<Vec<_>>().join(", "),
         other => other.to_string(),
     }
+}
+
+/// `template` with each `{name}` replaced by that field's value, as one line of plain text. In one
+/// pass: a value that itself reads `{name}` stays as it is.
+fn fill(template: &str, fields: &[(String, Value)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let named = rest.find('}').and_then(|close| {
+            let (_, value) = fields.iter().find(|(name, _)| *name == rest[1..close])?;
+            Some((value, close + 1))
+        });
+        let len = match named {
+            Some((value, len)) => {
+                out.push_str(&display(value));
+                len
+            }
+            None => {
+                out.push('{');
+                1
+            }
+        };
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    vta_sdk::untrusted_text::sanitize_display_bounded(&out, usize::MAX)
 }
 
 /// Recompute `payloadDigest` and re-derive every summary field from
@@ -96,16 +126,9 @@ pub fn verify_action(action: &Value) -> Result<VerifiedAction, String> {
             fields.push((name.clone(), derived));
         }
     }
-    let fill = |prose: &str| {
-        let mut out = prose.to_string();
-        for (name, value) in &fields {
-            out = out.replace(&format!("{{{name}}}"), &display(value));
-        }
-        out
-    };
     Ok(VerifiedAction {
-        title: fill(summary["title"].as_str().unwrap_or_default()),
-        effect: summary["effect"].as_str().map(fill),
+        title: fill(summary["title"].as_str().unwrap_or_default(), &fields),
+        effect: summary["effect"].as_str().map(|e| fill(e, &fields)),
         fields,
         action: action.clone(),
     })
@@ -167,6 +190,21 @@ mod tests {
         assert_eq!(
             v.title,
             "Promote did:key:z6MkSubject from member to unrestricted administrator"
+        );
+    }
+
+    #[test]
+    fn a_title_is_one_line_of_plain_text_and_filled_once() {
+        let fields = [
+            (
+                "name".to_string(),
+                json!("join\n\u{1b}[2J\u{202e}\u{2028} {reason}"),
+            ),
+            ("reason".to_string(), json!("tidy up")),
+        ];
+        assert_eq!(
+            fill("Replace {name} {other}: {reason}", &fields),
+            r"Replace join\n\u{1b}[2J\u{202e}\u{2028} {reason} {other}: tidy up"
         );
     }
 

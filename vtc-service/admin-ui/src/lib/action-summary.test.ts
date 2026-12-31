@@ -98,6 +98,19 @@ describe("shared template vectors", () => {
     expect(s.fields.find((f) => f.name === "expiresAt")!.text).toBe("—");
   });
 
+  it("shows one line of plain text for a title, and writes out what would not print", async () => {
+    const v = VECTORS.find((x) => x.summary.title === "Remove the join criterion {id}")!;
+    const payload = { ...(v.payload as object), id: "join\n\u202e\u2028\u0007 می\u200cخواهم" };
+    const summary = clone(v.summary);
+    summary.fields.id!.value = payload.id;
+    const s = await verified({ ...v, payload, summary, payloadDigest: await payloadDigestOf(payload) });
+    expect(s.title).toContain("join\\u{a}\\u{202e}\\u{2028}\\u{7} می\u200cخواهم");
+    // A field may have several lines, and nothing else of the kind.
+    expect(s.fields.find((f) => f.name === "id")!.text).toBe(
+      "join\n\\u{202e}\\u{2028}\\u{7} می\u200cخواهم",
+    );
+  });
+
   it("keeps markup in a text field as its own characters", async () => {
     const v = VECTORS.find((x) => x.kind === "admin.invite.create")!;
     const s = await verified({ ...v });
