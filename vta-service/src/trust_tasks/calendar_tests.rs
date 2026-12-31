@@ -1579,3 +1579,53 @@ async fn vti_cal_083_a_persona_registration_on_the_agenda() {
         "read and reserved as the persona alone"
     );
 }
+
+/// VTI-CAL-084: reading an agenda session again changes what the community answers of it, and
+/// nothing else: one taken off meanwhile stays off, and a reminder fired meanwhile stays fired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vti_cal_084_reading_again_keeps_what_changed_meanwhile() {
+    use crate::operations::agenda::{self as ag, Asked, test_seam};
+    let session = "ses_ReadAgainMeanwhile01";
+    for (seed, removed) in [(73, false), (74, true)] {
+        let (state, _dir, _) = state().await;
+        let community = did_for_seed(seed).0;
+        let read = crate::clock::in_days(-1);
+        let item = ag::AgendaItem {
+            context_id: CTX.into(),
+            community: community.clone(),
+            identifier: "did:key:z6MkAgendaMember".into(),
+            event_id: EVENT.into(),
+            session_id: session.into(),
+            session: answered_session(session, EVENT, None, false)["session"].clone(),
+            seat: ag::Seat::None,
+            added_at: read,
+            read_at: read,
+            fired_for: None,
+            fired: Vec::new(),
+        };
+        ag::put(&state.calendar_ks, &item).await.unwrap();
+        let ks = state.calendar_ks.clone();
+        let on = tokio::runtime::Handle::current();
+        test_seam::stand_in(&community, "did:key:z6MkAgendaMember", move |_, _| {
+            let mut item = item.clone();
+            item.fired = vec![15];
+            let meanwhile = async {
+                if removed {
+                    ag::remove(&ks, &item).await.unwrap();
+                } else {
+                    ag::put(&ks, &item).await.unwrap();
+                }
+            };
+            tokio::task::block_in_place(|| on.block_on(meanwhile));
+            Asked::Answered(answered_session(session, EVENT, None, false))
+        });
+        let now = crate::clock::now();
+        ag::refresh(&state, CTX, now).await.unwrap();
+        let left = ag::items(&state.calendar_ks, CTX).await.unwrap();
+        assert_eq!(left.is_empty(), removed);
+        if let Some(item) = left.first() {
+            assert_eq!(item.fired, [15]);
+            assert!(item.read_at > read, "read again");
+        }
+    }
+}

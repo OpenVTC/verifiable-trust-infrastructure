@@ -35,7 +35,7 @@
 //! | `ftrun:<ctx>\0<host>\0<requestId>` | [`Run`] (invitee) |
 //! | `ftout:<ctx>\0<key>` | [`super::invited_events::Outgoing`]: a principal's answer kept for a resend |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1131,11 +1131,11 @@ pub async fn settle_invitee(
     now: SystemTime,
 ) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
-    let enabled: BTreeMap<String, Setting> = settings(ks, ctx)
+    let enabled: BTreeSet<String> = settings(ks, ctx)
         .await?
         .into_iter()
         .filter(|s| s.enabled)
-        .map(|s| (identity(&s.host).to_string(), s))
+        .map(|s| identity(&s.host).to_string())
         .collect();
     if enabled.is_empty() || !cal::settings(ks, ctx).await?.sync {
         return Ok(0);
@@ -1143,9 +1143,9 @@ pub async fn settle_invitee(
     let auth = super::poll_answering::acting_as(ctx);
     let mut answered = 0;
     for h in held(state, ctx).await? {
-        let Some(choice) = enabled.get(&identity(&h.host)) else {
+        if !enabled.contains(&identity(&h.host)) {
             continue;
-        };
+        }
         if h.status != "open" {
             continue;
         }
@@ -1168,6 +1168,19 @@ pub async fn settle_invitee(
                 continue;
             }
         };
+        // The host was read. By now the principal may have answered, or no longer want this
+        // host answered (VTI-PEV-060, VTI-PEV-062).
+        r = run(ks, ctx, &h.host, &h.request_id).await?;
+        let chosen = settings(ks, ctx).await?;
+        let Some(choice) = chosen
+            .iter()
+            .find(|s| s.enabled && identity(&s.host) == identity(&h.host))
+        else {
+            continue;
+        };
+        if r.stopped.is_some() {
+            continue;
+        }
         if view.get("myAnswersBy").and_then(Value::as_str) == Some("invitee") {
             r.answered_by = Some("invitee".into());
             r.stopped = Some("inviteeAnswered".into());
@@ -1223,7 +1236,7 @@ pub async fn settle_invitee(
                 continue;
             }
         };
-        match super::invited_events::exchange(
+        let sent = super::invited_events::exchange(
             state,
             &auth,
             ctx,
@@ -1232,11 +1245,15 @@ pub async fn settle_invitee(
             &signed,
             INVITEE_ANSWER_TYPE,
         )
-        .await
-        {
+        .await;
+        // What the principal did while the host answered stands.
+        r = run(ks, ctx, &h.host, &h.request_id).await?;
+        match sent {
             Ok(_) => {
                 r.sent = answers;
-                r.answered_by = Some("agent".into());
+                if r.stopped.is_none() {
+                    r.answered_by = Some("agent".into());
+                }
                 put_run(ks, &r).await?;
                 answered += 1;
             }

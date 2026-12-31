@@ -356,6 +356,13 @@ pub async fn refresh(state: &AppState, ctx: &str, now: SystemTime) -> Result<(),
         .await
             && let Some(s) = p.get("session")
         {
+            // Taken off the agenda, or changed, while the community was asked: as it is now.
+            let Some(held) =
+                get(ks, ctx, &item.community, &item.event_id, &item.session_id).await?
+            else {
+                continue;
+            };
+            item = held;
             item.session = s.clone();
             item.read_at = now;
             // A seat the community no longer holds for the registration is gone (VTI-EVT-308).
