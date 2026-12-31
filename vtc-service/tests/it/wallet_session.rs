@@ -1248,3 +1248,87 @@ async fn a_witness_credential_from_a_wallet_meets_no_criterion() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A Data Integrity credential answers a wallet session only when the key that
+/// presents it is its subject, as an SD-JWT VC's key-binding JWT must be signed
+/// by its confirmation key (`wallet-session/start/0.1` consumer rule 9) — also
+/// where the query itself asks for no holder binding.
+#[tokio::test]
+async fn a_wallets_credential_counts_only_for_its_subject() {
+    use crate::common::signed::data_integrity_vp;
+    use vti_rooms_dtg::test_support::Party;
+    const CREDENTIAL: &str = "MembershipCredential";
+    let (issuer, holder, other) = (Party::new(), Party::new(), Party::new());
+    let mut wrong = Vec::new();
+    let own = json!({ "id": holder.did, "givenName": "Alice" });
+    let others = json!({ "id": other.did, "givenName": "Alice" });
+    // This release reads each entry of the answer as a `vp_token` of its own, so
+    // a presentation that is an object is verified under a name inside its entry.
+    for (subject, named, binding, counts) in [
+        (own, true, true, true),
+        (others.clone(), true, true, false),
+        (others.clone(), true, false, false),
+        (others, false, true, false),
+        (json!({ "givenName": "Alice" }), true, true, false),
+    ] {
+        let f = admitting_fixture().await;
+        let mut criterion =
+            AcceptsCriterion::new("employee", Admission::Automatic, "did:key:zAdmin");
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "residence",
+                "format": "dc+sd-jwt",
+                "meta": { "vct_values": [VCT] },
+            }, {
+                "id": "employee",
+                "format": "ldp_vc",
+                "meta": { "type_values": [CREDENTIAL] },
+                "require_cryptographic_holder_binding": binding,
+            }],
+            "credential_sets": [{ "options": [["residence"], ["employee"]] }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        let stored =
+            vtc_service::schemas::accepts::store_accepts(&f.vtc.state.schemas_ks, &criterion)
+                .await
+                .unwrap();
+        let digest = vtc_service::join::ops::manifest::manifest_criterion(stored)
+            .unwrap()
+            .digest;
+
+        let (code, body) = start_session(&f, &APPLICANT_SEED, json!({ "criterion": digest })).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+        let (_, _, bytes) = get_request_object(&f, &session_id).await;
+        let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+
+        let vp = data_integrity_vp(
+            &issuer,
+            &holder,
+            CREDENTIAL,
+            &subject,
+            request["nonce"].as_str().unwrap(),
+            request["client_id"].as_str().unwrap(),
+        )
+        .await;
+        let entry = if named { json!({ "vp": vp }) } else { vp };
+        let form = encrypted_response(
+            &request,
+            &json!({ "vp_token": { "employee": [entry] }, "state": request["state"] }),
+        );
+        let (_, _) = post_response(&f, &session_id, form).await;
+        let (_, body) = session_status(&f, &APPLICANT_SEED, &session_id).await;
+        let presented = body["payload"]["state"] == "presented";
+
+        let (code, body) = submit(&f, &APPLICANT_SEED, &digest).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let admitted = body["payload"]["verdict"]["effect"] == "allow";
+        if (presented, admitted) != (counts, counts) {
+            wrong.push(format!(
+                "{subject}, named {named}, binding asked {binding}: presented {presented}, admitted {admitted}, \
+                 expected {counts}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

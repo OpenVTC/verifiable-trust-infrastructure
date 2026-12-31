@@ -63,10 +63,11 @@ pub struct VerifiedPresentation {
     pub claims: Value,
     /// Whether the presenter **cryptographically proved control of the holder
     /// key** (so the presenter *is* the subject), versus mere possession of the
-    /// credential. True for SD-JWT-VC (`kb-jwt`), DI VP (holder proof), and
-    /// holder-bound **bbs-2023 pseudonym** proofs; **false** for a basic
-    /// (possession-based) bbs-2023 derived proof. A join policy can require this
-    /// (see the `holder_bound` fact) for sensitive communities.
+    /// credential. True for SD-JWT-VC (`kb-jwt`), a DI VP's credential whose
+    /// subject is the DID its holder proof is by, and holder-bound **bbs-2023
+    /// pseudonym** proofs; **false** for a basic (possession-based) bbs-2023
+    /// derived proof. A join policy can require this (see the `holder_bound`
+    /// fact) for sensitive communities.
     pub holder_bound: bool,
     /// The raw `credentialStatus` entry (W3C `BitstringStatusListEntry`) or
     /// SD-JWT-VC IETF `status` object, captured at verify time so the join
@@ -755,9 +756,11 @@ async fn verify_di_vp(
             issuer_did,
             holder_did: holder_did.clone(),
             vct,
-            // A DI VP carries a holder `DataIntegrityProof` — the presenter proved
-            // control of the holder key.
-            holder_bound: true,
+            // The VP's proof shows who presents the credential; its subject says
+            // whom it is about. Bound to the holder only when they are one.
+            holder_bound: vc
+                .get("credentialSubject")
+                .is_some_and(|subject| subject_is(subject, &holder_did)),
             claims: vc.get("credentialSubject").cloned().unwrap_or(Value::Null),
             credential_status,
             task_context,
@@ -769,12 +772,22 @@ async fn verify_di_vp(
     Ok(out)
 }
 
+/// Whether a W3C `credentialSubject` is `did`, its `id` read without a
+/// fragment. A subject without an `id`, and a list of subjects, is nobody in
+/// particular.
+pub(crate) fn subject_is(subject: &Value, did: &str) -> bool {
+    subject
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.split('#').next() == Some(did))
+}
+
 /// True iff `entry` is a `bbs-2023` derived-proof presentation — a JSON VC whose
 /// `proof.cryptosuite` is `bbs-2023`. Used to route a vp_token entry to the BBS
 /// verifier rather than the eddsa-jcs Data-Integrity VP path. Pure JSON
 /// inspection, so it works (to produce a clean error) even without the `bbs`
 /// feature.
-fn is_bbs_2023_presentation(entry: &Value) -> bool {
+pub(crate) fn is_bbs_2023_presentation(entry: &Value) -> bool {
     entry
         .get("proof")
         .and_then(|p| p.get("cryptosuite"))

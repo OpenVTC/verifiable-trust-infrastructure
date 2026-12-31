@@ -1485,6 +1485,73 @@ async fn a_witness_credential_is_known_by_its_predicate_alone() {
     assert!(admitted.is_empty(), "admitted by {admitted:?}");
 }
 
+/// A Data Integrity credential counts toward a criterion only for its subject:
+/// the holder proof says who presents it, the credential whom it is about, and
+/// the applicant must be both — as an embedded credential's subject must be on
+/// `join-requests/submit`.
+#[tokio::test]
+async fn a_presented_credential_counts_only_for_its_subject() {
+    use crate::common::signed::data_integrity_vp;
+    use vtc_service::join::JoinTransport;
+    use vtc_service::join::ops::present::present_and_decide_join;
+    use vtc_service::schemas::accepts::{
+        AcceptsCriterion, Admission, CredentialIssuers, store_accepts,
+    };
+    use vti_rooms_dtg::test_support::Party;
+    const CREDENTIAL: &str = "MembershipCredential";
+
+    let (issuer, holder, other) = (Party::new(), Party::new(), Party::new());
+    let mut wrong = Vec::new();
+    for (subject, counts) in [
+        (json!({ "id": holder.did, "givenName": "Alice" }), true),
+        (json!({ "id": other.did, "givenName": "Alice" }), false),
+        (json!({ "givenName": "Alice" }), false),
+        (json!([{ "id": other.did, "givenName": "Alice" }]), false),
+    ] {
+        let fix = build_fixture().await;
+        clear_criteria(&fix).await;
+        vtc_service::schemas::defaults::seed_default_issues(&fix.state.schemas_ks)
+            .await
+            .unwrap();
+        let mut criterion = AcceptsCriterion::new("employee", Admission::Automatic, ADMIN_DID);
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "employee",
+                "format": "ldp_vc",
+                "meta": { "type_values": [CREDENTIAL] }
+            }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        store_accepts(&fix.state.schemas_ks, &criterion)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let vp = data_integrity_vp(&issuer, &holder, CREDENTIAL, &subject, "n", VTC_AUD).await;
+
+        let outcome = present_and_decide_join(
+            &fix.state,
+            &json!({ "employee": vp }),
+            VTC_AUD,
+            "n",
+            "query-thread",
+            Some("employee"),
+            JoinTransport::DIDComm,
+            now,
+        )
+        .await
+        .expect("present and decide");
+        let member = get_acl_entry(&fix.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_some();
+        if (outcome.admit.is_some(), member) != (counts, counts) {
+            wrong.push(format!("{subject}: member {member}, expected {counts}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Under the default join policy a verified presentation lands `pending` (the
 /// decision pipeline routed it; no auto-admit).
 #[tokio::test]

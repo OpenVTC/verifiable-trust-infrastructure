@@ -303,6 +303,38 @@ async fn present_refuses_what_its_specification_declares() {
     assert!(fix.card().await["values"].get(FIELD).is_none());
 }
 
+/// A credential usually names its subject, and need not: one that names none, or
+/// names it by something other than a DID, still answers a field for the member
+/// who presents it.
+#[tokio::test]
+async fn a_credential_that_names_no_did_answers_a_field() {
+    let fix = fixture().await;
+    for (n, subject) in [json!({}), json!({ "id": "urn:registrant:7" })]
+        .into_iter()
+        .enumerate()
+    {
+        let value = format!("REG-{n}");
+        let mut subject = subject;
+        subject["registration"] = json!(value);
+        let vc = sign_as(
+            &fix.issuer,
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": ["VerifiableCredential", TYPE],
+                "issuer": fix.issuer.did,
+                "validFrom": (Utc::now() - Duration::days(1)).to_rfc3339(),
+                "credentialSubject": subject,
+            }),
+        )
+        .await;
+        let (status, doc) = fix
+            .present(&fix.member, &[FIELD], vec![vc], Holder::Signer, false)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        assert_eq!(doc["payload"]["verified"][FIELD]["value"], value, "{doc}");
+    }
+}
+
 #[tokio::test]
 async fn clear_withdraws_a_field_the_presentation_does_not_answer() {
     let fix = fixture().await;
