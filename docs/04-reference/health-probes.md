@@ -95,8 +95,10 @@ Two builds do not stop themselves:
 
 - **Enclave (`vta-enclave`)**: nothing restarts the process in an enclave from
   outside, and the database is the parent's, not the enclave's. When the
-  parent's database is poisoned the enclave's `/readyz` answers `503`; restart
-  the parent's proxy.
+  parent's database is poisoned the enclave's `/readyz` answers `503`, and
+  after 30 seconds the parent's `enclave-proxy` ends itself with code 1. It
+  reopens the database when it is started again, which `deploy-enclave.sh`
+  arranges; under another supervisor, set it to restart on failure.
 - **Embedded in another application**: the VTA stays up, able to read, until
   the application stops it.
 
