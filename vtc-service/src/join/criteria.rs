@@ -743,7 +743,7 @@ pub async fn verify_embedded_credentials(
     let mut out = Vec::new();
     for vc in vcs.iter().filter(|v| v.is_object()) {
         match verify_one_credential(vc, applicant_did, &resolver, &fetcher, now).await {
-            Ok((issuer, concrete)) if crate::credentials::witness::is_witness_statement(vc) => {
+            Ok((issuer, concrete)) if crate::credentials::witness::claims_state_witnessed(vc) => {
                 let verdict =
                     crate::credentials::witness::assess_or_unresolved(&witness_ctx, &issuer, vc)
                         .await;

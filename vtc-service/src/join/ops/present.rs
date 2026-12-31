@@ -45,6 +45,7 @@ use vti_common::error::AppError;
 
 use crate::ceremony::{Credential, CredentialStatus, Presentation};
 use crate::credentials::present_challenge::{self, DEFAULT_CHALLENGE_TTL};
+use crate::credentials::statement_rule::StatementRule;
 use crate::credentials::task_context::{self, TaskContextBinding};
 use crate::credentials::witness::{self, WitnessBinding};
 use crate::credentials::{VerifiedPresentation, VerifiedPresentationSet};
@@ -365,7 +366,7 @@ async fn presentation_from_verified_set(
     // Statements are accepted fail-closed, by predicate: one under a predicate
     // this community has not registered is refused rather than processed as a
     // generic statement (vtc/endorsement-types/register/0.1).
-    let accepted = crate::endorsement_types::accept_list(&state.endorsement_types_ks).await?;
+    let statements = StatementRule::load(state).await?;
 
     // The witnesses this community trusts, read once for the whole set. This
     // path has no carriage for a witnessing session's outcome evidence, so a
@@ -382,12 +383,10 @@ async fn presentation_from_verified_set(
 
     let mut credentials = Vec::with_capacity(set.presentations.len());
     for p in &set.presentations {
-        if let Some(predicate) = crate::credentials::ingress::statement_predicate(&p.claims)
-            && !accepted.contains(&predicate)
-        {
+        let predicates = crate::credentials::ingress::stated_predicates(&p.claims);
+        if let Some(refusal) = statements.refusal(p.vct.as_deref(), &p.types, &p.claims) {
             return Err(AppError::Validation(format!(
-                "presented statement from {} is under predicate `{predicate}`, which this \
-                 community does not accept",
+                "presented statement from {} {refusal}",
                 p.issuer_did
             )));
         }
@@ -422,9 +421,11 @@ async fn presentation_from_verified_set(
         // rather than a verdict — and the error is raised instead of filling
         // the current thread in, which would forge the very binding being
         // checked. Everything else resolves to a verdict the policy reads.
-        let requirement = task_context::requirement_for_predicate(
-            crate::credentials::ingress::statement_predicate(&p.claims).as_deref(),
-        );
+        let requirement = predicates
+            .iter()
+            .map(|p| task_context::requirement_for_predicate(Some(p)))
+            .find(|r| *r == task_context::Requirement::Required)
+            .unwrap_or(task_context::Requirement::Optional);
         let task_context = task_context::resolve(
             requirement,
             p.task_context.as_deref(),
@@ -462,7 +463,9 @@ fn credential_from_verified(
             .vct
             .clone()
             .unwrap_or_else(|| "VerifiableCredential".to_string()),
-        predicate: crate::credentials::ingress::statement_predicate(&p.claims),
+        predicate: crate::credentials::ingress::stated_predicates(&p.claims)
+            .first()
+            .map(|p| p.to_string()),
         issuer: p.issuer_did.clone(),
         issuer_trusted,
         status,

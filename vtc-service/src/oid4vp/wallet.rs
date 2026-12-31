@@ -17,7 +17,8 @@
 //!    (VTI-CRD-020…022); all of them bind one holder;
 //! 4. each credential's status is valid — never assumed (VTI-CRD-014);
 //! 5. each issuer is one the criterion's `credentialIssuers` admits;
-//! 6. the presentations satisfy the criterion's DCQL query;
+//! 6. the presentations satisfy the criterion's DCQL query, a statement counting
+//!    only under a predicate the community has registered;
 //!
 //! and then records the evidence on the session.
 
@@ -573,7 +574,8 @@ async fn verify_answer(
     //    certified by an authority its query's `trusted_authorities` names,
     //    which the matcher does not read. A VWC answers no query here: nothing
     //    a wallet session carries could give it the host's verdict, so
-    //    `join::criteria::presented_from_wallet` would not count it either.
+    //    `join::criteria::presented_from_wallet` would not count it either. Nor
+    //    does a statement that `credential-exchange/present` refuses.
     let query =
         DcqlQuery::from_json(&session.dcql_query).map_err(|e| invalid("stored query", &e))?;
     for (query_id, _, p) in &verified {
@@ -593,11 +595,19 @@ async fn verify_answer(
             return Err(RefusalReason::IssuerNotTrusted);
         }
     }
+    let statements = crate::credentials::statement_rule::StatementRule::load(state)
+        .await
+        .map_err(|e| invalid("statement rule", &e))?;
     let mut answered: BTreeMap<String, Vec<CandidateCredential>> = BTreeMap::new();
     for (n, (query_id, format, p)) in verified.iter().enumerate() {
         if crate::credentials::witness::claims_state_witnessed(&p.claims) {
             warn!(session = %session.id, witness = %p.issuer_did,
                 "presented witness credential does not count here — it answers no query");
+            continue;
+        }
+        if let Some(refusal) = statements.refusal(p.vct.as_deref(), &p.types, &p.claims) {
+            warn!(session = %session.id, issuer = %p.issuer_did, %refusal,
+                "presented statement does not count here — it answers no query");
             continue;
         }
         answered

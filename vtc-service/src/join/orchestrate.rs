@@ -399,10 +399,13 @@ pub async fn submit_inner(
     let mut credentials =
         criteria::verify_embedded_credentials(state, &applicant_did, &vp, now).await?;
     credentials.extend(
-        super::storage::StoredWalletEvidence {
-            items: held.iter().filter_map(|s| s.evidence_item()).collect(),
-        }
-        .presented(),
+        presented_wallet_evidence(
+            state,
+            super::storage::StoredWalletEvidence {
+                items: held.iter().filter_map(|s| s.evidence_item()).collect(),
+            },
+        )
+        .await?,
     );
     let presented = Presented {
         credentials,
@@ -1316,6 +1319,30 @@ pub async fn supplement_inner(
     redecide(state, request, applicant_did, vp, extensions, transport).await
 }
 
+/// The recorded wallet evidence a decision reads. A statement counts by the rule
+/// a session answered today is held to, whatever it was recorded under.
+async fn presented_wallet_evidence(
+    state: &AppState,
+    mut evidence: super::storage::StoredWalletEvidence,
+) -> Result<Vec<criteria::PresentedCredential>, AppError> {
+    if evidence.items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let statements = crate::credentials::statement_rule::StatementRule::load(state).await?;
+    for item in &mut evidence.items {
+        let session = &item.session_id;
+        item.credentials.retain(|c| {
+            let refusal = statements.refusal(c.vct.as_deref(), &[], &c.claims);
+            if let Some(refusal) = &refusal {
+                warn!(%session, issuer = %c.issuer, %refusal,
+                    "recorded wallet evidence does not count: a presented statement");
+            }
+            refusal.is_none()
+        });
+    }
+    Ok(evidence.presented())
+}
+
 /// Re-decide a `Deferred` request on `vp` and `extensions`, which become its
 /// presentation, plus the wallet evidence recorded on it — the shared second
 /// half of [`supplement_inner`] and [`wallet_evidence_arrived`].
@@ -1370,11 +1397,8 @@ async fn redecide(
     // the presentation a supplement replaces.
     let mut credentials =
         criteria::verify_embedded_credentials(state, applicant_did, &vp, now).await?;
-    credentials.extend(
-        super::storage::get_wallet_evidence(ks, id)
-            .await?
-            .presented(),
-    );
+    let recorded_evidence = super::storage::get_wallet_evidence(ks, id).await?;
+    credentials.extend(presented_wallet_evidence(state, recorded_evidence).await?);
     let presented = Presented {
         credentials,
         invitation: invitation.clone(),

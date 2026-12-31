@@ -323,13 +323,19 @@ fn presentation_claiming(
         "iss": issuer_did, "vct": vct, "iat": iat,
         "exp": (now + Duration::hours(1)).timestamp(), "givenName": "Alice"
     });
-    if let (Some(claims), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
-        claims.extend(extra.clone());
+    // A member named `~key` is selectively disclosable, and left out.
+    let mut hidden = vec!["givenName"];
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        let name = key.trim_start_matches('~');
+        claims[name] = value.clone();
+        if name != key {
+            hidden.push(name);
+        }
     }
     let hasher = Sha256Hasher;
     let sd = affinidi_sd_jwt::issuer::issue(
         &claims,
-        &json!({ "_sd": ["givenName"] }),
+        &json!({ "_sd": hidden }),
         &Es256Signer {
             private: issuer_priv,
             x5c,
@@ -1191,6 +1197,21 @@ async fn a_witness_credential_from_a_wallet_meets_no_criterion() {
             json!({ "credentialSubject": { "predicate": witnessed } }),
             false,
         ),
+        (
+            json!(["vc", "credentialSubject", "predicate"]),
+            json!({ "vc": { "credentialSubject": { "predicate": witnessed } } }),
+            false,
+        ),
+        (
+            json!(["predicate", null]),
+            json!({ "predicate": [witnessed] }),
+            false,
+        ),
+        (
+            json!(["object", "kind"]),
+            json!({ "~predicate": witnessed, "object": { "kind": "proximity" } }),
+            false,
+        ),
         (json!(["predicate"]), json!({ "predicate": endorses }), true),
     ];
     let mut wrong = Vec::new();
@@ -1412,4 +1433,154 @@ async fn a_basic_bbs_proof_answers_no_wallet_session() {
             "binding asked {binding}: {body}"
         );
     }
+}
+
+/// A predicate this community has registered only where a test says so.
+const OWN_PREDICATE: &str = "https://community.example/predicates/resident/1";
+
+async fn register_predicate(f: &Fixture, iri: &str) {
+    vtc_service::endorsement_types::storage::store_type(
+        &f.vtc.state.endorsement_types_ks,
+        &vtc_service::endorsement_types::EndorsementType {
+            type_uri: iri.to_string(),
+            claim_schema: None,
+            description: None,
+            created_at: std::time::SystemTime::now().into(),
+            created_by_did: "did:key:zAdmin".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn unregister_predicate(f: &Fixture, iri: &str) {
+    vtc_service::endorsement_types::storage::delete_type(&f.vtc.state.endorsement_types_ks, iri)
+        .await
+        .unwrap();
+}
+
+/// Publish a criterion for a credential of type `vct` stating a predicate, and
+/// have `seed`'s wallet answer it with `stated`. Returns the criterion's digest
+/// and what the session's status then says.
+async fn present_statement(
+    f: &Fixture,
+    seed: &[u8; 32],
+    vct: &str,
+    path: Value,
+    stated: &Value,
+) -> (String, Value) {
+    let mut criterion = AcceptsCriterion::new("statement", Admission::Automatic, "did:key:zAdmin");
+    criterion.query = Some(json!({
+        "credentials": [{
+            "id": "statement",
+            "format": "dc+sd-jwt",
+            "meta": { "vct_values": [vct] },
+            "claims": [{ "path": path }]
+        }]
+    }));
+    criterion.credential_issuers = Some(CredentialIssuers::Any);
+    let stored = vtc_service::schemas::accepts::store_accepts(&f.vtc.state.schemas_ks, &criterion)
+        .await
+        .unwrap();
+    let digest = vtc_service::join::ops::manifest::manifest_criterion(stored)
+        .unwrap()
+        .digest;
+    let (code, body) = start_session(f, seed, json!({ "criterion": digest })).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+    let (_, _, bytes) = get_request_object(f, &session_id).await;
+    let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+    let (_, _, self_issued) = p256(0x51);
+    let (_, vp) = presentation_claiming(
+        vct,
+        request["client_id"].as_str().unwrap(),
+        request["nonce"].as_str().unwrap(),
+        &self_issued,
+        None,
+        stated,
+    );
+    let form = encrypted_response(
+        &request,
+        &json!({ "vp_token": { "statement": [vp] }, "state": request["state"] }),
+    );
+    let (_, _) = post_response(f, &session_id, form).await;
+    let (_, body) = session_status(f, seed, &session_id).await;
+    (digest, body["payload"].clone())
+}
+
+/// A statement in a wallet's answer counts only under a predicate the community
+/// has registered, as on `credential-exchange/present`. A credential of another
+/// type may have a claim of that name.
+#[tokio::test]
+async fn a_wallets_statement_counts_only_under_a_registered_predicate() {
+    const STATEMENT: &str = "StatementCredential";
+    let own = json!({ "predicate": OWN_PREDICATE });
+    let nested = json!({ "credentialSubject": { "predicate": OWN_PREDICATE } });
+    let nested_path = json!(["credentialSubject", "predicate"]);
+    let mut wrong = Vec::new();
+    for (vct, path, stated, registered, counts) in [
+        (STATEMENT, json!(["predicate"]), &own, false, false),
+        (STATEMENT, json!(["predicate"]), &own, true, true),
+        (STATEMENT, nested_path.clone(), &nested, false, false),
+        (STATEMENT, nested_path, &nested, true, true),
+        (VCT, json!(["predicate"]), &own, false, true),
+    ] {
+        let f = admitting_fixture().await;
+        if registered {
+            register_predicate(&f, OWN_PREDICATE).await;
+        }
+        let (digest, status) = present_statement(&f, &APPLICANT_SEED, vct, path, stated).await;
+        if !counts {
+            assert_eq!(status["reason"], "queryNotSatisfied", "{status}");
+        }
+        let (code, body) = submit(&f, &APPLICANT_SEED, &digest).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let presented = status["state"] == "presented";
+        let admitted = body["payload"]["verdict"]["effect"] == "allow";
+        if (presented, admitted) != (counts, counts) {
+            wrong.push(format!(
+                "{vct} {stated}, registered {registered}: presented {presented}, admitted \
+                 {admitted}, expected {counts}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Evidence recorded while a predicate was registered is read by the list as it
+/// is when the join is decided. Whoever was admitted on it stays a member.
+#[tokio::test]
+async fn recorded_statements_are_read_by_the_predicates_registered_now() {
+    const STATEMENT: &str = "StatementCredential";
+    const LATER_SEED: [u8; 32] = [0x6B; 32];
+    let f = admitting_fixture().await;
+    register_predicate(&f, OWN_PREDICATE).await;
+    let stated = json!({ "predicate": OWN_PREDICATE });
+    let path = json!(["predicate"]);
+    let (digest, status) =
+        present_statement(&f, &APPLICANT_SEED, STATEMENT, path.clone(), &stated).await;
+    assert_eq!(status["state"], "presented", "{status}");
+    let (_, body) = submit(&f, &APPLICANT_SEED, &digest).await;
+    assert_eq!(body["payload"]["verdict"]["effect"], "allow", "{body}");
+    let member = applicant_did(&APPLICANT_SEED);
+    let before = vtc_service::members::get_member(&f.vtc.state.members_ks, &member)
+        .await
+        .unwrap()
+        .expect("admitted");
+
+    let (digest, status) = present_statement(&f, &LATER_SEED, STATEMENT, path, &stated).await;
+    assert_eq!(status["state"], "presented", "{status}");
+    unregister_predicate(&f, OWN_PREDICATE).await;
+    let (code, body) = submit(&f, &LATER_SEED, &digest).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_ne!(body["payload"]["verdict"]["effect"], "allow", "{body}");
+
+    let after = vtc_service::members::get_member(&f.vtc.state.members_ks, &member)
+        .await
+        .unwrap()
+        .expect("still a member");
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
 }

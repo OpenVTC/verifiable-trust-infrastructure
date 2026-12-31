@@ -1148,6 +1148,12 @@ async fn boot(
     if seeded > 0 {
         info!(seeded, "default join criteria registered");
     }
+    // A warning only: the community may mean to register the predicate later.
+    if let Err(e) =
+        crate::schemas::warn_unregistered_predicates(&schemas_ks, &endorsement_types_ks).await
+    {
+        warn!(error = %e, "could not check the predicates the join criteria ask for");
+    }
 
     // The local GeoIP database, if configured (base design §12.6). Advisory:
     // a file that cannot be read is a warning and every location "unknown",
