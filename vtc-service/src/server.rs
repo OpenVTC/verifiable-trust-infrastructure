@@ -636,6 +636,8 @@ async fn boot(
     let badge_images_ks = store.keyspace(keyspaces::BADGE_IMAGES)?;
     let oid4vp_keys_ks = store.keyspace(keyspaces::OID4VP_KEYS)?;
     let oid4vp_sessions_ks = store.keyspace(keyspaces::OID4VP_SESSIONS)?;
+    #[cfg(feature = "bbs")]
+    crate::oid4vp::session::mark_bound_since(&oid4vp_sessions_ks, chrono::Utc::now()).await?;
     let backup_bundles_ks = store.keyspace(keyspaces::BACKUP_BUNDLES)?;
     let schemas_ks = store.keyspace(keyspaces::SCHEMAS)?;
     // Seed the schema store with the built-in catalog Issues types (idempotent;

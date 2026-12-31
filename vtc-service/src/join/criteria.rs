@@ -842,7 +842,7 @@ async fn verify_one_credential(
         .pointer("/credentialSubject/id")
         .and_then(JsonValue::as_str)
         .ok_or("no credentialSubject.id")?;
-    if subject.split('#').next().unwrap_or(subject) != applicant_did {
+    if !crate::credentials::exchange::same_did(subject, applicant_did) {
         return Err(format!("its subject ({subject}) is not the applicant"));
     }
     let concrete = crate::credentials::ingress::concrete_type(vc).ok_or("no concrete type")?;
@@ -861,13 +861,12 @@ async fn verify_one_credential(
     }
 }
 
-/// A subject's claims, also readable under `credentialSubject`, where a W3C
-/// claim path starts. Claims that have that member already are left as they are.
+/// The claims of a W3C credential's subject, also readable under
+/// `credentialSubject`, where a W3C claim path starts. A claim of that name in
+/// the subject is still read from inside the subject.
 pub(crate) fn with_subject_path(claims: &JsonValue) -> JsonValue {
     let mut out = claims.clone();
-    if let Some(map) = out.as_object_mut()
-        && !map.contains_key("credentialSubject")
-    {
+    if let Some(map) = out.as_object_mut() {
         map.insert("credentialSubject".into(), claims.clone());
     }
     out
@@ -878,7 +877,8 @@ pub(crate) fn with_subject_path(claims: &JsonValue) -> JsonValue {
 ///
 /// The SD-JWT path's claims are the credential's own; the Data Integrity
 /// path's are its `credentialSubject`, so as an `ldp_vc` they are read from
-/// under that member, where a W3C claim path starts.
+/// under that member, where a W3C claim path starts. The projection does not say
+/// which it was, so each is offered as both, read as that format is.
 ///
 /// `presentation` is the projection of `verified`, one credential per
 /// presentation in order; the certifying authorities are read from the
@@ -903,17 +903,27 @@ pub fn presented_from_verified(
                 .as_ref()
                 .is_none_or(crate::credentials::witness::WitnessBinding::is_bound)
         })
-        .map(|(n, c)| PresentedCredential {
-            formats: vec![SD_JWT_VC_FORMAT, LDP_VC_FORMAT],
-            types: vec![c.credential_type.clone()],
-            claims: with_subject_path(&c.claims),
-            issuer: c.issuer.clone(),
-            issuer_authority_key_ids: verified
-                .get(n)
-                .filter(|_| aligned)
-                .map(|p| p.issuer_authority_key_ids.clone())
-                .unwrap_or_default(),
-            only_for: None,
+        .flat_map(|(n, c)| {
+            let as_w3c = with_subject_path(&c.claims);
+            let as_sd_jwt = if c.claims.get("credentialSubject").is_some() {
+                c.claims.clone()
+            } else {
+                as_w3c.clone()
+            };
+            [(SD_JWT_VC_FORMAT, as_sd_jwt), (LDP_VC_FORMAT, as_w3c)].map(|(format, claims)| {
+                PresentedCredential {
+                    formats: vec![format],
+                    types: vec![c.credential_type.clone()],
+                    claims,
+                    issuer: c.issuer.clone(),
+                    issuer_authority_key_ids: verified
+                        .get(n)
+                        .filter(|_| aligned)
+                        .map(|p| p.issuer_authority_key_ids.clone())
+                        .unwrap_or_default(),
+                    only_for: None,
+                }
+            })
         })
         .collect()
 }
@@ -1247,10 +1257,47 @@ mod tests {
                 credentials: vec![credential(binding.clone())],
             };
             assert_eq!(
-                presented_from_verified(&presentation, &[]).len(),
-                usize::from(counts),
+                !presented_from_verified(&presentation, &[]).is_empty(),
+                counts,
                 "{binding:?}"
             );
+        }
+    }
+
+    /// A W3C claim path starts at the credential, so `credentialSubject` is the
+    /// subject, also where the subject has a claim of that name.
+    #[test]
+    fn a_subject_path_reads_the_subject() {
+        for claims in [
+            json!({ "level": "own" }),
+            json!({ "level": "own", "credentialSubject": { "level": "nested" } }),
+            json!({ "level": "own", "credentialSubject": null }),
+        ] {
+            let read = with_subject_path(&claims);
+            assert_eq!(read["credentialSubject"]["level"], "own", "{claims}");
+            assert_eq!(read["level"], "own", "{claims}");
+        }
+    }
+
+    /// An embedded credential is the applicant's whichever form of their DID its
+    /// subject uses (VTI-KEY-160).
+    #[tokio::test]
+    async fn an_embedded_credential_may_name_the_applicant_with_a_source() {
+        let resolver = crate::credentials::vm_resolver::DidVmResolver::new(None);
+        let fetcher = crate::recognition::HttpStatusListFetcher::new();
+        let bare = "did:scid:vh:1:QmScid";
+        for (subject, own) in [
+            ("did:scid:vh:1:QmScid?src=example.com", true),
+            (bare, true),
+            ("did:scid:vh:1:QmOther?src=example.com", false),
+            ("did:webvh:QmScid:example.com", false),
+        ] {
+            // It has no type, which is looked at right after the subject.
+            let vc = json!({ "issuer": "did:key:zIssuer", "credentialSubject": { "id": subject } });
+            let refusal = verify_one_credential(&vc, bare, &resolver, &fetcher, chrono::Utc::now())
+                .await
+                .unwrap_err();
+            assert_eq!(refusal == "no concrete type", own, "{subject}: {refusal}");
         }
     }
 }
