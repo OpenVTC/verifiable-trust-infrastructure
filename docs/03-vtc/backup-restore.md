@@ -190,7 +190,7 @@ the backup file until it has completed.
 `config.toml.before-import`, readable by its owner only, and removes it when it has completed. So
 the service's user must be able to write to that folder, or the import stops before it changes
 anything; in a container, mount the folder and not the file alone, or the copy is lost with the
-container. If the import is stopped while it writes the file, the service and `vtc admin
+container. `vtc keys refresh` does the same where the file holds the key bundle. If the import is stopped while it writes the file, the service and `vtc admin
 import-backup` refuse the damaged file and print the command that puts the copy back
 (`cp '…/config.toml.before-import' '…/config.toml'`). Run it, then import again.
 

@@ -19,9 +19,11 @@
 pub mod bundle;
 #[cfg(feature = "setup")]
 pub mod from_toml;
+pub(crate) mod own_document;
 #[cfg(feature = "setup")]
 pub mod phase1;
 pub mod refresh;
+pub(crate) mod retiring;
 #[cfg(feature = "setup")]
 pub(crate) mod secrets_prompt;
 #[cfg(feature = "setup")]

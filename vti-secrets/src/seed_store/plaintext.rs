@@ -1,6 +1,4 @@
-use std::fs::OpenOptions;
 use std::future::Future;
-use std::io::Write;
 use std::path::PathBuf;
 use std::pin::Pin;
 
@@ -66,46 +64,11 @@ impl super::SeedStore for PlaintextSeedStore {
                 path = %self.path.display(),
                 "writing seed to PLAINTEXT file — this is NOT secure for production use"
             );
-            if let Some(parent) = self.path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    AppError::SecretStore(format!(
-                        "failed to create directory for plaintext seed: {e}"
-                    ))
-                })?;
-            }
-
-            // Open with restrictive permissions BEFORE writing so the seed
-            // never lands at the default umask (0644 on most distros) even
-            // for the brief window between create and chmod. On Unix,
-            // `mode(0o600)` on `OpenOptions` is honoured at file-creation
-            // time; on Windows we apply the user-only DACL after write.
-            let mut opts = OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&self.path).map_err(|e| {
-                AppError::SecretStore(format!("failed to open plaintext seed file: {e}"))
-            })?;
-            file.write_all(hex_seed.as_bytes()).map_err(|e| {
+            // Owner-only from its creation, and renamed over the old file: a
+            // write that stops half-way leaves the old secret.
+            super::encrypted_file::write_atomic(&self.path, hex_seed.as_bytes()).map_err(|e| {
                 AppError::SecretStore(format!("failed to write plaintext seed file: {e}"))
-            })?;
-
-            // Belt-and-braces: re-assert the owner-only restriction in
-            // case the file already existed before this open() — a
-            // pre-existing file at 0644 would have kept its mode through
-            // a plain `OpenOptions::open` even with `mode(0o600)` set
-            // (the mode hint only applies on creation). On Windows, this
-            // is the primary mechanism (no `OpenOptions::mode` analogue).
-            vti_common::secure_file::restrict_file_to_owner(&self.path).map_err(|e| {
-                AppError::SecretStore(format!(
-                    "failed to restrict plaintext seed file to owner: {e}"
-                ))
-            })?;
-
-            Ok(())
+            })
         })
     }
 

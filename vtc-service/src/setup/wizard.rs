@@ -4091,6 +4091,177 @@ mod tests {
         assert_eq!(serde_json::from_slice::<u64>(&floor).unwrap(), 2);
     }
 
+    /// A level-2 community set up against a VTA, as setup stores it: the VTA
+    /// mints it from `vtc-key-roles` over the same request setup sends.
+    struct SetUp {
+        vta: vta_test_support::MockVta,
+        dir: tempfile::TempDir,
+        did: String,
+        /// The key bundle in the config file.
+        stored: crate::setup::bundle::VtcKeyBundle,
+        /// The DID's document, from the log that setup wrote.
+        document: JsonValue,
+    }
+
+    async fn set_up_at_level_2() -> SetUp {
+        let vta = vta_test_support::MockVta::start_provisionable().await;
+        let setup_key = EphemeralSetupKey::generate().unwrap();
+        vta.grant_super_admin(&setup_key.did).await;
+        vta.signing_client(0x21, "admin", vec![])
+            .await
+            .create_context(vta_sdk::client::CreateContextRequest::new(
+                "community",
+                "Community",
+            ))
+            .await
+            .expect("the context is created");
+        let inputs = WizardInputs {
+            vta_did: vta.vta_did().into(),
+            key_assurance: KeyAssuranceLevel::RoleSeparated,
+            scid_also_known_as: None,
+            ..webs_inputs(IdentityMethod::Webvh)
+        };
+        let target = WebvhTarget {
+            server_id: None,
+            domain: None,
+            path: None,
+        };
+        let ask = provision_ask(&inputs, &target, Some(&mediator())).unwrap();
+        let provision = vta_sdk::provision_client::provision_via_rest(
+            vta.base_url(),
+            vta.vta_did(),
+            setup_key.did.clone(),
+            setup_key.private_key_multibase().to_string(),
+            ask,
+        )
+        .await
+        .expect("the VTA provisions a level-2 community");
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let did = persist_provisioned(
+            config_path.clone(),
+            inputs,
+            inline_secrets(),
+            Some(mediator()),
+            provision,
+        )
+        .await
+        .expect("setup completes")
+        .vtc_did;
+        let config = AppConfig::load(Some(config_path)).unwrap();
+        let bytes = hex::decode(config.secrets.secret.as_deref().unwrap()).unwrap();
+        let stored = VtcKeyBundle::from_secret_store_bytes(&bytes).unwrap();
+        let label = did_log_label_or_err(&did).unwrap();
+        let log = std::fs::read_to_string(
+            config
+                .store
+                .data_dir
+                .join("did")
+                .join(format!("{label}.jsonl")),
+        )
+        .unwrap();
+        let last: JsonValue = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        SetUp {
+            document: last["state"].clone(),
+            vta,
+            dir,
+            did,
+            stored,
+        }
+    }
+
+    /// The keys a level-2 community holds are the operational and the messaging
+    /// key of its document, and they are what its VTA exports for it later.
+    #[tokio::test]
+    async fn a_level_2_community_holds_the_keys_its_vta_exports() {
+        let c = set_up_at_level_2().await;
+        let roles = &c.document["keyRoles"];
+        let id = |v: &JsonValue| {
+            let id = v.as_str().unwrap();
+            id.strip_prefix('#')
+                .map_or(id.to_string(), |f| format!("{}#{f}", c.did))
+        };
+        assert_eq!(c.stored.ed25519_key_id, id(&roles["operational"][0]));
+        assert_eq!(c.stored.x25519_key_id, id(&roles["messaging"][0]));
+        assert!(c.stored.additional_signing_keys.is_empty());
+        assert!(c.stored.derivation_root_multibase.is_some());
+        assert!(
+            !c.stored.has_key_roles(),
+            "one signing key, no attestation key"
+        );
+
+        let released = c
+            .vta
+            .signing_client(0x21, "admin", vec![])
+            .await
+            .fetch_context_secrets_sealed("community", Some(&c.did))
+            .await
+            .expect("the VTA exports the community's keys");
+        let exported = vta_sdk::did_secrets::DidSecretsBundle {
+            did: released.did().to_string(),
+            secrets: released
+                .keys()
+                .map(|k| vta_sdk::did_secrets::SecretEntry {
+                    key_id: k.key_id().to_string(),
+                    key_type: k.sdk_key_type().unwrap(),
+                    private_key_multibase: k.private_key_multibase().to_string(),
+                })
+                .collect(),
+        };
+        let mut held = [
+            (
+                &c.stored.ed25519_key_id,
+                &c.stored.ed25519_private_multibase,
+            ),
+            (&c.stored.x25519_key_id, &c.stored.x25519_private_multibase),
+        ];
+        let mut sent: Vec<_> = exported
+            .secrets
+            .iter()
+            .map(|s| (&s.key_id, &s.private_key_multibase))
+            .collect();
+        held.sort();
+        sent.sort();
+        assert!(sent == held, "the VTA exports other keys, or more");
+
+        // So a refresh against its document has nothing to take over, and
+        // neither key is stale.
+        use crate::setup::refresh;
+        assert!(matches!(
+            refresh::successor_bundle(&c.stored, &exported, &c.document, refresh::Take::Newest)
+                .unwrap(),
+            refresh::Refresh::Current
+        ));
+        assert!(refresh::stale_bundle_findings(&c.stored, &c.document).is_empty());
+        drop(c.dir);
+        c.vta.shutdown().await;
+    }
+
+    /// The log a community serves itself answers for its document only while
+    /// the whole of it verifies.
+    #[tokio::test]
+    async fn a_communitys_own_log_gives_its_document_only_if_it_verifies() {
+        use crate::setup::own_document::own_log;
+        let c = set_up_at_level_2().await;
+        let config = AppConfig::load(Some(c.dir.path().join("config.toml"))).unwrap();
+        assert_eq!(own_log(&config, &c.did).await.unwrap(), c.document);
+
+        let label = did_log_label_or_err(&c.did).unwrap();
+        let path = config
+            .store
+            .data_dir
+            .join("did")
+            .join(format!("{label}.jsonl"));
+        let log = std::fs::read_to_string(&path).unwrap();
+        let key = &c.stored.x25519_public_multibase;
+        assert!(log.contains(key.as_str()));
+        std::fs::write(&path, log.replace(key.as_str(), "z6LSother")).unwrap();
+        assert!(own_log(&config, &c.did).await.is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(own_log(&config, &c.did).await.is_err());
+        c.vta.shutdown().await;
+    }
+
     /// Review M1, R2.1: the community's keys are persisted before its entry at
     /// the VTA is written, and a write that fails leaves a
     /// completed, saved setup reporting the grant unwritten with the command
