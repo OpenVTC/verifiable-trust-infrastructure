@@ -99,7 +99,8 @@ fn still_unanswered(result: &Result<GrantStatus, HcpError>) -> bool {
             | HcpError::NoAnswer(_)
             | HcpError::UnexpectedReply(_)
             | HcpError::Connect(_)
-            | HcpError::ThreadInUse { .. },
+            | HcpError::ThreadInUse { .. }
+            | HcpError::Internal(_),
         ) => true,
         Err(HcpError::Refused { code, .. }) => could_not_answer(code),
         _ => false,
@@ -396,7 +397,7 @@ fn to_tool(e: HcpError) -> ToolError {
         )
         .with_next(
             "nobody declined it. Make the same call again shortly with exactly the same \
-             arguments: the person is not asked twice.",
+             arguments: the person is not asked twice. If it keeps failing, call vta_status.",
         ),
         HcpError::Refused {
             operation,
@@ -600,6 +601,7 @@ mod tests {
             HcpError::UnexpectedReply("x".into()),
             HcpError::Connect(VtaError::DidcommTransport("down".into())),
             HcpError::ThreadInUse { thread_id },
+            HcpError::Internal("x".into()),
         ] {
             assert!(still_unanswered(&Err(e)));
         }
