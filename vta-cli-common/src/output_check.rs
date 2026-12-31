@@ -76,6 +76,11 @@ const AROUND: &[(&str, usize, &str)] = &[
         "defaults: an index, a name of its own, yes or no",
     ),
     (
+        "vta-cli-common/src/commands/elections_0_5.rs",
+        1,
+        "its one question, made plain",
+    ),
+    (
         "vta-cli-common/src/commands/elections_confirm.rs",
         1,
         "its one fixed question",

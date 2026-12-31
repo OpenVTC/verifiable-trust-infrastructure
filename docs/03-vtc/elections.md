@@ -156,7 +156,8 @@ terminal, show nothing or reorder text. A line longer than the terminal is wide 
 ballot box over its own connection, and the VTA answers `included` or `notIncluded`. A cast the
 head omits is printed in red and the command fails: the VTA keeps the receipt, with the head and
 the proof that omit it, as the evidence to raise with the community. It works until the VTA sweeps
-the receipts, 30 days after close.
+the receipts, 30 days after close. Where the manifest allows an early close and the community closed
+voting early, the last head is from before the planned closing time; `verify` says so, and its date.
 
 Taking the ticket and voting are separate runs: the community knows when it issued a ticket and
 the ballot box when a cast arrived, so a cast sent straight after its ticket can be paired by
@@ -175,6 +176,83 @@ verifies every step of the ceremony as its trustee's signed request, and keeps t
 those steps form it — never a key the ballot box merely reports. A voter never
 needs to read the board for it, so this works on a private board too, where the trustees read
 their own ceremony and nobody else outside the community and its auditors reads anything.
+
+#### An election with a crowd floor
+
+An election registered with the ballot box under `voting/election/register/0.5` has a **crowd
+floor**: with fewer tickets issued, no ballot, decryption or result is ever disclosed
+(VTI-VOT-066). `pnm` tells one by the `crowdFloor` in the community's `vtc/elections/show/0.9`,
+uses only the versions made for it — `voter/register/0.6`, `vote/0.6`, `vote-encrypted/0.6`,
+`voter/receipt/0.2` — and reports any refusal: it is never sent again at an older version. A VTA
+that does not serve them must be updated. Every other election is handled as above, but only
+where the digest the community states is that of the whole manifest it shows (VTI-VOT-011): an
+answer without a `crowdFloor` and with any other digest is refused, not run as an earlier one. So
+is an answer about another election or another community than the one asked for. A community
+or VTA that refuses `show/0.9` as unsupported is read at `show/0.6`. A community answers no
+election of the newer rules at that version, and `pnm` then says to update the VTA. An answer that
+contradicts itself is refused as well: `smallGroup`, a `crowdFloor` of 2 and
+`disclosure.ballotSecrecy: false` come together or not at all, and any other floor is at least 10.
+`pnm`, `cnm` and the `vtc-mcp` bridge all refuse one that does not. The digest covers the
+manifest, not the `disclosure` beside it: the ballot box, board visibility, auditors, revote,
+trustees and roll are shown from the manifest, and an answer whose disclosure contradicts it is
+refused. Who runs the ballot box, the crowd floor, and the name and kind of a credential roll's
+party are shown as what the community says, and that party always by its DID (VTI-VOT-090).
+
+A manifest and its projection have the same digest (VTI-VOT-014), so an answer whose manifest
+carries a digest in place of any text is refused, by those clients and by the VTA when it takes a
+ticket or makes a cast. A question or option the manifest gives no wording is shown as having none,
+with its key named as a key.
+
+The VTA keeps the manifest's digest, and the crowd floor the member was shown, with the ticket.
+`pnm elections show`, `vote` and `verify` refuse an election that now shows another of either;
+where the VTA has no such record (a ticket taken before this, or by a client that does not say the
+floor), `verify` says that it was not compared.
+
+Both ask the ballot box nothing until a random pause of up to 20 seconds after the community's last
+read is over; `--no-delay` leaves it out. This makes it harder for the two to pair a member with a
+cast by time. It does not prevent it when few people vote at that moment: taking the ticket earlier,
+with `pnm elections ticket`, and voting when others do protects better. `verify` pauses for every
+election, those without a crowd floor included.
+On a public board they then hold the community's digest and crowd floor to the ballot box's own
+signed record of the election (`voting/election/show/0.5`), and nothing is cast or checked where the
+two differ. A private board is closed to a voter: there the floor is the community's word alone.
+
+- **Before a ticket**, `show`, `ticket` and `vote` print the crowd floor, the number of ballots a
+  written question needs before anything at all is disclosed, and that the board is published at
+  most once an hour until voting closes (VTI-VOT-065, 090).
+- **A small group vote** (`smallGroup`, a crowd floor of 2) is not secret. `pnm` and `cnm` say so
+  first, by itself, wherever they show one. Of any other election they say nothing of the kind:
+  the community does not promise that it is secret. `pnm` warns again before a ticket and takes it
+  only once the voter types the election's id. Without a terminal it needs
+  `--confirm-small-group-vote <election>`, which must name that election; `--yes` and the
+  environment do not confirm it, and `pnm boards take-tickets` leaves it for the voter to take
+  alone (VTI-VOT-067).
+- **A vote is not saved on the voter's machine.** If the command stops before the ballot box has
+  answered, run it again: the ballot box counts one ballot per voter.
+- **`verify` works while voting is open** as well. The receipt's head is ahead of the published
+  board for up to an hour, and `verify` then says so and succeeds. Once the board is published it
+  asks for a consistency proof from the receipt's head to the published one (VTI-VOT-054) and for
+  the cast's inclusion.
+- **After close**, on a public board, `verify` reads the whole board, recomputes the root the
+  ballot box signed, holds it against the head the community kept, and checks that the ballot
+  revealed for the voter's cast is the one they cast (VTI-VOT-053). It fails, with a message in
+  capitals, on `NOT INCLUDED`, `REVEAL MISMATCH`, `NOT REVEALED`, `BOARD CHANGED` and `BOARD
+  MISMATCH`. A private board is closed to voters: the cast's inclusion is checked against the
+  community's head, and the reveal is for the community and its auditors. Voting has closed once
+  the manifest's `votingClosesAt` has passed or the board says so, whatever the community answers.
+- **An election the community has deleted** has no manifest left to check by. `verify` checks that
+  the cast is on the last head the community kept, says `only partly checked`, and lists what was
+  `NOT CHECKED`: the reveal, and that the board only grew since the cast. A head from before the
+  cast does not make the vote missing: `verify` then says to ask for the head from the close.
+- **`included` says that a vote of theirs is on the board, not which.** Until it is revealed, a
+  commitment does not show what it holds. A ballot box that drops a later vote and answers it with
+  an earlier one's place is found out at the reveal, as `REVEAL MISMATCH`, or as `NOT INCLUDED`
+  where the board holds casts in the clear; both messages say so. In an election withheld for good
+  nothing is ever revealed, and `verify` says that nobody can check it.
+- **A withheld result** is said to be `WITHHELD FOR GOOD` with the reason, or `NO RESULT YET` while
+  the community has not stated its ticket count. `verify` believes only a count the community
+  signed; `show` reports the ballot box's word, and says so. Neither is a fault of the ballot box,
+  so `verify` succeeds.
 
 ### What the community checks on create
 
@@ -421,7 +499,13 @@ kept beside it, never instead of it. A certified result authorizes nothing by it
 The trustees generate the election key on the board before voting opens (`voting/trustees/*`,
 each trustee's VTA holding its keys — see [the trustee's round](../02-vta/pcs-engine.md#the-trustees-round)).
 A trustee takes part with `pnm elections trustee step <election> --watch`, started once the
-election is registered and left running until the result is out.
+election is registered and left running until the result is out. Where the election has a crowd
+floor, `pnm` takes the manifest digest and the floor from the ballot box's `voting/election/show/0.5`
+and the VTA records them at enrolment; add `--vtc <URL>` (and `--member <DID>` where the community
+knows the trustee by another DID) to hold them against the community's own answer first. If the two
+differ, or the community cannot be read, nothing is signed. Nothing is decrypted until the community
+has signed how many tickets it issued, and nothing ever is below the floor (VTI-VOT-066): `step` and
+`status` say which.
 If no key has formed by `votingOpensAt`, the ceremony has failed: no cast is admitted, and the
 community cancels the election. The key forms only from at least `threshold` qualified dealers
 and confirmations, so no single trustee can be left holding it. Voters cast with
