@@ -19,6 +19,12 @@ use crate::commands::elections_trustee::{
 
 const MEMBER: &str = "did:web:me.example";
 const ID: &str = "agm";
+/// What a message must never show. Each is long and has a character that no encoded key or
+/// identifier has, so that a random DID in the message cannot contain it.
+const TAG: &str = "z_tag_of_the_cast";
+const COMMITMENT: &str = "z_commitment_to_the_cast";
+const OTHER_BALLOT: &str = "another ballot";
+const TOKEN: &str = "z_secret_token";
 
 /// The community's key: it signs the ticket count.
 fn community_key() -> &'static (String, String) {
@@ -266,7 +272,7 @@ impl World {
             "payload": {
                 "electionId": ID, "outcome": "counted", "leafIndex": leaf,
                 "entryHash": to_multibase(&entry_leaf(&self.board[leaf]).unwrap()),
-                "head": self.head(size), "receiptToken": "zSecretToken",
+                "head": self.head(size), "receiptToken": TOKEN,
                 "entry": self.board[leaf],
             },
         })
@@ -331,13 +337,13 @@ impl World {
                 json!({ "electionId": ID, "ticketHeld": true })
             }
             "vote/0.4" => {
-                json!({ "castDocument": document("voting/ballot/cast/0.1"), "tag": "zT" })
+                json!({ "castDocument": document("voting/ballot/cast/0.1"), "tag": TAG })
             }
             "vote/0.6" => {
-                json!({ "castDocument": document("voting/ballot/cast/0.2"), "tag": "zT" })
+                json!({ "castDocument": document("voting/ballot/cast/0.2"), "tag": TAG })
             }
             "vote-encrypted/0.5" | "vote-encrypted/0.6" => {
-                json!({ "castDocument": document("voting/ballot/cast-encrypted/0.1"), "tag": "zT" })
+                json!({ "castDocument": document("voting/ballot/cast-encrypted/0.1"), "tag": TAG })
             }
             "voter/receipts/list/0.1" => {
                 if !self.ticket_held {
@@ -357,7 +363,7 @@ impl World {
                 kept
             }
             "voter/receipt/0.1" | "voter/receipt/0.2" => {
-                let mine = json!({ "tag": "zT", "ballot": "mine" });
+                let mine = json!({ "tag": TAG, "ballot": "mine" });
                 let status = self.status.unwrap_or(match p.get("reveal") {
                     Some(r) if r["cast"] == mine => "revealed",
                     Some(_) => "revealMismatch",
@@ -453,7 +459,7 @@ impl World {
                 } else {
                     "committedCast"
                 };
-                let entry = json!({ "kind": kind, "tag": "zT", "commitment": "zC" });
+                let entry = json!({ "kind": kind, "tag": TAG, "commitment": COMMITMENT });
                 self.board.push(entry);
                 let leaf = self.board.len() - 1;
                 let mut receipt = self.receipt(leaf, leaf + 1);
@@ -1060,7 +1066,7 @@ async fn vti_vot_054_the_ballot_box_is_asked_nothing_before_the_pause_is_over() 
         ]
     );
 
-    let mine = json!({ "tag": "zT", "ballot": "mine" });
+    let mine = json!({ "tag": TAG, "ballot": "mine" });
     let mut earlier = World::new(None);
     earlier.state = "closed";
     earlier.board = vec![json!({ "kind": "cast" }), json!({ "kind": "closed" })];
@@ -1099,7 +1105,7 @@ async fn vti_vot_066_a_vote_is_held_to_the_ballot_boxs_own_record() {
         let e = b.vote().await.unwrap_err();
         assert!(e.contains("was not sent") && e.contains(why), "{e}");
         assert!(b.posted("voting/ballot/cast").is_empty());
-        let b = closed(Some(10), Some(json!({ "tag": "zT", "ballot": "mine" }))).await;
+        let b = closed(Some(10), Some(json!({ "tag": TAG, "ballot": "mine" }))).await;
         change(&mut b.world.lock().unwrap());
         assert!(b.verify().await.unwrap_err().contains(why));
         assert!(b.posted("voting/board").is_empty());
@@ -1129,7 +1135,7 @@ async fn a_check_with_nothing_to_compare_says_so() {
     let tomb = json!({ "manifestDigest": "zOther" });
     assert!(same_as_ticketed(&kept, &tomb, ElectionRules::Earlier).is_err());
 
-    let mine = json!({ "tag": "zT", "ballot": "mine" });
+    let mine = json!({ "tag": TAG, "ballot": "mine" });
     let b = closed(Some(10), Some(mine)).await;
     b.world.lock().unwrap().keeps_nothing = true;
     b.verify().await.unwrap();
@@ -1227,8 +1233,8 @@ async fn a_refused_0_5_task_is_never_sent_at_an_older_version() {
         for old in OLD {
             assert!(!b.asked().iter().any(|t| t == old), "{task} {code}: {old}");
         }
-        for secret in ["zSecretToken", "zT", "zC"] {
-            assert!(!text.contains(secret), "{text}");
+        for secret in [TOKEN, TAG, COMMITMENT] {
+            assert!(!text.contains(secret), "{secret} is in: {text}");
         }
     }
 }
@@ -1261,7 +1267,7 @@ async fn a_lost_answer_resends_the_cast_the_vta_built_once() {
 fn a_receipt_that_does_not_cover_the_cast_is_a_fault() {
     let mut w = World::new(Some(10));
     w.ballot_box = "did:web:box.example".into();
-    w.board = vec![json!({ "kind": "committedCast", "tag": "zT" })];
+    w.board = vec![json!({ "kind": "committedCast", "tag": TAG })];
     let good = w.receipt(0, 1);
     let fault = |r: &Value| receipt_fault(r, "did:web:box.example", ID, true);
     assert_eq!(fault(&good), None);
@@ -1425,7 +1431,7 @@ fn vti_vot_066_a_withheld_result_says_why_and_whether_it_is_for_good() {
 // ─── checking a vote ─────────────────────────────────────────────────────
 
 fn committed(tag: &str) -> Value {
-    json!({ "kind": "committedCast", "tag": tag, "commitment": "zC" })
+    json!({ "kind": "committedCast", "tag": tag, "commitment": COMMITMENT })
 }
 
 fn revealed(leaf: u64, cast: Value) -> Value {
@@ -1433,7 +1439,7 @@ fn revealed(leaf: u64, cast: Value) -> Value {
 }
 
 fn my_cast() -> Value {
-    json!({ "tag": "zT", "ballot": "mine" })
+    json!({ "tag": TAG, "ballot": "mine" })
 }
 
 /// A closed election whose board revealed `mine` for this voter's cast at entry 1.
@@ -1442,7 +1448,7 @@ async fn closed(tickets: Option<u64>, reveal: Option<Value>) -> Bench {
     w.state = "tallied";
     w.board = vec![
         json!({ "kind": "opened", "occurredAt": "2026-01-01T00:00:00Z" }),
-        committed("zT"),
+        committed(TAG),
         committed("zOther"),
         json!({ "kind": "closed", "occurredAt": "2026-01-02T00:00:00Z" }),
     ];
@@ -1473,7 +1479,7 @@ async fn vti_vot_061_a_reveal_is_checked_against_the_cast() {
     assert_eq!(asked["reveal"]["leafIndex"], 1);
     assert_eq!(asked["revealInclusion"]["leafIndex"], 5);
     assert_eq!(asked["revealInclusion"]["treeSize"], 7);
-    assert_eq!(asked["entry"], committed("zT"));
+    assert_eq!(asked["entry"], committed(TAG));
     // The reveal's path is this board's: the ballot box was asked about the cast's leaf alone.
     let path: Vec<[u8; 32]> = asked["revealInclusion"]["path"]
         .as_array()
@@ -1490,7 +1496,11 @@ async fn vti_vot_061_a_reveal_is_checked_against_the_cast() {
 
 #[tokio::test]
 async fn vti_vot_053_a_different_reveal_fails_plainly() {
-    let b = closed(Some(10), Some(json!({ "tag": "zT", "ballot": "theirs" }))).await;
+    let b = closed(
+        Some(10),
+        Some(json!({ "tag": TAG, "ballot": OTHER_BALLOT })),
+    )
+    .await;
     let r = b.found().await;
     assert_eq!(r.found, [(1, Found::RevealMismatch)]);
     let told = r.lines(false).join("\n");
@@ -1498,8 +1508,9 @@ async fn vti_vot_053_a_different_reveal_fails_plainly() {
     assert!(told.contains("NOT COUNTED AS YOU CAST IT"), "{told}");
     let text = b.verify().await.unwrap_err();
     assert!(text.contains("did not keep its word"), "{text}");
-    for secret in ["zSecretToken", "zT", "theirs"] {
-        assert!(!text.contains(secret) && !told.contains(secret));
+    for secret in [TOKEN, TAG, OTHER_BALLOT] {
+        assert!(!text.contains(secret), "{secret} is in: {text}");
+        assert!(!told.contains(secret), "{secret} is in: {told}");
     }
 }
 
@@ -1619,7 +1630,7 @@ async fn vti_vot_054_an_unpublished_receipt_is_checked_once_its_batch_is_out() {
     w.board = vec![
         json!({ "kind": "opened" }),
         committed("zA"),
-        committed("zT"),
+        committed(TAG),
         committed("zB"),
         committed("zD"),
     ];
@@ -1660,11 +1671,7 @@ async fn a_ballot_box_yet_to_close_is_not_accused() {
     let mut w = World::new(Some(10));
     w.state = "closed";
     w.head_at = "2026-01-01T23:59:58Z";
-    w.board = vec![
-        json!({ "kind": "opened" }),
-        committed("zA"),
-        committed("zT"),
-    ];
+    w.board = vec![json!({ "kind": "opened" }), committed("zA"), committed(TAG)];
     w.published = 2;
     w.status = Some("notIncluded");
     let b = start(w).await;
@@ -1831,7 +1838,11 @@ async fn a_private_board_is_checked_against_the_communitys_head() {
 /// is told so in place of being told that the vote checked.
 #[tokio::test]
 async fn a_deleted_election_is_never_said_to_have_checked() {
-    let b = closed(Some(10), Some(json!({ "tag": "zT", "ballot": "theirs" }))).await;
+    let b = closed(
+        Some(10),
+        Some(json!({ "tag": TAG, "ballot": OTHER_BALLOT })),
+    )
+    .await;
     b.world.lock().unwrap().deleted = true;
     b.verify().await.unwrap();
     assert!(b.sent("voter/receipt/0.2").get("reveal").is_none());
@@ -1886,7 +1897,7 @@ async fn an_old_head_of_a_deleted_election_makes_no_vote_missing() {
 /// still says: a wrong reveal is found.
 #[tokio::test]
 async fn a_reveal_is_checked_even_where_the_community_still_says_voting_is_open() {
-    let theirs = json!({ "tag": "zT", "ballot": "theirs" });
+    let theirs = json!({ "tag": TAG, "ballot": OTHER_BALLOT });
     for early in [false, true] {
         let b = closed(Some(10), Some(theirs.clone())).await;
         {
