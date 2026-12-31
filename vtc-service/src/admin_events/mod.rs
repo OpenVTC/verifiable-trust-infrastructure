@@ -110,6 +110,7 @@ use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{broadcast, mpsc};
 use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
@@ -1536,12 +1537,13 @@ impl Stream {
         tokio::time::Instant::now() + left
     }
 
-    /// When the pending set next becomes sendable.
+    /// When the pending set next becomes sendable. A standing to re-check waits
+    /// for no topic's interval.
     fn next_flush(&self) -> Option<tokio::time::Instant> {
-        if self.pending.is_empty() && !self.recheck {
-            return None;
-        }
         let now = tokio::time::Instant::now();
+        if self.recheck {
+            return Some(now + GATHER);
+        }
         let earliest = self
             .pending
             .keys()
@@ -1550,9 +1552,8 @@ impl Stream {
                     .get(t)
                     .map_or(now, |s| (*s + t.min_hint_interval()).max(now))
             })
-            .min()
-            .unwrap_or(now);
-        Some(earliest.max(now) + GATHER)
+            .min()?;
+        Some(earliest + GATHER)
     }
 
     async fn drive(
@@ -1564,31 +1565,34 @@ impl Stream {
             return Ended::Shutdown;
         }
         let mut beat = tokio::time::Instant::now() + heartbeat();
+        // When the changes gathered so far are due.
+        let mut held: Option<tokio::time::Instant> = None;
         loop {
             // Re-derived every turn: a re-read standing may pull it in.
             let deadline = self.deadline_instant();
-            let flush_at = self.next_flush();
+            // A later change may bring the flush forward, never put it off.
+            let flush_at = self
+                .next_flush()
+                .map(|at| held.map_or(at, |held| at.min(held)));
+            held = flush_at;
             let wake = self.wakes.values().min().copied();
             tokio::select! {
                 biased;
                 _ = tx.closed() => return Ended::ClientGone,
                 _ = shutdown.changed() => return Ended::Shutdown,
                 _ = tokio::time::sleep_until(deadline) => return Ended::Deadline,
-                msg = self.grant.rx.recv() => match msg {
-                    Ok(change) => self.absorb(change),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Missed some: every topic may have moved.
-                        let now = SystemTime::now();
-                        for t in self.grant.topics.clone() {
-                            self.pending.insert(t, now);
-                        }
-                        self.recheck = true;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return Ended::BusClosed,
-                },
                 _ = async { tokio::time::sleep_until(flush_at.expect("guarded")).await },
                     if flush_at.is_some() =>
                 {
+                    held = None;
+                    // The hints' tokens cover every change reported so far.
+                    for _ in 0..self.grant.rx.len() {
+                        match self.grant.rx.try_recv() {
+                            Ok(change) => self.absorb(change),
+                            Err(TryRecvError::Lagged(_)) => self.missed_some(),
+                            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                        }
+                    }
                     match self.flush(tx).await {
                         Ok(true) => beat = tokio::time::Instant::now() + heartbeat(),
                         Ok(false) => {}
@@ -1626,8 +1630,25 @@ impl Stream {
                     }
                     beat = tokio::time::Instant::now() + heartbeat();
                 }
+                // Last, so that a bus which is never quiet holds up nothing
+                // above.
+                msg = self.grant.rx.recv() => match msg {
+                    Ok(change) => self.absorb(change),
+                    Err(RecvError::Lagged(_)) => self.missed_some(),
+                    Err(RecvError::Closed) => return Ended::BusClosed,
+                },
             }
         }
+    }
+
+    /// The bus dropped changes this stream had not read: every topic may have
+    /// moved.
+    fn missed_some(&mut self) {
+        let now = SystemTime::now();
+        for t in self.grant.topics.clone() {
+            self.pending.insert(t, now);
+        }
+        self.recheck = true;
     }
 
     fn absorb(&mut self, change: Change) {
@@ -1930,6 +1951,6 @@ mod tests {
         notify(Topic::Config);
         let changed = changed_since(before).expect("covered");
         assert!(changed.iter().any(|(t, _)| *t == Topic::Config));
-        assert!(changed_since(position() + 1).is_none());
+        assert!(changed_since(u64::MAX).is_none());
     }
 }

@@ -1311,3 +1311,115 @@ async fn community_rooms_is_effective_only_for_a_rooms_manager() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(tt_error_code(&doc), Some("permissionDenied"));
 }
+
+// ─── a busy service ─────────────────────────────────────────────────────
+
+/// Changes nobody on the stream asked about, `every` so often, until dropped.
+struct BusyBus(tokio::task::JoinHandle<()>);
+
+impl BusyBus {
+    fn start(every: Duration) -> Self {
+        Self(tokio::spawn(async move {
+            loop {
+                vtc_service::admin_events::notify(vtc_service::admin_events::Topic::Config);
+                tokio::time::sleep(every).await;
+            }
+        }))
+    }
+}
+
+impl Drop for BusyBus {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn put_owned_room(vtc: &TestVtc) {
+    let room_id = format!(
+        "did:webvh:QmRoom{}:rooms.example",
+        uuid::Uuid::new_v4().simple()
+    );
+    vtc.state
+        .community_rooms
+        .put_room(&owned_room(&room_id))
+        .await
+        .unwrap();
+}
+
+/// Other changes, closer together than hints are gathered, put off neither a
+/// hint nor the one for a later change.
+#[tokio::test]
+async fn hints_arrive_while_other_changes_keep_coming() {
+    let vtc = vtc().await;
+    let admin = community_admin(&vtc).await;
+    let (_, mut sse, _, _) = open_stream_at(
+        &vtc,
+        SUBSCRIBE,
+        &admin,
+        json!({ "topics": ["communityRooms"] }),
+    )
+    .await;
+    let _busy = BusyBus::start(Duration::from_millis(50));
+    for change in ["first", "second"] {
+        put_owned_room(&vtc).await;
+        assert!(
+            next_hint_of(&mut sse, "communityRooms", Duration::from_secs(4))
+                .await
+                .is_some(),
+            "the {change} change is hinted while others keep coming"
+        );
+    }
+}
+
+/// The stream follows its caller's standing however many other changes come:
+/// sooner than the shortest heartbeat, which looks as well.
+#[tokio::test]
+async fn the_stream_follows_standing_while_other_changes_keep_coming() {
+    let vtc = vtc().await;
+    let admin = community_admin(&vtc).await;
+    let (_, mut sse, _, _) = open_stream(&vtc, &admin, json!({ "topics": ["config"] })).await;
+    let _busy = BusyBus::start(Duration::from_millis(50));
+    let moderator = AdminAuthority::for_role(AdminRole::Moderator);
+    store_acl_entry(&vtc.state.acl_ks, &entry(&admin.did, moderator, None))
+        .await
+        .unwrap();
+    assert!(
+        sse.ends_within(Duration::from_secs(4)).await,
+        "a shrunk standing ends the stream"
+    );
+}
+
+/// The stream follows its caller's standing while a hint waits for its
+/// topic's interval, which for `directory` is ten seconds.
+#[tokio::test]
+async fn the_stream_follows_standing_while_a_hint_waits_its_interval() {
+    let vtc = vtc().await;
+    let admin = community_admin(&vtc).await;
+    let (_, mut sse, _, _) =
+        open_stream_at(&vtc, SUBSCRIBE, &admin, json!({ "topics": ["directory"] })).await;
+    let write_card = async || {
+        vtc_service::directory::cards::ensure(
+            vtc.state.directory.ks(),
+            &Party::new().did,
+            &vtc.state.directory.settings(),
+            None,
+        )
+        .await
+        .unwrap();
+    };
+    write_card().await;
+    next_hint_of(&mut sse, "directory", Duration::from_secs(15))
+        .await
+        .expect("a card written is a directory hint");
+    write_card().await;
+    store_acl_entry(
+        &vtc.state.acl_ks,
+        &entry(&admin.did, AdminAuthority::none(), None),
+    )
+    .await
+    .unwrap();
+    assert!(
+        sse.ends_within(Duration::from_secs(4)).await,
+        "a shrunk standing ends the stream"
+    );
+}
