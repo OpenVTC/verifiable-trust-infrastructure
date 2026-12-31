@@ -7,9 +7,9 @@
 //! or take part in one conversation.
 //!
 //! **Both go through the same gate, and that is the point of this module.**
-//! Before anything is surfaced, the document's own `eddsa-jcs-2022` Data
-//! Integrity proof is verified against the caller-supplied enrolled-executor
-//! allowlist ([`crate::proof::verify_signed_request`]) — an unverifiable
+//! Before anything is surfaced, the document's own Data Integrity proof, or
+//! every proof of its proof set, is verified against the caller-supplied
+//! enrolled-executor allowlist ([`crate::proof::verify_signed_request`]) — an unverifiable
 //! request returns [`FfiError::UntrustedIssuer`] and the device MUST NOT
 //! prompt. Step-up had this from the start; the consent prompt did not, and
 //! for a while was neither signed by the VTA (#1177) nor checked here (#1323).
