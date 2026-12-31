@@ -2261,8 +2261,10 @@ mod holder_break_rows {
         for (did, task, payload) in &changes {
             let before = h.head(did).await.version_id;
             let b = call_as(&h, &sa, task, payload.clone()).await;
-            assert!(!b["payload"]["code"].is_null(), "{task}: {b}");
-            assert!(message(&b).contains("audit trail"), "{task}: {b}");
+            assert_eq!(super::super::code(&b), "taskFailed", "{task}: {b}");
+            let said = message(&b);
+            assert!(said.contains("nothing was changed"), "{task}: {b}");
+            assert!(said.contains("audit trail"), "{task}: {b}");
             assert_eq!(h.head(did).await.version_id, before, "{task}");
         }
         assert!(!holder_breaks(&h).await.contains(&"success".to_string()));

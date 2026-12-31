@@ -660,6 +660,12 @@ impl AcknowledgedBreak {
     }
 }
 
+/// Whether `e` says that the `pending` row of a break could not be written, so
+/// nothing was changed ([`AcknowledgedBreak::begin`]).
+pub fn is_unrecorded(e: &AppError) -> bool {
+    e.to_string() == vta_audit::audit_unavailable(HOLDER_BREAK_ACTION).to_string()
+}
+
 /// Begin `brk` for plan `preview_id` ([`AcknowledgedBreak::begin`]), kept with
 /// the plan first, so that whoever ends the apply can record how it ended.
 pub async fn begin_planned_break(
