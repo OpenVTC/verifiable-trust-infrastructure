@@ -6,7 +6,10 @@ use vta_sdk::prelude::*;
 use vta_sdk::protocols::audit_management::list::{AuditEnvelope, ListAuditLogsResultBody};
 
 use crate::display::{NameBook, book_from_acl, named_did_cell};
-use crate::render::{is_full_display, print_full_entry_owned, print_full_list_title, print_widget};
+use crate::render::{
+    BOLD, CYAN, DIM, GREEN, RED, RESET, YELLOW, is_full_display, print_full_entry_owned,
+    print_full_list_title, print_widget,
+};
 
 /// Display audit logs with beautiful colored formatting.
 pub async fn cmd_list_audit_logs(
@@ -68,7 +71,7 @@ pub async fn cmd_list_audit_logs(
         return Ok(());
     }
 
-    println!("\n  \x1b[1mAudit Log\x1b[0m\n");
+    println!("\n  {BOLD}Audit Log{RESET}\n");
 
     // Build table rows
     let rows: Vec<Row> = result
@@ -201,9 +204,9 @@ fn detail_str(entry: &AuditEnvelope, key: &str) -> Option<String> {
 fn print_cursor_footer(result: &ListAuditLogsResultBody) {
     if let Some(cursor) = &result.next_cursor {
         println!(
-            "\n  \x1b[2mMore entries \u{2014} fetch the next page with --cursor {cursor}\x1b[0m"
+            "\n  {DIM}More entries \u{2014} fetch the next page with --cursor {cursor}{RESET}"
         );
-        println!("  \x1b[2m(keep the same filters; changing them invalidates the cursor)\x1b[0m");
+        println!("  {DIM}(keep the same filters; changing them invalidates the cursor){RESET}");
     }
 }
 
@@ -215,9 +218,9 @@ pub async fn cmd_get_retention(client: &VtaClient) -> Result<(), Box<dyn std::er
         crate::render::print_json(&result)?;
         return Ok(());
     }
-    println!("\n  \x1b[1mAudit Retention\x1b[0m");
+    println!("\n  {BOLD}Audit Retention{RESET}");
     println!(
-        "  Retention period: \x1b[36m{}\x1b[0m days",
+        "  Retention period: {CYAN}{}{RESET} days",
         result.retention_days
     );
     println!();
@@ -236,21 +239,21 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
 
-    println!("\n  \x1b[1mAudit Chain\x1b[0m");
+    println!("\n  {BOLD}Audit Chain{RESET}");
     if r.verified {
-        println!("  Status: \x1b[32m\u{2713} verified\x1b[0m");
+        println!("  Status: {GREEN}\u{2713} verified{RESET}");
     } else {
-        println!("  Status: \x1b[31m\u{2717} BROKEN\x1b[0m");
+        println!("  Status: {RED}\u{2717} BROKEN{RESET}");
     }
     println!("  Entries examined: {}", r.entries_examined);
     println!("  Entries verified: {}", r.entries_verified);
     if let Some(head) = &r.head {
-        println!("  Head:             \x1b[36m{head}\x1b[0m");
+        println!("  Head:             {CYAN}{head}{RESET}");
     }
 
     if ext.resumed_from_prune {
         println!(
-            "  Resumed from the retention watermark: \x1b[36m{}\x1b[0m entries pruned",
+            "  Resumed from the retention watermark: {CYAN}{}{RESET} entries pruned",
             ext.pruned_entries
         );
         println!("    Those entries were not verified by this run and cannot be — they are");
@@ -263,7 +266,7 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
     println!("  Rows before the chain opened: {}", ext.pre_chain_rows);
     if ext.unchained_after_open > 0 {
         println!(
-            "  \x1b[31mRows after the chain opened that are not chained: {}\x1b[0m",
+            "  {RED}Rows after the chain opened that are not chained: {}{RESET}",
             ext.unchained_after_open
         );
         println!("    Everything written since the chain opened is chained, so these arrived");
@@ -271,7 +274,7 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
     }
     if r.legacy_skipped > 0 {
         println!(
-            "  \x1b[31mEnvelopes skipped by schema version: {}\x1b[0m",
+            "  {RED}Envelopes skipped by schema version: {}{RESET}",
             r.legacy_skipped
         );
         println!("    These were passed over rather than checked, so a forged one would pass");
@@ -284,7 +287,7 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
 
     if let Some(b) = &r.chain_break {
         println!(
-            "\n  \x1b[31mBroke at entry {}{}: {}\x1b[0m",
+            "\n  {RED}Broke at entry {}{}: {}{RESET}",
             b.index,
             b.event_id
                 .as_deref()
@@ -319,7 +322,7 @@ pub async fn cmd_update_retention(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let result = client.update_audit_retention(days).await?;
     println!(
-        "\n  \x1b[32m\u{2713}\x1b[0m Audit retention updated to \x1b[36m{}\x1b[0m days",
+        "\n  {GREEN}\u{2713}{RESET} Audit retention updated to {CYAN}{}{RESET} days",
         result.retention_days
     );
     println!();
@@ -330,12 +333,12 @@ pub async fn cmd_update_retention(
 /// cannot satisfy, so it is printed beside the chain whatever it says.
 fn print_checkpoints(cp: &vta_sdk::protocols::audit_management::verify::CheckpointReport) {
     let (colour, mark) = match cp.status.as_str() {
-        "consistent" => ("32", "\u{2713}"),
-        "noCheckpoints" | "disabled" => ("33", "-"),
-        _ => ("31", "\u{2717}"),
+        "consistent" => (GREEN, "\u{2713}"),
+        "noCheckpoints" | "disabled" => (YELLOW, "-"),
+        _ => (RED, "\u{2717}"),
     };
     println!(
-        "  Signed checkpoints: \x1b[{colour}m{mark} {}\x1b[0m ({} verified)",
+        "  Signed checkpoints: {colour}{mark} {}{RESET} ({} verified)",
         cp.status, cp.verified_checkpoints
     );
     if let Some(n) = cp.attested_entries {
@@ -348,7 +351,7 @@ fn print_checkpoints(cp: &vta_sdk::protocols::audit_management::verify::Checkpoi
         println!("    Newest signed:                  {at}");
     }
     if let Some(detail) = &cp.detail {
-        println!("    \x1b[{colour}m{detail}\x1b[0m");
+        println!("    {colour}{detail}{RESET}");
     }
 }
 

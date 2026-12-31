@@ -11,7 +11,7 @@
 use serde_json::{Value, json};
 use vta_sdk::prelude::*;
 
-use crate::render::{BOLD, CYAN, DIM, GREEN, RESET, is_json_output, print_json};
+use crate::render::{BOLD, CYAN, DIM, GREEN, RESET, is_json_output, print_json, shown_json};
 
 /// Options for `notifications list`.
 #[derive(Debug, Clone, Default)]
@@ -25,6 +25,7 @@ pub struct ListOptions {
 }
 
 fn line(item: &Value) -> String {
+    let item = &shown_json(item);
     let n = &item["notification"];
     let mut period = String::new();
     if let Some(until) = n["validUntil"].as_str() {
@@ -119,7 +120,7 @@ pub async fn cmd_notifications_show(
     }
     println!();
     println!("  {}", line(&resp["item"]));
-    let n = &resp["item"]["notification"];
+    let n = &shown_json(&resp["item"]["notification"]);
     println!(
         "  {DIM}audience {}  open with {}{RESET}",
         n["audience"].as_str().unwrap_or("?"),
@@ -127,7 +128,7 @@ pub async fn cmd_notifications_show(
     );
     println!();
     println!("{BOLD}Delivering document, as received{RESET}");
-    println!("{}", serde_json::to_string_pretty(&resp["document"])?);
+    print_json(&resp["document"])?;
     Ok(())
 }
 

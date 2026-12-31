@@ -12,7 +12,9 @@ use vta_sdk::protocols::did_management::create::WebvhPathMode;
 use vta_sdk::sealed_transfer::SealedPayloadV1;
 
 use crate::display::{NameBook, book_from_acl, inline};
-use crate::render::{is_full_display, print_full_entry, print_full_list_title, print_widget};
+use crate::render::{
+    is_full_display, print_full_entry, print_full_list_title, print_widget, shown,
+};
 use crate::sealed_producer::{SealedRecipient, seal_for_recipient};
 
 pub struct ProvisionDidOptions {
@@ -498,7 +500,7 @@ pub fn render_delete_context_preview(
         return false;
     }
 
-    println!(
+    crate::tell!(
         "Deleting context '{}' will remove the following resources:\n",
         id
     );
@@ -506,16 +508,16 @@ pub fn render_delete_context_preview(
     // First, because it reframes everything below it: those lists are the
     // whole subtree's, not this context's.
     if !sub_contexts.is_empty() {
-        println!("  Sub-contexts ({}):", sub_contexts.len());
+        crate::tell!("  Sub-contexts ({}):", sub_contexts.len());
         for ctx in sub_contexts {
-            println!("    - {ctx}");
+            crate::tell!("    - {}", shown(ctx));
         }
     }
 
     if !preview.keys.is_empty() {
-        println!("  Keys ({}):", preview.keys.len());
+        crate::tell!("  Keys ({}):", preview.keys.len());
         for key in &preview.keys {
-            println!("    - {key}");
+            crate::tell!("    - {}", shown(key));
         }
     }
 
@@ -526,40 +528,40 @@ pub fn render_delete_context_preview(
     // Every method's, not only did:webvh: a did:webs in the subtree is ended
     // and its slot removed just the same (`vta/contexts/delete/1.2`).
     if !preview.dids.is_empty() {
-        println!("  DIDs ({}):", preview.dids.len());
+        crate::tell!("  DIDs ({}):", preview.dids.len());
         for did in &preview.dids {
-            println!("    - {}", inline(book, did));
+            crate::tell!("    - {}", inline(book, did));
         }
     }
 
     if !preview.acl_entries_removed.is_empty() {
-        println!(
+        crate::tell!(
             "  ACL entries removed ({}):",
             preview.acl_entries_removed.len()
         );
         for did in &preview.acl_entries_removed {
-            println!("    - {}", inline(book, did));
+            crate::tell!("    - {}", inline(book, did));
         }
     }
 
     if !preview.acl_entries_updated.is_empty() {
-        println!(
+        crate::tell!(
             "  ACL entries updated (context removed from access list) ({}):",
             preview.acl_entries_updated.len()
         );
         for did in &preview.acl_entries_updated {
-            println!("    - {}", inline(book, did));
+            crate::tell!("    - {}", inline(book, did));
         }
     }
 
     if !preview.did_templates.is_empty() {
-        println!("  DID templates ({}):", preview.did_templates.len());
+        crate::tell!("  DID templates ({}):", preview.did_templates.len());
         for name in &preview.did_templates {
-            println!("    - {name}");
+            crate::tell!("    - {}", shown(name));
         }
     }
 
-    println!();
+    crate::tell!();
     true
 }
 
@@ -697,18 +699,23 @@ fn render_host_cleanup_failures(
     id: &str,
     failures: &[vta_sdk::protocols::context_management::delete::HostCleanupFailure],
 ) {
-    eprintln!(
+    crate::tell_err!(
         "\nwarning: context `{id}` was NOT deleted — {} published DID(s) could not be removed \
          from their hosting server:",
         failures.len()
     );
     for f in failures {
         match &f.server {
-            Some(server) => eprintln!("  - {} (server `{server}`): {}", f.did, f.reason),
-            None => eprintln!("  - {}: {}", f.did, f.reason),
+            Some(server) => crate::tell_err!(
+                "  - {} (server `{}`): {}",
+                shown(&f.did),
+                shown(server),
+                shown(&f.reason)
+            ),
+            None => crate::tell_err!("  - {}: {}", shown(&f.did), shown(&f.reason)),
         }
     }
-    eprintln!(
+    crate::tell_err!(
         "\nIf the host may come back, wait and retry. If you go ahead now, these DIDs may keep \
          resolving, and removing them from their host is up to you.\n"
     );
@@ -1202,21 +1209,33 @@ pub fn ask_revoke_previous(
     context_id: &str,
     dids: &[(String, Option<String>)],
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    eprintln!();
-    eprintln!("Earlier reprovisions of context '{context_id}' created these admin entries:");
-    for (did, label) in dids {
-        let label = label
-            .as_deref()
-            .map(|l| format!(" ({l})"))
-            .unwrap_or_default();
-        eprintln!("  {did}{label}");
-    }
+    list_previous(context_id, dids);
     eprint!("Revoke them once the new bundle is handed out? [Y/n] ");
     io::stderr().flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
     let input = input.trim().to_ascii_lowercase();
     Ok(input.is_empty() || input == "y" || input == "yes")
+}
+
+fn list_previous(context_id: &str, dids: &[(String, Option<String>)]) {
+    crate::tell_err!();
+    crate::tell_err!("Earlier reprovisions of context '{context_id}' created these admin entries:");
+    for (did, label) in dids {
+        crate::tell_err!("  {}{}", shown(did), label_of(label.as_deref()));
+    }
+}
+
+/// One key that can be chosen, by its number.
+fn tell_choice(n: usize, key_id: &str, label: Option<&str>) {
+    crate::tell_err!("  [{n}] {}{}", shown(key_id), label_of(label));
+}
+
+/// ` (<label>)`, or nothing.
+fn label_of(label: Option<&str>) -> String {
+    label
+        .map(|l| format!(" ({})", shown(l)))
+        .unwrap_or_default()
 }
 
 /// Print the commands that revoke kept entries, so an operator who wanted
@@ -1625,12 +1644,7 @@ async fn pick_admin_credential(
         eprintln!("Select an admin credential key for context '{id}':");
         eprintln!();
         for (i, key) in candidates.iter().enumerate() {
-            let label = key
-                .label
-                .as_deref()
-                .map(|l| format!(" ({l})"))
-                .unwrap_or_default();
-            eprintln!("  [{}] {}{}", i + 1, key.key_id, label);
+            tell_choice(i + 1, &key.key_id, key.label.as_deref());
         }
         let new_option = candidates.len() + 1;
         eprintln!("  [{}] Create a new admin key", new_option);
@@ -2079,5 +2093,35 @@ mod tests {
         for bad in ["", "/a", "a/", "a//b"] {
             assert!(create_request_for_path(bad, "n", None).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+    use crate::test_support::stays_in_its_place;
+
+    #[test]
+    fn a_deletion_preview_is_shown_as_nothing_but_text() {
+        let preview = serde_json::json!({
+            "id": "c", "subContexts": ["c/s"], "keys": ["k"], "dids": ["did:web:a.example"],
+            "aclEntriesRemoved": ["did:web:b.example"], "aclEntriesUpdated": ["did:web:c.example"],
+            "didTemplates": ["t"],
+        });
+        // The DIDs are shortened, so what follows them is not shown; the rest is.
+        stays_in_its_place(&preview, |p| {
+            let p = serde_json::from_value(p.clone()).unwrap();
+            render_delete_context_preview("c", &p, &NameBook::new());
+        });
+    }
+
+    #[test]
+    fn earlier_entries_and_choices_are_shown_as_nothing_but_text() {
+        let entry = serde_json::json!({ "did": "did:web:a.example", "label": "L" });
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+        stays_in_its_place(&entry, |e| {
+            list_previous("c", &[(text(&e["did"]), Some(text(&e["label"])))]);
+            tell_choice(1, &text(&e["did"]), e["label"].as_str());
+        });
     }
 }

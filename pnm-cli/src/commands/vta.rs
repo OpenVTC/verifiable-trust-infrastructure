@@ -269,7 +269,7 @@ fn show_qr(
     println!();
     for line in &lines {
         // Indented so the code's white margin stands clear of the prompt.
-        println!("  {line}");
+        vta_cli_common::render::write_stdout(&format!("  {line}\n"));
     }
     println!();
     println!("{DIM}DID{RESET}  {did}");

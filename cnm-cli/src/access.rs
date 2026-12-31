@@ -294,7 +294,7 @@ pub async fn run(
                     path.display()
                 );
             }
-            None => println!("{text}"),
+            None => print_json(&doc)?,
         }
         return Ok(());
     }

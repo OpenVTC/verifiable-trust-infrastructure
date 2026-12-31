@@ -17,6 +17,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+use vta_cli_common::render::{BOLD, GREEN, RESET, YELLOW, shown};
+use vta_cli_common::tell;
 use vta_sdk::sealed_transfer::SealedPayloadV1;
 use vta_sdk::tee_bootstrap::{FirstBootAck, FirstBootClaim, FirstBootClaimInfo};
 
@@ -179,65 +181,83 @@ pub async fn run_open(
         no_verify_digest,
     )?;
 
-    println!("Sealed bundle opened.");
-    println!();
-    println!("  Bundle-Id:       {}", opened.bundle_id_hex);
-    println!("  Digest (sha256): {}", opened.digest);
-    println!("  Producer DID:    {}", opened.producer.producer_did);
-    println!("  Producer proof:  {:?}", opened.producer.proof);
-    println!();
+    tell!("Sealed bundle opened.");
+    tell!();
+    tell!("  Bundle-Id:       {}", shown(&opened.bundle_id_hex));
+    tell!("  Digest (sha256): {}", shown(&opened.digest));
+    tell!(
+        "  Producer DID:    {}",
+        shown(&opened.producer.producer_did)
+    );
+    tell!("  Producer proof:  {:?}", opened.producer.proof);
+    tell!();
     match &opened.payload {
         SealedPayloadV1::AdminCredential(c) => {
-            println!("Payload: AdminCredential");
-            println!("  DID:     {}", c.did);
-            println!("  VTA DID: {}", c.vta_did);
+            tell!("Payload: AdminCredential");
+            tell!("  DID:     {}", shown(&c.did));
+            tell!("  VTA DID: {}", shown(&c.vta_did));
             if let Some(ref u) = c.vta_url {
-                println!("  VTA URL: {u}");
+                tell!("  VTA URL: {}", shown(u));
             }
             if out.is_none() {
-                println!();
-                println!("Nothing was written. To install this credential either:");
-                println!("  - re-open with --out <path> for a file-based consumer, or");
-                println!(
+                tell!();
+                tell!("Nothing was written. To install this credential either:");
+                tell!("  - re-open with --out <path> for a file-based consumer, or");
+                tell!(
                     "  - use the online flow: pnm bootstrap connect --vta-did <did> \
                      --expect-pcr0 <hex> [--expect-pcr8 <hex>]"
                 );
-                println!(
+                tell!(
                     "    (--vta-url <url> is the fallback when the DID log is not yet \
                      resolvable; it does not pin the VTA's identity)"
                 );
             }
         }
         SealedPayloadV1::ContextProvision(p) => {
-            println!("Payload: ContextProvision");
-            println!("  Context:   {} ({})", p.context_id, p.context_name);
-            println!("  Admin DID: {}", p.admin_did);
+            tell!("Payload: ContextProvision");
+            tell!(
+                "  Context:   {} ({})",
+                shown(&p.context_id),
+                shown(&p.context_name)
+            );
+            tell!("  Admin DID: {}", shown(&p.admin_did));
             if out.is_none() {
-                println!();
-                println!(
+                tell!();
+                tell!(
                     "Nothing was written — this payload carries an admin credential. \
                      Re-open with --out <path> to write it as JSON."
                 );
             }
         }
         SealedPayloadV1::ContextAdminGrant(g) => {
-            println!("Payload: ContextAdminGrant");
-            println!("  Context:   {} ({})", g.context_id, g.context_name);
-            println!("  Admin DID: {} (this request's own key)", g.admin_did);
-            println!("  VTA DID:   {}", g.vta_did);
+            tell!("Payload: ContextAdminGrant");
+            tell!(
+                "  Context:   {} ({})",
+                shown(&g.context_id),
+                shown(&g.context_name)
+            );
+            tell!(
+                "  Admin DID: {} (this request's own key)",
+                shown(&g.admin_did)
+            );
+            tell!("  VTA DID:   {}", shown(&g.vta_did));
             if let Some(ref u) = g.vta_url {
-                println!("  VTA URL:   {u}");
+                tell!("  VTA URL:   {}", shown(u));
             }
             if let Some(ref d) = g.did {
-                println!("  DID:       {} ({} secrets)", d.id, d.secrets.len());
+                tell!(
+                    "  DID:       {} ({} secrets)",
+                    shown(&d.id),
+                    d.secrets.len()
+                );
             }
-            println!(
+            tell!(
                 "  Provisional until {}.",
                 vta_cli_common::duration::format_local_time(g.expires_at)
             );
             if out.is_none() {
-                println!();
-                println!(
+                tell!();
+                tell!(
                     "Nothing was written. This bundle carries no admin private key: it enrols \
                      this request's key provisionally. Re-open with --out <path> before it \
                      lapses to sign in, roll the entry over to a long-term key minted here, and \
@@ -246,27 +266,27 @@ pub async fn run_open(
             }
         }
         SealedPayloadV1::DidSecrets(s) => {
-            println!("Payload: DidSecrets");
-            println!("  DID:     {}", s.did);
-            println!("  Secrets: {}", s.secrets.len());
+            tell!("Payload: DidSecrets");
+            tell!("  DID:     {}", shown(&s.did));
+            tell!("  Secrets: {}", s.secrets.len());
         }
         SealedPayloadV1::AdminKeySet(keys) => {
-            println!("Payload: AdminKeySet ({} keys)", keys.len());
+            tell!("Payload: AdminKeySet ({} keys)", keys.len());
             for k in keys {
-                println!("  - {}", k.label);
+                tell!("  - {}", shown(&k.label));
             }
         }
         SealedPayloadV1::RawPrivateKey(k) => {
-            println!("Payload: RawPrivateKey ({})", k.key_type);
+            tell!("Payload: RawPrivateKey ({})", shown(&k.key_type));
         }
         SealedPayloadV1::TemplateBootstrap(p) => {
-            println!("Payload: TemplateBootstrap");
-            println!("  Template:     {}", p.config.template_name);
-            println!("  Kind:         {}", p.config.template_kind);
-            println!("  Secrets for:  {} DID(s)", p.secrets.len());
-            println!("  Outputs:      {}", p.config.outputs.len());
+            tell!("Payload: TemplateBootstrap");
+            tell!("  Template:     {}", shown(&p.config.template_name));
+            tell!("  Kind:         {}", shown(&p.config.template_kind));
+            tell!("  Secrets for:  {} DID(s)", p.secrets.len());
+            tell!("  Outputs:      {}", p.config.outputs.len());
             if let Some(ref u) = p.config.vta_url {
-                println!("  VTA URL:      {u}");
+                tell!("  VTA URL:      {}", shown(u));
             }
             match expect_vta_did.as_deref() {
                 Some(pinned) => {
@@ -276,19 +296,17 @@ pub async fn run_open(
                         pinned,
                         std::time::Duration::from_secs(5 * 60),
                     )?;
-                    println!();
-                    println!("  \x1b[1;32m✓ VC verified against pinned VTA DID\x1b[0m");
+                    tell!();
+                    tell!("  {BOLD}{GREEN}✓ VC verified against pinned VTA DID{RESET}");
                 }
                 None => {
-                    println!();
-                    println!("  \x1b[1;33m⚠ VC NOT verified — digest-only trust anchor.\x1b[0m");
-                    println!(
-                        "    Re-run with --expect-vta-did <did> to verify the authorization VC."
-                    );
+                    tell!();
+                    tell!("  {BOLD}{YELLOW}⚠ VC NOT verified — digest-only trust anchor.{RESET}");
+                    tell!("    Re-run with --expect-vta-did <did> to verify the authorization VC.");
                 }
             }
-            println!();
-            println!("Install via the provision-integration flow on the integration host.");
+            tell!();
+            tell!("Install via the provision-integration flow on the integration host.");
         }
         SealedPayloadV1::TemplateBootstrapKeyRoles(p) => {
             // Checked before anything is listed: a bundle carrying an
@@ -297,139 +315,147 @@ pub async fn run_open(
             p.integration
                 .check_deliverable()
                 .map_err(|refusal| format!("refusing this bundle: {refusal}"))?;
-            println!("Payload: TemplateBootstrapKeyRoles");
-            println!("  Template:     {}", p.config.template_name);
-            println!("  Kind:         {}", p.config.template_kind);
-            println!(
+            tell!("Payload: TemplateBootstrapKeyRoles");
+            tell!("  Template:     {}", shown(&p.config.template_name));
+            tell!("  Kind:         {}", shown(&p.config.template_kind));
+            tell!(
                 "  Integration:  {} (key assurance level {})",
-                p.integration.did, p.integration.assurance_level
+                shown(&p.integration.did),
+                p.integration.assurance_level
             );
-            println!("  Outputs:      {}", p.config.outputs.len());
+            tell!("  Outputs:      {}", p.config.outputs.len());
             // Name every key by role: the bundle carries only operational and
             // messaging keys; the attestation and update keys stay in the VTA
             // (VTI-VTA-033), and an operator should see that before installing.
             for key in &p.integration.keys {
-                println!("    {} ({:?}) {}", key.role, key.key_type, key.key_id);
-            }
-            println!("    attestation and update keys: held by the VTA, not in this bundle");
-            for (did, material) in &p.secrets {
-                println!("  {did}");
-                println!(
-                    "    {} (signing, {:?})",
-                    material.signing_key.slot, material.signing_key.key_type
+                tell!(
+                    "    {} ({:?}) {}",
+                    shown(&key.role),
+                    key.key_type,
+                    shown(&key.key_id)
                 );
-                println!(
+            }
+            tell!("    attestation and update keys: held by the VTA, not in this bundle");
+            for (did, material) in &p.secrets {
+                tell!("  {}", shown(did));
+                tell!(
+                    "    {} (signing, {:?})",
+                    shown(&material.signing_key.slot),
+                    material.signing_key.key_type
+                );
+                tell!(
                     "    {} (key agreement, {:?})",
-                    material.ka_key.slot, material.ka_key.key_type
+                    shown(&material.ka_key.slot),
+                    material.ka_key.key_type
                 );
             }
             if let Some(ref u) = p.config.vta_url {
-                println!("  VTA URL:      {u}");
+                tell!("  VTA URL:      {}", shown(u));
             }
-            println!();
-            println!("Install via the provision-integration flow on the integration host.");
+            tell!();
+            tell!("Install via the provision-integration flow on the integration host.");
         }
         SealedPayloadV1::TemplateBootstrapV2(p) => {
-            println!("Payload: TemplateBootstrapV2");
-            println!("  Template:     {}", p.config.template_name);
-            println!("  Kind:         {}", p.config.template_kind);
-            println!("  Secrets for:  {} DID(s)", p.secrets.len());
-            println!("  Outputs:      {}", p.config.outputs.len());
+            tell!("Payload: TemplateBootstrapV2");
+            tell!("  Template:     {}", shown(&p.config.template_name));
+            tell!("  Kind:         {}", shown(&p.config.template_kind));
+            tell!("  Secrets for:  {} DID(s)", p.secrets.len());
+            tell!("  Outputs:      {}", p.config.outputs.len());
             // The reason this variant exists — say what each DID actually
             // holds, so an operator can see that the post-quantum key is there
             // before installing, rather than discovering it by its absence.
             for (did, material) in &p.secrets {
-                println!("  {did}");
-                println!(
+                tell!("  {}", shown(did));
+                tell!(
                     "    {} (signing, {:?})",
-                    material.signing_key.slot, material.signing_key.key_type
+                    shown(&material.signing_key.slot),
+                    material.signing_key.key_type
                 );
                 for extra in &material.additional_signing_keys {
-                    println!("    {} (signing, {:?})", extra.slot, extra.key_type);
+                    tell!("    {} (signing, {:?})", shown(&extra.slot), extra.key_type);
                 }
-                println!(
+                tell!(
                     "    {} (key agreement, {:?})",
-                    material.ka_key.slot, material.ka_key.key_type
+                    shown(&material.ka_key.slot),
+                    material.ka_key.key_type
                 );
             }
             if let Some(ref u) = p.config.vta_url {
-                println!("  VTA URL:      {u}");
+                tell!("  VTA URL:      {}", shown(u));
             }
-            println!();
-            println!("Install via the provision-integration flow on the integration host.");
+            tell!();
+            tell!("Install via the provision-integration flow on the integration host.");
         }
         SealedPayloadV1::AdminRotation(p) => {
-            println!("Payload: AdminRotation");
-            println!("  Admin DID:    {}", p.admin.did);
-            println!("  VTA DID:      {}", p.vta_trust.vta_did);
+            tell!("Payload: AdminRotation");
+            tell!("  Admin DID:    {}", shown(&p.admin.did));
+            tell!("  VTA DID:      {}", shown(&p.vta_trust.vta_did));
             if let Some(ref u) = p.vta_url {
-                println!("  VTA URL:      {u}");
+                tell!("  VTA URL:      {}", shown(u));
             }
             // VC verification for AdminRotation parallels the
             // TemplateBootstrap path but isn't yet plumbed through —
             // digest pinning remains the trust anchor for now.
-            println!();
-            println!(
-                "  \x1b[1;33m⚠ VC verification not yet wired for AdminRotation — digest-only.\x1b[0m"
+            tell!();
+            tell!(
+                "  {BOLD}{YELLOW}⚠ VC verification not yet wired for AdminRotation — digest-only.{RESET}"
             );
-            println!();
-            println!("Install via the provision-integration flow on the integration host.");
+            tell!();
+            tell!("Install via the provision-integration flow on the integration host.");
         }
         SealedPayloadV1::IssuedCredential(c) => {
-            println!("Payload: IssuedCredential");
-            println!("  Issuer DID: {}", c.issuer_did);
+            tell!("Payload: IssuedCredential");
+            tell!("  Issuer DID: {}", shown(&c.issuer_did));
             if let Some(ref label) = c.label {
-                println!("  Label:      {label}");
+                tell!("  Label:      {}", shown(label));
             }
             let kind = if c.credential.is_string() {
                 "SD-JWT-VC (compact)"
             } else {
                 "W3C Data-Integrity VC"
             };
-            println!("  Format:     {kind}");
-            println!();
-            println!(
+            tell!("  Format:     {}", shown(kind));
+            tell!();
+            tell!(
                 "Receive this credential into the holder vault via the credential-exchange flow."
             );
         }
         SealedPayloadV1::MessagingBridgeCredentials(b) => {
-            println!("Payload: MessagingBridgeCredentials");
-            println!("  Platform:   {}", b.platform);
-            println!("  Fields:     {}", b.fields.len());
-            println!();
-            println!(
+            tell!("Payload: MessagingBridgeCredentials");
+            tell!("  Platform:   {}", shown(&b.platform));
+            tell!("  Fields:     {}", b.fields.len());
+            tell!();
+            tell!(
                 "Load these platform secrets into the messaging-bridge connector's secret store."
             );
         }
         SealedPayloadV1::SeedMnemonic(m) => {
-            println!("Payload: SeedMnemonic");
+            tell!("Payload: SeedMnemonic");
             if let Some(ref did) = m.vta_did {
-                println!("  VTA DID: {did}");
+                tell!("  VTA DID: {}", shown(did));
             }
-            println!();
-            println!(
-                "\x1b[1;33m⚠ This is the VTA's root seed. Write it down offline, then clear this \
-                 terminal. It will not be shown again.\x1b[0m"
+            tell!();
+            tell!(
+                "{BOLD}{YELLOW}⚠ This is the VTA's root seed. Write it down offline, then clear this \
+                 terminal. It will not be shown again.{RESET}"
             );
-            println!();
-            println!("  {}", m.mnemonic);
+            tell!();
+            println!("  {}", shown(&m.mnemonic));
         }
         // The secret and the credential are never printed.
         SealedPayloadV1::ExternalSecret(b) => {
-            println!("Payload: ExternalSecret");
-            println!("  Account: {}/{}", b.context, b.account);
-            println!(
-                "  Set it on the VTA with external/accounts/secret/set; it is not shown here."
-            );
+            tell!("Payload: ExternalSecret");
+            tell!("  Account: {}/{}", shown(&b.context), shown(&b.account));
+            tell!("  Set it on the VTA with external/accounts/secret/set; it is not shown here.");
         }
         SealedPayloadV1::ExternalCredential(c) => {
-            println!("Payload: ExternalCredential");
-            println!("  Expires at: {}", c.expires_at());
+            tell!("Payload: ExternalCredential");
+            tell!("  Expires at: {}", c.expires_at());
         }
         // `SealedPayloadV1` is `#[non_exhaustive]`: a payload kind newer than
         // this `pnm` is opened but not described.
         _ => {
-            println!("Payload: a kind this version of pnm does not describe");
+            tell!("Payload: a kind this version of pnm does not describe");
         }
     }
 

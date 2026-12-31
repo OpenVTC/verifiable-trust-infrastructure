@@ -4,6 +4,7 @@ use dialoguer::{Input, Select};
 use ed25519_dalek::SigningKey;
 use rand::Rng;
 use serde::Serialize;
+use vta_cli_common::render::{BOLD, GREEN, RESET};
 use vta_sdk::prelude::*;
 
 use crate::auth;
@@ -82,17 +83,17 @@ async fn start_non_tee_setup_interactive(
     let (did, private_key_multibase) = mint_ephemeral_identity();
 
     eprintln!();
-    eprintln!("  \x1b[1mAdmin DID:\x1b[0m {did}");
+    eprintln!("  {BOLD}Admin DID:{RESET} {did}");
     eprintln!();
     eprintln!("  Next steps:");
     eprintln!("    1. Use this DID when setting up the VTA. Either:");
     eprintln!("         a. Run on the VTA host:");
-    eprintln!("              \x1b[1mvta setup --from setup.toml\x1b[0m");
+    eprintln!("              {BOLD}vta setup --from setup.toml{RESET}");
     eprintln!("            with: admin_did = \"{did}\"");
     eprintln!("         b. Or, on an already-running VTA:");
-    eprintln!("              \x1b[1mvta import-did --did {did} --role admin\x1b[0m");
+    eprintln!("              {BOLD}vta import-did --did {did} --role admin{RESET}");
     eprintln!("    2. Once the VTA is running, finish here with:");
-    eprintln!("         \x1b[1mpnm setup continue <name-you-pick>\x1b[0m");
+    eprintln!("         {BOLD}pnm setup continue <name-you-pick>{RESET}");
     eprintln!();
 
     let name: String = Input::new()
@@ -107,7 +108,7 @@ async fn start_non_tee_setup_interactive(
         ExistingState::Complete { vta_did } => {
             return Err(format!(
                 "'{slug}' is already set up (VTA DID: {vta_did}).\n\n\
-                 To replace it, first run: \x1b[1mpnm vta delete {slug}\x1b[0m"
+                 To replace it, first run: {BOLD}pnm vta delete {slug}{RESET}"
             )
             .into());
         }
@@ -159,7 +160,7 @@ async fn start_non_tee_setup_interactive(
         eprintln!();
         eprintln!("Saved pending VTA '{slug}'.");
         eprintln!(
-            "Run \x1b[1mpnm setup continue {slug}\x1b[0m once the VTA is running and you \
+            "Run {BOLD}pnm setup continue {slug}{RESET} once the VTA is running and you \
              know its DID."
         );
         return Ok(());
@@ -264,7 +265,7 @@ pub async fn continue_non_tee_setup_interactive(
     eprintln!();
     eprintln!("Continuing setup for '{slug}'.");
     eprintln!();
-    eprintln!("  \x1b[1mAdmin DID:\x1b[0m {existing_did}   (unchanged from phase 1)");
+    eprintln!("  {BOLD}Admin DID:{RESET} {existing_did}   (unchanged from phase 1)");
     eprintln!();
 
     let vta_did: String = Input::new().with_prompt("VTA DID").interact_text()?;
@@ -521,7 +522,7 @@ fn session_summary(slug: &str, vta_did: &str, did: &str, non_interactive: bool) 
     }
     vec![
         String::new(),
-        format!("\x1b[1;32mSession stored for '{slug}'.\x1b[0m"),
+        format!("{BOLD}{GREEN}Session stored for '{slug}'.{RESET}"),
         String::new(),
         format!("  VTA slug: {slug}"),
         format!("  VTA DID:  {vta_did}"),
@@ -541,7 +542,7 @@ fn grant_report(
     let (bold, reset) = if non_interactive {
         ("", "")
     } else {
-        ("\x1b[1m", "\x1b[0m")
+        (BOLD.code(), RESET.code())
     };
     let grant = format!("  {bold}vta import-did --did {did} --role admin{reset}");
     let then = "Then run any PNM command (e.g. `pnm health`): PNM rotates to a fresh long-lived \

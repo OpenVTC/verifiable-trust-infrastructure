@@ -123,13 +123,10 @@ pub async fn cmd_list(client: &VtaClient) -> CmdResult {
 /// at exactly the moment that comparison matters most.
 pub fn render_model(rules: &[ApprovalRule], approver_sets: &ApproverSets) -> CmdResult {
     if crate::render::is_json_output() {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "rules": rules,
-                "approverSets": approver_sets,
-            }))?
-        );
+        crate::render::print_json(&serde_json::json!({
+            "rules": rules,
+            "approverSets": approver_sets,
+        }))?;
         return Ok(());
     }
 

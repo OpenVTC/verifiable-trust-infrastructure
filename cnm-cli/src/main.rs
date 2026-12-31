@@ -1,3 +1,26 @@
+// Every line this crate prints may hold what a server or another person wrote, so the four print
+// macros go through `vta_cli_common::render::terminal_text` in the whole crate. They stand before
+// the modules, which is what puts them in scope there. Clippy refuses the standard ones: output
+// that is data goes through `render::print_data`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_println!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_print!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprintln!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprint!($($arg)*) };
+}
+
 mod access;
 mod actions;
 mod actions_watch;
@@ -1180,7 +1203,7 @@ fn print_banner() {
     let dim = banner_color("\x1b[2m");
     let reset = banner_color("\x1b[0m");
 
-    eprintln!(
+    vta_cli_common::render::write_stderr(&format!(
         r#"
 {green}  ██████╗ {magenta}███╗   ██╗ {yellow}███╗   ███╗{reset}
 {green} ██╔════╝ {magenta}████╗  ██║ {yellow}████╗ ████║{reset}
@@ -1189,9 +1212,10 @@ fn print_banner() {
 {green} ╚██████╗ {magenta}██║ ╚████║ {yellow}██║ ╚═╝ ██║{reset}
 {green}  ╚═════╝ {magenta}╚═╝  ╚═══╝ {yellow}╚═╝     ╚═╝{reset}
 {dim}  Community Network Manager v{version}{reset}
+
 "#,
         version = env!("CARGO_PKG_VERSION"),
-    );
+    ));
 }
 
 /// Implementation of `cnm auth login --credential-bundle <file>`.

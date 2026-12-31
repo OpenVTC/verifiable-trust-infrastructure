@@ -102,8 +102,7 @@ pub fn cmd_init(kind: String) -> Result<(), Box<dyn std::error::Error>> {
 
     // Load the builtin, re-serialize as pretty-printed JSON for editing.
     let tpl = load_embedded(builtin_name)?;
-    let pretty = serde_json::to_string_pretty(&tpl)?;
-    println!("{pretty}");
+    crate::render::print_json(&tpl)?;
 
     // Hint goes to stderr so stdout stays redirect-friendly.
     eprintln!();
@@ -265,7 +264,7 @@ pub async fn cmd_show(
             }
             None => client.render_did_template(name, vars_map).await?,
         };
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::render::print_json(&doc)?;
         return Ok(());
     }
 
@@ -273,8 +272,7 @@ pub async fn cmd_show(
         Some(ctx) => client.get_context_did_template(ctx, name).await?,
         None => client.get_did_template(name).await?,
     };
-    let pretty = serde_json::to_string_pretty(&r)?;
-    println!("{pretty}");
+    crate::render::print_json(&r)?;
     Ok(())
 }
 
@@ -346,8 +344,7 @@ pub async fn cmd_export(
         Some(ctx) => client.get_context_did_template(ctx, name).await?,
         None => client.get_did_template(name).await?,
     };
-    let pretty = serde_json::to_string_pretty(&record.template)?;
-    println!("{pretty}");
+    crate::render::print_json(&record.template)?;
     Ok(())
 }
 

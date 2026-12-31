@@ -129,7 +129,7 @@ fn extension_display_name(ext: Option<&heartbeat_spec::Ext>) -> Option<String> {
     // and an escape or bidi override would spoof the device list (VTI-B074).
     if name
         .chars()
-        .any(vta_sdk::untrusted_text::is_unsafe_display_char)
+        .any(|c| c != '\u{fe0f}' && vta_sdk::untrusted_text::is_unsafe_display_char(c))
     {
         tracing::debug!("ignoring a heartbeat display name carrying control or format characters");
         return None;

@@ -719,7 +719,7 @@ pub async fn run_services_report(
         .map_err(report_op_error)?;
 
     match format.as_str() {
-        "json" => println!("{}", serde_json::to_string_pretty(&report)?),
+        "json" => vta_cli_common::render::print_json(&report)?,
         "table" => {
             println!("Service-management report");
             if let Some(ref s) = report.since {

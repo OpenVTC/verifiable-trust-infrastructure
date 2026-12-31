@@ -22,6 +22,7 @@ use crate::config::{
 };
 use crate::onboard::{self, CommunityIdentity, PersonalState};
 use crate::pnm_profile;
+use vta_cli_common::render::{BOLD, GREEN, RESET, YELLOW};
 use vta_sdk::prelude::*;
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -192,7 +193,7 @@ pub async fn run_setup_wizard() -> CliResult {
     save_config(&config)?;
 
     eprintln!();
-    eprintln!("\x1b[1;32mSetup complete!\x1b[0m");
+    eprintln!("{BOLD}{GREEN}Setup complete!{RESET}");
     let path = crate::config::config_path()?;
     eprintln!("  Config saved to: {}", path.display());
     if let Some(d) = &config.default_community {
@@ -248,7 +249,7 @@ async fn personal_step_interactive(
         onboard::bind_personal(config, store, Some(&vta_did))?;
         save_config(config)?;
         eprintln!();
-        eprintln!("  \x1b[1mAdmin DID:\x1b[0m {did}");
+        eprintln!("  {BOLD}Admin DID:{RESET} {did}");
         eprintln!();
         eprintln!("{}", onboard::personal_grant_commands(&did));
         eprintln!();
@@ -293,12 +294,12 @@ fn prompt_personal_name() -> CliResult<String> {
 
 fn print_personal_pending(name: &str, did: &str) {
     eprintln!();
-    eprintln!("  \x1b[1mAdmin DID:\x1b[0m {did}");
+    eprintln!("  {BOLD}Admin DID:{RESET} {did}");
     eprintln!();
     eprintln!("{}", onboard::personal_grant_commands(did));
     eprintln!();
     eprintln!("Once the VTA is running and the grant is in place, finish with:");
-    eprintln!("  \x1b[1mcnm setup continue {name} --vta-did <did:...>\x1b[0m");
+    eprintln!("  {BOLD}cnm setup continue {name} --vta-did <did:...>{RESET}");
     eprintln!();
 }
 
@@ -348,7 +349,7 @@ async fn authenticate_and_report(
     // leaves the pending state intact for `continue`.
     save_config(config)?;
     let rotated = result?;
-    eprintln!("\x1b[1;32mPersonal VTA ready.\x1b[0m cnm now authenticates as {rotated}");
+    eprintln!("{BOLD}{GREEN}Personal VTA ready.{RESET} cnm now authenticates as {rotated}");
     eprintln!("  (the temporary DID's ACL entry was replaced and removed)");
     Ok(())
 }
@@ -506,7 +507,7 @@ pub async fn continue_community(
         onboard::continue_community(&mut config, &store, slug, vtc_did, vta_did, url).await?;
     save_config(&config)?;
     let did = &confirmed.did;
-    eprintln!("\x1b[1;32mCommunity '{slug}' ready.\x1b[0m cnm authenticates to it as {did}.");
+    eprintln!("{BOLD}{GREEN}Community '{slug}' ready.{RESET} cnm authenticates to it as {did}.");
     report_rotation(slug, &confirmed.rotation);
     onboard::emit_json(slug, did, "complete")?;
     Ok(())
@@ -520,7 +521,7 @@ fn report_rotation(slug: &str, rotation: &onboard::Rotation) {
         }
         onboard::Rotation::Skipped(why) => eprintln!("  Not rotated: {why}."),
         onboard::Rotation::Failed(why) => eprintln!(
-            "\x1b[33m  The key was not rotated, and the granted one is still in use:\x1b[0m \
+            "{YELLOW}  The key was not rotated, and the granted one is still in use:{RESET} \
              {why}\n  Retry with: cnm community rotate {slug}"
         ),
     }
@@ -533,7 +534,7 @@ pub async fn rotate_community(slug: &str, vtc_did: Option<&str>, url: Option<&st
     let store = auth::store();
     let (from, to) = onboard::rotate_community(&config, &store, slug, vtc_did, url).await?;
     eprintln!(
-        "\x1b[1;32mCommunity '{slug}' rotated.\x1b[0m cnm authenticates to it as {to}; {from} \
+        "{BOLD}{GREEN}Community '{slug}' rotated.{RESET} cnm authenticates to it as {to}; {from} \
          no longer has standing at the VTC."
     );
     onboard::emit_json(slug, &to, "rotated")?;
@@ -585,7 +586,7 @@ async fn community_step_interactive(config: &mut CnmConfig, store: &SessionStore
                     .interact()?;
                 let from = others[pick].clone();
                 eprintln!(
-                    "\x1b[33m⚠\x1b[0m The same key in two communities lets anyone who sees \
+                    "{YELLOW}⚠{RESET} The same key in two communities lets anyone who sees \
                      both ACLs link them to one operator."
                 );
                 if !Confirm::new()
@@ -613,7 +614,7 @@ async fn community_step_interactive(config: &mut CnmConfig, store: &SessionStore
             )?;
             save_config(config)?;
             eprintln!();
-            eprintln!("  \x1b[1mCommunity admin DID:\x1b[0m {did}");
+            eprintln!("  {BOLD}Community admin DID:{RESET} {did}");
             eprintln!();
             eprintln!(
                 "{}",
@@ -632,7 +633,7 @@ async fn community_step_interactive(config: &mut CnmConfig, store: &SessionStore
                 onboard::continue_community(config, store, &community_slug, None, None, None)
                     .await?;
             eprintln!(
-                "\x1b[1;32mCommunity '{community_slug}' ready\x1b[0m as {}.",
+                "{BOLD}{GREEN}Community '{community_slug}' ready{RESET} as {}.",
                 confirmed.did
             );
             report_rotation(&community_slug, &confirmed.rotation);
@@ -701,7 +702,7 @@ async fn generate_from_personal(config: &mut CnmConfig, name: &str, slug: &str) 
     )?;
 
     eprintln!();
-    eprintln!("\x1b[1;32mGenerated community admin DID:\x1b[0m {admin_did}");
+    eprintln!("{BOLD}{GREEN}Generated community admin DID:{RESET} {admin_did}");
     eprintln!();
     eprintln!("Share this DID with the community administrator.");
     eprintln!("They will run:");
@@ -786,7 +787,7 @@ pub async fn bootstrap_community_session(
     )?;
 
     eprintln!();
-    eprintln!("\x1b[1;32mBootstrapped community session with new DID:\x1b[0m {admin_did}");
+    eprintln!("{BOLD}{GREEN}Bootstrapped community session with new DID:{RESET} {admin_did}");
     eprintln!();
     eprintln!("This is a NEW DID. You must grant it access on the community VTA:");
     eprintln!("  vta import-did --did {admin_did} --role admin");

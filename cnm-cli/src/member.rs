@@ -295,7 +295,7 @@ fn report(value: &Value, verb: &str) -> CliResult {
         print_json(value)?;
     } else {
         println!("{GREEN}{verb}{RESET}");
-        println!("{}", serde_json::to_string_pretty(value)?);
+        print_json(value)?;
     }
     Ok(())
 }

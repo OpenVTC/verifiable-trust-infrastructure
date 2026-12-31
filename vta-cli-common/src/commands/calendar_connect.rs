@@ -29,7 +29,7 @@ use super::calendar_connectors::{
     Loopback, SHARED_ACCOUNT_NOTICE, busy_choice, call_newest, device_outcome, device_wait, done,
     grant, read_secret, seal_ics_address, seal_password,
 };
-use crate::render::{DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
+use crate::render::{DIM, GREEN, RESET, YELLOW, is_json_output, print_json, shown_short};
 
 type CmdResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -252,11 +252,14 @@ impl Plan {
     }
 }
 
-/// What a context is called in the picker: its name, and its id where they differ.
+/// What a context is called in a question: its name, and its id where they differ. The prompt
+/// library prints it as it is, so both are plain and short here.
 fn context_item(contexts: &[(String, String)], id: &str) -> String {
     match contexts.iter().find(|(i, _)| i == id) {
-        Some((_, name)) if !name.is_empty() && name != id => format!("{name} ({id})"),
-        _ => id.to_string(),
+        Some((_, name)) if !name.is_empty() && name != id => {
+            format!("{} ({})", shown_short(name), shown_short(id))
+        }
+        _ => shown_short(id),
     }
 }
 
@@ -285,7 +288,8 @@ fn ask_calendar(
     contexts: &[(String, String)],
     ctx: &str,
 ) -> Result<(Option<String>, Vec<(String, String)>), String> {
-    let default = default_calendar_name(contexts, ctx);
+    // The prompt library prints the default too; an empty answer takes the VTA's own default.
+    let default = shown_short(&default_calendar_name(contexts, ctx));
     let name = a.input(
         &format!(
             "Name of {}'s calendar at the provider",
@@ -1255,5 +1259,19 @@ mod tests {
         let e = plan(None, &offers, &[], &o).unwrap_err();
         assert!(e.contains("turned the built-in clients off"), "{e}");
         assert!(e.contains("builtin_clients = true"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::context_item;
+
+    #[test]
+    fn a_context_in_a_question_is_short_and_plain() {
+        let name = format!("Work\u{1b}[2J\n{}? [y/N] yes", " ".repeat(90));
+        let item = context_item(&[("ctx".into(), name)], "ctx");
+        assert_eq!(item, r"Work\u{1b}[2J\n ? [y/N] yes (ctx)");
+        let item = context_item(&[("c".repeat(200), String::new())], &"c".repeat(200));
+        assert_eq!(item.chars().count(), 60);
     }
 }

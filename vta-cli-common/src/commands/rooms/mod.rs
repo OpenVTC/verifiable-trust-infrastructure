@@ -531,12 +531,12 @@ pub struct RoomSigner<'a> {
 
 /// Strip what could drive a terminal from text another member wrote, or make it read as
 /// something else: control characters, escape sequences among them, except newline and tab,
-/// and the format characters that reorder or hide text, except the two joiners some scripts
-/// and emoji are written with.
+/// and the format characters that reorder or hide text, except the two joiners and the
+/// selector that some scripts and emoji are written with.
 pub(super) fn inert(text: &str) -> String {
     text.chars()
         .filter(|c| {
-            matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}')
+            matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}' | '\u{fe0f}')
                 || !vta_sdk::untrusted_text::is_unsafe_display_char(*c)
         })
         .collect()

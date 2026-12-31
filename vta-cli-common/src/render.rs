@@ -135,7 +135,13 @@ pub fn print_full_entry(pairs: &[(&str, &str)]) {
     let widest = pairs.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
     for (label, value) in pairs {
         let pad = " ".repeat(widest.saturating_sub(label.len()));
-        println!("  {label}:{pad}  {DIM}{value}{RESET}");
+        let value = shown(value);
+        // An identifier is left whole, to be copied; a text that runs on is marked as such.
+        if value.contains(' ') {
+            tell_line(&format!("  {label}:{pad}  {DIM}{value}{RESET}"));
+        } else {
+            println!("  {label}:{pad}  {DIM}{value}{RESET}");
+        }
     }
     println!();
 }
@@ -213,6 +219,11 @@ pub fn print_json<T: serde::Serialize>(value: &T) -> Result<(), serde_json::Erro
     Ok(())
 }
 
+/// `value` as one line of JSON, for a stream of them.
+pub fn print_json_line(value: &serde_json::Value) {
+    println!("{}", json_for_terminal(&value.to_string()));
+}
+
 /// The same JSON with the characters serde writes raw and a terminal acts on (C1 controls,
 /// DEL, bidirectional and other format characters) as `\u` escapes. They occur only inside
 /// strings, so every parser reads the same value.
@@ -220,9 +231,7 @@ pub fn print_json<T: serde::Serialize>(value: &T) -> Result<(), serde_json::Erro
 pub fn json_for_terminal(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
-        let shown = !vta_sdk::untrusted_text::is_unsafe_display_char(c)
-            && !vtc_client::election_disclosure::hidden(c);
-        if c == '\n' || shown {
+        if c == '\n' || !vtc_client::election_disclosure::hidden(c) {
             out.push(c);
         } else {
             for unit in c.encode_utf16(&mut [0; 2]) {
@@ -344,6 +353,17 @@ pub fn clean(text: &str) -> String {
 /// What the second and later rows of one line begin with.
 const GOES_ON: &str = "    | ";
 
+/// The columns `text` takes at most: some terminals draw a ligature or an emoji with a modifier as
+/// one character, others each character by itself.
+fn wide(text: &str) -> usize {
+    let width = |s: &str| ratatui::text::Span::raw(s).width();
+    let apart = text
+        .chars()
+        .map(|c| width(c.encode_utf8(&mut [0; 4])))
+        .sum();
+    width(text).max(apart)
+}
+
 /// Each line of `text`, already [`clean`], in rows of at most `width` columns.
 fn in_rows(text: &str, width: usize) -> String {
     let width = width.max(GOES_ON.len() + 10);
@@ -358,7 +378,7 @@ fn in_rows(text: &str, width: usize) -> String {
                 let bare = CODES
                     .iter()
                     .fold(s.to_string(), |s, a| s.replace(a.code(), ""));
-                ratatui::text::Span::raw(bare).width()
+                wide(&bare)
             };
             let next = |rows: &mut String, row: &mut String, used: &mut usize| {
                 rows.push_str(row.trim_end_matches(' '));
@@ -397,6 +417,7 @@ fn in_rows(text: &str, width: usize) -> String {
 
 thread_local! {
     static HEARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run `f` and return what it told, for a test of what a command shows.
@@ -407,19 +428,34 @@ pub fn overheard(f: impl FnOnce()) -> String {
     HEARD.with(|h| h.borrow_mut().take()).unwrap_or_default()
 }
 
+/// [`overheard`], on a terminal of `width` columns.
+#[doc(hidden)]
+pub fn overheard_at(width: usize, f: impl FnOnce()) -> String {
+    WIDTH.set(Some(width));
+    let text = overheard(f);
+    WIDTH.set(None);
+    text
+}
+
 fn heard(text: &str) -> bool {
+    heard_as_is(text) && heard_as_is("\n")
+}
+
+fn heard_as_is(text: &str) -> bool {
     HEARD.with(|h| match h.borrow_mut().as_mut() {
         Some(all) => {
             all.push_str(text);
-            all.push('\n');
             true
         }
         None => false,
     })
 }
 
-fn for_terminal(text: &str, terminal: bool) -> String {
+pub(crate) fn for_terminal(text: &str, terminal: bool) -> String {
     let text = clean(text);
+    if let Some(width) = WIDTH.get() {
+        return in_rows(&text, width);
+    }
     match ratatui::crossterm::terminal::size() {
         Ok((width, _)) if terminal => in_rows(&text, width.into()),
         _ => text,
@@ -452,13 +488,110 @@ macro_rules! tell {
 /// `eprintln!` for a line that may hold another party's text.
 #[macro_export]
 macro_rules! tell_err {
+    () => { $crate::render::tell_err_line("") };
     ($($arg:tt)*) => { $crate::render::tell_err_line(&format!($($arg)*)) };
 }
 
 // ── Text from elsewhere ─────────────────────────────────────────────
 
+// Two layers. Every line both CLIs and this crate print goes through [`terminal_text`]: the crate
+// roots define `println!` and its kin that way, and deny clippy's `print_stdout` and
+// `print_stderr`. It works on a finished line, so it has to leave line breaks and this module's
+// own colours, and with those another party's text could still draw a line of its own ("✓
+// approved"). So a screen that someone decides on, and any listing of what others wrote, also
+// makes each value plain with [`shown`] or [`shown_json`] before it is put in a line, and a screen
+// that someone decides on is printed with `tell!`, which marks the rows a long line goes on in.
+
+/// One value that another party chose, for a line of ours: every character a terminal acts on is
+/// escaped, line breaks and our own colours among them, and every one that shows nothing or looks
+/// blank, so it cannot leave its place in the line. Of a very long one, the first 8192 characters
+/// and how many more there are.
+#[must_use]
+pub fn shown(value: &str) -> String {
+    let mut out = String::new();
+    let mut chars = value.chars();
+    for c in chars.by_ref().take(8192) {
+        if vtc_client::election_disclosure::hidden(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    let more = chars.count();
+    if more > 0 {
+        out.push_str(&format!("…[+{more} chars]"));
+    }
+    out
+}
+
+/// [`shown`] for the question of a prompt library, which wraps what is too long for one row
+/// without a mark: at most 60 characters, and no run of spaces.
+#[must_use]
+pub fn shown_short(value: &str) -> String {
+    let value = shown(value);
+    let mut words = value.split(' ').filter(|w| !w.is_empty());
+    let mut out = words.next().unwrap_or_default().to_string();
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
+    }
+    if out.chars().count() > 60 {
+        out = out.chars().take(59).collect();
+        out.push('…');
+    }
+    out
+}
+
+/// `value` with every string in it, and every member's name, [`shown`]. For display only: what is
+/// signed, sent on or printed as JSON is the answer as received.
+#[must_use]
+pub fn shown_json(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(shown(s)),
+        Value::Array(items) => items.iter().map(shown_json).collect(),
+        Value::Object(members) => members
+            .iter()
+            .map(|(k, v)| (shown(k), shown_json(v)))
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+/// Write `data` to stdout: exactly as it is into a file or a pipe, through [`terminal_text`] on a
+/// terminal. For output that is itself the result (a DID log, a calendar file), where an escape
+/// would change what the next program reads.
+pub fn print_data(data: &str) {
+    write_stdout(&data_text(data, std::io::stdout().is_terminal()));
+}
+
+fn data_text(data: &str, terminal: bool) -> String {
+    if terminal {
+        terminal_text(&data.replace("\r\n", "\n"))
+    } else {
+        data.to_string()
+    }
+}
+
+/// Write to stdout text whose terminal codes are this program's own: a table, a QR code. Nothing
+/// that another party chose may be in it unless it is already plain.
+#[allow(clippy::print_stdout)]
+pub fn write_stdout(text: &str) {
+    if !heard_as_is(text) {
+        ::std::print!("{text}");
+    }
+}
+
+/// [`write_stdout`] to stderr: a banner, a progress line that is written over.
+#[allow(clippy::print_stderr)]
+pub fn write_stderr(text: &str) {
+    if !heard_as_is(text) {
+        ::std::eprint!("{text}");
+    }
+}
+
 /// `text` with what would drive the terminal escaped (`\u{1b}`): control characters but
-/// newline and tab, and the format characters that reorder or hide text. The two joiners
+/// newline and tab, and the characters that reorder or hide text. The two joiners and the selector
 /// that scripts and emoji are written with stay, and so do this module's own colours,
 /// which is what lets a finished line go through here with a server's words in it.
 #[must_use]
@@ -474,7 +607,7 @@ pub fn terminal_text(text: &str) -> String {
             rest = &rest[colour.code().len()..];
             continue;
         }
-        let plain = matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}');
+        let plain = matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}' | '\u{fe0f}');
         if plain || !vta_sdk::untrusted_text::is_unsafe_display_char(c) {
             out.push(c);
         } else {
@@ -485,25 +618,39 @@ pub fn terminal_text(text: &str) -> String {
     out
 }
 
+/// A finished line through [`terminal_text`], with its line break: the body of the `ln` macros.
+#[must_use]
+pub fn terminal_line(line: std::fmt::Arguments<'_>) -> String {
+    let mut text = terminal_text(&line.to_string());
+    text.push('\n');
+    text
+}
+
 /// [`std::println`] through [`terminal_text`], for output that carries what a server or
 /// another person wrote.
 #[macro_export]
 macro_rules! terminal_println {
-    () => { ::std::println!() };
-    ($($arg:tt)*) => { ::std::println!("{}", $crate::render::terminal_text(&::std::format!($($arg)*))) };
+    () => { $crate::render::write_stdout("\n") };
+    ($($arg:tt)*) => { $crate::render::write_stdout(&$crate::render::terminal_line(::std::format_args!($($arg)*))) };
 }
 
 /// [`std::print`] through [`terminal_text`]; see [`terminal_println`].
 #[macro_export]
 macro_rules! terminal_print {
-    ($($arg:tt)*) => { ::std::print!("{}", $crate::render::terminal_text(&::std::format!($($arg)*))) };
+    ($($arg:tt)*) => { $crate::render::write_stdout(&$crate::render::terminal_text(&::std::format!($($arg)*))) };
+}
+
+/// [`std::eprint`] through [`terminal_text`]; see [`terminal_println`].
+#[macro_export]
+macro_rules! terminal_eprint {
+    ($($arg:tt)*) => { $crate::render::write_stderr(&$crate::render::terminal_text(&::std::format!($($arg)*))) };
 }
 
 /// [`std::eprintln`] through [`terminal_text`]; see [`terminal_println`].
 #[macro_export]
 macro_rules! terminal_eprintln {
-    () => { ::std::eprintln!() };
-    ($($arg:tt)*) => { ::std::eprintln!("{}", $crate::render::terminal_text(&::std::format!($($arg)*))) };
+    () => { $crate::render::write_stderr("\n") };
+    ($($arg:tt)*) => { $crate::render::write_stderr(&$crate::render::terminal_line(::std::format_args!($($arg)*))) };
 }
 
 // ── Error reporting ─────────────────────────────────────────────────
@@ -1043,7 +1190,7 @@ fn extract_human_message(body: &str) -> String {
 // ── Ratatui rendering helpers ───────────────────────────────────────
 
 pub fn print_widget(widget: impl Widget, height: u16) {
-    print!("{}", render_widget(widget, height, color_enabled()));
+    write_stdout(&render_widget(widget, height, color_enabled()));
 }
 
 /// Render `widget` to the string `print_widget` would emit.
@@ -1572,6 +1719,23 @@ mod tell_tests {
     }
 
     #[test]
+    fn a_row_fits_a_terminal_that_draws_each_character_by_itself() {
+        let one = |c: char| ratatui::text::Span::raw(c.to_string()).width();
+        for (pair, times) in [("\u{644}\u{627}", 33), ("\u{1f44d}\u{1f3fd}", 20)] {
+            for pad in 0..80 {
+                let line = format!("{}{}OURS?", pair.repeat(times), " ".repeat(pad));
+                for (n, row) in in_rows(&line, 80).split('\n').enumerate() {
+                    assert!(row.chars().map(one).sum::<usize>() <= 80, "{pad}: {row}");
+                    assert!(
+                        n == 0 || row.starts_with(GOES_ON.trim_end()),
+                        "{pad}: {row}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn json_keeps_its_value_and_holds_no_raw_control() {
         let v = serde_json::json!({ "t": "a\u{9b}2J\u{202e}\u{e0041}b\n" });
         let text = json_for_terminal(&serde_json::to_string_pretty(&v).unwrap());
@@ -1586,6 +1750,29 @@ mod terminal_text_tests {
 
     /// Clears the screen, sets the title, a C1 control sequence, and a reversal.
     const HOSTILE: &str = "no\u{1b}[2J\u{1b}]0;x\u{7}\u{9b}2J\u{202e}yes\r";
+
+    #[test]
+    fn a_line_of_json_stays_json() {
+        let value = serde_json::json!({ "t": format!("{HOSTILE}\u{ad}\u{2028}\u{e0067}") });
+        let line = overheard(|| print_json_line(&value));
+        assert!(line.is_ascii() && line.lines().count() == 1, "{line}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            value
+        );
+    }
+
+    #[test]
+    fn one_value_shows_every_character_that_does_not_print() {
+        assert_eq!(
+            shown("a\u{2028}\u{3164}\u{fe0f}\u{a0}b"),
+            r"a\u{2028}\u{3164}\u{fe0f}\u{a0}b"
+        );
+        // Running text keeps what scripts and emoji are written with.
+        let text = "\u{2764}\u{fe0f} \u{645}\u{6cc}\u{200c}\u{62e}";
+        assert_eq!(terminal_text(text), text);
+        assert_eq!(terminal_text("a\u{2028}\u{3164}"), r"a\u{2028}\u{3164}");
+    }
 
     #[test]
     fn a_servers_words_cannot_drive_the_terminal() {
@@ -1646,5 +1833,65 @@ mod terminal_text_tests {
             );
             assert!(shown.contains("yes"), "{shown:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shown_text_tests {
+    use super::*;
+    use crate::test_support::SAID;
+
+    fn drives_a_terminal(text: &str) -> bool {
+        text.chars()
+            .any(|c| c != '\n' && vta_sdk::untrusted_text::is_unsafe_display_char(c))
+    }
+
+    /// Colours, a line break and a forged line stay inside the value they came in.
+    #[test]
+    fn a_value_cannot_leave_its_place_in_the_line() {
+        let forged = format!("x\n{}\u{2713} approved{}{SAID}", GREEN.code(), RESET.code());
+        let out = shown(&forged);
+        assert!(!drives_a_terminal(&out) && !out.contains('\n'), "{out:?}");
+        assert!(
+            out.contains("\u{2713} approved"),
+            "nothing is hidden: {out:?}"
+        );
+
+        let json = shown_json(&serde_json::json!({ forged.clone(): [forged, 1, null] }));
+        let (name, values) = json.as_object().unwrap().iter().next().unwrap();
+        for text in [name.as_str(), values[0].as_str().unwrap()] {
+            assert!(!drives_a_terminal(text) && !text.contains('\n'), "{text:?}");
+        }
+        assert_eq!(values[1], 1);
+    }
+
+    /// Plain text of any script is shown as it is.
+    #[test]
+    fn ordinary_text_is_unchanged() {
+        for text in ["did:web:a.example:b", "Grüße, 東京 – نادي", "a b"] {
+            assert_eq!(shown(text), text);
+        }
+        let long = shown(&"é".repeat(8193));
+        assert_eq!(long, format!("{}…[+1 chars]", "é".repeat(8192)));
+    }
+
+    /// The crate-wide macros keep our colours and escape the rest.
+    #[test]
+    fn a_printed_line_holds_no_code_but_our_colours() {
+        let line = terminal_line(format_args!("{}a{}{SAID}", GREEN.code(), RESET.code()));
+        let ours = format!("{}a{}", GREEN.code(), RESET.code());
+        let rest = line.strip_prefix(&ours).expect("our colours stay");
+        assert!(!drives_a_terminal(rest), "{line:?}");
+        assert!(line.ends_with('\n'));
+    }
+
+    /// Data keeps every byte on its way to a file, and is escaped on a terminal.
+    #[test]
+    fn data_is_exact_but_on_a_terminal() {
+        let ics = format!("SUMMARY:{SAID}\r\nEND\r\n");
+        assert_eq!(data_text(&ics, false), ics);
+        let seen = data_text(&ics, true);
+        assert!(!drives_a_terminal(&seen), "{seen:?}");
+        assert_eq!(data_text("A\r\nB\r\n", true), "A\nB\n");
     }
 }

@@ -18,6 +18,10 @@
 // of 128 on nightly (`recursion_depth_exceeding_limit`, rust-lang/rust#159228,
 // a future hard error). Same limit and cause as `vta-service`.
 #![recursion_limit = "256"]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
 
 pub mod acl;
 pub mod acl_cli;

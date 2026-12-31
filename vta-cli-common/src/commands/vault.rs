@@ -21,7 +21,7 @@ fn print_result(label: &str, value: &Value) -> Result<(), Box<dyn std::error::Er
         print_json(value)?;
     } else {
         println!("{label}");
-        println!("{}", serde_json::to_string_pretty(value)?);
+        print_json(value)?;
     }
     Ok(())
 }

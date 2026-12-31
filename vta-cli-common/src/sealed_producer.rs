@@ -25,6 +25,7 @@
 
 use std::path::Path;
 
+use crate::render::{BOLD, RESET, YELLOW};
 use vta_sdk::sealed_transfer::{
     AssertionProof, BootstrapRequest, InMemoryNonceStore, ProducerAssertion, Recipient,
     SealedPayloadV1, armor, bundle_digest, generate_ed25519_keypair, seal_payload_to,
@@ -219,9 +220,9 @@ pub async fn emit_did_secrets_bundle(
     let sealed = seal_for_recipient(recipient, &payload).await?;
 
     eprintln!();
-    eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════╗");
+    eprintln!("{BOLD}{YELLOW}╔══════════════════════════════════════════════════════════╗");
     eprintln!("║  DID secrets bundle (sealed — armored to the recipient)  ║");
-    eprintln!("╚══════════════════════════════════════════════════════════╝\x1b[0m");
+    eprintln!("╚══════════════════════════════════════════════════════════╝{RESET}");
     eprintln!();
     eprintln!("  Context: {context_id}");
     eprintln!("  DID:     {did}");
@@ -252,9 +253,9 @@ pub async fn emit_raw_private_key_bundle(
     let sealed = seal_for_recipient(recipient, &payload).await?;
 
     eprintln!();
-    eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════╗");
+    eprintln!("{BOLD}{YELLOW}╔══════════════════════════════════════════════════════════╗");
     eprintln!("║  Private key (sealed — armored to the recipient)         ║");
-    eprintln!("╚══════════════════════════════════════════════════════════╝\x1b[0m");
+    eprintln!("╚══════════════════════════════════════════════════════════╝{RESET}");
     eprintln!();
     eprintln!("  Key:  {key_id}");
     eprintln!("  Type: {key_type}");
@@ -364,9 +365,9 @@ pub fn emit_sealed_context_provision(
     out: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
-    eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════════╗");
+    eprintln!("{BOLD}{YELLOW}╔══════════════════════════════════════════════════════════════╗");
     eprintln!("║  Context provision bundle (sealed — hand off armored output) ║");
-    eprintln!("╚══════════════════════════════════════════════════════════════╝\x1b[0m");
+    eprintln!("╚══════════════════════════════════════════════════════════════╝{RESET}");
     eprintln!();
     eprintln!(
         "  Context:   {} ({})",

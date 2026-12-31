@@ -12,7 +12,7 @@ use crate::display::{
 
 use crate::render::{
     CYAN, DIM, GREEN, RESET, YELLOW, is_full_display, print_full_entry_owned,
-    print_full_list_title, print_widget,
+    print_full_list_title, print_widget, shown, shown_json, shown_short,
 };
 
 pub async fn cmd_webvh_server_add(
@@ -701,24 +701,28 @@ impl ApprovalHold {
                     .await;
             }
             if me == Some(subject) && !self.passkey_announced {
-                eprintln!(
-                    "{YELLOW}{subject} has a passkey{RESET}: this change must be approved with \
+                crate::tell_err!(
+                    "{YELLOW}{} has a passkey{RESET}: this change must be approved with \
                      it, not from pnm. Approve it with the passkey; pnm resubmits once it is \
-                     approved."
+                     approved.",
+                    shown(subject)
                 );
                 self.passkey_announced = true;
             } else if me != Some(subject) && !self.passkey_announced {
-                eprintln!("The approval is {subject}'s to give, not this client's.");
+                crate::tell_err!(
+                    "The approval is {}'s to give, not this client's.",
+                    shown(subject)
+                );
                 self.passkey_announced = true;
             }
         }
         if !self.announced {
-            eprintln!(
+            crate::tell_err!(
                 "Held for approval{}. Approve it (step-up) and pnm resubmits; Ctrl-C to stop — \
                  nothing is published until it is approved.",
                 step.message
                     .as_deref()
-                    .map(|m| format!(": {m}"))
+                    .map(|m| format!(": {}", shown(m)))
                     .unwrap_or_default()
             );
             self.announced = true;
@@ -775,13 +779,13 @@ impl ApprovalHold {
                     .into(),
             );
         }
-        println!("Step-up approval requested of {subject}:");
+        crate::tell!("Step-up approval requested of {}:", shown(subject));
         if let Some(reason) = ask["reason"].as_str() {
-            println!("  {reason}");
+            crate::tell!("  {}", shown(reason));
         }
         if !self.approve {
             let go = dialoguer::Confirm::new()
-                .with_prompt(format!("Approve this change as {subject}?"))
+                .with_prompt(format!("Approve this change as {}?", shown_short(subject)))
                 .default(false)
                 .interact()?;
             if !go {
@@ -835,7 +839,10 @@ pub async fn cmd_did_posture(
         .await
         .map_err(|e| suggest_holder_break(e, acknowledge_holder_break, &fix))?;
     let preview = serde_json::to_value(&answer.preview)?;
-    let changes = preview["changes"].as_array().cloned().unwrap_or_default();
+    let changes = shown_json(&preview["changes"])
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if changes.is_empty() {
         println!("{did} is already {posture}: nothing to change, nothing published.");
         return Ok(());
@@ -859,7 +866,7 @@ pub async fn cmd_did_posture(
         for w in warnings {
             println!(
                 "  {YELLOW}warning:{RESET} {}",
-                w.as_str().unwrap_or_default()
+                shown(w.as_str().unwrap_or_default())
             );
         }
     }
@@ -1030,8 +1037,12 @@ fn print_upgrade_preview(did: &str, to_level: u8, previous_keys: &str, answer: &
     let to = answer["assuranceLevel"]
         .as_u64()
         .map_or_else(|| to_level.to_string(), |l| l.to_string());
-    println!("Key assurance level of {did}: {from} → {to} (previous keys: {previous_keys})");
-    for c in preview["changes"].as_array().into_iter().flatten() {
+    crate::tell!("Key assurance level of {did}: {from} → {to} (previous keys: {previous_keys})");
+    for c in shown_json(&preview["changes"])
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         let op = c["op"].as_str().unwrap_or("?");
         let role = c["role"].as_str().unwrap_or("");
         let detail = c["keyType"]
@@ -1040,15 +1051,15 @@ fn print_upgrade_preview(did: &str, to_level: u8, previous_keys: &str, answer: &
             .or_else(|| c["assuranceLevel"].as_u64().map(|l| format!("level {l}")))
             .unwrap_or_default();
         let vm = c["verificationMethod"].as_str().unwrap_or_default();
-        println!("  {CYAN}{op:<26}{RESET} {role:<12} {detail:<10} {DIM}{vm}{RESET}");
+        crate::tell!("  {CYAN}{op:<26}{RESET} {role:<12} {detail:<10} {DIM}{vm}{RESET}");
     }
     for w in preview["warnings"].as_array().into_iter().flatten() {
-        println!(
+        crate::tell!(
             "  {YELLOW}warning:{RESET} {}",
-            w.as_str().unwrap_or_default()
+            shown(w.as_str().unwrap_or_default())
         );
     }
-    println!("  {DIM}This publishes one log entry and ROTATES the DID's update key.{RESET}");
+    crate::tell!("  {DIM}This publishes one log entry and ROTATES the DID's update key.{RESET}");
 }
 
 /// An `ml-kem-key` refusal with the command that fixes it: the VTA's message
@@ -1275,16 +1286,12 @@ pub async fn cmd_webvh_did_create_presented(
     if let Some(ref did_document) = result.did_document {
         println!();
         println!("DID Document:");
-        println!(
-            "{}",
-            serde_json::to_string_pretty(did_document)
-                .unwrap_or_else(|_| format!("{did_document}"))
-        );
+        crate::render::print_json(did_document)?;
     }
     if let Some(ref log_entry) = result.log_entry {
         println!();
         println!("Log Entry (did.jsonl):");
-        println!("{}", log_entry);
+        println!("{}", crate::render::json_for_terminal(log_entry));
         println!();
         for line in hosting_guidance(result.is_serverless(), result.server_id.as_deref()) {
             println!("{line}");
@@ -1508,7 +1515,7 @@ pub async fn cmd_webvh_did_log(
         None => {
             // Raw to stdout — pipe to a file, to `curl --data-binary`,
             // or to `.well-known/did.jsonl` directly.
-            print!("{log}");
+            crate::render::print_data(&log);
         }
     }
     Ok(())
@@ -1628,5 +1635,24 @@ mod tests {
         .await
         .expect("a refusal is an answer");
         assert!(refused.is_err());
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    #[test]
+    fn an_upgrade_preview_is_shown_as_nothing_but_text() {
+        let answer = serde_json::json!({
+            "fromLevel": 1, "assuranceLevel": 2,
+            "preview": {
+                "changes": [
+                    { "op": "add", "role": "r", "keyType": "k", "verificationMethod": "#v" },
+                ],
+                "warnings": ["w"],
+            },
+        });
+        crate::test_support::stays_in_its_place(&answer, |a| {
+            super::print_upgrade_preview("did:web:a.example", 2, "keep", a);
+        });
     }
 }

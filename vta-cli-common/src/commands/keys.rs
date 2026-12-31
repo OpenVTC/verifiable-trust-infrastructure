@@ -8,7 +8,9 @@ use vta_sdk::keys::KeyRef;
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::key_management::revoke::{KeySecretLeft, secrets_left_ext};
 
-use crate::render::{is_full_display, print_full_entry, print_full_list_title, print_widget};
+use crate::render::{
+    BOLD, RESET, YELLOW, is_full_display, print_full_entry, print_full_list_title, print_widget,
+};
 
 #[allow(clippy::too_many_arguments)]
 /// Render a key type with the quantum-resistance axis it answers.
@@ -253,7 +255,7 @@ pub async fn cmd_key_import(
     );
     eprintln!();
     eprintln!(
-        "\x1b[1;33mWarning: securely delete the source key material \u{2014} the VTA now holds this secret.\x1b[0m"
+        "{BOLD}{YELLOW}Warning: securely delete the source key material \u{2014} the VTA now holds this secret.{RESET}"
     );
 
     Ok(())

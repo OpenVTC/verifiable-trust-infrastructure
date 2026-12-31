@@ -56,6 +56,7 @@ use vti_common::setup::secrets_prompt::{
     BackendResolvers, SecretsBackendChoice, SecretsPromptError,
 };
 use vti_common::store::Store;
+use vti_common::terminal::{one_word, shown_short};
 use vti_secrets::setup::SetupPrompter;
 
 use crate::config::{AppConfig, AuthConfig, LogConfig, MessagingConfig, SecretsConfig};
@@ -1804,10 +1805,7 @@ async fn prompt_webvh_server(
 
     let mut labels: Vec<String> = servers
         .iter()
-        .map(|s| match s.label.as_deref() {
-            Some(label) if !label.is_empty() => format!("{} — {label}  ({})", s.id, s.did),
-            _ => format!("{}  ({})", s.id, s.did),
-        })
+        .map(|s| hosting_choice(&s.id, s.label.as_deref(), &s.did))
         .collect();
     if method == IdentityMethod::Webvh {
         labels.push("Serverless — self-host did.jsonl at the VTC base URL".to_string());
@@ -1824,6 +1822,26 @@ async fn prompt_webvh_server(
         Ok(None)
     } else {
         Ok(Some(servers[idx].id.clone()))
+    }
+}
+
+/// A hosting server as the operator chooses it. The VTA's administrators wrote its name and label.
+fn hosting_choice(id: &str, label: Option<&str>, did: &str) -> String {
+    let (id, did) = (shown_short(id), one_word(did));
+    match label.map(shown_short).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{id} — {label}  ({did})"),
+        None => format!("{id}  ({did})"),
+    }
+}
+
+/// A hosting server's domain as the operator chooses it. The server wrote its name and label.
+fn domain_choice(name: &str, default: bool, disabled: bool, label: Option<&str>) -> String {
+    let name = one_word(name);
+    let default = if default { " (default)" } else { "" };
+    let disabled = if disabled { " [disabled]" } else { "" };
+    match label.map(shown_short).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{name}{default}{disabled} — {label}"),
+        None => format!("{name}{default}{disabled}"),
     }
 }
 
@@ -1859,16 +1877,12 @@ async fn prompt_webvh_domain(
         .domains
         .iter()
         .map(|d| {
-            let default = if d.default_domain { " (default)" } else { "" };
-            let disabled = if d.status == "disabled" {
-                " [disabled]"
-            } else {
-                ""
-            };
-            match d.label.as_deref() {
-                Some(l) if !l.is_empty() => format!("{}{default}{disabled} — {l}", d.name),
-                _ => format!("{}{default}{disabled}", d.name),
-            }
+            domain_choice(
+                &d.name,
+                d.default_domain,
+                d.status == "disabled",
+                d.label.as_deref(),
+            )
         })
         .collect();
     labels.push("Use the server's default domain".to_string());
@@ -1882,7 +1896,7 @@ async fn prompt_webvh_domain(
         .unwrap_or(domains.domains.len());
 
     let idx = Select::new()
-        .with_prompt(format!("Tenant domain on `{server_id}`"))
+        .with_prompt(format!("Tenant domain on `{}`", shown_short(server_id)))
         .items(&labels)
         .default(default_idx)
         .interact()
@@ -1900,7 +1914,7 @@ async fn prompt_webvh_domain(
 /// hosted mode: serverless self-hosting always resolves at
 /// `<host>/.well-known/did.jsonl`, so it has no path to pick.
 fn prompt_hosted_path(method: IdentityMethod, server_id: &str) -> Result<Option<String>, AppError> {
-    let (explanation, prompt) = hosted_path_text(method, server_id);
+    let (explanation, prompt) = hosted_path_text(method, &shown_short(server_id));
     println!();
     println!("{explanation}");
     let raw: String = Input::new()
@@ -3674,6 +3688,29 @@ mod tests {
 
     /// #2593: without a terminal the wizard refuses before its first prompt,
     /// naming both phases of the unattended setup.
+    #[test]
+    fn a_hosting_choice_is_one_plain_line() {
+        assert_eq!(
+            hosting_choice("main", Some("Our host"), "did:web:host.example"),
+            "main — Our host  (did:web:host.example)"
+        );
+        assert_eq!(
+            domain_choice("dids.example", true, true, None),
+            "dids.example (default) [disabled]"
+        );
+        let said = "x\u{1b}[2J\r\n\u{202e}          y";
+        for choice in [
+            hosting_choice(said, Some(said), said),
+            domain_choice(said, false, false, Some(said)),
+        ] {
+            assert!(!choice.chars().any(char::is_control), "{choice:?}");
+            assert!(
+                !choice.contains('\u{202e}') && !choice.contains("   "),
+                "{choice:?}"
+            );
+        }
+    }
+
     #[test]
     fn without_a_terminal_the_wizard_names_the_unattended_setup() {
         assert!(require_terminal(true).is_ok());

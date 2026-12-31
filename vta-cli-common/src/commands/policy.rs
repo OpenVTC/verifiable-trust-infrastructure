@@ -43,7 +43,7 @@ pub async fn cmd_list(
     }
 
     if crate::render::is_json_output() {
-        println!("{}", serde_json::to_string_pretty(&policies)?);
+        crate::render::print_json(&policies)?;
         return Ok(());
     }
 
@@ -73,13 +73,14 @@ pub async fn cmd_list(
 pub async fn cmd_show(client: &VtaClient, id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let p = client.get_policy(id).await?.policy;
     if crate::render::is_json_output() {
-        println!("{}", serde_json::to_string_pretty(&p)?);
+        crate::render::print_json(&p)?;
         return Ok(());
     }
     print_header(&p);
     println!("\n--- module ---\n{}", p.module);
     if !p.ext.is_null() {
-        println!("--- ext ---\n{}", serde_json::to_string_pretty(&p.ext)?);
+        println!("--- ext ---");
+        crate::render::print_json(&p.ext)?;
     }
     Ok(())
 }

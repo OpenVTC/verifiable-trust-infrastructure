@@ -18,6 +18,28 @@
 // reaches a query depth of 130 on the oldest compiler we support (1.95): two
 // more than the default limit. Newer compilers stay below it.
 #![recursion_limit = "256"]
+// Every line this crate prints may hold what a server or another person wrote, so the four print
+// macros go through `vta_cli_common::render::terminal_text` in the whole crate. They stand before
+// the modules, which is what puts them in scope there. Clippy refuses the standard ones: output
+// that is data goes through `render::print_data`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_println!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_print!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprintln!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprint!($($arg)*) };
+}
 
 mod auth;
 mod bootstrap;

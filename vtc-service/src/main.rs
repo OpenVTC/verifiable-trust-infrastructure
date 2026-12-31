@@ -1,3 +1,8 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -683,7 +688,7 @@ async fn main() {
                         let done =
                             run_import_backup_cli(cli.config, &file, password_file.as_deref(), yes);
                         if let Err(e) = done.await {
-                            eprintln!("Import failed: {e}");
+                            eprintln!("{}", import_failed(e.as_ref()));
                             std::process::exit(1);
                         }
                     }
@@ -1351,7 +1356,10 @@ async fn run_import_backup_cli(
         .map_err(|e| e.to_string())?;
     println!(
         "Community: {}",
-        preview.source_did.as_deref().unwrap_or("(none named)")
+        preview
+            .source_did
+            .as_deref()
+            .map_or("(none named)".into(), vti_common::terminal::one_word)
     );
     println!("Taken:     {}", clock::rfc3339_offset(envelope.created_at));
     println!("Rows:      {}", preview.counts.values().sum::<usize>());
@@ -1368,8 +1376,21 @@ async fn run_import_backup_cli(
     let secret_store = create_secret_store(&config)?;
     let done =
         server::import_backup_offline(config, store, secret_store, &envelope, &password).await?;
-    println!("{}", done.message);
+    // It may name entries of the backup.
+    println!(
+        "{}",
+        vta_sdk::untrusted_text::sanitize_display_bounded(&done.message, 64 * 1024)
+    );
     Ok(())
+}
+
+/// The refusal of an import, on one line: it may name what the backup file says.
+#[cfg(feature = "setup")]
+fn import_failed(e: &dyn std::error::Error) -> String {
+    format!(
+        "Import failed: {}",
+        vti_common::terminal::shown(&e.to_string())
+    )
 }
 
 /// The backup password: from `file` (`-` for standard input), else asked for. Never an argument,
@@ -1492,5 +1513,16 @@ fn init_tracing(config: &AppConfig) {
     match config.log.format {
         LogFormat::Json => subscriber.json().init(),
         LogFormat::Text => subscriber.init(),
+    }
+}
+
+#[cfg(all(test, feature = "setup"))]
+mod shown_tests {
+    #[test]
+    fn a_refused_import_is_one_line() {
+        let e = vtc_service::error::AppError::Conflict("backup claims 'a\u{1b}[2J\nb'".into());
+        let said = super::import_failed(&e);
+        assert!(said.starts_with("Import failed: "), "{said}");
+        assert!(said.ends_with("backup claims 'a\\u{1b}[2J\\nb'"), "{said}");
     }
 }

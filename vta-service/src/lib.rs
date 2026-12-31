@@ -12,6 +12,10 @@
 // device pushes onto `messaging::push` changed the order the compiler explores
 // it in and took it over, on a path that does not pass through the pushes.
 #![recursion_limit = "256"]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
 
 // Re-exported so front-end binaries (e.g. `vta-enclave`, which only depends
 // on this crate) can install the rustls aws-lc-rs CryptoProvider at startup

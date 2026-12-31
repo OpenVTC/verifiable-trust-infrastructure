@@ -28,7 +28,8 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 use trust_tasks_rs::validate::ValidatedPayload;
 use vta_cli_common::render::{
-    BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name, is_json_output, print_json,
+    BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name, is_json_output, json_for_terminal, print_data,
+    print_json,
 };
 use vta_cli_common::{tell, tell_err};
 use vta_sdk::session::TransportChoice;
@@ -266,11 +267,7 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
             );
             let text = format!("{}\n", serde_json::to_string_pretty(&m)?);
             let Some(path) = out else {
-                // This program's own file, to redirect or copy: as written.
-                #[allow(clippy::print_stdout)]
-                {
-                    print!("{text}");
-                }
+                print_data(&json_for_terminal(&text));
                 return Ok(());
             };
             if path.exists() && !force {

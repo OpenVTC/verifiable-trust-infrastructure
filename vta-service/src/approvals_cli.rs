@@ -223,7 +223,7 @@ pub async fn run_policy_list(config_path: Option<PathBuf>, show_module: bool) ->
     let policies = storage::list_policies(&ks).await?;
 
     if vta_cli_common::render::is_json_output() {
-        println!("{}", serde_json::to_string_pretty(&policies)?);
+        vta_cli_common::render::print_json(&policies)?;
         return Ok(());
     }
     if policies.is_empty() {

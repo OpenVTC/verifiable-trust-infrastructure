@@ -52,14 +52,15 @@ fn put_list(obj: &mut Map<String, Value>, key: &str, values: &[String]) {
 /// A member printed as text: a string as it is, an object by its `id`, else
 /// compact JSON.
 fn text(v: &Value) -> String {
+    use crate::render::shown;
     match v {
-        Value::String(s) => s.clone(),
+        Value::String(s) => shown(s),
         Value::Null => "-".into(),
         Value::Object(o) => o
             .get("id")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| v.to_string()),
+            .map(shown)
+            .unwrap_or_else(|| shown(&v.to_string())),
         Value::Array(a) => a.iter().map(text).collect::<Vec<_>>().join(", "),
         other => other.to_string(),
     }
@@ -518,7 +519,10 @@ pub async fn cmd_export(client: &VtaClient, out: &Path, options: ExportOptions) 
             let request = payload("hcp/export/initiate", Value::Object(options.payload()))?;
             let mut progress = |p: TransferProgress| {
                 if !is_json_output() {
-                    eprint!("\r{DIM}chunk {}/{}{RESET}", p.chunks_done, p.chunks_total);
+                    crate::render::write_stderr(&format!(
+                        "\r{DIM}chunk {}/{}{RESET}",
+                        p.chunks_done, p.chunks_total
+                    ));
                 }
             };
             let bytes = client.hcp_export_chunked(&request, &mut progress).await?;
@@ -562,7 +566,10 @@ pub async fn cmd_import(
     let response = if chunked {
         let mut progress = |p: TransferProgress| {
             if !is_json_output() {
-                eprint!("\r{DIM}chunk {}/{}{RESET}", p.chunks_done, p.chunks_total);
+                crate::render::write_stderr(&format!(
+                    "\r{DIM}chunk {}/{}{RESET}",
+                    p.chunks_done, p.chunks_total
+                ));
             }
         };
         let r = client
