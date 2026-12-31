@@ -669,10 +669,11 @@ fn management_client_warning(
 /// advice after a command that has already succeeded.
 const MANAGEMENT_CLIENT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// After `acl create` or `acl change-role` wrote `entry`: if it is an admin
-/// unrestricted in scope, ask the VTA whether that leaves the HCP Management
-/// Client undecided, and say so on stderr. `acl update --contexts` cannot send
-/// an empty list, so it makes no such admin.
+/// After `acl create` wrote `entry`: if it is an admin unrestricted in scope,
+/// ask the VTA whether that leaves the HCP Management Client undecided, and say
+/// so on stderr. Only `acl create` asks: `acl/change-role/0.3` carries the act
+/// scope across (the VTA refuses a promotion that would widen it), and
+/// `acl update --contexts` cannot send an empty list.
 ///
 /// The question is a Trust Task the VTA serves over TSP or DIDComm only, so a
 /// REST session is refused it and gets no warning. So is a VTA without HCP. No
@@ -885,8 +886,6 @@ pub async fn cmd_acl_change_role(
         from_role,
         format_role(&entry.role, &entry.allowed_contexts)
     );
-    // Promoting an entry with no contexts to admin makes it unrestricted.
-    warn_if_management_client_unnamed(client, &entry).await;
     Ok(())
 }
 
