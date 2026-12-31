@@ -459,9 +459,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // A read of the identity's log and custodian records; changes nothing.
     (trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2, ReadOnly),
-    // Every request signs again and records again (vta/dids/attest/0.1, *A
+    // Every request signs again and records again (vta/dids/attest, *A
     // repeated request*): a second execution leaves a second record.
     (trust_tasks::TASK_VTA_DIDS_ATTEST_0_1, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_ATTEST_0_2, Keyed),
     // As create: a preview writes only a plan (a repeat supersedes it, and the
     // sweep destroys the first plan's successor key), and an apply spends its
     // plan, so a repeat cannot append a second entry: it resumes the same one
@@ -724,6 +725,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_6, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_7, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_8, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_9, RetrySafe),
     // ── Member events engine (`vta/pcs/member/*`) ───────────────────────
     // Each request draws fresh blinding state and replaces the last for its classes, so a
     // retry must get the original document, whose answer the kept state unblinds.

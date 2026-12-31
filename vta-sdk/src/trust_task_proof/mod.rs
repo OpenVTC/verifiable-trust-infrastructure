@@ -27,6 +27,7 @@
 //! returns the proven signer precisely so the caller can make that comparison
 //! itself. A proof by somebody else's key verifies perfectly well.
 
+pub mod method_key;
 #[cfg(test)]
 mod mldsa_vectors_tests;
 pub mod proof_set;
@@ -35,6 +36,9 @@ pub mod verify;
 pub mod vm_resolver;
 
 pub use crate::did_refresh::{FRESH_RESOLVE_MIN_INTERVAL, evict_for_fresh_resolve, resolve_for_vm};
+pub use method_key::{
+    MethodKeyType, UnreadableMethodKey, method_key_type, method_key_type_of_json,
+};
 pub use proof_set::{
     ProofSetError, VerifiedProofSet, accept_all, proof_set, proof_signer_did, require_suites,
     verify_one, verify_proof_set,

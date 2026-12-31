@@ -143,11 +143,10 @@ pub fn select_initial_transport(resolved: &ResolvedVta) -> InitialChoice {
 /// `force_transport`: `Some(Protocol::Tsp)` forces TSP;
 /// `Some(Protocol::Rest)` forces REST; `Some(Protocol::DidComm)` forces
 /// DIDComm; `None` lets [`select_initial_transport`] auto-pick.
-/// The forced choice is honoured only when the requested transport is
-/// actually advertised; otherwise the runner quietly falls back to
-/// auto-pick. Forcing pins the run to that one leg — the auto-picked TSP
-/// path degrades to DIDComm/REST on a pre-auth failure, a forced one does
-/// not.
+/// Forcing pins the run to that one leg: when the VTA's DID document does not
+/// advertise it, or the leg fails, the run fails and no other transport is
+/// tried. Only the auto-picked TSP path degrades to DIDComm or REST, on a
+/// pre-auth failure.
 ///
 /// # Transport ranking and degradation
 ///
@@ -202,6 +201,87 @@ pub async fn run_connection_test(
         }
     };
 
+    run_resolved(
+        intent,
+        vta_did,
+        resolved,
+        setup_did,
+        setup_privkey_mb,
+        ask,
+        force_transport,
+        tx,
+    )
+    .await;
+}
+
+/// The transport a run starts on. A forced one pins the run to that single leg,
+/// hence the `*Only` variants, which carry no fallback; `Err` names a forced
+/// transport the document does not advertise.
+fn choose_transport(
+    resolved: &ResolvedVta,
+    force_transport: Option<Protocol>,
+) -> Result<InitialChoice, Protocol> {
+    let Some(forced) = force_transport else {
+        return Ok(select_initial_transport(resolved));
+    };
+    let (advertised, only) = match forced {
+        Protocol::Tsp => (resolved.tsp_mediator_did.is_some(), InitialChoice::TspOnly),
+        Protocol::DidComm => (resolved.mediator_did.is_some(), InitialChoice::DIDCommOnly),
+        Protocol::Rest => (resolved.rest_url.is_some(), InitialChoice::RestOnly),
+    };
+    if advertised { Ok(only) } else { Err(forced) }
+}
+
+/// End a run on which no transport can be tried: every check left is skipped,
+/// and `failure` is what the operator reads.
+fn end_without_transport(
+    enum_detail: String,
+    forced: Option<Protocol>,
+    failure: String,
+    tx: &UnboundedSender<VtaEvent>,
+) {
+    let _ = tx.send(VtaEvent::CheckDone(
+        DiagCheck::EnumerateServices,
+        DiagStatus::Failed(enum_detail),
+    ));
+    for (check, protocol) in [
+        (DiagCheck::AuthenticateTSP, Protocol::Tsp),
+        (DiagCheck::AuthenticateDIDComm, Protocol::DidComm),
+        (DiagCheck::AuthenticateREST, Protocol::Rest),
+    ] {
+        let why = match forced {
+            Some(forced) if forced != protocol => {
+                format!("only {} was asked for", forced.label())
+            }
+            _ => format!("no {} endpoint", protocol.label()),
+        };
+        let _ = tx.send(VtaEvent::CheckDone(check, DiagStatus::Skipped(why)));
+    }
+    for check in [
+        DiagCheck::VerifyAuthorization,
+        DiagCheck::ListWebvhServers,
+        DiagCheck::ProvisionIntegration,
+    ] {
+        let _ = tx.send(VtaEvent::CheckDone(
+            check,
+            DiagStatus::Skipped("no transport".into()),
+        ));
+    }
+    let _ = tx.send(VtaEvent::Failed(failure));
+}
+
+/// [`run_connection_test`] once the VTA's DID document is read.
+#[allow(clippy::too_many_arguments)]
+async fn run_resolved(
+    intent: VtaIntent,
+    vta_did: String,
+    resolved: ResolvedVta,
+    setup_did: String,
+    setup_privkey_mb: String,
+    ask: ProvisionAsk,
+    force_transport: Option<Protocol>,
+    tx: UnboundedSender<VtaEvent>,
+) {
     // ── 2. Enumerate ──────────────────────────────────────────────────
     let _ = tx.send(VtaEvent::CheckStart(DiagCheck::EnumerateServices));
     let rest_url = resolved.rest_url.clone();
@@ -214,55 +294,30 @@ pub async fn run_connection_test(
         yes_no(rest_url.is_some()),
         yes_no(mediator_did_opt.is_some()),
     );
-    let auto_choice = select_initial_transport(&resolved);
-
-    // A forced transport pins the run to that single leg — hence the
-    // `*Only` variants, which carry no fallback. Honoured only when the
-    // requested transport is actually advertised.
-    let choice = match force_transport {
-        Some(Protocol::Tsp) if tsp_mediator_did_opt.is_some() => InitialChoice::TspOnly,
-        Some(Protocol::Rest) if rest_url.is_some() => InitialChoice::RestOnly,
-        Some(Protocol::DidComm) if mediator_did_opt.is_some() => InitialChoice::DIDCommOnly,
-        _ => auto_choice,
+    let choice = match choose_transport(&resolved, force_transport) {
+        Ok(InitialChoice::Neither) => {
+            end_without_transport(
+                enum_detail,
+                None,
+                "VTA DID document advertises no usable transport — no `#tsp` \
+                 service, no DIDComm mediator endpoint, and no REST endpoint. \
+                 Use the offline sealed-handoff flow."
+                    .into(),
+                &tx,
+            );
+            return;
+        }
+        Ok(choice) => choice,
+        Err(forced) => {
+            let label = forced.label();
+            let failure = format!(
+                "{label} was asked for, and the VTA's DID document advertises no \
+                 {label} endpoint ({enum_detail}). No other transport was tried."
+            );
+            end_without_transport(enum_detail, Some(forced), failure, &tx);
+            return;
+        }
     };
-
-    if matches!(choice, InitialChoice::Neither) {
-        let _ = tx.send(VtaEvent::CheckDone(
-            DiagCheck::EnumerateServices,
-            DiagStatus::Failed(enum_detail),
-        ));
-        let _ = tx.send(VtaEvent::CheckDone(
-            DiagCheck::AuthenticateTSP,
-            DiagStatus::Skipped("no TSP endpoint".into()),
-        ));
-        let _ = tx.send(VtaEvent::CheckDone(
-            DiagCheck::AuthenticateDIDComm,
-            DiagStatus::Skipped("no DIDComm endpoint".into()),
-        ));
-        let _ = tx.send(VtaEvent::CheckDone(
-            DiagCheck::AuthenticateREST,
-            DiagStatus::Skipped("no REST endpoint".into()),
-        ));
-        let _ = tx.send(VtaEvent::CheckDone(
-            DiagCheck::VerifyAuthorization,
-            DiagStatus::Skipped("no transport".into()),
-        ));
-        let _ = tx.send(VtaEvent::CheckDone(
-            DiagCheck::ListWebvhServers,
-            DiagStatus::Skipped("no transport".into()),
-        ));
-        let _ = tx.send(VtaEvent::CheckDone(
-            DiagCheck::ProvisionIntegration,
-            DiagStatus::Skipped("no transport".into()),
-        ));
-        let _ = tx.send(VtaEvent::Failed(
-            "VTA DID document advertises no usable transport — no `#tsp` \
-             service, no DIDComm mediator endpoint, and no REST endpoint. \
-             Use the offline sealed-handoff flow."
-                .into(),
-        ));
-        return;
-    }
     let _ = tx.send(VtaEvent::CheckDone(
         DiagCheck::EnumerateServices,
         DiagStatus::Ok(enum_detail),
@@ -828,6 +883,65 @@ mod tests {
             tsp_mediator_did: tsp.map(str::to_string),
             mediator_did: mediator_did.map(str::to_string),
             rest_url: rest_url.map(str::to_string),
+        }
+    }
+
+    /// A forced transport is the only one tried. Where the document does not
+    /// advertise it, the run fails and says so, whatever else is advertised.
+    #[tokio::test]
+    async fn a_forced_transport_that_is_not_advertised_ends_the_run() {
+        for (missing, forced) in [Protocol::Tsp, Protocol::DidComm, Protocol::Rest]
+            .into_iter()
+            .enumerate()
+        {
+            let mut has = [Some(TSP_MEDIATOR), Some(MEDIATOR), Some(REST)];
+            has[missing] = None;
+            for vta in [resolved(has[0], has[1], has[2]), resolved(None, None, None)] {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                run_resolved(
+                    VtaIntent::AdminOnly,
+                    vta.vta_did.clone(),
+                    vta,
+                    "did:key:z6MkSetup".into(),
+                    "zNotAKey".into(),
+                    ProvisionAsk::did_host_http("ctx", "https://self.test".to_string()),
+                    Some(forced),
+                    tx,
+                )
+                .await;
+                let mut failed = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        VtaEvent::Failed(reason) => failed.push(reason),
+                        VtaEvent::CheckDone(_, DiagStatus::Ok(what)) => panic!("{what}"),
+                        VtaEvent::CheckStart(c) if c != DiagCheck::EnumerateServices => {
+                            panic!("{forced:?} was forced, {} was started", c.label())
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(failed.len(), 1, "{forced:?}: {failed:?}");
+                assert!(
+                    failed[0].starts_with(&format!("{} was asked for", forced.label())),
+                    "{}",
+                    failed[0]
+                );
+            }
+        }
+    }
+
+    /// An advertised transport that is forced is chosen without a fallback, and
+    /// without a forced one the document decides.
+    #[test]
+    fn a_forced_transport_has_no_fallback() {
+        let vta = resolved(Some(TSP_MEDIATOR), Some(MEDIATOR), Some(REST));
+        for (forced, choice) in [
+            (Some(Protocol::Tsp), InitialChoice::TspOnly),
+            (Some(Protocol::DidComm), InitialChoice::DIDCommOnly),
+            (Some(Protocol::Rest), InitialChoice::RestOnly),
+            (None, InitialChoice::TspDIDCommAndRest),
+        ] {
+            assert_eq!(choose_transport(&vta, forced), Ok(choice));
         }
     }
 

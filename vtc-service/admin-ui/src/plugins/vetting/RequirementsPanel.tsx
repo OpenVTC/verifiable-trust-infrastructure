@@ -170,6 +170,7 @@ export function RequirementsPanel() {
           criterion={editingCriterion}
           existingIds={rows.map((c) => c.id)}
           statementTypes={statementTypes.data ?? []}
+          hiddenVetting={editing.kind === "edit" && Boolean(hidden.get(editing.id))}
           onDone={() => setEditing({ kind: "none" })}
         />
       )}
@@ -212,7 +213,7 @@ function CriterionCard({
 }) {
   const titleId = `criterion-${criterion.id}`;
   const vetting = criterion.vetting ?? null;
-  const problems = vetting ? validateRequirements(vetting) : [];
+  const problems = vetting ? validateRequirements(vetting, hidden !== null) : [];
   const requirements: VettingRequirements | null =
     vetting && problems.length === 0 ? vetting : null;
 

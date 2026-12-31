@@ -385,7 +385,6 @@ async fn conventions_6_2_only_a_step_up_bound_to_the_plan_marks_it() {
             "",
             &caller,
             &caller,
-            false,
             STEP_UP_TARGET_ACR,
             vec!["did-signed".into()],
             STEP_UP_TTL_SECS,

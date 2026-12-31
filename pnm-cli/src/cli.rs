@@ -4555,6 +4555,14 @@ pub(crate) enum DidMgmtCommands {
         #[command(subcommand)]
         command: DidMgmtAgentNameCommands,
     },
+    /// Add a key to a role, retire one, or revoke one that may have leaked.
+    ///
+    /// To replace a key of a service that holds this DID's keys itself, such as
+    /// a VTC: `add` the new key, let the service take it, `retire` the old one.
+    RoleKeys {
+        #[command(subcommand)]
+        command: crate::commands::role_keys::RoleKeyCommands,
+    },
     /// Rotate a role's key, and follow a rotation that waits for a service.
     ///
     /// A service that uses an identity (a trust registry, did-hosting, a
@@ -5234,6 +5242,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
             // `WebvhCommands` equivalent to bridge into.
             DidMgmtCommands::AgentNames { .. } => {
                 unreachable!("agent-names is dispatched before the legacy bridge")
+            }
+            DidMgmtCommands::RoleKeys { .. } => {
+                unreachable!("role-keys is dispatched before the legacy bridge")
             }
             DidMgmtCommands::KeyChanges { .. } => {
                 unreachable!("key-changes is dispatched before the legacy bridge")
@@ -6377,6 +6388,22 @@ pub(crate) enum AclCommands {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Lift the suspension of an entry whose writer is gone
+    /// (`acl/suspended/re-establish`, VTI-ACL-077). Shows the entry, who wrote
+    /// it and until when this is possible, then asks; without a terminal it
+    /// needs `--yes`. The entry is unchanged, and you become its writer: it is
+    /// suspended again if your own entry is removed.
+    #[command(name = "re-establish")]
+    Reestablish {
+        /// DID of the suspended entry
+        did: String,
+        /// Optional rationale, recorded in the audit log.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Re-establish without asking.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 /// `pnm consent …` — answer a consent request this VTA raised, as an approver.
@@ -7447,6 +7474,13 @@ mod bootstrap_connect_flag_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn acl_reestablish_names_one_entry() {
+        let args = ["pnm", "acl", "re-establish", "did:key:zService", "--yes"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(&args[..3]).is_err());
     }
 
     #[test]

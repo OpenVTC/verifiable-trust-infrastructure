@@ -197,7 +197,9 @@ pub enum HcpError {
         retry_after: std::time::Duration,
     },
     /// The VTA answered with something this client cannot use: a reply from
-    /// another party, a next step it cannot follow, a grant with no token.
+    /// another party, a refusal the VTA did not sign, a next step it cannot
+    /// follow, a grant with no token. It changes nothing: the request counts as
+    /// unanswered.
     #[error("{0}")]
     UnexpectedReply(String),
     /// The exchange failed on the transport: no answer came. Not retried here

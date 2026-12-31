@@ -61,6 +61,15 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"role_binding:",
             segments: &[Segment::hidden_rest()],
         },
+        // `role_revoked:<preview id>`: the keys a published revocation for
+        // compromise revoked and whose holders are still to be told
+        // (VTI-VTA-063), written by the activation that revokes their records
+        // and removed once the holders' notice is on record. Scanned whole.
+        Family {
+            name: "role_revoked",
+            head: b"role_revoked:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `role_schedule:<key id>`: a key's place in a planned rotation
         // (`vta/dids/keys/rotate`, CONVENTIONS §10.2) — staged until the
         // switch, or retiring from it — beside its custodian record, so a

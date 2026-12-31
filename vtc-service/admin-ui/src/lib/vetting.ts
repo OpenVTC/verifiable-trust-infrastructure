@@ -391,6 +391,13 @@ const isCount = (v: unknown): v is number =>
 const isStringArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((s) => typeof s === "string");
 
+/** The most credentials one application may carry, and so the most statements
+ *  a criterion can ask for. */
+const MAX_STATEMENTS = 32;
+
+/** The most statements one hidden-vetting proof may carry. */
+const MAX_HIDDEN_STATEMENTS = 64;
+
 const ROLE = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const TOKEN = /^[a-z][a-zA-Z0-9]*$/;
 
@@ -403,9 +410,10 @@ const DURATION_NAMES = {
 /**
  * Every problem with a `vetting` requirements object, as sentences an admin can
  * act on; empty when the daemon would accept it (bar the endorsement-type
- * registration only the daemon can check).
+ * registration only the daemon can check). With `hiddenVetting` on, the
+ * number of statements has the limit of one proof instead.
  */
-export function validateRequirements(value: unknown): string[] {
+export function validateRequirements(value: unknown, hiddenVetting = false): string[] {
   if (!isObject(value)) {
     return ["The vetting requirements must be an object."];
   }
@@ -435,6 +443,14 @@ export function validateRequirements(value: unknown): string[] {
       v.minStatements === 0
         ? "Require at least 1 statement. A criterion that needs no vetting should have no vetting requirements."
         : "Set minStatements to a whole number of at least 1.",
+    );
+  } else if (hiddenVetting && v.minStatements > MAX_HIDDEN_STATEMENTS) {
+    problems.push(
+      `Require at most ${MAX_HIDDEN_STATEMENTS} statements. A hidden-vetting proof carries at most ${MAX_HIDDEN_STATEMENTS}, so nobody can present ${v.minStatements}.`,
+    );
+  } else if (!hiddenVetting && v.minStatements > MAX_STATEMENTS) {
+    problems.push(
+      `Require at most ${MAX_STATEMENTS} statements. An application carries at most ${MAX_STATEMENTS} credentials, so nobody can present ${v.minStatements}.`,
     );
   }
 
@@ -917,6 +933,7 @@ export interface CriterionProblems {
 export function criterionProblems(
   draft: CriterionDraft,
   existingIds: readonly string[] = [],
+  hiddenVetting = false,
 ): CriterionProblems {
   const problems: CriterionProblems = { requirements: [] };
   const id = draft.id.trim();
@@ -954,7 +971,10 @@ export function criterionProblems(
   }
 
   if (draft.vets) {
-    problems.requirements = validateRequirements(draftToRequirements(draft.requirements));
+    problems.requirements = validateRequirements(
+      draftToRequirements(draft.requirements),
+      hiddenVetting,
+    );
   }
   return problems;
 }

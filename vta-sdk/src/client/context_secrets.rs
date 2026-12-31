@@ -204,6 +204,24 @@ impl<'a> ReleasedKey<'a> {
     pub fn private_key_zeroizing(&self) -> zeroize::Zeroizing<String> {
         zeroize::Zeroizing::new(self.secret.private_key_multibase().to_owned())
     }
+
+    /// Whether this is the key `held` is: the same id and the same public key.
+    pub(crate) fn is(&self, held: &HeldKey<'_>) -> bool {
+        if self.key_id() != held.key_id {
+            return false;
+        }
+        if self.private_key_multibase() == held.private_key_multibase {
+            return true;
+        }
+        let own = key_pair(&wire_name(self.key_type()), self.private_key_multibase());
+        match (own, held.key_pair()) {
+            (Ok(own), Ok(held)) => {
+                own.get_key_type() == held.get_key_type()
+                    && own.get_public_bytes() == held.get_public_bytes()
+            }
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for ReleasedKey<'_> {
@@ -230,19 +248,20 @@ impl std::fmt::Debug for ReleasedKey<'_> {
 /// resolved document** (2.0 producer item 6): opening checks only that each
 /// `keyId` is a DID URL under the DID, named once. Then the holder's own
 /// duties: on a higher [`Self::bundle_version`] than the one it holds, destroy
-/// every key of the DID this release shows to be withdrawn, and no other
-/// (item 7, [`Self::shows_withdrawn`]); install the keys in key storage and
-/// drop this, never keeping or writing the cleartext elsewhere (item 8).
+/// every key of the DID this release shows to be withdrawn, and no other, unless
+/// the release is incomplete (item 7, [`Self::withdrawn`]); install the keys in
+/// key storage and drop this, never keeping or writing the cleartext elsewhere
+/// (item 8).
 ///
 /// **Holder of record.** The answer does not say whether this caller is the
 /// DID's holder of record: the VTA releases `staged` and `retiring` keys to the
 /// holder of record only, and `active` keys alone to any other entitled caller.
 /// A release carrying a `staged` or `retiring` key was made to the holder of
 /// record ([`Self::shows_holder_of_record`]), and every key it does not carry
-/// is withdrawn; one carrying only `active` keys, or none, may have been made
-/// to either, and shows only which keys are `active`. `bundleVersion` is kept
-/// over the DID's whole key set, so it can rise while this caller's keys and
-/// `bundleDigest` stay the same.
+/// is withdrawn, unless the release is incomplete; one carrying only `active`
+/// keys, or none, may have been made to either, and shows only which keys are
+/// `active`. `bundleVersion` is kept over the DID's whole key set, so it can
+/// rise while this caller's keys and `bundleDigest` stay the same.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ContextSecretsRelease {
@@ -262,7 +281,7 @@ impl ContextSecretsRelease {
     ///
     /// The route without the feature: `DetachedTrustTasks` with a VTA key of
     /// the test's own, its reply signed with it (see this crate's tests).
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_cleartext_for_tests(secrets: ContextSecretsSealed) -> Result<Self, VtaError> {
         let digest = secrets
             .bundle_digest()
@@ -307,24 +326,66 @@ impl ContextSecretsRelease {
         })
     }
 
-    /// Whether this release — newer than the one the key was loaded from (a
-    /// higher [`Self::bundle_version`]; the caller compares) — shows the key
-    /// `key_id`, held as `held_as`, to be withdrawn, so the holder destroys it
-    /// at once (2.0 producer item 7). A key it carries is not. A key it does
-    /// not carry is withdrawn when the release was made to the holder of record
-    /// ([`Self::shows_holder_of_record`]) — a `retiring` key before its
-    /// `holdUntil` included — and otherwise only when held as `active`: a
-    /// `staged` or `retiring` key missing from such a release shows nothing,
-    /// and a `retiring` key is kept, to decrypt only, until its `holdUntil`.
+    /// The keys of `held` that this release shows to be withdrawn, for the
+    /// holder to destroy at once (2.0 producer item 7) — or, as the error, that
+    /// the release is **incomplete** and shows nothing (2.0 "An incomplete
+    /// bundle"). Call it before installing or destroying anything, for a release
+    /// whose [`bundle_version`](Self::bundle_version) is higher than the one
+    /// held; one with a lower version is not installed at all. The caller
+    /// compares the versions.
     ///
-    /// `key_id` must be spelled exactly as [`ReleasedKey::key_id`] returned it
-    /// (the absolute DID URL): any other spelling, such as a relative `#key-1`,
-    /// reads as missing.
-    pub fn shows_withdrawn(&self, key_id: &str, held_as: ReleasedKeyState) -> bool {
-        if self.keys().any(|k| k.key_id() == key_id) {
-            return false;
+    /// `held` is every key the holder has of this DID, each in the state it is
+    /// held in, and `document` the DID's document **resolved afresh**, not from
+    /// a cache. Pass `None` when it could not be resolved or verified, or is
+    /// older than one already acted on: any key the release would withdraw then
+    /// makes it incomplete.
+    ///
+    /// A key the release carries, in any state, is not withdrawn. The same key
+    /// means the same id **and** the same public key. One it does not carry is
+    /// withdrawn when the release was made to the holder of record
+    /// ([`Self::shows_holder_of_record`]), a `retiring` key before its
+    /// `holdUntil` included, and otherwise only when held as `active`. But while
+    /// the document still lists such a key under a verification relationship,
+    /// and does not mark it `revoked`, others encrypt to it and accept its
+    /// signatures: then the release lacks it by a fault or an unfinished change,
+    /// and is incomplete.
+    ///
+    /// What ends a key whatever a release carries is not decided here: a
+    /// verified `revoke` notice, a revocation in the DID's log, and
+    /// [`VtaError::ContextKeysWithdrawn`].
+    pub fn withdrawn<'k, 'a>(
+        &self,
+        held: &'k [HeldKey<'a>],
+        document: Option<&serde_json::Value>,
+    ) -> Result<Vec<&'k HeldKey<'a>>, IncompleteRelease> {
+        let did = self.did();
+        let document =
+            document.filter(|d| d.get("id").and_then(serde_json::Value::as_str) == Some(did));
+        let to_holder_of_record = self.shows_holder_of_record();
+        let left_out: Vec<&'k HeldKey<'a>> = held
+            .iter()
+            .filter(|k| to_holder_of_record || matches!(k.state, ReleasedKeyState::Active))
+            .filter(|k| !self.carries(k))
+            .collect();
+        let missing: Vec<String> = left_out
+            .iter()
+            .filter(|k| document.is_none_or(|d| !k.listed_under(did, d).is_empty()))
+            .map(|k| k.key_id.to_string())
+            .collect();
+        if missing.is_empty() {
+            Ok(left_out)
+        } else {
+            Err(IncompleteRelease {
+                bundle_version: self.bundle_version(),
+                missing,
+                document_resolved: document.is_some(),
+            })
         }
-        self.shows_holder_of_record() || matches!(held_as, ReleasedKeyState::Active)
+    }
+
+    /// Whether the release carries `held`, in any state.
+    pub(crate) fn carries(&self, held: &HeldKey<'_>) -> bool {
+        self.keys().any(|k| k.is(held))
     }
 
     /// The released keys, in the order sealed, each with its state.
@@ -388,6 +449,174 @@ impl ContextSecretsRelease {
     }
 }
 
+/// A key a holder has, as it tells [`ContextSecretsRelease::withdrawn`].
+/// `Debug` never prints the private key.
+pub struct HeldKey<'a> {
+    /// The key's id as the release that brought it spelled it
+    /// ([`ReleasedKey::key_id`], the absolute DID URL). A relative `#key-1`
+    /// reads as another key.
+    pub key_id: &'a str,
+    /// What the key is.
+    pub key_type: &'a crate::keys::KeyType,
+    /// The private key, multibase, from which the public one is derived.
+    pub private_key_multibase: &'a str,
+    /// The state it is held in.
+    pub state: ReleasedKeyState,
+}
+
+impl HeldKey<'_> {
+    fn key_pair(&self) -> Result<affinidi_secrets_resolver::secrets::Secret, String> {
+        key_pair(&wire_name(self.key_type), self.private_key_multibase)
+    }
+
+    /// The public key, multibase. `None` when the private one cannot be read.
+    #[cfg(feature = "integration")]
+    pub(crate) fn public(&self) -> Option<String> {
+        self.key_pair().ok()?.get_public_keymultibase().ok()
+    }
+
+    /// Whether `method` is this very key: its id, and its public key. A method
+    /// or a private key that cannot be read counts by its id alone: listed, the
+    /// key is not withdrawn, and marked `revoked`, it is not used.
+    fn is(&self, did: &str, method: &serde_json::Value) -> bool {
+        method
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| names(did, id, self.key_id))
+            && self.key_pair().map_or(true, |pair| {
+                !matches!(method_carries(method, &pair), Carries::Another(_))
+            })
+    }
+
+    /// The verification relationships `document` lists this key under, without
+    /// marking it `revoked` (DID key-role conventions §9.1).
+    pub(crate) fn listed_under(
+        &self,
+        did: &str,
+        document: &serde_json::Value,
+    ) -> Vec<&'static str> {
+        RELATIONSHIPS
+            .into_iter()
+            .filter(|relationship| {
+                let listed = document
+                    .get(*relationship)
+                    .and_then(serde_json::Value::as_array);
+                listed.into_iter().flatten().any(|item| {
+                    let method = match item.as_str() {
+                        Some(id) if names(did, id, self.key_id) => {
+                            match find_verification_method(document, did, self.key_id) {
+                                Some(method) => method,
+                                // Referred to and not defined: not comparable.
+                                None => return true,
+                            }
+                        }
+                        Some(_) => return false,
+                        None => item,
+                    };
+                    self.is(did, method) && !marked_revoked(method)
+                })
+            })
+            .collect()
+    }
+
+    /// Whether `document` marks this key `revoked`, in `verificationMethod` or
+    /// embedded in a verification relationship. The key is known by its public
+    /// key, under any id; where that cannot be compared, by its id.
+    #[cfg(feature = "integration")]
+    pub(crate) fn revoked_in(&self, did: &str, document: &serde_json::Value) -> bool {
+        let pair = self.key_pair();
+        let names_it = |method: &serde_json::Value| {
+            let id = method.get("id").and_then(serde_json::Value::as_str);
+            id.is_some_and(|id| names(did, id, self.key_id))
+        };
+        RELATIONSHIPS
+            .into_iter()
+            .chain(["verificationMethod"])
+            .filter_map(|list| document.get(list)?.as_array())
+            .flatten()
+            .filter(|method| marked_revoked(method))
+            .any(|method| match &pair {
+                Ok(pair) => match method_carries(method, pair) {
+                    Carries::Yes => true,
+                    Carries::Another(_) => false,
+                    Carries::Unreadable(_) => names_it(method),
+                },
+                Err(_) => names_it(method),
+            })
+    }
+}
+
+impl std::fmt::Debug for HeldKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldKey")
+            .field("key_id", &self.key_id)
+            .field("key_type", &self.key_type)
+            .field("private_key_multibase", &"<redacted>")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// A release that leaves out keys the holder still needs
+/// ([`ContextSecretsRelease::withdrawn`]).
+///
+/// With one, the holder (2.0 "An incomplete bundle"): destroys no key and
+/// changes the state of none because of it; does not record its
+/// `bundleVersion` as loaded, nor answer `vta/contexts/secrets/adopted`; tells
+/// its operator which keys are missing, and asks again after a delay; and
+/// installs the `active` keys it carries beside those held, each checked first
+/// ([`ContextSecretsRelease::check_against`]). Only the operator can confirm
+/// that a missing key is withdrawn: no message does, and no number of repeated
+/// answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IncompleteRelease {
+    /// The release's `bundleVersion`, not to be recorded as loaded.
+    pub bundle_version: u64,
+    /// The ids of the keys it lacks.
+    pub missing: Vec<String>,
+    /// `false` when the DID's document was not at hand: the release may be
+    /// complete, which only the document can show.
+    pub document_resolved: bool,
+}
+
+impl std::fmt::Display for IncompleteRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the VTA's release (bundleVersion {}) is incomplete: it does not carry {}, which {}",
+            self.bundle_version,
+            self.missing.join(", "),
+            if self.document_resolved {
+                "the DID's document still lists"
+            } else {
+                "may still be in use, as the DID's current document could not be read"
+            }
+        )
+    }
+}
+
+impl std::error::Error for IncompleteRelease {}
+
+/// The verification relationships of a DID document.
+const RELATIONSHIPS: [&str; 5] = [
+    "authentication",
+    "assertionMethod",
+    "keyAgreement",
+    "capabilityInvocation",
+    "capabilityDelegation",
+];
+
+/// Whether `id`, absolute or relative to `did`, names `key_id`.
+fn names(did: &str, id: &str, key_id: &str) -> bool {
+    id == key_id || (id.starts_with('#') && key_id.strip_prefix(did) == Some(id))
+}
+
+/// Whether a verification method carries the `revoked` mark.
+fn marked_revoked(method: &serde_json::Value) -> bool {
+    method.get("revoked").is_some_and(|at| !at.is_null())
+}
+
 /// The verification method `key_id` names in `document`: under
 /// `verificationMethod`, or embedded in a verification relationship, its `id`
 /// absolute or relative to `did`.
@@ -396,50 +625,29 @@ fn find_verification_method<'d>(
     did: &str,
     key_id: &str,
 ) -> Option<&'d serde_json::Value> {
-    const HOLDERS: [&str; 6] = [
-        "verificationMethod",
-        "authentication",
-        "assertionMethod",
-        "keyAgreement",
-        "capabilityInvocation",
-        "capabilityDelegation",
-    ];
-    let names = |m: &serde_json::Value| {
-        m.get("id")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|id| {
-                id == key_id || (id.starts_with('#') && key_id.strip_prefix(did) == Some(id))
-            })
-    };
-    HOLDERS
-        .iter()
-        .filter_map(|h| document.get(*h).and_then(serde_json::Value::as_array))
+    std::iter::once("verificationMethod")
+        .chain(RELATIONSHIPS)
+        .filter_map(|h| document.get(h).and_then(serde_json::Value::as_array))
         .flatten()
         .filter(|m| m.is_object())
-        .find(|m| names(m))
+        .find(|m| {
+            m.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| names(did, id, key_id))
+        })
 }
 
-/// Whether the public key derived from `key`'s private key is `method`'s.
-///
-/// One derivation, by the rule the key's `keyType` names: an `x25519` key is
+/// The key pair of `private`, by the rule `key_type` names: an `x25519` key is
 /// its X25519 scalar, never an Ed25519 seed read as one, so what is checked is
 /// exactly what the holder installs.
-fn public_key_matches(key: &ReleasedKey<'_>, method: &serde_json::Value) -> Result<(), VtaError> {
-    use affinidi_secrets_resolver::secrets::{KeyType, Secret};
+fn key_pair(
+    key_type: &str,
+    private: &str,
+) -> Result<affinidi_secrets_resolver::secrets::Secret, String> {
+    use affinidi_secrets_resolver::secrets::Secret;
     use base64::Engine as _;
 
-    let refuse = |why: &str| {
-        VtaError::Protocol(format!(
-            "the released key `{}` does not match its verification method: {why}",
-            key.key_id()
-        ))
-    };
-    let key_type = serde_json::to_value(key.key_type())
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let private = key.private_key_multibase();
-    let derived = if key_type == "mlkem768x25519" {
+    if key_type == "mlkem768x25519" {
         // A bare 32-byte seed under base64url, chosen by `keyType`, never by
         // prefix (2.0 Definitions).
         let seed = private
@@ -451,12 +659,54 @@ fn public_key_matches(key: &ReleasedKey<'_>, method: &serde_json::Value) -> Resu
             })
             .map(zeroize::Zeroizing::new)
             .filter(|s| s.len() == 32)
-            .ok_or_else(|| refuse("an mlkem768x25519 key is not a 32-byte base64url seed"))?;
+            .ok_or("an mlkem768x25519 key is not a 32-byte base64url seed")?;
         Secret::from_mlkem768_x25519_seed(None, seed.as_slice())
     } else {
         Secret::from_multibase(private, None)
     }
-    .map_err(|e| refuse(&format!("cannot derive its public key ({e})")))?;
+    .map_err(|e| format!("cannot derive its public key ({e})"))
+}
+
+/// The name a key type has on the wire.
+fn wire_name(key_type: &impl serde::Serialize) -> String {
+    serde_json::to_value(key_type)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Whether a verification method carries a key's public half.
+enum Carries {
+    Yes,
+    /// It carries another key; why, for a refusal.
+    Another(&'static str),
+    /// It cannot be compared; why, for a refusal.
+    Unreadable(&'static str),
+}
+
+/// Whether the public key derived from `key`'s private key is `method`'s.
+fn public_key_matches(key: &ReleasedKey<'_>, method: &serde_json::Value) -> Result<(), VtaError> {
+    let refuse = |why: &str| {
+        VtaError::Protocol(format!(
+            "the released key `{}` does not match its verification method: {why}",
+            key.key_id()
+        ))
+    };
+    let derived = key_pair(&wire_name(key.key_type()), key.private_key_multibase())
+        .map_err(|why| refuse(&why))?;
+    match method_carries(method, &derived) {
+        Carries::Yes => Ok(()),
+        Carries::Another(why) | Carries::Unreadable(why) => Err(refuse(why)),
+    }
+}
+
+/// Compare `method` with the public half of `derived`.
+fn method_carries(
+    method: &serde_json::Value,
+    derived: &affinidi_secrets_resolver::secrets::Secret,
+) -> Carries {
+    use affinidi_secrets_resolver::secrets::KeyType;
+    use base64::Engine as _;
 
     if let Some(published) = method
         .get("publicKeyMultibase")
@@ -465,74 +715,76 @@ fn public_key_matches(key: &ReleasedKey<'_>, method: &serde_json::Value) -> Resu
         let matches = derived.get_public_keymultibase().ok().as_deref() == Some(published)
             || derived.get_public_multikey().ok().as_deref() == Some(published);
         return if matches {
-            Ok(())
+            Carries::Yes
         } else {
-            Err(refuse(
-                "its public key is not the method's publicKeyMultibase",
-            ))
+            Carries::Another("its public key is not the method's publicKeyMultibase")
         };
     }
-    if let Some(jwk) = method.get("publicKeyJwk") {
-        let member = |k: &str| jwk.get(k).and_then(serde_json::Value::as_str);
-        let coord = |k: &str| {
-            member(k).and_then(|c| {
-                base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(c)
-                    .ok()
-            })
-        };
-        let public = derived.get_public_bytes();
-        // The JWK must name the key's own algorithm (`kty`, and `crv` or
-        // `alg`), not merely carry the same bytes.
-        let matches = match derived.get_key_type() {
-            KeyType::Ed25519 | KeyType::X25519 => {
-                let crv = if derived.get_key_type() == KeyType::Ed25519 {
-                    "Ed25519"
-                } else {
-                    "X25519"
-                };
-                member("kty") == Some("OKP")
-                    && member("crv") == Some(crv)
-                    && coord("x").as_deref() == Some(public)
-            }
-            KeyType::P256 => {
-                // The public bytes are the uncompressed point, `04 ‖ x ‖ y`.
-                let xy = public.strip_prefix(&[0x04]).unwrap_or(public);
-                member("kty") == Some("EC")
-                    && member("crv") == Some("P-256")
-                    && match (coord("x"), coord("y")) {
-                        (Some(x), Some(y)) => [x, y].concat() == xy,
-                        _ => false,
-                    }
-            }
-            kt @ (KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87) => {
-                // An `AKP` JWK (draft-ietf-cose-dilithium): `alg` names the
-                // parameter set, `pub` carries the key.
-                let alg = match kt {
-                    KeyType::MlDsa44 => "ML-DSA-44",
-                    KeyType::MlDsa65 => "ML-DSA-65",
-                    _ => "ML-DSA-87",
-                };
-                member("kty") == Some("AKP")
-                    && member("alg") == Some(alg)
-                    && coord("pub").as_deref() == Some(public)
-            }
-            // No JWK form is read for the KEM keys: a refusal, never a pass.
-            _ => false,
-        };
-        return if matches {
-            Ok(())
-        } else {
-            Err(refuse(
-                "its public key is not the method's publicKeyJwk (or the JWK names another \
-                 algorithm, or one this check does not read: ML-KEM keys are compared only \
-                 by publicKeyMultibase)",
-            ))
-        };
+    let Some(jwk) = method.get("publicKeyJwk") else {
+        return Carries::Unreadable(
+            "the method carries neither publicKeyMultibase nor publicKeyJwk, so it cannot be \
+             compared",
+        );
+    };
+    let member = |k: &str| jwk.get(k).and_then(serde_json::Value::as_str);
+    let coord = |k: &str| {
+        member(k).and_then(|c| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(c)
+                .ok()
+        })
+    };
+    let public = derived.get_public_bytes();
+    // The JWK must name the key's own algorithm (`kty`, and `crv` or
+    // `alg`), not merely carry the same bytes.
+    let matches = match derived.get_key_type() {
+        KeyType::Ed25519 | KeyType::X25519 => {
+            let crv = if derived.get_key_type() == KeyType::Ed25519 {
+                "Ed25519"
+            } else {
+                "X25519"
+            };
+            member("kty") == Some("OKP")
+                && member("crv") == Some(crv)
+                && coord("x").as_deref() == Some(public)
+        }
+        KeyType::P256 => {
+            // The public bytes are the uncompressed point, `04 ‖ x ‖ y`.
+            let xy = public.strip_prefix(&[0x04]).unwrap_or(public);
+            member("kty") == Some("EC")
+                && member("crv") == Some("P-256")
+                && match (coord("x"), coord("y")) {
+                    (Some(x), Some(y)) => [x, y].concat() == xy,
+                    _ => false,
+                }
+        }
+        kt @ (KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87) => {
+            // An `AKP` JWK (draft-ietf-cose-dilithium): `alg` names the
+            // parameter set, `pub` carries the key.
+            let alg = match kt {
+                KeyType::MlDsa44 => "ML-DSA-44",
+                KeyType::MlDsa65 => "ML-DSA-65",
+                _ => "ML-DSA-87",
+            };
+            member("kty") == Some("AKP")
+                && member("alg") == Some(alg)
+                && coord("pub").as_deref() == Some(public)
+        }
+        // No JWK form is read for the KEM keys: a refusal, never a pass.
+        _ => {
+            return Carries::Unreadable(
+                "ML-KEM keys are compared only by publicKeyMultibase, and the method has a \
+                 publicKeyJwk",
+            );
+        }
+    };
+    if matches {
+        Carries::Yes
+    } else {
+        Carries::Another(
+            "its public key is not the method's publicKeyJwk (or the JWK names another algorithm)",
+        )
     }
-    Err(refuse(
-        "the method carries neither publicKeyMultibase nor publicKeyJwk, so it cannot be compared",
-    ))
 }
 
 /// Open the payload of a verified `vta/contexts/secrets/2.0` `#response` with
@@ -818,61 +1070,149 @@ mod tests {
         assert_eq!(keys[0].sdk_key_type(), Some(crate::keys::KeyType::Ed25519));
     }
 
-    /// 2.0 producer item 7 (tf#1686): a newer release shows withdrawn only
-    /// what it can. One carrying a `staged` or `retiring` key was made to the
-    /// holder of record, so every key it does not carry is withdrawn — a
-    /// `retiring` key before its hold included. An all-`active` (or empty)
-    /// release shows only which keys are `active`: a held `active` key it
-    /// leaves out is withdrawn; a held `staged` or `retiring` one is not.
-    #[tokio::test]
-    async fn item_7_destroys_only_what_a_newer_release_shows_withdrawn() {
-        let hold_until = affinidi_time::parse_rfc3339("2027-01-31T00:00:00Z").unwrap();
-        let retiring = ReleasedKeyState::Retiring { hold_until };
-        let gone = format!("{DID}#key-9");
+    /// A release of `secrets` at version 5.
+    fn release(secrets: Value) -> ContextSecretsRelease {
+        let payload = json!({ "did": DID, "bundleVersion": 5, "secrets": secrets });
+        ContextSecretsRelease::from_cleartext_for_tests(ContextSecretsSealed::new(
+            serde_json::from_value(payload).unwrap(),
+        ))
+        .expect("a test release")
+    }
 
-        let key = ContextSecretsSealingKey::generate();
-        let secrets = json!([
-            entry("key-0", "active", None),
-            entry("key-1", "staged", None),
-        ]);
-        let response = response_to(recipient_of(&key), DID, 5, secrets).await;
-        let to_holder = open_with(&key, response, Some(DID)).expect("opens");
-        assert!(to_holder.shows_holder_of_record());
-        for held_as in [ReleasedKeyState::Active, ReleasedKeyState::Staged, retiring] {
-            assert!(to_holder.shows_withdrawn(&gone, held_as), "{held_as:?}");
+    /// The entry of a [`real_entry`] as a holder has it.
+    fn held<'a>(entry: &'a Value, state: ReleasedKeyState) -> HeldKey<'a> {
+        HeldKey {
+            key_id: entry["keyId"].as_str().unwrap(),
+            key_type: &crate::keys::KeyType::Ed25519,
+            private_key_multibase: entry["privateKeyMultibase"].as_str().unwrap(),
+            state,
         }
-        assert!(!to_holder.shows_withdrawn(&format!("{DID}#key-1"), ReleasedKeyState::Staged));
+    }
 
-        let key = ContextSecretsSealingKey::generate();
-        let secrets = json!([entry("key-0", "active", None)]);
-        let response = response_to(recipient_of(&key), DID, 6, secrets).await;
-        let active_only = open_with(&key, response, Some(DID)).expect("opens");
-        assert!(!active_only.shows_holder_of_record());
-        assert!(active_only.shows_withdrawn(&gone, ReleasedKeyState::Active));
-        assert!(!active_only.shows_withdrawn(&gone, ReleasedKeyState::Staged));
-        assert!(
-            !active_only.shows_withdrawn(&gone, retiring),
-            "a retiring key is kept until its holdUntil"
-        );
-        assert!(!active_only.shows_withdrawn(&format!("{DID}#key-0"), ReleasedKeyState::Active));
+    fn ids(result: Result<Vec<&HeldKey<'_>>, IncompleteRelease>) -> Vec<String> {
+        let withdrawn = result.expect("not incomplete");
+        withdrawn.iter().map(|k| k.key_id.to_string()).collect()
+    }
 
-        let key = ContextSecretsSealingKey::generate();
-        let secrets = json!([entry("key-2", "retiring", Some("2027-01-31T00:00:00Z"))]);
-        let response = response_to(recipient_of(&key), DID, 7, secrets).await;
-        let retiring_only = open_with(&key, response, Some(DID)).expect("opens");
-        assert!(
-            retiring_only.shows_holder_of_record(),
-            "a retiring key alone shows the holder of record"
-        );
-        assert!(retiring_only.shows_withdrawn(&gone, retiring));
-        assert!(!retiring_only.shows_withdrawn(&format!("{DID}#key-2"), retiring));
+    fn retiring() -> ReleasedKeyState {
+        ReleasedKeyState::Retiring {
+            hold_until: affinidi_time::parse_rfc3339("2027-01-31T00:00:00Z").unwrap(),
+        }
+    }
 
-        let key = ContextSecretsSealingKey::generate();
-        let response = response_to(recipient_of(&key), DID, 8, json!([])).await;
-        let empty = open_with(&key, response, Some(DID)).expect("opens");
-        assert!(!empty.shows_holder_of_record());
-        assert!(empty.shows_withdrawn(&gone, ReleasedKeyState::Active));
-        assert!(!empty.shows_withdrawn(&gone, retiring));
+    /// 2.0 producer item 7. A release to the holder of record withdraws every
+    /// held key it leaves out, a `retiring` key before its hold included. An
+    /// all-`active` (or empty) release shows only which keys are `active`: a
+    /// held `active` key it leaves out is withdrawn; a held `staged` or
+    /// `retiring` one is not.
+    #[test]
+    fn item_7_ends_only_what_a_release_shows_withdrawn() {
+        let (gone, _) = real_entry("key-9", "active", 9);
+        let (active, _) = real_entry("key-0", "active", 1);
+        let (staged, _) = real_entry("key-1", "staged", 2);
+        let doc = json!({ "id": DID });
+        let gone_id = format!("{DID}#key-9");
+        let states = [
+            ReleasedKeyState::Active,
+            ReleasedKeyState::Staged,
+            retiring(),
+        ];
+
+        let to_holder = release(json!([active, staged]));
+        assert!(to_holder.shows_holder_of_record());
+        for state in states {
+            let keys = [held(&gone, state), held(&staged, ReleasedKeyState::Active)];
+            assert_eq!(
+                ids(to_holder.withdrawn(&keys, Some(&doc))),
+                [gone_id.as_str()]
+            );
+        }
+
+        for secrets in [json!([active]), json!([])] {
+            let to_anyone = release(secrets);
+            assert!(!to_anyone.shows_holder_of_record());
+            for state in states {
+                let ended = ids(to_anyone.withdrawn(&[held(&gone, state)], Some(&doc)));
+                assert_eq!(
+                    ended.is_empty(),
+                    state != ReleasedKeyState::Active,
+                    "{state:?}"
+                );
+            }
+        }
+    }
+
+    /// 2.0 "An incomplete bundle": a key the document still lists under a
+    /// relationship is missing, not withdrawn, and then nothing is.
+    #[test]
+    fn a_release_that_lacks_a_listed_key_is_incomplete() {
+        let (gone, gone_pub) = real_entry("key-9", "active", 9);
+        let (unlisted, _) = real_entry("key-8", "active", 8);
+        let (_, other_pub) = real_entry("key-9", "active", 7);
+        let (active, _) = real_entry("key-0", "active", 1);
+        let id = format!("{DID}#key-9");
+        let release = release(json!([active]));
+        let keys = [
+            held(&gone, ReleasedKeyState::Active),
+            held(&unlisted, ReleasedKeyState::Active),
+        ];
+        let document = |method: Value, listed: Value| json!({ "id": DID, "verificationMethod": [method], "keyAgreement": [listed] });
+
+        for doc in [
+            document(method(&id, &gone_pub), json!(id)),
+            document(method("#key-9", &gone_pub), json!("#key-9")),
+            json!({ "id": DID, "authentication": [method(&id, &gone_pub)] }),
+            // Nothing to compare the key with: not taken for another one.
+            document(json!({ "id": id, "type": "Unknown" }), json!(id)),
+            document(json!({}), json!(id)),
+        ] {
+            let missing = release
+                .withdrawn(&keys, Some(&doc))
+                .expect_err("incomplete");
+            assert_eq!(missing.missing, [id.as_str()], "{doc}");
+            assert_eq!(missing.bundle_version, 5);
+            assert!(missing.document_resolved);
+            assert!(missing.to_string().contains(&id));
+        }
+
+        let mut revoked = method(&id, &gone_pub);
+        revoked["revoked"] = json!("2026-12-30T00:00:00Z");
+        for (why, doc) in [
+            ("revoked", document(revoked, json!(id))),
+            (
+                "another public key",
+                document(method(&id, &other_pub), json!(id)),
+            ),
+            (
+                "under no relationship",
+                json!({ "id": DID, "verificationMethod": [method(&id, &gone_pub)] }),
+            ),
+        ] {
+            assert_eq!(ids(release.withdrawn(&keys, Some(&doc))).len(), 2, "{why}");
+        }
+
+        // No document, or another DID's.
+        let other = json!({ "id": "did:webvh:QmOther:example.com" });
+        for doc in [None, Some(&other)] {
+            let missing = release.withdrawn(&keys, doc).expect_err("not shown");
+            assert_eq!(missing.missing.len(), 2);
+            assert!(!missing.document_resolved);
+        }
+        assert!(ids(release.withdrawn(&[], None)).is_empty());
+    }
+
+    /// The same key is the same id and the same public key.
+    #[test]
+    fn another_key_under_the_same_id_is_not_carried() {
+        let (old, _) = real_entry("key-0", "active", 9);
+        let (new, _) = real_entry("key-0", "active", 1);
+        let release = release(json!([new]));
+        let doc = json!({ "id": DID });
+        let old = held(&old, ReleasedKeyState::Active);
+        assert_eq!(ids(release.withdrawn(&[old], Some(&doc))).len(), 1);
+        let new = held(&new, ReleasedKeyState::Active);
+        assert!(!format!("{new:?}").contains(new.private_key_multibase));
+        assert!(ids(release.withdrawn(&[new], Some(&doc))).is_empty());
     }
 
     /// Every key type the 2.0 schema names reads as the SDK's own
@@ -899,7 +1239,6 @@ mod tests {
 
     /// A consumer's test release: the opening rules that need no seal still
     /// hold (`test-support`).
-    #[cfg(feature = "test-support")]
     #[test]
     fn a_test_release_is_held_to_the_cleartext_rules() {
         let payload = |secrets: Value| {
