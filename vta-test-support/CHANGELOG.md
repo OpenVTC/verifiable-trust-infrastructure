@@ -2,6 +2,40 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.36.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.36.0...vta-test-support-v0.36.1) — 2026-12-31
+
+
+### Added
+
+- **pnm-cli**: Add, retire and revoke a key of a role ([#3665](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3665))
+
+`pnm did-mgmt role-keys add|retire|revoke`, and the client calls behind them.
+  Together with a refresh at the service, `add` and `retire` replace a key of a
+  service that holds its DID's keys itself. `revoke` is for a key that may have
+  leaked: it publishes that claim, and its help says so.
+
+  The VTA cannot see which key a service uses and refuses to retire one of a DID
+  whose keys are held elsewhere until that is acknowledged. pnm says what to do
+  first, asks whether the service already uses the new key, and sends the answer
+  as the reason.
+
+
+
+### Fixed
+
+- Refuse a setup key without a claim window, and restore or delete a suspended entry ([#3631](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3631))
+
+* fix: tell the operator to grant a new setup key, not the deleted one
+
+  A DID whose entry was deleted cannot be granted again in the same scope
+  (VTI-ACL-086). Three refusals during setup still advised `pnm acl delete`
+  followed by `pnm acl create` for the same DID, which is refused. They now
+  say to start the setup again with a new key and grant that one. A context
+  reprovision to a request key that already has an entry no longer offers to
+  reuse that key either.
+
+
+
 ## [0.36.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.35.0...vta-test-support-v0.36.0) — 2026-12-31
 
 

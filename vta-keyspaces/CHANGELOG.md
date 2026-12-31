@@ -2,6 +2,27 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.74.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.74.0...vta-keyspaces-v0.74.1) — 2026-12-31
+
+
+### Added
+
+- **vta**: Tell the services that hold a revoked key ([#3632](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3632))
+
+* fix(vta): do not audit a delivered key as destroyed with a plan that names it
+
+  The entry that publishes a key delivered to a holder has a plan of its own,
+  which names that key. When such a plan lapsed or was replaced, the sweep wrote
+  a `did.keys.pendingDestroyed` row with outcome `success` for the key, although
+  the key was untouched and could be in use.
+
+  Each pending key is now looked up by its key id. One that is recorded as a key
+  of the identity, by whichever plan, is left alone and gets no such row. A key
+  that only the plan had is destroyed and audited as before, and a plan whose own
+  keys were applied is still kept with a security alert.
+
+
+
 ## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.73.0...vta-keyspaces-v0.74.0) — 2026-12-31
 
 

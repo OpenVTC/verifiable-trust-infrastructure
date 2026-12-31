@@ -2,6 +2,65 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.98.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.97.0...vta-cli-common-v0.98.0) — 2026-12-31
+
+
+### Added
+
+- **elections**: Vote, check and serve as a trustee in elections with a crowd floor ([#3668](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3668))
+- **pnm-cli**: Add, retire and revoke a key of a role ([#3665](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3665))
+
+`pnm did-mgmt role-keys add|retire|revoke`, and the client calls behind them.
+  Together with a refresh at the service, `add` and `retire` replace a key of a
+  service that holds its DID's keys itself. `revoke` is for a key that may have
+  leaked: it publishes that claim, and its help says so.
+
+  The VTA cannot see which key a service uses and refuses to retire one of a DID
+  whose keys are held elsewhere until that is acknowledged. pnm says what to do
+  first, asks whether the service already uses the new key, and sends the answer
+  as the reason.
+
+- **vta**: Tell the services that hold a revoked key ([#3632](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3632))
+
+* fix(vta): do not audit a delivered key as destroyed with a plan that names it
+
+  The entry that publishes a key delivered to a holder has a plan of its own,
+  which names that key. When such a plan lapsed or was replaced, the sweep wrote
+  a `did.keys.pendingDestroyed` row with outcome `success` for the key, although
+  the key was untouched and could be in use.
+
+  Each pending key is now looked up by its key id. One that is recorded as a key
+  of the identity, by whichever plan, is left alone and gets no such row. A key
+  that only the plan had is destroyed and audited as before, and a plan whose own
+  keys were applied is still kept with a security alert.
+
+
+
+### Fixed
+
+- **vta-sdk**: Fail setup when the transport asked for is not advertised ([#3637](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3637))
+
+* fix(vta-sdk): fail setup when the transport asked for is not advertised
+
+  A connection test with a forced transport took another one when the VTA's DID
+  document did not advertise it. It now ends and names the missing endpoint, and
+  no other transport is tried.
+
+  The comment on device registration says where the ACL entry comes from.
+
+- Refuse a setup key without a claim window, and restore or delete a suspended entry ([#3631](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3631))
+
+* fix: tell the operator to grant a new setup key, not the deleted one
+
+  A DID whose entry was deleted cannot be granted again in the same scope
+  (VTI-ACL-086). Three refusals during setup still advised `pnm acl delete`
+  followed by `pnm acl create` for the same DID, which is refused. They now
+  say to start the setup again with a new key and grant that one. A context
+  reprovision to a request key that already has an entry no longer offers to
+  reuse that key either.
+
+
+
 ## [0.97.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.96.0...vta-cli-common-v0.97.0) — 2026-12-31
 
 

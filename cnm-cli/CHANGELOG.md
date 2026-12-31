@@ -2,6 +2,27 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.92.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.91.0...cnm-cli-v0.92.0) — 2026-12-31
+
+
+### Added
+
+- **elections**: Vote, check and serve as a trustee in elections with a crowd floor ([#3668](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3668))
+
+
+### Fixed
+
+- **vtc-service**: Act on no election while a backup is restored ([#3687](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3687))
+- **vtc**: Keep an approved election open while its ballot box is silent, and small fixes ([#3638](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3638))
+
+* fix(vtc): hint the rooms on every resumed admin event stream
+
+  A room's state moves with the clock, so no history says that it changed while
+  the console was away: a resumed stream now always hints both room topics. A
+  change to any topic made while the stream was being opened is hinted too.
+
+
+
 ## [0.91.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.90.0...cnm-cli-v0.91.0) — 2026-12-31
 
 

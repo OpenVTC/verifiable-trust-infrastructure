@@ -2,6 +2,48 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.71.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.71.0...vti-rooms-v0.71.1) — 2026-12-31
+
+
+### Fixed
+
+- **room-host**: A mirror no longer passes over records while its primary is written to ([#3672](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3672))
+
+* fix(room-host): a mirror no longer passes over records while its primary is written to
+
+  A pull lists what is new and then fetches each record. One rewritten in
+  between was stored at its new version, so the mirror's watermark moved
+  past the listed records after it and past any written meanwhile, and no
+  later pull asked for them.
+
+  A listed record is now stored only at the version the listing names; one
+  that changed is listed again. After a start the host compares each
+  mirrored room with its primary once and fetches what is missing below
+  the watermark.
+
+- **rooms**: Open a room that holds two records at one version ([#3650](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3650))
+
+* fix(rooms): open a room that holds two records at one version
+
+  A record write stores the record and then advances the room's version
+  counter. A host that stopped between the two gave the next record the same
+  version. Building the room's index from such records then wrote one version
+  row twice in one batch, which is refused, so every listing, write, curation
+  and prune of the room failed.
+
+  The build now names one record per version, the last by key, and logs the
+  other. `repair_shared_versions` gives that other record a version of its
+  own; the VTC and room-host run it at start, after the room key migration,
+  and the VTC after a backup import. It changes the version alone, moves the
+  counter first and holds the room's record lock, so it can be stopped and
+  run again.
+
+  Left as they are: mirrors, whose versions are the primary's to assign,
+  archived rooms, and sealed bodies that do not record the version they were
+  sealed at, which a reader might no longer find.
+
+
+
 ## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.70.0...vti-rooms-v0.71.0) — 2026-12-31
 
 

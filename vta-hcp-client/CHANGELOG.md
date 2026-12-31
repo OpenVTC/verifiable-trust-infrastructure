@@ -2,6 +2,26 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.19.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.19.0...vta-hcp-client-v0.19.1) — 2026-12-31
+
+
+### Fixed
+
+- **hcp-client**: Read a proof set in the one-scan flow ([#3671](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3671))
+- **hcp-client**: A refusal counts only when the VTA signed it ([#3660](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3660))
+
+* fix(hcp-client): a refusal counts only when the VTA signed it
+
+  The client checked who sent a refusal, not whether the VTA had signed it. A
+  refusal without a valid proof by the VTA, or one that names another recipient,
+  now changes nothing: the call fails with `UnexpectedReply` and the request
+  counts as unanswered. One valid proof is enough, as for every other reply.
+
+  Where a key's acknowledgement and its refusal of a removal notice arrive
+  together, the first one recorded stands.
+
+
+
 ## [0.19.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.18.0...vta-hcp-client-v0.19.0) — 2026-12-31
 
 

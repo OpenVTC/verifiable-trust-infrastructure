@@ -2,6 +2,47 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.80.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.79.0...vtc-client-v0.80.0) — 2026-12-31
+
+
+### Added
+
+- **elections**: Vote, check and serve as a trustee in elections with a crowd floor ([#3668](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3668))
+- **vtc**: Ask administrators to acknowledge a backup imported on the host ([#3641](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3641))
+
+vtc admin import-backup replaces the whole access list with nobody's approval,
+  and until now only the audit log said so. The import now raises an acknowledge
+  item in the community it leaves behind, before it counts as complete, and every
+  administrator of that community is asked (VTI-VTC-023).
+
+  The record is vtc/operator/offline-write/0.3, which has a value for the command.
+  All offline commands are recorded under it; an item stored under 0.1 or 0.2 is
+  shown as 0.3.
+
+
+
+### Fixed
+
+- **vtc-client**: Sign with a listed key the bundle holds ([#3649](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3649))
+
+* fix(vtc-client): sign with a listed key the bundle holds
+
+  Over HTTPS a secrets bundle signed with the first key its DID document
+  lists for authentication, or binds to `operational`, and was refused when it
+  did not hold that one. A rotation that lists the old and the new key
+  together, and a hybrid identity that lists its ML-DSA key first, both ran
+  into this. `trust_task_signing_key_for` now takes the first listed key the
+  bundle holds as an Ed25519 key. A key bound to `authenticator`, or to
+  `attestation` when roles are separated, is never taken.
+
+  The role check of a level 2 community's reply compares the proof's key
+  without its `did:scid` locator, as the document lists it.
+
+  The OIDC provider chose its key over HTTPS by the name `#key-0`; it now
+  uses the key its own DID document lists.
+
+
+
 ## [0.79.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.78.0...vtc-client-v0.79.0) — 2026-12-31
 
 

@@ -2,6 +2,38 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.20.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtc-v0.20.0...vti-specs-vtc-v0.20.1) — 2026-12-31
+
+
+### Added
+
+- **vta-service**: Read an election at vta/pcs/voter/read/0.9, and keep what the member was shown ([#3659](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3659))
+
+* feat(vta-service): read an election at vta/pcs/voter/read/0.9, and keep what the member was shown
+
+  - `voter/read/0.9` signs `vtc/elections/show/0.9`, the first version that can
+    say a vote is a small group vote and not secret (VTI-VOT-067). Every earlier
+    version is served as before.
+  - `voter/register/0.6`, `vote/0.6` and `vote-encrypted/0.6` refuse a manifest
+    with a digest in place of a text: it has the digest of the whole one, and
+    only the whole one says what the member votes on (VTI-VOT-014).
+  - Registering keeps the crowd floor the member was shown, where the client says
+    it, and refuses another later. `voter/receipts/list` answers the digest and
+    the floor the ticket was taken for (VTI-VOT-011, VTI-VOT-066).
+
+- **vtc**: Ask administrators to acknowledge a backup imported on the host ([#3641](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3641))
+
+vtc admin import-backup replaces the whole access list with nobody's approval,
+  and until now only the audit log said so. The import now raises an acknowledge
+  item in the community it leaves behind, before it counts as complete, and every
+  administrator of that community is asked (VTI-VTC-023).
+
+  The record is vtc/operator/offline-write/0.3, which has a value for the command.
+  All offline commands are recorded under it; an item stored under 0.1 or 0.2 is
+  shown as 0.3.
+
+
+
 ## [0.20.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtc-v0.19.1...vti-specs-vtc-v0.20.0) — 2026-12-31
 
 
