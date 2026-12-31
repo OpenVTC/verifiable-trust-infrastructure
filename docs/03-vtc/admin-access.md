@@ -649,6 +649,10 @@ answers their own challenge. It ends in one of these ways:
 | `cancelled` | A withdrew it (`vtc/admin/actions/cancel`), or it was invalidated: A no longer holds the authority it needs, the subject's entry changed, or too few approvers remain to reach the threshold |
 | `expired` | nobody completed it within its lifetime |
 
+One approved operation can stay open: creating a binding election whose ballot box does not
+answer. Nothing was created, so the action keeps its approvals and the VTC asks the ballot box
+again by itself ([elections](elections.md#what-the-community-checks-on-create)).
+
 An approver who loses standing simply stops counting. Closed actions stay in
 **History** for 30 days.
 

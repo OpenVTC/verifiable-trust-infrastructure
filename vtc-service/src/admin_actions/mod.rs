@@ -90,6 +90,14 @@
 //! reconciled from that evidence ([`reconcile`]): `completed` if the effect
 //! landed, `failed` if it did not, never a blind guess.
 //!
+//! ## Waiting for a ballot box
+//!
+//! One refusal at execution does not close the action: an election whose ballot
+//! box did not answer. Nothing was created, so the action returns to `open`
+//! with its approvals and the sweeper, the one retry owner, executes it again
+//! ([`retry_ballot_box`]) until the box answers, the action expires or its
+//! requester cancels it. Every other refusal closes it `failed`.
+//!
 //! ## Lock order
 //!
 //! [`ACTION_LOCK`] is **not** held across the execution: the handlers take the
@@ -424,6 +432,37 @@ pub struct ActionRecord {
     /// a reduction that never waited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_now: Option<LandedNow>,
+    /// An approved election whose ballot box did not answer: nothing was
+    /// created, and the community asks again by itself ([`retry_ballot_box`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ballot_box_wait: Option<BallotBoxWait>,
+}
+
+/// How often an approved election's ballot box was asked without an answer, and
+/// when it is asked next.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BallotBoxWait {
+    pub attempts: u32,
+    pub next_at: u64,
+}
+
+/// The first wait before a ballot box is asked again, and the longest.
+const BALLOT_BOX_WAIT_BASE_SECS: u64 = 30;
+const BALLOT_BOX_WAIT_CAP_SECS: u64 = 3600;
+
+impl BallotBoxWait {
+    /// The wait after one more unanswered attempt at `now`: doubling, capped.
+    fn after(previous: Option<&Self>, now: u64) -> Self {
+        let attempts = previous.map_or(0, |w| w.attempts).saturating_add(1);
+        let wait = BALLOT_BOX_WAIT_BASE_SECS
+            .saturating_mul(1 << (attempts - 1).min(16))
+            .min(BALLOT_BOX_WAIT_CAP_SECS);
+        Self {
+            attempts,
+            next_at: now.saturating_add(wait),
+        }
+    }
 }
 
 /// Who landed a reduction now, and when (`vtc-action-list.md` §8.5).
@@ -1034,6 +1073,7 @@ async fn record_immediate(state: &AppState) {
         consent_waived: false,
         queue_key: None,
         landed_now: Some(landed),
+        ballot_box_wait: None,
     };
     rec.close(
         Status::Completed,
@@ -1195,6 +1235,7 @@ async fn record_waived(state: &AppState) {
         consent_waived: true,
         queue_key: None,
         landed_now: None,
+        ballot_box_wait: None,
     };
     rec.close(
         Status::Completed,
@@ -1237,6 +1278,7 @@ pub(crate) struct Executing {
     pub cooling_off: bool,
     gate_spent: Arc<AtomicBool>,
     effect_recorded: Arc<AtomicBool>,
+    ballot_box_unanswered: Arc<AtomicBool>,
 }
 
 tokio::task_local! {
@@ -1282,6 +1324,14 @@ pub(crate) fn note_gate_spent(action_id: &str) {
             e.gate_spent.store(true, Ordering::SeqCst);
         }
     });
+}
+
+/// Record that the executing election was not created because its ballot box
+/// could not be asked: the action keeps its approvals and is tried again. No
+/// other refusal is recorded here, and each closes the action.
+#[cfg_attr(not(feature = "voting"), allow(dead_code))]
+pub(crate) fn note_ballot_box_unanswered() {
+    let _ = EXECUTING.try_with(|e| e.ballot_box_unanswered.store(true, Ordering::SeqCst));
 }
 
 /// Record, at the write, that the executing action's operation has written its
@@ -1541,6 +1591,7 @@ pub(crate) async fn park(state: &AppState, p: Parking<'_>) -> Result<ActionRecor
         consent_waived: false,
         queue_key: None,
         landed_now: None,
+        ballot_box_wait: None,
     };
 
     let recent = {
@@ -2088,6 +2139,10 @@ async fn refresh_locked(state: &AppState) -> Result<(), AppError> {
             if rec.execution_id.as_deref().is_none_or(|id| !in_flight(id)) {
                 reconcile(state, &mut rec, now).await?;
                 save(state, &rec).await?;
+                if rec.status == Status::Open {
+                    info!(action = %rec.id, "an interrupted request to a ballot box waits again");
+                    continue;
+                }
                 let stage = if rec.status == Status::Completed {
                     "completed"
                 } else {
@@ -2137,7 +2192,9 @@ fn closing_stage(rec: &ActionRecord) -> &'static str {
 /// - no record, and the state the operation writes has moved from the pin it
 ///   was approved against — the effect landed in the instant between its
 ///   write and its record: `completed`;
-/// - neither — it never wrote: `failed`, and nothing took effect.
+/// - neither — it never wrote: `failed`, and nothing took effect; or, for an
+///   election already waiting for its ballot box, `open` again
+///   ([`retry_ballot_box`]).
 pub(crate) async fn reconcile(
     state: &AppState,
     rec: &mut ActionRecord,
@@ -2170,6 +2227,9 @@ pub(crate) async fn reconcile(
             ),
             now,
         );
+    } else if rec.ballot_box_wait.is_some() {
+        // Asking its ballot box again was interrupted: it waits as before.
+        wait_for_ballot_box(rec, now);
     } else {
         rec.close(
             Status::Failed,
@@ -2270,7 +2330,8 @@ async fn effect_audited(
 
 /// One pass of housekeeping: settle every action (expiry, invalidation,
 /// acknowledgement, reconciliation of interrupted executions), then land every
-/// cooling-off whose window has ended (VTI-APV-019, §8.2). What the sweeper
+/// cooling-off whose window has ended (VTI-APV-019, §8.2), then ask the ballot
+/// boxes again that did not answer for an approved election. What the sweeper
 /// runs each minute — and what a test drives directly.
 pub async fn sweep_once(state: &AppState) -> Result<(), AppError> {
     use crate::acl::move_finish;
@@ -2300,7 +2361,53 @@ pub async fn sweep_once(state: &AppState) -> Result<(), AppError> {
             warn!(action = %id, error = %e, "a cooling-off could not land");
         }
     }
+    ask_ballot_boxes(state, now, BALLOT_BOX_PASS).await
+}
+
+/// How many ballot boxes one pass asks at the same time.
+const BALLOT_BOXES_AT_ONCE: usize = 4;
+
+/// How long one pass goes on beginning attempts. One already begun is finished,
+/// and each of its requests ends within the time a ballot box has to reply.
+const BALLOT_BOX_PASS: Duration = Duration::from_secs(20);
+
+/// Ask again each ballot box whose next attempt is due at `now`, the one that has
+/// waited longest first, beginning none after `limit`: the rest of the sweeper's
+/// work does not wait for ballot boxes that stay silent. An action not reached
+/// keeps its state, and so is among the first of the next pass.
+async fn ask_ballot_boxes(state: &AppState, now: u64, limit: Duration) -> Result<(), AppError> {
+    let mut due: Vec<(u64, String)> = all(state)
+        .await?
+        .into_iter()
+        .filter(|r| r.status == Status::Open)
+        .filter_map(|r| Some((r.ballot_box_wait?.next_at, r.id)))
+        .filter(|(next_at, _)| *next_at <= now)
+        .collect();
+    due.sort_unstable();
+    let ids = due.into_iter().map(|(_, id)| id);
+    begin_within(limit, BALLOT_BOXES_AT_ONCE, ids, |id| async move {
+        if let Err(e) = retry_ballot_box(state, &id).await {
+            warn!(action = %id, error = %e, "an election's ballot box could not be asked again");
+        }
+    })
+    .await;
     Ok(())
+}
+
+/// Run `work` on `items` in order, `at_once` at the same time, beginning none
+/// once `limit` has passed and finishing those begun.
+async fn begin_within<T, F: Future<Output = ()>>(
+    limit: Duration,
+    at_once: usize,
+    items: impl Iterator<Item = T>,
+    work: impl FnMut(T) -> F,
+) {
+    use futures_util::StreamExt as _;
+    let begun = tokio::time::Instant::now();
+    futures_util::stream::iter(items)
+        .take_while(|_| std::future::ready(begun.elapsed() < limit))
+        .for_each_concurrent(at_once, work)
+        .await;
 }
 
 /// The expiry and invalidation sweeper, so an action closes on time even when
@@ -2358,6 +2465,14 @@ pub(crate) enum Decided {
         approvals: u64,
         completed: bool,
         message: Option<String>,
+    },
+    /// The threshold was met, and the election's ballot box did not answer:
+    /// nothing was created, and the community asks it again by itself.
+    WaitingForBallotBox {
+        action_id: String,
+        payload_digest: String,
+        approvals: u64,
+        next_attempt_at: u64,
     },
     /// Recorded; more approvals are needed.
     Pending {
@@ -2468,6 +2583,14 @@ pub(crate) async fn decide(
         .await?;
         if !eligible.iter().any(|d| d == approver) {
             return Err(DecisionError::NotAnApprover);
+        }
+        // Approved already, and waiting for its ballot box: nothing is left to
+        // decide unless an approval stopped counting since.
+        if rec.ballot_box_wait.is_some() {
+            let t = tally(state, &rec).await?;
+            if t.valid >= t.needed {
+                return Err(DecisionError::NoPending);
+            }
         }
         if rate_limited(approver, now) {
             return Err(DecisionError::RateLimited);
@@ -2645,7 +2768,19 @@ pub(crate) async fn decide(
 
     let approvers: Vec<String> = rec.approvals.iter().map(|a| a.did.clone()).collect();
     let id = rec.id.clone();
-    let (completed, message) = run_and_close(state, rec, Some(approver), approvers.clone()).await?;
+    let (completed, message) =
+        match run_and_close(state, rec, Some(approver), approvers.clone()).await? {
+            Ran::Closed { completed, message } => (completed, message),
+            Ran::WaitingForBallotBox { next_attempt_at } => {
+                info!(action = %id, "an approved election waits for its ballot box to answer");
+                return Ok(Decided::WaitingForBallotBox {
+                    action_id: id,
+                    payload_digest: input.payload_digest,
+                    approvals: approvers.len() as u64,
+                    next_attempt_at,
+                });
+            }
+        };
     info!(action = %id, completed, "action executed on its final approval");
     Ok(Decided::Granted {
         action_id: id,
@@ -2666,8 +2801,33 @@ fn begin_execution(rec: &mut ActionRecord, now: u64) {
     rec.execution_id = Some(execution_id);
 }
 
+/// Return `rec`, whose ballot box did not answer, to `open` with its approvals
+/// and the time of its next attempt.
+fn wait_for_ballot_box(rec: &mut ActionRecord, now: u64) -> u64 {
+    let wait = BallotBoxWait::after(rec.ballot_box_wait.as_ref(), now);
+    let next_at = wait.next_at;
+    rec.status = Status::Open;
+    rec.executing_since = None;
+    rec.execution_id = None;
+    rec.ballot_box_wait = Some(wait);
+    next_at
+}
+
+/// What running an approved action came to.
+enum Ran {
+    /// Closed `completed`, or `failed` with the refusal.
+    Closed {
+        completed: bool,
+        message: Option<String>,
+    },
+    /// Still open: its ballot box did not answer, and is asked again then.
+    WaitingForBallotBox { next_attempt_at: u64 },
+}
+
 /// Run an action already persisted `executing` and close it: `completed`, or
-/// `failed` with the refusal and nothing written. `(completed, refusal)`.
+/// `failed` with the refusal and nothing written. An election whose ballot box
+/// did not answer is not closed: nothing was created, and it waits
+/// ([`retry_ballot_box`]).
 ///
 /// On completion of an act that made a new unrestricted administrator, an
 /// approver enrolment invite is minted for them (`vtc-approver-step-up.md`
@@ -2677,9 +2837,10 @@ async fn run_and_close(
     rec: ActionRecord,
     closed_by: Option<&str>,
     approvers: Vec<String>,
-) -> Result<(bool, Option<String>), AppError> {
+) -> Result<Ran, AppError> {
     let execution_id = rec.execution_id.clone().unwrap_or_default();
-    let (mut completed, result, mut message) = execute(state, &rec).await;
+    let unanswered = Arc::new(AtomicBool::new(false));
+    let (mut completed, result, mut message) = execute(state, &rec, unanswered.clone()).await;
     // Refused after its write — an error later in the operation, or a panic —
     // is not "nothing took effect": the effect it recorded says otherwise, and
     // the action says what is true (R2.1).
@@ -2703,6 +2864,12 @@ async fn run_and_close(
             rec = latest;
         }
         let at = now_epoch();
+        if !completed && unanswered.load(Ordering::SeqCst) {
+            let next_attempt_at = wait_for_ballot_box(&mut rec, at);
+            save(state, &rec).await?;
+            in_flight_remove(&execution_id);
+            return Ok(Ran::WaitingForBallotBox { next_attempt_at });
+        }
         if completed {
             rec.close(
                 Status::Completed,
@@ -2744,7 +2911,7 @@ async fn run_and_close(
     if completed && makes_new_administrator(&rec) {
         invite_new_administrator(state, &rec).await;
     }
-    Ok((completed, message))
+    Ok(Ran::Closed { completed, message })
 }
 
 /// Whether `rec`, completed, made its subject an unrestricted administrator who
@@ -2816,11 +2983,61 @@ pub(crate) async fn land_cooling_off(state: &AppState, id: &str) -> Result<(), A
         save(state, &rec).await?;
         rec
     };
-    let (completed, _) = run_and_close(state, rec, None, Vec::new()).await?;
+    let ran = run_and_close(state, rec, None, Vec::new()).await?;
+    let completed = matches!(
+        ran,
+        Ran::Closed {
+            completed: true,
+            ..
+        }
+    );
     info!(action = %id, completed, "a cooling-off ended and its reduction ran");
     // The subject, if removed, loses their own open actions now (§4.4) rather
     // than at the next read.
     refresh_all(state).await
+}
+
+/// Ask the ballot box of an approved election again, once the next attempt is
+/// due. The sweeper is the one caller, once per action in a pass, so attempts for
+/// one action never overlap.
+///
+/// Each attempt is the whole execution, not only the question: the action is
+/// settled first (expiry, the requester's standing), its approvals are counted
+/// as they stand now, and the stored document then passes every check it passed
+/// the first time — the election's times among them, under the same election
+/// id, which the community creates once. An action whose approvals no longer
+/// suffice is not run: it stays open for another approver.
+async fn retry_ballot_box(state: &AppState, id: &str) -> Result<(), AppError> {
+    let now = now_epoch();
+    let rec = {
+        let _guard = ACTION_LOCK.lock().await;
+        let Some(mut rec) = load(state, id).await? else {
+            return Ok(());
+        };
+        if settle(state, &mut rec, now).await? {
+            save(state, &rec).await?;
+            let stage = closing_stage(&rec);
+            audit(state, &rec, &rec.requester.clone(), stage, Vec::new()).await;
+            return Ok(());
+        }
+        if rec.status != Status::Open
+            || rec.ballot_box_wait.as_ref().is_none_or(|w| w.next_at > now)
+        {
+            return Ok(());
+        }
+        let t = tally(state, &rec).await?;
+        if t.valid < t.needed {
+            return Ok(());
+        }
+        begin_execution(&mut rec, now);
+        save(state, &rec).await?;
+        rec
+    };
+    let approvers = rec.approvals.iter().map(|a| a.did.clone()).collect();
+    if let Ran::Closed { completed, .. } = run_and_close(state, rec, None, approvers).await? {
+        info!(action = %id, completed, "an election's ballot box answered and its creation ran");
+    }
+    Ok(())
 }
 
 fn is_secret_response(type_uri: &str) -> bool {
@@ -2831,7 +3048,13 @@ fn is_secret_response(type_uri: &str) -> bool {
 
 /// Dispatch the action's stored document through the handler it was submitted
 /// to. `(completed, response payload, refusal message)`.
-async fn execute(state: &AppState, rec: &ActionRecord) -> (bool, Option<Value>, Option<String>) {
+/// `ballot_box_unanswered` is set where an election was not created because its
+/// ballot box could not be asked.
+async fn execute(
+    state: &AppState,
+    rec: &ActionRecord,
+    ballot_box_unanswered: Arc<AtomicBool>,
+) -> (bool, Option<Value>, Option<String>) {
     // Raised by the community, not from a document: nothing to dispatch.
     if rec.act == Act::GrantsReview {
         return execute_grants_review(state, rec).await;
@@ -2862,6 +3085,7 @@ async fn execute(state: &AppState, rec: &ActionRecord) -> (bool, Option<Value>, 
         cooling_off: rec.cooling_off_until.is_some(),
         gate_spent: Arc::new(AtomicBool::new(false)),
         effect_recorded: Arc::new(AtomicBool::new(false)),
+        ballot_box_unanswered,
     };
     let gate_spent = exec.gate_spent.clone();
     // On a task of its own: the decision handler that got here is itself one
@@ -3314,11 +3538,25 @@ impl<'a> ViewCtx<'a> {
                         .any(|d| d == caller)
             }
             Category::Approval | Category::Queue => {
+                let eligible = self.eligible(rec);
                 rec.slot(caller).is_some()
                     && !rec.approved_by(caller)
-                    && self.eligible(rec).iter().any(|d| d == caller)
+                    && eligible.iter().any(|d| d == caller)
+                    && !self.waits_for_ballot_box(rec, &eligible)
             }
         }
+    }
+
+    /// Whether `rec` is approved and waits only for its ballot box to answer.
+    fn waits_for_ballot_box(&self, rec: &ActionRecord, eligible: &[String]) -> bool {
+        let valid = rec
+            .approvals
+            .iter()
+            .filter(|a| eligible.contains(&a.did))
+            .count() as u64;
+        rec.status == Status::Open
+            && rec.ballot_box_wait.is_some()
+            && valid >= rec.threshold.max(self.threshold)
     }
 
     fn render(&mut self, rec: &ActionRecord, caller: &str, detailed: bool) -> Value {
@@ -3370,6 +3608,17 @@ impl<'a> ViewCtx<'a> {
         ext.insert("burst".into(), json!(recent > BURST_MAX));
         if let Some(m) = &rec.closed_message {
             ext.insert("closedMessage".into(), json!(m));
+        }
+        let waits_for_ballot_box = self.waits_for_ballot_box(rec, &eligible);
+        if waits_for_ballot_box && let Some(w) = &rec.ballot_box_wait {
+            ext.insert(
+                "waitingOn".into(),
+                json!({
+                    "reason": "ballotBoxUnanswered",
+                    "attempts": w.attempts,
+                    "nextAttemptAt": rfc3339(w.next_at),
+                }),
+            );
         }
         if let Some(by) = &rec.closed_by {
             ext.insert("closedBy".into(), json!(by));
@@ -3470,6 +3719,7 @@ impl<'a> ViewCtx<'a> {
             if rec.status == Status::Open
                 && let Some(slot) = rec.slot(caller)
                 && !rec.approved_by(caller)
+                && !waits_for_ballot_box
                 && eligible.iter().any(|d| d == caller)
             {
                 action["challenge"] = json!(slot.challenge);
@@ -3838,6 +4088,7 @@ pub async fn raise_operator_item(
         consent_waived: false,
         queue_key: None,
         landed_now: None,
+        ballot_box_wait: None,
     };
     {
         let _guard = ACTION_LOCK.lock().await;
@@ -4090,6 +4341,7 @@ async fn raise_review_item(
         consent_waived: false,
         queue_key: None,
         landed_now: None,
+        ballot_box_wait: None,
     };
     {
         let _guard = ACTION_LOCK.lock().await;
@@ -4665,6 +4917,29 @@ pub(crate) fn decode_cursor(cursor: &str, view: &str, since: Option<&str>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Six items of ten seconds, two at a time, none begun after fifteen: the
+    /// first four run, in order, and those begun are finished.
+    #[tokio::test(start_paused = true)]
+    async fn work_is_begun_in_order_a_few_at_a_time_and_only_within_the_limit() {
+        let running = std::cell::Cell::new(0);
+        let begun = std::cell::RefCell::new(Vec::new());
+        let done = std::cell::Cell::new(0);
+        begin_within(Duration::from_secs(15), 2, 1..=6, |n| {
+            let (running, begun, done) = (&running, &begun, &done);
+            async move {
+                running.set(running.get() + 1);
+                assert!(running.get() <= 2);
+                begun.borrow_mut().push(n);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                running.set(running.get() - 1);
+                done.set(done.get() + 1);
+            }
+        })
+        .await;
+        assert_eq!(*begun.borrow(), [1, 2, 3, 4]);
+        assert_eq!(done.get(), 4);
+    }
 
     #[test]
     fn a_cursor_is_bound_to_its_view_and_filter() {

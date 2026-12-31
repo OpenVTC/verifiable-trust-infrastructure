@@ -376,6 +376,32 @@ describe("the Actions page", () => {
     expect(within(card).queryByRole("button", { name: "Decline" })).toBeNull();
   });
 
+  it("says that an approved election waits for its ballot box, and when it is asked again", async () => {
+    const nextAttemptAt = "2026-12-31T10:00:30Z";
+    routes([
+      {
+        ...mine,
+        approvals: [
+          { subject: ME, decidedAt: "2026-10-02T09:30:00Z" },
+          { subject: REQUESTER, decidedAt: "2026-10-02T09:40:00Z" },
+        ],
+        approversRemaining: 0,
+        ext: {
+          "org.openvtc": {
+            approverCount: 3,
+            waitingOn: { reason: "ballotBoxUnanswered", attempts: 1, nextAttemptAt },
+          },
+        },
+      },
+    ]);
+    render(undefined, "/actions?tab=requestedByMe");
+    const says = await screen.findByText(/The ballot box did not answer/);
+    expect(says.textContent).toContain("the election is not created yet");
+    expect(says.textContent).toContain(formatDateTime(nextAttemptAt));
+    expect(screen.queryByText("Who can approve")).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel request" })).toBeTruthy();
+  });
+
   it("explains a decision the VTC refused", async () => {
     installWallet();
     routes(
