@@ -91,7 +91,7 @@ impl Community {
         let dir = tempfile::tempdir().unwrap();
         let key = EphemeralSetupKey::generate().unwrap();
         key.persist_to(&dir.path().join("setup-key.json")).unwrap();
-        vta.grant_super_admin(&key.did).await;
+        vta.authorize_setup_key(&key.did, Vec::new()).await;
         vta.register_mediator_account(&key.did).await;
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()

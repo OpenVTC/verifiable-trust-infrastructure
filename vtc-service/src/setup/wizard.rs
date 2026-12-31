@@ -4160,7 +4160,7 @@ mod tests {
     async fn set_up_at_level_2() -> SetUp {
         let vta = vta_test_support::MockVta::start_provisionable().await;
         let setup_key = EphemeralSetupKey::generate().unwrap();
-        vta.grant_super_admin(&setup_key.did).await;
+        vta.authorize_setup_key(&setup_key.did, Vec::new()).await;
         vta.signing_client(0x21, "admin", vec![])
             .await
             .create_context(vta_sdk::client::CreateContextRequest::new(
