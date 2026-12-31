@@ -848,6 +848,47 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
     );
 }
 
+/// A key-role identity that an earlier version stored with `nextFragmentId: 0`
+/// is answered with the least the specification allows, 1: its record and its
+/// log can be read.
+#[tokio::test]
+async fn a_did_stored_with_no_next_fragment_is_answered_with_the_first() {
+    let mock = MockVta::start().await;
+    let client = mock.signing_client(0x33, "admin", vec![]).await;
+    let did = "did:webvh:example.com:stored-before";
+    let record = vta_sdk::webvh::WebvhDidRecord {
+        did: did.to_string(),
+        server_id: "serverless".into(),
+        mnemonic: String::new(),
+        scid: "scid-stored-before".into(),
+        context_id: "ctx1".into(),
+        portable: false,
+        log_entry_count: 1,
+        pre_rotation_count: 1,
+        next_fragment_id: 0,
+        created_at: affinidi_time::now(),
+        updated_at: affinidi_time::now(),
+    };
+    let webvh = &mock.ctx.webvh_ks;
+    vta_service::webvh_store::store_did(webvh, &record)
+        .await
+        .expect("the record");
+    vta_service::webvh_store::store_did_log(webvh, did, "{\"state\":{}}")
+        .await
+        .expect("the log");
+    let row = webvh.get_raw(format!("did:{did}")).await.unwrap().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&row).unwrap();
+    assert_eq!(row["nextFragmentId"], 0, "stored as before: {row}");
+
+    let got = client.get_did_webvh(did).await.expect("the record is read");
+    assert_eq!(got.next_fragment_id, 1);
+    let log = client
+        .get_did_webvh_log(did)
+        .await
+        .expect("the log is read");
+    assert_eq!(log.log.as_deref(), Some("{\"state\":{}}"));
+}
+
 // ── WebVH server registration ───────────────────────────────────────
 
 /// The merged `servers/register` behaves correctly on every path the

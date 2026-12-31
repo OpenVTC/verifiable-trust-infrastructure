@@ -1656,8 +1656,9 @@ async fn store_created(
             portable: prepared.portable,
             log_entry_count: 1,
             pre_rotation_count: 1,
-            // Key-role fragments come from the keys (VTI-KEY-150), never `#key-N`.
-            next_fragment_id: 0,
+            // The least there is. Key-role fragments come from the keys
+            // (VTI-KEY-150), never `#key-N`, so nothing is named by it.
+            next_fragment_id: 1,
             created_at: now,
             updated_at: now,
         };

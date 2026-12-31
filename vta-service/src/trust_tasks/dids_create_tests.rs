@@ -307,6 +307,15 @@ async fn vti_key_180_an_approved_creation_applies_once() {
         .unwrap()
         .unwrap();
     assert_eq!(record.context_id, CONTEXT);
+    // As stored, not as read: `vta/webvh/dids/get` answers at least 1.
+    let row = h
+        .state
+        .webvh_ks
+        .get_raw(format!("did:{did}"))
+        .await
+        .unwrap();
+    let row: Value = serde_json::from_slice(&row.unwrap()).unwrap();
+    assert_eq!(row["nextFragmentId"], 1, "{row}");
     assert!(
         PlanStore::new(&h.state.dids_plans_ks)
             .get(&id)
@@ -1056,7 +1065,7 @@ async fn r2_1_a_service_create_stopped_after_setting_the_primary_did_resumes() {
             portable: false,
             log_entry_count: 1,
             pre_rotation_count: 1,
-            next_fragment_id: 0,
+            next_fragment_id: 1,
             created_at: now,
             updated_at: now,
         },
