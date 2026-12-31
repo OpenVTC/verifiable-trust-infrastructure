@@ -762,6 +762,7 @@ fn hosted(site: ClientSecrets, host: OpenHost) -> Rig {
 /// A VTA's side of `hcp/grants/read-own`, for a client that restarted.
 struct ReadOwn {
     vta: String,
+    key: HolderKey,
     asked: StdMutex<Vec<Value>>,
 }
 
@@ -775,12 +776,15 @@ impl HcpWire for ReadOwn {
             .cloned()
             .unwrap_or(Value::Null);
         self.asked.lock().unwrap().push(document);
-        Ok(json!({
+        let answer = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": format!("{}#response", crate::uris::GRANTS_READ_OWN),
             "issuer": self.vta,
             "threadId": thread,
+            "issuedAt": now_text(),
             "payload": { "grant": { "grantId": GRANT_ID }, "directives": [] },
-        }))
+        });
+        Ok(sign(answer, &self.key).await)
     }
     async fn send(&self, _: Value) -> Result<(), VtaError> {
         Ok(())
@@ -829,6 +833,7 @@ async fn a_grant_from_an_open_offer_survives_a_restart() {
 
     let wire = Arc::new(ReadOwn {
         vta: vta.clone(),
+        key,
         asked: StdMutex::default(),
     });
     let config = HcpConfig::new(ClientSecrets::Bundle(kept_identity), vta.clone())
