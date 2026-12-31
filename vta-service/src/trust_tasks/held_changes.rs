@@ -27,7 +27,9 @@ use super::helpers::{
 };
 use crate::auth::AuthClaims;
 use crate::operations::did_webvh::holder_guard;
-use crate::operations::dids::held_change::{self, Answer, Gate, Outgoing, Proof, Refusal, Stores};
+use crate::operations::dids::held_change::{
+    self, Answer, Gate, HeldChange, Outgoing, Proof, Refusal, Stores,
+};
 use crate::server::AppState;
 
 /// How long the push engine repeats one notice. A change still waiting after
@@ -237,9 +239,99 @@ async fn record_refused(
 
 // ── Notices ─────────────────────────────────────────────────────────────────
 
+/// How long a request that revoked a key waits for its holders' notices to be
+/// queued. What is not done by then the reconciler does.
+const TELL_WITHIN: Duration = Duration::from_secs(5);
+
+/// Held while notices are opened and queued: two passes at once would open,
+/// audit and send the same ones.
+static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Open the notice of every revocation whose holders are still to be told, and
+/// queue it. Run after a revocation is applied and on every reconciler pass;
+/// what fails is logged and tried again on the next. It may be stopped
+/// anywhere.
+pub(crate) async fn tell_revoked(state: &AppState) {
+    use crate::operations::did_webvh::{key_role_append::AppendDeps, revocation_notices};
+    let Some(resolver) = state.did_resolver.as_ref() else {
+        return;
+    };
+    // A snapshot: finding whether a holder can be reached may use the network.
+    let config = state.config.read().await.clone();
+    let deps = AppendDeps::from_app_state(state, &config, resolver);
+    let _sending = SENDING.lock().await;
+    match revocation_notices::open_owed(&deps, &super::contexts::export_deps(state)).await {
+        Ok(0) => {}
+        Ok(_) => queue_due(state).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "the revocations services are owed notice of could not be read");
+        }
+    }
+}
+
+/// [`tell_revoked`] for the request that revoked the key, which is applied
+/// whatever becomes of this and is not held up by it.
+pub(super) async fn tell_revoked_soon(state: &AppState) {
+    if tokio::time::timeout(TELL_WITHIN, Box::pin(tell_revoked(state)))
+        .await
+        .is_err()
+    {
+        tracing::warn!("the holders of a revoked key are not told yet; the next pass goes on");
+    }
+}
+
+/// [`send_due`] for the request that started a phase, which does not wait for
+/// it longer than this: the sweep of the push engine is behind it.
+pub(super) async fn send_due_soon(state: &AppState) {
+    if tokio::time::timeout(TELL_WITHIN, Box::pin(send_due(state)))
+        .await
+        .is_err()
+    {
+        tracing::warn!("the holders of a changed key are not told yet; the next sweep goes on");
+    }
+}
+
+/// Audit the revocations [`held_change::prune`] stopped asking about.
+pub(crate) async fn record_unanswered(state: &AppState, ended: &[(String, HeldChange)]) {
+    let actor = state.config.read().await.vta_did.clone();
+    for (did, c) in ended {
+        let silent: Vec<&str> = c
+            .holders
+            .iter()
+            .filter(|h| h.left_at.is_none() && !h.has_met(Gate::Revoked))
+            .map(|h| h.entry.as_str())
+            .collect();
+        let keys: Vec<&str> = c.remove.iter().map(|k| k.key_id.as_str()).collect();
+        if let Err(e) = vta_audit::record_with_detail(
+            &state.audit_sink,
+            held_change::UNANSWERED_ACTION,
+            actor.as_deref().unwrap_or("vta"),
+            Some(did),
+            "failure",
+            None,
+            Some(&c.context_id),
+            Some(&format!(
+                "change={}; revoked={}; unanswered={}",
+                c.change_id,
+                keys.join(","),
+                silent.join(",")
+            )),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "an unanswered revocation was not audited");
+        }
+    }
+}
+
 /// Queue every notice that is owed and that no push carries. Run on the push
 /// engine's sweep, and by the operation that starts a phase.
 pub(crate) async fn send_due(state: &AppState) {
+    let _sending = SENDING.lock().await;
+    queue_due(state).await;
+}
+
+async fn queue_due(state: &AppState) {
     let (all, left) = match held_change::refresh(stores(state, None)).await {
         Ok((all, _)) if all.is_empty() => return,
         Ok(read) => read,
@@ -335,7 +427,22 @@ async fn send(
     else {
         return Ok(None);
     };
-    check(state, &notice, mediator.as_deref()).await?;
+    let sent = queue(state, &notice, mediator.as_deref(), &vta_did).await;
+    // One that is queued and not noted is in flight, so not sent twice.
+    let noted = held_change::noted(&state.webvh_ks, log_did, &notice.thread, sent.is_ok());
+    if let Err(e) = noted.await {
+        tracing::warn!(did = log_did, error = %e, "an attempt at a key-change notice was not noted");
+    }
+    sent.map(Some)
+}
+
+async fn queue(
+    state: &AppState,
+    notice: &Outgoing,
+    mediator_did: Option<&str>,
+    vta_did: &str,
+) -> Result<String, String> {
+    check(state, notice, mediator_did).await?;
     let mut doc = serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_CHANGED_0_2,
@@ -355,7 +462,6 @@ async fn send(
         DELIVER_FOR,
     )
     .await
-    .map(Some)
     .map_err(|e| e.to_string())
 }
 
