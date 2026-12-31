@@ -4555,6 +4555,14 @@ pub(crate) enum DidMgmtCommands {
         #[command(subcommand)]
         command: DidMgmtAgentNameCommands,
     },
+    /// Add a key to a role, retire one, or revoke one that may have leaked.
+    ///
+    /// To replace a key of a service that holds this DID's keys itself, such as
+    /// a VTC: `add` the new key, let the service take it, `retire` the old one.
+    RoleKeys {
+        #[command(subcommand)]
+        command: crate::commands::role_keys::RoleKeyCommands,
+    },
     /// Rotate a role's key, and follow a rotation that waits for a service.
     ///
     /// A service that uses an identity (a trust registry, did-hosting, a
@@ -5234,6 +5242,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
             // `WebvhCommands` equivalent to bridge into.
             DidMgmtCommands::AgentNames { .. } => {
                 unreachable!("agent-names is dispatched before the legacy bridge")
+            }
+            DidMgmtCommands::RoleKeys { .. } => {
+                unreachable!("role-keys is dispatched before the legacy bridge")
             }
             DidMgmtCommands::KeyChanges { .. } => {
                 unreachable!("key-changes is dispatched before the legacy bridge")

@@ -491,6 +491,7 @@ pub use dids::{
     DidListFilter, DidListing, PostureRequest, RotateRoleRequest, UNREADABLE_DIDS_EXT,
     UnreadableDid, UpgradeRequest,
 };
+pub use role_keys::{AddRoleKeyRequest, RetireRoleKeyRequest, RevokeRoleKeyRequest};
 pub use types::*;
 
 // ── Per-domain impl blocks ─────────────────────────────────────────
@@ -509,6 +510,7 @@ mod credentials;
 mod did_templates;
 mod dids;
 mod keys;
+mod role_keys;
 pub use keys::KEYS_LIST_MAX_LIMIT;
 // Consumed from `vta-service`'s dev-dependency, which enables the feature the
 // ordinary way. `cargo -p vta-sdk --features test-loopback` does *not* rebuild
