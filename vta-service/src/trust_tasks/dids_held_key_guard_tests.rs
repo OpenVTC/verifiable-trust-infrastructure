@@ -2027,11 +2027,15 @@ mod offline_profile {
         assert!(apply(&h, &change).await.is_err());
         assert!(preview(&h, &did, true).await.is_err());
 
+        // Each attempt to advertise is on record, the refused one too; taking the
+        // profile back vouches for nothing.
+        let vouched = h.audit_text().await.matches(VOUCHED).count();
+        assert_eq!(vouched, 2);
         let back = preview(&h, &did, false).await.unwrap();
         assert!(back.consequence().contains("classically"));
         apply(&h, &back).await.unwrap();
         assert!(!advertises(&h, &did).await);
-        assert_eq!(h.audit_text().await.matches(VOUCHED).count(), 1);
+        assert_eq!(h.audit_text().await.matches(VOUCHED).count(), vouched);
         // Only the profile went: the key is still listed.
         let document = h.head(&did).await.document;
         assert_eq!(
