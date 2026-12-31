@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use vti_common::terminal::shown;
 
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
@@ -167,7 +168,7 @@ pub async fn run_keys_secrets(
         .map_err(|e| format!("key {key_id}: {e}"))?;
         let (public, private) = key.multibase_pair()?;
 
-        eprintln!("Key ID:               {}", record.key_id);
+        eprintln!("Key ID:               {}", shown(&record.key_id));
         eprintln!("Key Type:             {}", record.key_type);
         eprintln!("Public Key Multibase: {public}");
         eprintln!("Secret Key Multibase: {}", private.as_str());
@@ -263,15 +264,15 @@ pub async fn run_rotate_seed(
 }
 
 fn print_key_record(record: &KeyRecord) {
-    eprintln!("  Key ID:      {}", record.key_id);
+    eprintln!("  Key ID:      {}", shown(&record.key_id));
     eprintln!("  Key Type:    {}", record.key_type);
-    eprintln!("  Path:        {}", record.derivation_path);
+    eprintln!("  Path:        {}", shown(&record.derivation_path));
     eprintln!("  Status:      {}", record.status);
     if let Some(label) = &record.label {
-        eprintln!("  Label:       {label}");
+        eprintln!("  Label:       {label}", label = shown(label));
     }
     if let Some(ctx) = &record.context_id {
-        eprintln!("  Context:     {ctx}");
+        eprintln!("  Context:     {ctx}", ctx = shown(ctx));
     }
     if let Some(sid) = record.seed_id {
         eprintln!("  Seed ID:     {sid}");

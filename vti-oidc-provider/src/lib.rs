@@ -20,11 +20,17 @@
 //! The library target exists so every core is testable without a socket; the
 //! binary is the product.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 pub mod admission;
 pub mod binding;
 pub mod check;
 pub mod config;
 pub mod cookie;
+pub mod did_log;
 pub mod http;
 pub mod keys;
 pub mod keys_cli;

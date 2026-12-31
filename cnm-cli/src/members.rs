@@ -17,6 +17,7 @@
 //! ([`vtc_target::connect_for_tasks`]), signed with this profile's own key.
 
 use clap::Subcommand;
+use vta_cli_common::render::shown;
 use vta_cli_common::render::{DIM, GREEN, RESET, bin_name, is_json_output, print_json};
 use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
@@ -148,7 +149,11 @@ fn report(
         admit::Approval::Approved => " after approval",
         _ => "",
     };
-    println!("{GREEN}admitted{RESET} {subject} as {role}{how}");
+    println!(
+        "{GREEN}admitted{RESET} {subject} as {role}{how}",
+        subject = shown(subject),
+        role = shown(role)
+    );
     println!("  {DIM}the membership credential and role credential were issued{RESET}");
     Ok(())
 }

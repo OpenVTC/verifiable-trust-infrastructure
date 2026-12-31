@@ -203,18 +203,15 @@ pub fn plain_json(value: &Value) -> Value {
     }
 }
 
-/// Whether `c` shows nothing, looks blank, or changes how the text around it is read: whatever
-/// [`char::escape_debug`] escapes (controls, format characters, separators, private and unassigned
-/// code points) but a combining mark, the rest of Unicode's Default_Ignorable_Code_Point, and the
-/// blank symbols.
+/// Whether `c` shows nothing, looks blank, or changes how the text around it is read: the one list
+/// of `vta_sdk::untrusted_text`, and whatever else [`char::escape_debug`] escapes (other spaces than
+/// the plain one, private and unassigned code points) but a combining mark.
 #[must_use]
 pub fn hidden(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_control();
     }
-    matches!(c, '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180b}'..='\u{180f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}'
-        | '\u{e0100}'..='\u{e01ef}' | '\u{2800}' | '\u{1d159}')
+    vta_sdk::untrusted_text::is_unsafe_display_char(c)
         || (c.escape_debug().ne([c]) && !unicode_normalization::char::is_combining_mark(c))
 }
 

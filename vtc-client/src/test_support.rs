@@ -10,12 +10,17 @@
 //! client now believes an HTTPS answer only when it is signed as the community
 //! (see the crate's `reply` module), so such a fake has to sign.
 //!
-//! Three shapes, as a deployment has them: a classical community, whose DID is a
+//! Four shapes, as a deployment has them: a classical community, whose DID is a
 //! `did:key` and whose one key signs `eddsa-jcs-2022`; a hybrid one, whose DID
 //! document lists an Ed25519 and an ML-DSA key under `authentication` and which
 //! signs a proof set of the two (`eddsa-jcs-2022` + `mldsa44-jcs-2024`, `-65` or
 //! `-87`); and one with any DID whose document is seeded. Every proof is made
 //! by `vta-signing`, as a VTA or VTC makes its own.
+//!
+//! The fourth is a community at key assurance level 2 ([`FakeVtc::level_2`]):
+//! its DID document declares `keyAssurance` 2 and binds `keyRoles`, an
+//! `attestation` key (`assertionMethod` only) and an `operational` key
+//! (`authentication`), and it replies with the operational key.
 
 use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
 use serde_json::{Value, json};
@@ -44,6 +49,9 @@ pub struct FakeVtc {
     /// Each signing key and the verification method it is listed under, the
     /// classical key first.
     keys: Vec<(SigningSecret, String)>,
+    /// The `attestation` key of a level-2 community and its method, which signs
+    /// no reply.
+    attestation: Option<(SigningSecret, String)>,
     /// Resolves the community's DID, and nothing else.
     pub resolver: TrustTaskVmResolver,
 }
@@ -63,6 +71,7 @@ impl FakeVtc {
         Self {
             did,
             keys: vec![(ed, vm)],
+            attestation: None,
             resolver: TrustTaskVmResolver::did_key_only(),
         }
     }
@@ -75,6 +84,7 @@ impl FakeVtc {
         Self {
             did: did.to_string(),
             keys,
+            attestation: None,
             resolver,
         }
     }
@@ -108,8 +118,72 @@ impl FakeVtc {
         Self {
             did,
             keys,
+            attestation: None,
             resolver,
         }
+    }
+
+    /// A community at key assurance level 2, as `vtc setup` makes one:
+    /// `did:web:fake-level-2-vtc.test`, whose `#attestation-0` key is listed
+    /// under `assertionMethod` only and whose `#operational-0` key is listed
+    /// under `authentication`, the roles bound in `keyRoles`. The attestation
+    /// key is listed **first**, so that a reader that takes the first Ed25519
+    /// key, or the one called `#key-0`, takes the wrong one.
+    pub async fn level_2() -> Self {
+        Self::level_2_shaped(Level2Document::Conformant).await
+    }
+
+    /// A level-2 community whose document is shaped as `shape` says: the
+    /// non-conforming shapes are what a verifier's role check exists for.
+    pub async fn level_2_shaped(shape: Level2Document) -> Self {
+        let did = "did:web:fake-level-2-vtc.test".to_string();
+        let attestation = (
+            SigningSecret::ed25519([0x51; 32]),
+            format!("{did}#attestation-0"),
+        );
+        let operational = (
+            SigningSecret::ed25519([0x52; 32]),
+            format!("{did}#operational-0"),
+        );
+        let document = level_2_document(&did, &attestation, &operational, shape);
+        let resolver = resolver_with(&did, document).await;
+        Self {
+            did,
+            keys: vec![operational],
+            attestation: Some(attestation),
+            resolver,
+        }
+    }
+
+    /// A community whose DID document is exactly `document` (any shape: a
+    /// test's own level-2 document), replying with the Ed25519 key `signer`
+    /// under the verification method `method`, which `document` is expected to
+    /// list.
+    pub async fn with_document(
+        did: &str,
+        signer: SigningSecret,
+        method: &str,
+        document: Value,
+    ) -> Self {
+        let resolver = resolver_with(did, document).await;
+        Self {
+            did: did.to_string(),
+            keys: vec![(signer, method.to_string())],
+            attestation: None,
+            resolver,
+        }
+    }
+
+    /// The id of this community's `attestation` key (level 2 only).
+    pub fn attestation_method(&self) -> Option<&str> {
+        self.attestation.as_ref().map(|(_, vm)| vm.as_str())
+    }
+
+    /// `doc` signed for `purpose` with the community's **attestation** key
+    /// instead of the key it replies with (level 2 only).
+    pub async fn sign_as_attestation(&self, doc: Value, purpose: &str) -> Value {
+        let (secret, vm) = self.attestation.as_ref().expect("a level-2 community");
+        sign_one(&doc, secret, vm, purpose)
     }
 
     /// An unsigned `#response` document answering the request `thread`.
@@ -128,14 +202,8 @@ impl FakeVtc {
     /// classical, a proof set of every key (the classical one first) when
     /// hybrid.
     pub async fn sign_for(&self, doc: Value, purpose: &str) -> Value {
-        let suite = |secret: &SigningSecret| {
-            Cryptosuite::for_algorithm(secret.algorithm()).expect("a suite for the key")
-        };
         if let [(secret, vm)] = self.keys.as_slice() {
-            let input = prepare_document(suite(secret), &doc, vm, purpose, CREATED, None, None)
-                .expect("a document to sign");
-            let signature = secret.sign(input.bytes()).expect("sign");
-            return finish_document(input, &signature).document;
+            return sign_one(&doc, secret, vm, purpose);
         }
         let members: Vec<ProofSetMember> = self
             .keys
@@ -194,6 +262,87 @@ impl FakeVtc {
         }
         self.sign(doc).await.to_string()
     }
+}
+
+/// The suite `secret` signs a document with.
+fn suite(secret: &SigningSecret) -> Cryptosuite {
+    Cryptosuite::for_algorithm(secret.algorithm()).expect("a suite for the key")
+}
+
+/// `doc` with one proof for `purpose`, made by `secret` as `vm`.
+fn sign_one(doc: &Value, secret: &SigningSecret, vm: &str, purpose: &str) -> Value {
+    let input = prepare_document(suite(secret), doc, vm, purpose, CREATED, None, None)
+        .expect("a document to sign");
+    let signature = secret.sign(input.bytes()).expect("sign");
+    finish_document(input, &signature).document
+}
+
+/// How a [`FakeVtc::level_2_shaped`] document is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Level2Document {
+    /// What VTI-KEY-091 and VTI-KEY-092 require: `attestation` listed under
+    /// `assertionMethod` only, `operational` under `authentication` only.
+    Conformant,
+    /// The attestation key is also listed under `authentication`, so a proof
+    /// made with it for `authentication` resolves (VTI-KEY-022) though no role
+    /// allows it.
+    AttestationAuthenticates,
+    /// The document declares level 2 and lists its keys, but binds no
+    /// `keyRoles`: a role that cannot be judged is not waived.
+    NoRoles,
+}
+
+/// A level-2 DID document with the two keys, the attestation key first.
+fn level_2_document(
+    did: &str,
+    attestation: &(SigningSecret, String),
+    operational: &(SigningSecret, String),
+    shape: Level2Document,
+) -> Value {
+    let method = |(secret, vm): &(SigningSecret, String)| {
+        json!({
+            "id": vm,
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": secret.public_key().to_multibase(),
+        })
+    };
+    let authentication = match shape {
+        Level2Document::AttestationAuthenticates => {
+            vec![attestation.1.clone(), operational.1.clone()]
+        }
+        _ => vec![operational.1.clone()],
+    };
+    let mut document = json!({
+        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+        "id": did,
+        "keyAssurance": { "level": 2 },
+        "verificationMethod": [method(attestation), method(operational)],
+        "authentication": authentication,
+        "assertionMethod": [attestation.1],
+    });
+    if shape != Level2Document::NoRoles {
+        document["keyRoles"] = json!({
+            "attestation": [attestation.1],
+            "operational": [operational.1],
+        });
+    }
+    document
+}
+
+/// A resolver whose only DID is `did`, answering with `document`.
+async fn resolver_with(did: &str, document: Value) -> TrustTaskVmResolver {
+    let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .expect("a resolver");
+    cache
+        .add_did_document(
+            did,
+            serde_json::from_value(document).expect("a DID document"),
+        )
+        .await;
+    TrustTaskVmResolver::new(cache)
 }
 
 /// A resolver whose only DID is `did`, its document listing each of `keys`

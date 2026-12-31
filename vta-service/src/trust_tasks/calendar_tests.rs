@@ -636,6 +636,47 @@ async fn vti_cal_030_a_reply_is_verified_and_kept_as_received_once() {
     assert_eq!(listed["items"][0]["document"], sent, "exactly as received");
 }
 
+/// A reply is kept only for a caller whose access is as it was once its issuer is looked up.
+#[tokio::test]
+async fn a_reply_is_kept_only_for_a_caller_who_still_stands() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use vti_common::acl::{AclEntry, Role, delete_acl_entry, store_acl_entry};
+    for ends in [false, true] {
+        let (state, _dir, member) = state().await;
+        let caller = did_for_seed(78).0;
+        let entry = AclEntry::new(&caller, Role::Admin, "test").with_contexts(vec![CTX.into()]);
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let auth =
+            crate::messaging::auth::auth_from_did(&caller, &state.acl_ks, &state.sessions_ks)
+                .await
+                .unwrap();
+        let received = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": uris::TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1,
+            "payload": { "contextId": CTX, "document": reply(&member, REGISTER_RESPONSE) },
+        });
+        let doc: TrustTask<Value> = serde_json::from_value(received.clone()).unwrap();
+        let ask = super::super::received::scope(std::sync::Arc::new(received), async {
+            if ends {
+                delete_acl_entry(&state.acl_ks, &caller).await.unwrap();
+            }
+            handle_receipts_deposit(&state, &auth, doc).await
+        });
+        let out = with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), ask).await;
+        assert_eq!(code(&out) == "permissionDenied", ends, "{}", body(&out));
+        let kept = ok(&handle_receipts_list(
+            &state,
+            &admin_claims_for_context(CTX),
+            task(
+                uris::TASK_VTA_CALENDAR_RECEIPTS_LIST_0_1,
+                json!({ "contextId": CTX }),
+            ),
+        )
+        .await);
+        assert_eq!(kept["items"].as_array().unwrap().is_empty(), ends);
+    }
+}
+
 /// VTI-CAL-030: what is not a reply about a registration, what is addressed elsewhere, and what
 /// the issuer did not sign are refused.
 #[tokio::test]
@@ -1270,6 +1311,127 @@ async fn vti_cal_083_an_anonymous_events_seat_is_returned_for_the_client_to_send
     assert_eq!(reserve_tag, release_tag, "one tag per registration");
 }
 
+/// A session goes on the agenda, and comes off it, only for a caller whose access is as
+/// it was once the community answered. A seat that is reserved by then is recorded,
+/// whatever changed while the community took the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agenda_changes_only_for_a_caller_who_still_stands() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use crate::operations::agenda::{
+        self as ag, Asked, EVENT_SHOW_TYPE, SEAT_RESERVE_TYPE, SESSION_SHOW_TYPE, Seat, test_seam,
+    };
+    use vti_common::acl::{AclEntry, Role, delete_acl_entry, store_acl_entry};
+    const SESSION: &str = "ses_OpenWorkshop00000002";
+    let event = "evt_AgendaSeatsSummit002";
+    let member = "did:key:z6MkSeatMember";
+    for ends_at in [
+        None,
+        Some(SESSION_SHOW_TYPE),
+        Some(SEAT_RESERVE_TYPE),
+        Some(EVENT_SHOW_TYPE),
+    ] {
+        let (state, _dir, _) = state().await;
+        sync_on(&state, true).await;
+        let community = did_for_seed(64).0;
+        going_to(&state, &community, member, event).await;
+        let caller = did_for_seed(65).0;
+        let entry = AclEntry::new(&caller, Role::Admin, "test").with_contexts(vec![CTX.into()]);
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let auth =
+            crate::messaging::auth::auth_from_did(&caller, &state.acl_ks, &state.sessions_ks)
+                .await
+                .unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        test_seam::stand_in(&community, member, {
+            let (acl_ks, caller, asked) = (state.acl_ks.clone(), caller.clone(), asked.clone());
+            move |ty, _| {
+                asked.lock().unwrap().push(ty.to_string());
+                if ends_at == Some(ty) {
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current()
+                            .block_on(delete_acl_entry(&acl_ks, &caller))
+                    })
+                    .unwrap();
+                }
+                if ty == EVENT_SHOW_TYPE {
+                    return Asked::Answered(json!({ "event": { "roster": "anonymous" } }));
+                }
+                Asked::Answered(answered_session(
+                    SESSION,
+                    event,
+                    Some(5),
+                    ty == SEAT_RESERVE_TYPE,
+                ))
+            }
+        });
+        let p = json!({ "contextId": CTX, "community": community, "eventId": event,
+                        "sessionId": SESSION });
+        let items = async || ag::items(&state.calendar_ks, CTX).await.unwrap();
+
+        if ends_at != Some(EVENT_SHOW_TYPE) {
+            let mut p = p.clone();
+            p["reserveSeat"] = json!(true);
+            let add = handle_agenda_add(
+                &state,
+                &auth,
+                task(uris::TASK_VTA_CALENDAR_AGENDA_ADD_0_1, p),
+            );
+            let out = with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), add).await;
+            let refused = ends_at == Some(SESSION_SHOW_TYPE);
+            assert_eq!(
+                code(&out) == "permissionDenied",
+                refused,
+                "{ends_at:?}: {}",
+                body(&out)
+            );
+            let reserved = asked.lock().unwrap().iter().any(|t| t == SEAT_RESERVE_TYPE);
+            assert_eq!(reserved, !refused, "{ends_at:?}");
+            let held = items().await;
+            assert_eq!(held.len(), usize::from(!refused), "{ends_at:?}");
+            assert!(held.iter().all(|i| i.seat == Seat::Held), "{ends_at:?}");
+        }
+        if ends_at.is_some_and(|ty| ty != EVENT_SHOW_TYPE) {
+            continue;
+        }
+
+        // A seat asked for on an anonymous event is given back by a document signed here,
+        // once the community shows the event.
+        let now = crate::clock::now();
+        ag::put(
+            &state.calendar_ks,
+            &ag::AgendaItem {
+                context_id: CTX.into(),
+                community: community.clone(),
+                identifier: member.into(),
+                event_id: event.into(),
+                session_id: SESSION.into(),
+                session: json!({}),
+                seat: Seat::Requested,
+                added_at: now,
+                read_at: now,
+                fired_for: None,
+                fired: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let remove = handle_agenda_remove(
+            &state,
+            &auth,
+            task(uris::TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1, p),
+        );
+        let out = with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), remove).await;
+        // With its access as it was, the engine is asked, and holds no class for the event.
+        assert_eq!(
+            code(&out) == "permissionDenied",
+            ends_at.is_some(),
+            "{ends_at:?}: {}",
+            body(&out)
+        );
+        assert_eq!(items().await.len(), 1, "{ends_at:?}");
+    }
+}
+
 /// What a stood-in community answers `vtc/events/mine/list` for `event`: one registration,
 /// going.
 fn answered_mine(event: &str) -> Value {
@@ -1416,4 +1578,54 @@ async fn vti_cal_083_a_persona_registration_on_the_agenda() {
         ],
         "read and reserved as the persona alone"
     );
+}
+
+/// VTI-CAL-084: reading an agenda session again changes what the community answers of it, and
+/// nothing else: one taken off meanwhile stays off, and a reminder fired meanwhile stays fired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vti_cal_084_reading_again_keeps_what_changed_meanwhile() {
+    use crate::operations::agenda::{self as ag, Asked, test_seam};
+    let session = "ses_ReadAgainMeanwhile01";
+    for (seed, removed) in [(73, false), (74, true)] {
+        let (state, _dir, _) = state().await;
+        let community = did_for_seed(seed).0;
+        let read = crate::clock::in_days(-1);
+        let item = ag::AgendaItem {
+            context_id: CTX.into(),
+            community: community.clone(),
+            identifier: "did:key:z6MkAgendaMember".into(),
+            event_id: EVENT.into(),
+            session_id: session.into(),
+            session: answered_session(session, EVENT, None, false)["session"].clone(),
+            seat: ag::Seat::None,
+            added_at: read,
+            read_at: read,
+            fired_for: None,
+            fired: Vec::new(),
+        };
+        ag::put(&state.calendar_ks, &item).await.unwrap();
+        let ks = state.calendar_ks.clone();
+        let on = tokio::runtime::Handle::current();
+        test_seam::stand_in(&community, "did:key:z6MkAgendaMember", move |_, _| {
+            let mut item = item.clone();
+            item.fired = vec![15];
+            let meanwhile = async {
+                if removed {
+                    ag::remove(&ks, &item).await.unwrap();
+                } else {
+                    ag::put(&ks, &item).await.unwrap();
+                }
+            };
+            tokio::task::block_in_place(|| on.block_on(meanwhile));
+            Asked::Answered(answered_session(session, EVENT, None, false))
+        });
+        let now = crate::clock::now();
+        ag::refresh(&state, CTX, now).await.unwrap();
+        let left = ag::items(&state.calendar_ks, CTX).await.unwrap();
+        assert_eq!(left.is_empty(), removed);
+        if let Some(item) = left.first() {
+            assert_eq!(item.fired, [15]);
+            assert!(item.read_at > read, "read again");
+        }
+    }
 }

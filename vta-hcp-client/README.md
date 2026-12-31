@@ -33,7 +33,9 @@ client.shutdown().await;
 - **Holds**: a request held while the person decides is resubmitted on its own
   thread, never before the VTA's `retryAfter` — on demand
   (`access_status`) or by following the hold (`wait_for_grant`).
-- **Persistent grants** are renewed before their token runs out.
+- **Persistent grants** are renewed before their token runs out. A VTA that
+  refuses only for now does not end the grant: the call fails with
+  `HcpError::PutOff`, which says how long to wait.
 - **Revocation notices** are verified, applied once, acknowledged every time,
   and reported to the observer.
 - **One-scan starts** (`hcp/grants/fetch-request/0.1`, `hcp/grants/issued/0.1`):

@@ -7298,7 +7298,7 @@ pub(crate) fn print_banner() {
         banner_color("\x1b[0m"),
     );
 
-    eprintln!(
+    vta_cli_common::render::write_stderr(&format!(
         r#"
 {cyan} ██████╗  {magenta}███╗   ██╗ {yellow}███╗   ███╗{reset}
 {cyan} ██╔══██╗ {magenta}████╗  ██║ {yellow}████╗ ████║{reset}
@@ -7307,9 +7307,10 @@ pub(crate) fn print_banner() {
 {cyan} ██║      {magenta}██║ ╚████║ {yellow}██║ ╚═╝ ██║{reset}
 {cyan} ╚═╝      {magenta}╚═╝  ╚═══╝ {yellow}╚═╝     ╚═╝{reset}
 {dim}  Personal Network Manager v{version}{reset}
+
 "#,
         version = env!("CARGO_PKG_VERSION"),
-    );
+    ));
 }
 
 /// Spawn a Ctrl-C / SIGTERM watcher that lets a second signal force the

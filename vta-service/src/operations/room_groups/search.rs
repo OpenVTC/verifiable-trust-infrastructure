@@ -28,8 +28,8 @@ const MAX_VERSIONS: u64 = 16_384;
 /// The most ciphertext one request reads in searches, over all its attempts.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Searches running at once, over the whole service.
-static RUNNING: Semaphore = Semaphore::const_new(4);
+/// The most searches running at once.
+const MOST_RUNNING: usize = 4;
 
 /// How long a search waits for its turn before it is refused as [`OpenError::Busy`]. A
 /// request that waits holds its body, and over messaging one of the few places every
@@ -42,16 +42,24 @@ const MOST_PER_CALLER: usize = 3;
 /// The most searches there are at once, running and waiting, whoever asks. Below the
 /// number of messages the service takes in at once over DIDComm and TSP (32), so searches
 /// never hold all of those.
-static PLACES: Semaphore = Semaphore::const_new(16);
+const MOST_PLACES: usize = 16;
 
-/// Who is searching or waiting to. An entry is dead once its last holder is gone.
-static TURNS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Default::default);
+/// The searches of the whole service, which every request shares.
+static SERVICE: LazyLock<Searches> = LazyLock::new(Searches::new);
+
+/// The searches that share one set of limits.
+struct Searches {
+    running: Semaphore,
+    places: Semaphore,
+    /// Who is searching or waiting to. An entry is dead once its last holder is gone.
+    turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
 
 /// What one request may spend on searches, however many records it opens and however often:
 /// the keys of a batch, the second pass after a repair, each epoch of a walk to a profile.
 pub(crate) struct SearchBudget {
     caller: String,
+    searches: &'static Searches,
     left: Mutex<Left>,
 }
 
@@ -64,12 +72,13 @@ impl SearchBudget {
     /// The budget of one request by `caller`, its authenticated DID.
     #[must_use]
     pub fn for_request(caller: &str) -> Self {
-        Self::of(caller, MAX_VERSIONS, MAX_BYTES)
+        Self::of(&SERVICE, caller, MAX_VERSIONS, MAX_BYTES)
     }
 
-    fn of(caller: &str, versions: u64, bytes: u64) -> Self {
+    fn of(searches: &'static Searches, caller: &str, versions: u64, bytes: u64) -> Self {
         Self {
             caller: caller.to_string(),
+            searches,
             left: Mutex::new(Left { versions, bytes }),
         }
     }
@@ -100,51 +109,61 @@ struct Turn {
     _place: SemaphorePermit<'static>,
 }
 
-impl Turn {
-    async fn wait(caller: &str, room_id: &str) -> Result<Self, OpenError> {
+impl Searches {
+    fn new() -> Self {
+        Self {
+            running: Semaphore::new(MOST_RUNNING),
+            places: Semaphore::new(MOST_PLACES),
+            turns: Mutex::default(),
+        }
+    }
+
+    async fn turn(&'static self, caller: &str, room_id: &str) -> Result<Turn, OpenError> {
         // Its count is the searches this caller has, with this one: each holds one.
-        let (caller, has) = one(format!("caller|{caller}"));
+        let (caller, has) = self.one(format!("caller|{caller}"));
         if has > MOST_PER_CALLER {
             return Err(OpenError::Busy);
         }
-        let place = PLACES.try_acquire().map_err(|_| OpenError::Busy)?;
-        tokio::time::timeout(LONGEST_WAIT, Self::queue(place, caller, room_id))
+        let place = self.places.try_acquire().map_err(|_| OpenError::Busy)?;
+        tokio::time::timeout(LONGEST_WAIT, self.queue(place, caller, room_id))
             .await
             .map_err(|_| OpenError::Busy)?
     }
 
     async fn queue(
+        &'static self,
         place: SemaphorePermit<'static>,
         caller: Arc<tokio::sync::Mutex<()>>,
         room_id: &str,
-    ) -> Result<Self, OpenError> {
+    ) -> Result<Turn, OpenError> {
         // Always the caller's first, so two searches never wait for each other.
         let caller = caller.lock_owned().await;
-        let room = one(format!("room|{room_id}")).0.lock_owned().await;
-        let running = RUNNING
+        let room = self.one(format!("room|{room_id}")).0.lock_owned().await;
+        let running = self
+            .running
             .acquire()
             .await
             .map_err(|e| AppError::Internal(format!("wait to search a record: {e}")))?;
-        Ok(Self {
+        Ok(Turn {
             _caller: caller,
             _room: room,
             _running: running,
             _place: place,
         })
     }
-}
 
-/// The turn of `who`, and how many hold or wait for it, this one included.
-fn one(who: String) -> (Arc<tokio::sync::Mutex<()>>, usize) {
-    let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(held) = turns.get(&who).and_then(Weak::upgrade) {
-        let holders = Arc::strong_count(&held);
-        return (held, holders);
+    /// The turn of `who`, and how many hold or wait for it, this one included.
+    fn one(&self, who: String) -> (Arc<tokio::sync::Mutex<()>>, usize) {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = turns.get(&who).and_then(Weak::upgrade) {
+            let holders = Arc::strong_count(&held);
+            return (held, holders);
+        }
+        turns.retain(|_, t| t.strong_count() > 0);
+        let new = Arc::default();
+        turns.insert(who, Arc::downgrade(&new));
+        (new, 1)
     }
-    turns.retain(|_, t| t.strong_count() > 0);
-    let new = Arc::default();
-    turns.insert(who, Arc::downgrade(&new));
-    (new, 1)
 }
 
 /// Raised when the request that asked for a search ends before it.
@@ -177,7 +196,7 @@ pub(super) async fn earlier(
     if below == 0 {
         return Err(refused);
     }
-    let turn = Turn::wait(&budget.caller, room_id).await?;
+    let turn = budget.searches.turn(&budget.caller, room_id).await?;
     let len = u64::try_from(body.ciphertext_len())
         .unwrap_or(u64::MAX)
         .max(1);
@@ -231,6 +250,8 @@ mod tests {
         bob: Member,
         /// Seals into the room Bob has joined.
         alice: SealedRoom,
+        /// This test's own: the others run beside it.
+        searches: &'static Searches,
     }
 
     impl Sealed {
@@ -254,7 +275,16 @@ mod tests {
                 ks,
                 bob,
                 alice,
+                searches: Box::leak(Box::new(Searches::new())),
             }
+        }
+
+        fn budget(&self, versions: u64, bytes: u64) -> SearchBudget {
+            SearchBudget::of(self.searches, BOB, versions, bytes)
+        }
+
+        fn request(&self, caller: &str) -> SearchBudget {
+            SearchBudget::of(self.searches, caller, MAX_VERSIONS, MAX_BYTES)
         }
 
         async fn open(
@@ -287,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn a_body_that_names_its_version_needs_no_search() {
         let r = Sealed::room().await;
-        let budget = SearchBudget::of(BOB, 0, 0);
+        let budget = r.budget(0, 0);
         let text = serde_json::to_vec(&serde_json::json!({
             "roomId": ROOM, "key": "k", "version": 3, "author": BOB, "body": "old",
         }))
@@ -311,7 +341,7 @@ mod tests {
         let r = Sealed::room().await;
         for (size, version) in [(16, 4_000_000), (48 * 1024, 200_000), (16, u64::MAX)] {
             let s = r.alice.seal_record("k", 1, &vec![7; size]).unwrap();
-            let budget = SearchBudget::for_request(BOB);
+            let budget = r.request(BOB);
             let started = Instant::now();
             // On this runtime's only thread: how long nothing else could run.
             let mut longest = Duration::ZERO;
@@ -341,7 +371,7 @@ mod tests {
     async fn a_body_further_back_than_one_request_searches_opens_with_the_next() {
         let r = Sealed::room().await;
         let s = r.alice.seal_record("k", 5_000, b"old").unwrap();
-        let budget = || SearchBudget::of(BOB, 100, MAX_BYTES);
+        let budget = || r.budget(100, MAX_BYTES);
         assert_eq!(
             r.open("k", 5_100, &s, &budget()).await.unwrap(),
             (b"old".to_vec(), 5_000),
@@ -363,7 +393,7 @@ mod tests {
     async fn the_records_of_one_request_share_its_budget() {
         let r = Sealed::room().await;
         let s = r.alice.seal_record("k", 5, b"text").unwrap();
-        let budget = SearchBudget::of(BOB, 100, MAX_BYTES);
+        let budget = r.budget(100, MAX_BYTES);
         r.open("k", 15, &s, &budget).await.unwrap();
         assert_eq!(left(&budget), 90, "only what was tried");
         r.open("other", 61, &s, &budget).await.unwrap_err();
@@ -375,7 +405,7 @@ mod tests {
         // The version given is always tried.
         r.open("k", 5, &s, &budget).await.unwrap();
 
-        let by_size = SearchBudget::of(BOB, 100, 200);
+        let by_size = r.budget(100, 200);
         assert_eq!(by_size.take(1_000, 50), 4);
         assert_eq!(by_size.take(1_000, 50), 0);
     }
@@ -386,10 +416,10 @@ mod tests {
     async fn searches_that_cannot_run_soon_are_told_to_come_back() {
         let r = Sealed::room().await;
         let s = r.alice.seal_record("k", 5, b"text").unwrap();
-        let held = Turn::wait(BOB, ROOM).await.unwrap();
+        let held = r.searches.turn(BOB, ROOM).await.unwrap();
         let started = tokio::time::Instant::now();
         let open = async |who: &str| {
-            let refused = r.open("k", 9, &s, &SearchBudget::for_request(who)).await;
+            let refused = r.open("k", 9, &s, &r.request(who)).await;
             (refused.unwrap_err().to_string(), started.elapsed())
         };
         let all = async {
@@ -418,13 +448,7 @@ mod tests {
         assert_eq!(waited(&all[..3]), 2, "one runs, two wait");
         assert_eq!(waited(&all), 15, "sixteen places in all");
         drop(held);
-        assert_eq!(
-            r.open("k", 9, &s, &SearchBudget::for_request(BOB))
-                .await
-                .unwrap()
-                .1,
-            5
-        );
+        assert_eq!(r.open("k", 9, &s, &r.request(BOB)).await.unwrap().1, 5);
     }
 
     /// One caller has one search at a time, and one room has; an open that needs none waits
@@ -435,8 +459,14 @@ mod tests {
         let s = r.alice.seal_record("k", 5, b"text").unwrap();
         let soon = Duration::from_millis(200);
 
-        let held = Turn::wait("did:key:zSlow", ROOM).await.unwrap();
-        let mine = SearchBudget::for_request(BOB);
+        let [one, other] = [BOB, "did:key:zSlow"].map(SearchBudget::for_request);
+        assert!(
+            std::ptr::eq(one.searches, other.searches),
+            "requests to the service share its limits"
+        );
+
+        let held = r.searches.turn("did:key:zSlow", ROOM).await.unwrap();
+        let mine = r.request(BOB);
         assert!(
             tokio::time::timeout(soon, r.open("k", 9, &s, &mine))
                 .await
@@ -445,13 +475,13 @@ mod tests {
         );
         r.open("k", 5, &s, &mine).await.unwrap();
         assert!(
-            tokio::time::timeout(soon, Turn::wait("did:key:zSlow", "did:webvh:other"))
+            tokio::time::timeout(soon, r.searches.turn("did:key:zSlow", "did:webvh:other"))
                 .await
                 .is_err(),
             "the caller has one"
         );
         // Neither that caller nor that room.
-        tokio::time::timeout(soon, Turn::wait(BOB, "did:webvh:other"))
+        tokio::time::timeout(soon, r.searches.turn(BOB, "did:webvh:other"))
             .await
             .expect("nobody else waits")
             .unwrap();

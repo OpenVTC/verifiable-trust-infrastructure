@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use vti_common::terminal::shown;
 
 use dialoguer::{Confirm, Select};
 
@@ -94,19 +95,19 @@ pub async fn run_import_did(args: ImportDidArgs) -> Result<(), Box<dyn std::erro
         eprintln!("Contexts: {}", args.context.join(", "));
     }
     if let Some(label) = &args.label {
-        eprintln!("Label: {label}");
+        eprintln!("Label: {label}", label = shown(label));
     }
 
     // Print connection info for the DID owner
     eprintln!();
     eprintln!("--- Connection info (share with DID owner) ---");
     if let Some(vta_did) = &config.vta_did {
-        eprintln!("Community VTA DID: {vta_did}");
+        eprintln!("Community VTA DID: {vta_did}", vta_did = shown(vta_did));
     } else {
         eprintln!("Community VTA DID: (not configured)");
     }
     if let Some(url) = &config.public_url {
-        eprintln!("Community VTA URL: {url}");
+        eprintln!("Community VTA URL: {url}", url = shown(url));
     } else {
         eprintln!("Community VTA URL: (not configured)");
     }

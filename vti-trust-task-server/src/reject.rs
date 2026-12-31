@@ -403,7 +403,7 @@ pub fn error_response(err_doc: ErrorResponse) -> TrustTaskOutcome {
 /// Pinned against a real `reject_with` by this crate's tests, so a framework
 /// bump fails a test rather than splitting a service into two dialects.
 pub fn framework_error_type_uri() -> TypeUri {
-    "https://trusttasks.org/spec/trust-task-error/0.6"
+    "https://trusttasks.org/spec/trust-task-error/0.7"
         .parse()
         .expect("framework error Type URI parses")
 }

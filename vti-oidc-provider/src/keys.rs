@@ -189,6 +189,9 @@ struct Stored {
 pub enum ImportReport {
     /// The bundle holds the keys the provider already has.
     Unchanged,
+    /// The bundle holds the keys the provider already has, and
+    /// [`RetirePolicy::DropNow`] removed these retired public keys.
+    RetiredDropped(Vec<String>),
     /// The keys were replaced.
     Replaced {
         /// Key ids whose public keys now sit in the retired list.
@@ -283,6 +286,19 @@ fn key_by_fragment<'a>(
         .find(|e| fragment(&e.key_id) == want && e.key_type == key_type)
 }
 
+/// Put the service identity key first. The messaging sessions sign Trust Tasks
+/// with `DidSecretsBundle::trust_task_signing_key` (the first Ed25519 key), and
+/// a VTA's key export does not keep the order setup delivered.
+fn lead_with_service_key(bundle: &mut DidSecretsBundle) {
+    let Some(id) = service_key(bundle).map(|e| e.key_id.clone()) else {
+        return;
+    };
+    if let Some(at) = bundle.secrets.iter().position(|e| e.key_id == id) {
+        let entry = bundle.secrets.remove(at);
+        bundle.secrets.insert(0, entry);
+    }
+}
+
 /// Every reason `bundle` cannot serve as the provider's keys; empty when it can.
 ///
 /// It must hold the service identity key (an Ed25519 key that is not the ID-token
@@ -338,7 +354,8 @@ fn service_key(bundle: &DidSecretsBundle) -> Option<&SecretEntry> {
 
 impl ProviderKeyring {
     /// A keyring for a freshly provisioned bundle, with a new subject secret.
-    pub fn new(bundle: DidSecretsBundle) -> anyhow::Result<Self> {
+    pub fn new(mut bundle: DidSecretsBundle) -> anyhow::Result<Self> {
+        lead_with_service_key(&mut bundle);
         let problems = bundle_problems(&bundle);
         if !problems.is_empty() {
             anyhow::bail!(
@@ -469,7 +486,7 @@ impl ProviderKeyring {
     /// their time are dropped.
     pub fn import(
         &mut self,
-        new: DidSecretsBundle,
+        mut new: DidSecretsBundle,
         now: u64,
         policy: RetirePolicy,
     ) -> anyhow::Result<ImportReport> {
@@ -515,6 +532,11 @@ impl ProviderKeyring {
 
         if retiring.is_empty() && replaced_unpublished.is_empty() {
             self.pending_request = None;
+            // The keys were taken over earlier, and the operator now says the
+            // ones they replaced are not to be trusted.
+            if policy == RetirePolicy::DropNow && !self.retired.is_empty() {
+                return Ok(ImportReport::RetiredDropped(self.drop_retired()));
+            }
             return Ok(ImportReport::Unchanged);
         }
 
@@ -533,6 +555,7 @@ impl ProviderKeyring {
                 }
             }
         }
+        lead_with_service_key(&mut new);
         self.bundle = new;
         self.pending_request = None;
         Ok(ImportReport::Replaced {
@@ -542,6 +565,11 @@ impl ProviderKeyring {
             },
             replaced_unpublished,
         })
+    }
+
+    /// Stop publishing every retired public key, returning their key ids.
+    pub fn drop_retired(&mut self) -> Vec<String> {
+        self.retired.drain(..).map(|r| r.key_id).collect()
     }
 
     /// Serialise for the store. The bytes hold private keys: wiped on drop.
@@ -566,8 +594,11 @@ impl ProviderKeyring {
                 stored.version
             );
         }
+        // A keyring stored in the export's order is put right on load.
+        let mut bundle = stored.bundle;
+        lead_with_service_key(&mut bundle);
         Ok(Self {
-            bundle: stored.bundle,
+            bundle,
             retired: stored.retired,
             subject_secret: stored.subject_secret,
             pending_request: stored.pending_request,

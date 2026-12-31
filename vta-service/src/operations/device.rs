@@ -129,7 +129,7 @@ fn extension_display_name(ext: Option<&heartbeat_spec::Ext>) -> Option<String> {
     // and an escape or bidi override would spoof the device list (VTI-B074).
     if name
         .chars()
-        .any(vta_sdk::untrusted_text::is_unsafe_display_char)
+        .any(|c| c != '\u{fe0f}' && vta_sdk::untrusted_text::is_unsafe_display_char(c))
     {
         tracing::debug!("ignoring a heartbeat display name carrying control or format characters");
         return None;
@@ -829,7 +829,12 @@ async fn authorize_pin_change(
                     if let Some(t) = locked_until {
                         details["lockedUntil"] = json!(t);
                     }
-                    refuse("device:uvPinWrong", "the current PIN is wrong", details)
+                    let message = if uv_pin::is_undecided(acl_ks, current).await {
+                        format!("the current PIN is wrong; {}", uv_pin::OLD_PIN_ADVICE)
+                    } else {
+                        "the current PIN is wrong".to_string()
+                    };
+                    refuse("device:uvPinWrong", &message, details)
                 }
                 PinRefusal::Malformed => refuse(
                     "device:uvKeyChangeProofInvalid",

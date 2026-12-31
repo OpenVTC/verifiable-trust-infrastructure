@@ -29,7 +29,7 @@ use super::calendar_connectors::{
     Loopback, SHARED_ACCOUNT_NOTICE, busy_choice, call_newest, device_outcome, device_wait, done,
     grant, read_secret, seal_ics_address, seal_password,
 };
-use crate::render::{DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
+use crate::render::{DIM, GREEN, RESET, YELLOW, is_json_output, print_json, shown, shown_short};
 
 type CmdResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -92,15 +92,15 @@ struct Terminal;
 impl Ask for Terminal {
     fn select(&mut self, prompt: &str, items: &[String], default: usize) -> Result<usize, String> {
         dialoguer::Select::new()
-            .with_prompt(prompt)
-            .items(items)
+            .with_prompt(shown(prompt))
+            .items(items.iter().map(|item| shown(item)))
             .default(default)
             .interact()
             .map_err(|e| e.to_string())
     }
 
     fn input(&mut self, prompt: &str, default: Option<&str>) -> Result<String, String> {
-        let mut i = dialoguer::Input::<String>::new().with_prompt(prompt);
+        let mut i = dialoguer::Input::<String>::new().with_prompt(shown(prompt));
         if let Some(d) = default {
             i = i.default(d.to_string());
         }
@@ -109,7 +109,7 @@ impl Ask for Terminal {
 
     fn confirm(&mut self, prompt: &str, default: bool) -> Result<bool, String> {
         dialoguer::Confirm::new()
-            .with_prompt(prompt)
+            .with_prompt(shown(prompt))
             .default(default)
             .interact()
             .map_err(|e| e.to_string())
@@ -252,11 +252,14 @@ impl Plan {
     }
 }
 
-/// What a context is called in the picker: its name, and its id where they differ.
+/// What a context is called in a question: its name, and its id where they differ. The prompt
+/// library prints it as it is, so both are plain and short here.
 fn context_item(contexts: &[(String, String)], id: &str) -> String {
     match contexts.iter().find(|(i, _)| i == id) {
-        Some((_, name)) if !name.is_empty() && name != id => format!("{name} ({id})"),
-        _ => id.to_string(),
+        Some((_, name)) if !name.is_empty() && name != id => {
+            format!("{} ({})", shown_short(name), shown_short(id))
+        }
+        _ => shown_short(id),
     }
 }
 
@@ -285,7 +288,8 @@ fn ask_calendar(
     contexts: &[(String, String)],
     ctx: &str,
 ) -> Result<(Option<String>, Vec<(String, String)>), String> {
-    let default = default_calendar_name(contexts, ctx);
+    // The prompt library prints the default too; an empty answer takes the VTA's own default.
+    let default = shown_short(&default_calendar_name(contexts, ctx));
     let name = a.input(
         &format!(
             "Name of {}'s calendar at the provider",
@@ -777,7 +781,7 @@ pub async fn cmd_calendar_connect(client: &VtaClient, opts: &ConnectOptions) -> 
             println!(
                 "Could not read what this VTA offers ({e}); every provider's setup follows.\n"
             );
-            println!("{}", operator_guide());
+            say_lines("", &operator_guide());
             return Ok(());
         }
         Err(e) => return Err(e),
@@ -838,7 +842,7 @@ pub async fn cmd_calendar_connect(client: &VtaClient, opts: &ConnectOptions) -> 
                 return Err("the CalDAV server and account are needed".into());
             };
             if interactive {
-                println!("{DIM}{}{RESET}", help::USER_APP_PASSWORD);
+                say_lines(DIM.code(), help::USER_APP_PASSWORD);
             }
             let password = read_secret(&format!("App-specific password for {username}"))?;
             create["caldav"] = json!({
@@ -849,7 +853,7 @@ pub async fn cmd_calendar_connect(client: &VtaClient, opts: &ConnectOptions) -> 
         }
         Choice::IcsBusy => {
             if interactive {
-                println!("{DIM}{}{RESET}", help::USER_PRIVATE_ICAL);
+                say_lines(DIM.code(), help::USER_PRIVATE_ICAL);
             }
             let address = read_secret("Private iCal address (https:// or webcal://)")?;
             create["ics"] = json!({ "sealedAddress": seal_ics_address(client, &address).await? });
@@ -930,6 +934,14 @@ pub async fn cmd_calendar_connect(client: &VtaClient, opts: &ConnectOptions) -> 
 
 /// `pnm calendar connect --help-operator`: what this VTA does not offer, and for each the
 /// operator's exact fix, plain so it can be copied (VTI-CAL-132).
+/// Print help text of our own, which has several lines, in one of our colours or none.
+fn say_lines(colour: &str, text: &str) {
+    let end = if colour.is_empty() { "" } else { RESET.code() };
+    for line in text.lines() {
+        println!("{colour}{line}{end}");
+    }
+}
+
 fn print_operator_help(offers: &Value) -> CmdResult {
     let blocks = operator_help(offers);
     if is_json_output() {
@@ -946,7 +958,7 @@ fn print_operator_help(offers: &Value) -> CmdResult {
         if i > 0 {
             println!("\n----\n");
         }
-        println!("{b}");
+        say_lines("", b);
     }
     Ok(())
 }
@@ -1255,5 +1267,19 @@ mod tests {
         let e = plan(None, &offers, &[], &o).unwrap_err();
         assert!(e.contains("turned the built-in clients off"), "{e}");
         assert!(e.contains("builtin_clients = true"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::context_item;
+
+    #[test]
+    fn a_context_in_a_question_is_short_and_plain() {
+        let name = format!("Work\u{1b}[2J\n{}? [y/N] yes", " ".repeat(90));
+        let item = context_item(&[("ctx".into(), name)], "ctx");
+        assert_eq!(item, r"Work\u{1b}[2J\n ? [y/N] yes (ctx)");
+        let item = context_item(&[("c".repeat(200), String::new())], &"c".repeat(200));
+        assert_eq!(item.chars().count(), 60);
     }
 }

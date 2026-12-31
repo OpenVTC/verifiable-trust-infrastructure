@@ -18,6 +18,8 @@
 //!   <text>`: hand the DID's key changes over, or take them back.
 
 use std::path::PathBuf;
+use vti_common::own_text;
+use vti_common::terminal::{OwnText, print_own, shown};
 
 use vta_key_roles::plan::PlanSubject;
 
@@ -72,49 +74,60 @@ fn when(at: u64) -> String {
 }
 
 /// One record, as `list` prints it.
-fn describe(r: &HolderRecord) -> String {
-    let mut out = format!("{}\n  owner:      {}", r.did, r.row.owner);
+fn describe(r: &HolderRecord) -> OwnText {
+    let mut out = own_text!(
+        "{}\n  owner:      {}",
+        shown(&r.did),
+        shown(&r.row.owner.to_string())
+    );
     if let Some(at) = r.row.imported_at {
-        out += &format!(
+        out.add(&own_text!(
             " (assumed: its log was imported, signed elsewhere, at {}; record who owns it with \
              `vta holders set-owner`)",
             when(at)
-        );
+        ));
     }
     for h in &r.entries {
-        out += &format!(
+        out.add(&own_text!(
             "\n  holder:     {} (ACL entry {}, context-secrets-release)",
-            h.subject, h.entry
-        );
+            shown(&h.subject),
+            shown(&h.entry)
+        ));
         if let Some(at) = h.first_released_at {
-            out += &format!("\n    since:    {}", when(at));
+            out.add(&own_text!("\n    since:    {}", when(at)));
         }
-        out += &match &h.confirmed {
-            Some(c) => format!("\n    proved:   {} at {}", c.keys.join(", "), when(c.at)),
-            None => "\n    proved:   nothing yet".to_string(),
-        };
+        out.add(&match &h.confirmed {
+            Some(c) => own_text!(
+                "\n    proved:   {} at {}",
+                shown(&c.keys.join(", ")),
+                when(c.at)
+            ),
+            None => own_text!("\n    proved:   nothing yet"),
+        });
     }
     for t in &r.row.taken {
-        out += &format!(
+        out.add(&own_text!(
             "\n  took keys:  {}{} (through {}; first {}, last {})",
-            t.credential.as_deref().unwrap_or("an unnamed holder"),
+            shown(t.credential.as_deref().unwrap_or("an unnamed holder")),
             t.kind
                 .as_deref()
-                .map(|k| format!(", a {k}"))
+                .map(|k| format!(", a {}", shown(k)))
                 .unwrap_or_default(),
-            t.through,
+            shown(&t.through),
             when(t.first_at),
             when(t.last_at),
-        );
+        ));
     }
     for e in &r.evidence {
-        out += &format!("\n  evidence:   {}", e.describe());
+        out.add(&own_text!("\n  evidence:   {}", shown(&e.describe())));
     }
     if !r.is_held() {
-        out += "\n  held:       by nobody outside this VTA, as far as it is recorded";
+        out.add(&own_text!(
+            "\n  held:       by nobody outside this VTA, as far as it is recorded"
+        ));
     }
     if let Some(at) = r.row.cleared_at {
-        out += &format!("\n  cleared:    by an operator at {}", when(at));
+        out.add(&own_text!("\n  cleared:    by an operator at {}", when(at)));
     }
     out
 }
@@ -132,7 +145,7 @@ pub async fn run_list(config_path: Option<PathBuf>, did: Option<String>) -> CliR
         println!("No DID is recorded as held outside this VTA.");
     }
     for r in &records {
-        println!("{}", describe(r));
+        print_own(&describe(r));
     }
     Ok(())
 }
@@ -160,7 +173,8 @@ pub async fn run_clear(
     .await;
     cs.persist().await?;
     let left = result?;
-    println!("Cleared.\n{}", describe(&left));
+    println!("Cleared.");
+    print_own(&describe(&left));
     if !left.entries.is_empty() {
         println!(
             "The holders listed by ACL entry stay: remove the entry's context-secrets-release \
@@ -308,7 +322,7 @@ pub async fn run_set_owner(
     )
     .await;
     cs.persist().await?;
-    println!("{}", describe(&result?));
+    print_own(&describe(&result?));
     if taken_back && !held {
         println!(
             "Warning: this VTA holds no log of {log_did}, so it cannot sign for it, and cannot \

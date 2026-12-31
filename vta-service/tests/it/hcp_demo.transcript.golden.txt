@@ -501,7 +501,7 @@
   "recipient": "<vta>",
   "type": "https://trusttasks.org/spec/hcp/entries/query/0.1"
 }
---> VTA -> Another agent (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Another agent (TSP) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-18",
   "issuedAt": "<time>",
@@ -525,7 +525,7 @@
   },
   "recipient": "<other-agent>",
   "threadId": "urn:uuid:id-17",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 
 === 7. A purpose the grant does not cover: permissionDenied ===
@@ -550,7 +550,7 @@
   "recipient": "<vta>",
   "type": "https://trusttasks.org/spec/hcp/entries/query/0.1"
 }
---> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-20",
   "issuedAt": "<time>",
@@ -574,12 +574,12 @@
   },
   "recipient": "<agent>",
   "threadId": "urn:uuid:id-19",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 
 === 8. hcp/* over REST: permissionDenied, whoever sends it ===
 ... Keyring's hcp/grants/revoke over REST, built and signed by its REST client (VtaClient)
---> VTA -> Keyring (REST) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Keyring (REST) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-21",
   "issuedAt": "<time>",
@@ -603,7 +603,7 @@
   },
   "recipient": "<keyring>",
   "threadId": "urn:uuid:id-22",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 
 === 9. Keyring's operation budget exhausted (hcp/audit/read refused unavailable) ===
@@ -624,7 +624,7 @@
   "recipient": "<vta>",
   "type": "https://trusttasks.org/spec/hcp/audit/read/0.1"
 }
---> VTA -> Keyring (DIDComm) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Keyring (DIDComm) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-24",
   "issuedAt": "<time>",
@@ -649,7 +649,7 @@
   },
   "recipient": "<keyring>",
   "threadId": "urn:uuid:id-23",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 
 === 10. Revoke (hcp/grants/revoke 0.1) under the exhausted budget: it takes effect ===
@@ -758,7 +758,7 @@
   "recipient": "<vta>",
   "type": "https://trusttasks.org/spec/hcp/entries/query/0.1"
 }
---> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-31",
   "issuedAt": "<time>",
@@ -782,7 +782,7 @@
   },
   "recipient": "<agent>",
   "threadId": "urn:uuid:id-30",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 --> Agent client -> VTA (TSP) https://trusttasks.org/spec/hcp/grants/request/0.1
 {
@@ -820,7 +820,7 @@
   "threadId": "urn:uuid:id-2",
   "type": "https://trusttasks.org/spec/hcp/grants/request/0.1"
 }
---> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-33",
   "issuedAt": "<time>",
@@ -844,7 +844,7 @@
   },
   "recipient": "<agent>",
   "threadId": "urn:uuid:id-2",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 
 === 14. A decline, then the resubmission: permissionDenied, no grant ===
@@ -1082,7 +1082,7 @@
   "threadId": "urn:uuid:id-35",
   "type": "https://trusttasks.org/spec/hcp/grants/request/0.1"
 }
---> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-41",
   "issuedAt": "<time>",
@@ -1106,7 +1106,7 @@
   },
   "recipient": "<agent>",
   "threadId": "urn:uuid:id-35",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 
 === 15. A hold not approved in time, then the resubmission: permissionDenied, no grant ===
@@ -1303,7 +1303,7 @@
   "threadId": "urn:uuid:id-43",
   "type": "https://trusttasks.org/spec/hcp/grants/request/0.1"
 }
---> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-47",
   "issuedAt": "<time>",
@@ -1327,7 +1327,7 @@
   },
   "recipient": "<agent>",
   "threadId": "urn:uuid:id-43",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 
 === 16. The disclosure summary (hcp/disclosures/summary 0.1): the notice delivered (question 59) ===
@@ -1642,7 +1642,7 @@
   "recipient": "<vta>",
   "type": "https://trusttasks.org/spec/hcp/audit/read/0.1"
 }
---> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-58",
   "issuedAt": "<time>",
@@ -1666,7 +1666,7 @@
   },
   "recipient": "<agent>",
   "threadId": "urn:uuid:id-57",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }
 --> Agent client -> VTA (TSP) https://trusttasks.org/spec/hcp/disclosures/summary/0.1
 {
@@ -1685,7 +1685,7 @@
   "recipient": "<vta>",
   "type": "https://trusttasks.org/spec/hcp/disclosures/summary/0.1"
 }
---> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.7
 {
   "id": "urn:uuid:id-60",
   "issuedAt": "<time>",
@@ -1709,5 +1709,5 @@
   },
   "recipient": "<agent>",
   "threadId": "urn:uuid:id-59",
-  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+  "type": "https://trusttasks.org/spec/trust-task-error/0.7"
 }

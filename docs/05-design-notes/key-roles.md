@@ -283,6 +283,7 @@ Nothing normative changes: VTI-KEY-196 stays a SHOULD, and a verifier's policy s
 | `ai-agent` | an integration | **1** | 1 | Acts within an ACL grant, which is revoked by removing the grant |
 | `did-host-*` | generic hosting shapes | **1** | 1 | The shape says nothing about the use; `[dids] default_level` or `--level` decides |
 | `vtc-group` | a community group | **1** | 1 | — |
+| `context-signer-ml-dsa-87` | a context that only signs | **1** | 1 | One ML-DSA-87 key signs everything; a context that receives messages takes level 2 |
 | `swiyu-verifier` | a foreign-protocol identity | **1** | 1 | Its keys are fixed by the OpenID4VP profile; roles do not apply |
 | `vta-admin`, `ai-agent-peer` | relationship DIDs | — | — | No level, by class (§2) |
 | *(the VTA's own identity)* | the VTA | **2** | 1 | Set by the setup wizard, whichever shape it uses (VTI-KEY-196) |

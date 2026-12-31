@@ -23,7 +23,7 @@
 //! [`settle`] runs after each calendar sync pass — the one retry owner — and when the choice is
 //! turned on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -350,11 +350,11 @@ pub(crate) async fn hosting(
 /// A store failure.
 pub async fn settle(state: &AppState, ctx: &str, now: SystemTime) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
-    let enabled: BTreeMap<String, PollChoice> = choices(ks, ctx)
+    let enabled: BTreeSet<String> = choices(ks, ctx)
         .await?
         .into_iter()
         .filter(|c| c.enabled)
-        .map(|c| (c.community.clone(), c))
+        .map(|c| c.community)
         .collect();
     if enabled.is_empty() {
         return Ok(0);
@@ -371,9 +371,9 @@ pub async fn settle(state: &AppState, ctx: &str, now: SystemTime) -> Result<usiz
     let auth = acting_as(ctx);
     let mut answered = 0;
     for (community, poll_id, addressee) in notified {
-        let Some(choice) = enabled.get(&community) else {
+        if !enabled.contains(&community) {
             continue;
-        };
+        }
         // Only a notification to the identifier the membership is held under (VTI-CAL-063).
         let Some(m) = members
             .iter()
@@ -426,6 +426,13 @@ pub async fn settle(state: &AppState, ctx: &str, now: SystemTime) -> Result<usiz
             put_run(ks, &r).await?;
             continue;
         }
+        // The community was asked; the principal may have chosen otherwise since (VTI-CAL-062).
+        let Some(choice) = self::choice(ks, ctx, &community)
+            .await?
+            .filter(|c| c.enabled)
+        else {
+            continue;
+        };
         let slots = shown
             .pointer("/poll/slots")
             .and_then(Value::as_array)

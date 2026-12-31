@@ -18,7 +18,9 @@ use vta_sdk::error::VtaError;
 use vta_sdk::prelude::*;
 use vta_sdk::trust_tasks as tt;
 
-use crate::render::{BOLD, CYAN, DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
+use crate::render::{
+    BOLD, CYAN, DIM, GREEN, RESET, YELLOW, is_json_output, print_json, shown_json,
+};
 
 type CmdResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -208,6 +210,7 @@ pub async fn cmd_findtime_create(client: &VtaClient, o: &CreateOptions) -> CmdRe
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     println!(
         "{GREEN}\u{2713}{RESET} Asked {} contact(s). Each is told by a notification sent as the host.",
         o.invitees.len()
@@ -229,6 +232,7 @@ pub async fn cmd_findtime_show(client: &VtaClient, context: &str, request_id: &s
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     print_request(&resp["request"]);
     Ok(())
 }
@@ -247,6 +251,7 @@ pub async fn cmd_findtime_list(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let items = resp["requests"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         println!("{DIM}No requests to find a time in {context}.{RESET}");
@@ -272,6 +277,7 @@ pub async fn cmd_findtime_close(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     println!("{GREEN}\u{2713}{RESET} Closed; every invitee's notification is withdrawn.");
     print_request(&resp["request"]);
     Ok(())
@@ -315,6 +321,7 @@ pub async fn cmd_findtime_invited(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let items = resp["requests"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         println!("{DIM}No requests to find a time held in {context}.{RESET}");
@@ -353,6 +360,7 @@ pub async fn cmd_findtime_read(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     print_request(&resp["request"]);
     Ok(())
 }
@@ -388,6 +396,7 @@ pub async fn cmd_findtime_answer(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     println!("{GREEN}\u{2713}{RESET} Answered. Your VTA answers this request for you no more.");
     print_request(&resp["request"]);
     Ok(())
@@ -406,6 +415,7 @@ pub async fn cmd_findtime_auto_show(client: &VtaClient, context: &str) -> CmdRes
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let choices = resp["choices"].as_array().cloned().unwrap_or_default();
     if choices.is_empty() {
         println!(

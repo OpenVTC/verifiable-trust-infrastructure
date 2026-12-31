@@ -193,21 +193,6 @@ ignore = [
   Drop when the mediator moves off humantime.
   """ },
 
-  { id = "RUSTSEC-2023-0071", reason = """
-  rsa 0.9 "Marvin Attack": decrypting or signing with an RSA *private* key
-  leaks timing that can recover it. No patched 0.9 release exists.
-
-  The only path is `pgp` (rPGP) -> rsa, used by `cnm vetting bootstrap-pgp`
-  to read an OpenPGP web of trust. That command only *verifies* RSA
-  signatures — certifications and clearsigned link statements — with
-  public keys from a keyring file. It never loads, generates or uses an RSA
-  private key, so there is no secret for the side channel to leak. The
-  workspace's own RSA need (KMS CMS unwrap) stays on aws-lc-rs.
-
-  Drop when rPGP moves to an rsa release with the constant-time rewrite
-  (0.10), or if `cnm` stops reading PGP keyrings.
-  """ },
-
   { id = "RUSTSEC-2021-0127", reason = """
   serde_cbor 0.11.x is unmaintained. Used only by
   aws-nitro-enclaves-nsm-api for parsing Nitro attestation
@@ -305,8 +290,8 @@ multiple-versions = "deny"
 # second user — including a member depending on it directly — fails.
 deny = [
   # CLAUDE.md: "Don't reintroduce `rsa`". rPGP verifies RSA signatures for
-  # `cnm vetting bootstrap-pgp` (public keys only; see RUSTSEC-2023-0071 above).
-  { crate = "rsa", wrappers = ["pgp"], reason = "RUSTSEC-2023-0071 (Marvin); only rPGP's verify-only path may pull it" },
+  # `cnm vetting bootstrap-pgp` (public keys only).
+  { crate = "rsa", wrappers = ["pgp"], reason = "only rPGP's verify-only path may pull it; RUSTSEC-2023-0071 (Marvin) is open in every release before 0.10" },
   # The workspace policy is rustls / aws-lc-rs. The last OpenSSL user was
   # webauthn-rs 0.5 (the VTA's and VTC's passkeys), replaced by our own relying
   # party, `vti_webauthn::rp`; `scripts/check-cli-no-openssl.sh` (ci.yml,
@@ -366,11 +351,8 @@ skip = [
   { crate = "hmac:<0.13", reason = "via hkdf, rfc6979" },
   { crate = "inout:<0.2", reason = "via cipher" },
   { crate = "k256:<0.14", reason = "via hpke-rs-rust-crypto, pgp, affinidi-crypto" },
-  { crate = "keccak:<0.2", reason = "via sha3" },
-  { crate = "md-5:<0.11", reason = "via pgp" },
   { crate = "p256:<0.14", reason = "via hpke-rs-rust-crypto, openmls_basic_credential, openmls_rust_crypto, pgp, …" },
   { crate = "p384:<0.14", reason = "via hpke-rs-rust-crypto, openmls_basic_credential, openmls_rust_crypto, pgp" },
-  { crate = "p521:<0.14", reason = "via pgp" },
   { crate = "password-hash:<0.6", reason = "via argon2" },
   { crate = "pem-rfc7468:<1", reason = "via der, elliptic-curve" },
   { crate = "pkcs8:<0.11", reason = "via cx448, dsa, elliptic-curve, pkcs1, …" },
@@ -380,7 +362,6 @@ skip = [
   { crate = "rfc6979:<0.6", reason = "via dsa, ecdsa" },
   { crate = "salsa20:<0.11", reason = "via crypto_secretbox" },
   { crate = "sec1:<0.8", reason = "via elliptic-curve" },
-  { crate = "serdect:<0.4", reason = "via elliptic-curve, sec1, cx448" },
   { crate = "sha1:<0.11", reason = "via aws-config, axum, headers, pgp, …" },
   { crate = "sha2:<0.11", reason = "via affinidi-bbs, affinidi-rdf-encoding, bls12_381_plus, dbus-secret-service, …" },
   { crate = "sha3:<0.12", reason = "via cx448, pgp, ml-kem" },
@@ -391,8 +372,8 @@ skip = [
 
   # rand 0.8 and 0.9 beside the workspace's 0.10, with their rand_core /
   # rand_chacha / getrandom lines. rand 0.8 is a direct dependency of
-  # `vti-vetting-pcs`, `vti-voting` and `cnm-cli` (dev) because arkworks and
-  # rPGP take its traits (dependabot.yml has the detail); 0.9 comes from
+  # `vti-vetting-pcs` and `vti-voting` because arkworks takes its traits
+  # (dependabot.yml has the detail); 0.9 comes from
   # governor, metrics-util and tungstenite 0.29. getrandom
   # 0.2 is ring's, jsonwebtoken's and `vti-rooms`' wasm32 shim; 0.3 is
   # jsonschema's, tempfile's and governor's.

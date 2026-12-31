@@ -434,6 +434,10 @@ The subject secret is backed up; losing it re-identifies every person as new.
   authority." VTI-SES-022: "A node MUST NOT rely on authority captured at authentication when performing an operation
   later in the session, where this specification requires the authority to be current", which is why a refresh asks
   admission again rather than trusting the sign-in. The provider holds itself to both for its own sessions and tokens.
+- A source that cannot answer (`Unavailable`) refuses the step and nothing else: no session is deleted and no
+  refresh-token family revoked, and `/token` answers 503 `temporarily_unavailable` without spending the code or the
+  refresh token. Only an answer that the DID is not admitted does either. An outage says nothing about the person.
+- No ID token, access token, refresh token or session ends later than the grant's `not_after`.
 - What this does not reach: a session the app made from an earlier ID token. Plan step 5 ends it for apps that accept a
   logout token (§1).
 
@@ -464,7 +468,9 @@ The subject secret is backed up; losing it re-identifies every person as new.
 - **Rotation is the VTA's, and it rotates everything.** Rotating the provider's DID replaces the service identity key
   and both ID-token keys at once. The provider writes a bootstrap request (`keys request`, keeping its secret), the
   operator seals the context's secrets bundle to it (`pnm keys bundle <context> --recipient <file>`), and the provider
-  opens and imports it (`keys import`), and, where the DID log is self-hosted, republishes the log. From the import the provider
+  opens and imports it (`keys import`). A serverless DID's log is served by the provider at the DID's own path
+  (`/.well-known/did.jsonl` for a DID with no path), and the import takes the new log with `--did-log`; a log hosted
+  anywhere else is republished there. From the import the provider
   signs with the new keys and serves their `kid`s; it keeps the old public keys in the JWKS until the longest-lived
   token signed with them has expired. An app that meets an unknown `kid` fetches the JWKS again (Core §10.1.1); one
   that does not fails until its cache expires. Between the VTA rotation and the import, wallet sign-in fails closed,

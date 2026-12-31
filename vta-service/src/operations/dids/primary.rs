@@ -133,7 +133,9 @@ pub const CONTEXT_DID_CREATE_DENIED_ACTION: &str = "context.did_create_denied";
 ///
 /// `mints_every_key`: the create derives every key of the identity itself,
 /// from the context's own base, and builds the document from those keys alone
-/// — no caller-named key, document, log or template, no pre-derived keys
+/// — no caller-named key, document or log, no pre-derived keys, and no key-slot
+/// template but the built-in `context-signer-ml-dsa-87` without variables; a
+/// key-role template, which can carry no key member, is not one
 /// (items 2 and 3: the node's key derivation gives `messaging` its own path,
 /// never the X25519 form of a signing key). Anything else could name a key the
 /// service chose or another context's.
@@ -219,8 +221,9 @@ pub async fn context_did_create_entry(
     if !mints_every_key {
         return Err(refuse(
             "under context-did-create the VTA derives every key and builds the document \
-             itself: send no signing or key-agreement key id, document, log or template \
-             (VTI-CTX-043 items 2 and 3)",
+             itself: send no signing or key-agreement key id, document or log, and no template \
+             but the built-in `context-signer-ml-dsa-87` without variables (VTI-CTX-043 items 2 \
+             and 3)",
         )
         .await);
     }
@@ -283,12 +286,13 @@ async fn did_create_refused(
 /// while the context still has none: a compare-and-set on the record as read
 /// here, so of two racing creates one sets it and the other is refused — a
 /// second would otherwise change a primary DID, which is administrative.
-/// Audited before the write (item 4); an audit sink that refuses withholds it.
+/// Audited (item 4) as `requested` before the write, which an audit sink that
+/// refuses withholds, then with how the write ended.
 #[allow(clippy::too_many_arguments)]
 pub async fn set_primary_if_unset(
     contexts_ks: &vti_common::store::KeyspaceHandle,
     audit_sink: &vta_audit::SharedAuditSink,
-    auth: &crate::auth::AuthClaims,
+    actor: &str,
     entry_id: &str,
     context_id: &str,
     did: &str,
@@ -307,28 +311,95 @@ pub async fn set_primary_if_unset(
              (VTI-CTX-043)"
         )));
     }
+    let detail = format!("entry={entry_id} did={did} authority=context-did-create (VTI-CTX-043)");
     vta_audit::record_with_detail_or_withhold(
         audit_sink,
         PRIMARY_DID_SET_ACTION,
-        &auth.did,
+        actor,
         Some(context_id),
-        "success",
+        "requested",
         Some(channel),
         Some(context_id),
-        Some(&format!(
-            "entry={entry_id} did={did} authority=context-did-create (VTI-CTX-043)"
-        )),
+        Some(&detail),
     )
     .await?;
     ctx.did = Some(did.to_string());
     ctx.updated_at = now;
-    if !crate::contexts::store_context_if_unchanged(contexts_ks, &ctx, raw).await? {
+    let set = crate::contexts::store_context_if_unchanged(contexts_ks, &ctx, raw).await?;
+    vta_audit::record_with_detail_best_effort(
+        audit_sink,
+        PRIMARY_DID_SET_ACTION,
+        actor,
+        Some(context_id),
+        if set { "success" } else { "conflict" },
+        Some(channel),
+        Some(context_id),
+        Some(&detail),
+    )
+    .await;
+    if !set {
         return Err(AppError::Conflict(format!(
             "context `{context_id}` changed while {did} was being created; {did} was created \
-             but is not its primary DID (VTI-CTX-043)"
+             but is not yet its primary DID (VTI-CTX-043)"
         )));
     }
     Ok(())
+}
+
+/// [`set_primary_if_unset`] for a key-role creation claimed under a service's
+/// grant, safe to repeat: a resend or the reconciler may finish what a stopped
+/// apply began. A context given another DID meanwhile keeps it; the identity
+/// stays, and is not its primary DID.
+pub async fn settle_service_primary(
+    contexts_ks: &vti_common::store::KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    entry_id: &str,
+    context_id: &str,
+    did: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let current = crate::contexts::get_context(contexts_ks, context_id)
+        .await?
+        .map(|ctx| ctx.did);
+    match current {
+        Some(None) => {
+            set_primary_if_unset(
+                contexts_ks,
+                audit_sink,
+                actor,
+                entry_id,
+                context_id,
+                did,
+                crate::clock::now(),
+                channel,
+            )
+            .await
+        }
+        Some(Some(current)) if current == did => Ok(()),
+        _ => {
+            tracing::warn!(
+                context_id,
+                did,
+                "created under context-did-create, but its context is gone or was given another \
+                 primary DID meanwhile: not set as its primary DID"
+            );
+            vta_audit::record_with_detail_best_effort(
+                audit_sink,
+                PRIMARY_DID_SET_ACTION,
+                actor,
+                Some(context_id),
+                "skipped",
+                Some(channel),
+                Some(context_id),
+                Some(&format!(
+                    "entry={entry_id} did={did}: the context is gone or has another primary DID"
+                )),
+            )
+            .await;
+            Ok(())
+        }
+    }
 }
 
 /// VTI-CTX-028: may `auth` make the DID a create mints (`method`: a
