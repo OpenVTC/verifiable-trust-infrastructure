@@ -22,6 +22,8 @@ struct Cli {
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(false)
+        .with_writer(|| vti_common::terminal::LogWriter::new(std::io::stdout()))
         .init();
     eprintln!("*** {BANNER} ***");
     let cli = Cli::parse();

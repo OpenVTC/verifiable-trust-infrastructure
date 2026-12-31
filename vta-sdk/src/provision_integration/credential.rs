@@ -1103,6 +1103,30 @@ mod tests {
         assert!(msg.contains("VTI-KEY-222"), "{msg}");
     }
 
+    /// VTI-KEY-100: a method that the document publishes for another use, and
+    /// does not list under `assertionMethod`, makes no proof that is accepted.
+    #[tokio::test]
+    async fn vti_key_100_a_method_not_listed_under_assertion_method_is_refused() {
+        let (_, issuer, _) = test_issuer(0x65);
+        let mut issuer = issuer;
+        issuer.id = format!("{VTA}#key-0");
+        let mut document = serde_json::json!({
+            "id": VTA,
+            "verificationMethod": [multikey(&issuer.id, &issuer.get_public_keymultibase().unwrap())],
+            "assertionMethod": [issuer.id],
+            "authentication": [issuer.id],
+        });
+        let vc = signed_by(&[&issuer]).await;
+        verify_vta_authorization_credential_against(&vc, VTA, &document, SKEW)
+            .expect("the key is listed");
+
+        document["assertionMethod"] = serde_json::json!([]);
+        let msg = bad_proof(
+            verify_vta_authorization_credential_against(&vc, VTA, &document, SKEW).unwrap_err(),
+        );
+        assert!(msg.contains("VTI-KEY-100"), "{msg}");
+    }
+
     /// VTI-KEY-101: at level 2 a credential verifies only under an
     /// `attestation` key. A proof by the `operational` key is refused, even
     /// where a misconfigured document also lists that key under

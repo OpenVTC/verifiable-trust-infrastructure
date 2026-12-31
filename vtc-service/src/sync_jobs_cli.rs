@@ -30,6 +30,7 @@
 
 use std::path::PathBuf;
 use std::time::SystemTime;
+use vti_common::terminal::shown;
 
 use uuid::Uuid;
 use vti_common::store::KeyspaceHandle;
@@ -121,11 +122,11 @@ pub async fn run_list(config_path: Option<PathBuf>, all: bool) -> CliResult {
             state_label(j.state),
             j.kind.as_str(),
             j.attempts,
-            shorten_did(&j.member_did)
+            shown(&shorten_did(&j.member_did))
         );
-        println!("    member: {}", j.member_did);
+        println!("    member: {}", shown(&j.member_did));
         if let Some(err) = &j.last_error {
-            println!("    error:  {err}");
+            println!("    error:  {err}", err = shown(err));
         }
         if let Some(at) = j.last_attempted_at {
             println!("    last attempt: {}", crate::clock::display(at));
@@ -211,7 +212,7 @@ pub async fn run_retry(
             "requeued {} ({} {})",
             job.id,
             job.kind.as_str(),
-            job.member_did
+            shown(&job.member_did)
         );
     }
 
@@ -252,7 +253,7 @@ pub async fn run_discard(config_path: Option<PathBuf>, job_id: String) -> CliRes
         "discarded {} ({} {}).",
         job.id,
         job.kind.as_str(),
-        job.member_did
+        shown(&job.member_did)
     );
     println!(
         "The registry's record for this member is unchanged — it still reflects whatever was \

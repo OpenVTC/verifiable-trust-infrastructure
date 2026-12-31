@@ -129,7 +129,10 @@ fn a_key_refresh_refuses_a_bundle_from_the_environment() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert!(stderr.contains("VTC_SECRETS_SECRET supplies"), "{stderr}");
+    assert!(
+        stderr.contains("takes its keys from VTC_SECRETS_SECRET"),
+        "{stderr}"
+    );
     assert!(!stderr.contains(ENV_BUNDLE), "{stderr}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }

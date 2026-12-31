@@ -12,6 +12,10 @@
 // device pushes onto `messaging::push` changed the order the compiler explores
 // it in and took it over, on a path that does not pass through the pushes.
 #![recursion_limit = "256"]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
 
 // Re-exported so front-end binaries (e.g. `vta-enclave`, which only depends
 // on this crate) can install the rustls aws-lc-rs CryptoProvider at startup
@@ -183,10 +187,105 @@ where
 
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(writer);
+        .with_ansi(false)
+        .with_writer(CleanLog {
+            to: writer,
+            json: matches!(config.log.format, config::LogFormat::Json),
+        });
 
     match config.log.format {
         config::LogFormat::Json => subscriber.json().init(),
         config::LogFormat::Text => subscriber.init(),
+    }
+}
+
+/// `to`, with every event through [`LogWriter`](vti_common::terminal::LogWriter).
+struct CleanLog<W> {
+    to: W,
+    json: bool,
+}
+
+impl<'a, W> tracing_subscriber::fmt::MakeWriter<'a> for CleanLog<W>
+where
+    W: tracing_subscriber::fmt::MakeWriter<'a>,
+{
+    type Writer = vti_common::terminal::LogWriter<W::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.cleaned(self.to.make_writer())
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        self.cleaned(self.to.make_writer_for(meta))
+    }
+}
+
+impl<W> CleanLog<W> {
+    fn cleaned<T: std::io::Write>(&self, to: T) -> vti_common::terminal::LogWriter<T> {
+        if self.json {
+            vti_common::terminal::LogWriter::json(to)
+        } else {
+            vti_common::terminal::LogWriter::new(to)
+        }
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Said;
+
+    const SAID: &str = "a\u{1b}[8m\u{1b}[0m\u{1b}[32m\n\u{2713} b";
+
+    impl std::fmt::Debug for Said {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(SAID)
+        }
+    }
+
+    /// In the message, in every kind of field, and in the fields of a span.
+    #[test]
+    fn no_code_of_a_field_reaches_the_log() {
+        for json in [false, true] {
+            let kept = Kept::default();
+            let to = kept.clone();
+            let log = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(super::CleanLog {
+                    to: move || to.clone(),
+                    json,
+                });
+            let guard = if json {
+                log.json().set_default()
+            } else {
+                log.set_default()
+            };
+            tracing::error!("{SAID}");
+            let span = tracing::error_span!("s", shown = %SAID, dbg = ?Said, text = SAID);
+            span.in_scope(|| tracing::error!(shown = %SAID, dbg = ?Said, text = SAID, "m"));
+            drop(guard);
+            let said = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+            assert!(!said.contains('\u{1b}'), "{said}");
+            for line in said.lines() {
+                let own = line.contains("ERROR");
+                assert!(own || (!json && line.starts_with("  | ")), "{line}");
+            }
+        }
     }
 }

@@ -12,6 +12,8 @@
 //!   overrides and isolates (U+202A–202E, U+2066–2069) reorder what follows
 //!   and the zero-width ones hide in plain sight, so a hostile value can make
 //!   one DID or URL read as another.
+//! * **Line and paragraph separators, and characters that show nothing or look blank** without being
+//!   either of the above: variation selectors, Hangul fillers, the braille blank, tag characters.
 //!
 //! [`sanitize_display`] is the one helper every CLI print and tracing field
 //! that echoes such text goes through. It escapes those characters visibly
@@ -51,9 +53,35 @@ pub fn sanitize_display_bounded(s: &str, max_chars: usize) -> String {
 }
 
 /// Whether `c` must not reach a terminal or a log line as-is: a control
-/// character (Unicode Cc) or a format character (Unicode Cf).
+/// character (Unicode Cc), a format character (Unicode Cf), a line or
+/// paragraph separator, or a character that shows nothing or looks blank.
+///
+/// The one list everything that shows or accepts such text starts from. Text
+/// in any script or with emoji needs three of them, U+200C, U+200D and U+FE0F:
+/// a caller that keeps running text rather than one value allows those.
 pub fn is_unsafe_display_char(c: char) -> bool {
-    c.is_control() || is_format_char(c)
+    c.is_control() || is_format_char(c) || is_unseen_char(c)
+}
+
+/// The line and paragraph separators, what else Unicode says to ignore where it
+/// cannot be shown (Default_Ignorable_Code_Point), and the blank symbols.
+fn is_unseen_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x034F
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180F
+            | 0x2028..=0x2029
+            | 0x2065
+            | 0x2800
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFFA0
+            | 0xFFF0..=0xFFF8
+            | 0x1D159
+            | 0xE0000..=0xE0FFF
+    )
 }
 
 fn push_escaped(out: &mut String, c: char) {
@@ -136,6 +164,21 @@ mod tests {
             out.contains("\\u{202e}") && out.contains("\\u{200b}"),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn separators_and_characters_that_show_nothing_are_escaped() {
+        for c in "\u{2028}\u{2029}\u{34f}\u{115f}\u{1160}\u{17b4}\u{180b}\u{180f}\u{2065}\u{2800}\
+                  \u{3164}\u{fe00}\u{fe0f}\u{ffa0}\u{fff0}\u{1d159}\u{e0000}\u{e0080}\u{e0100}\u{e01ef}"
+            .chars()
+        {
+            assert_eq!(
+                sanitize_display(&c.to_string()),
+                format!("\\u{{{:x}}}", u32::from(c))
+            );
+        }
+        let text = "e\u{301} — 名前 العضوية \u{1f468}";
+        assert_eq!(sanitize_display(text), text);
     }
 
     #[test]

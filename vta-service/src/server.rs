@@ -1992,6 +1992,25 @@ pub async fn run_with(
             }
         }
 
+        // PINs set with browser plugin 0.2.0 get the form today's plugin
+        // proves, before anything is served, and after their salts are
+        // claimed: the salt's record says how far each one got. Runs at every
+        // boot, so a restored older backup is covered.
+        match crate::operations::uv_pin::convert_old_pins(&app_state.acl_ks, &app_state.audit_sink)
+            .await
+        {
+            Ok(c) if c == Default::default() => {}
+            Ok(c) => info!(
+                converted = c.converted,
+                undecided = c.undecided,
+                unfinished = c.unfinished,
+                "uv-pin: looked for PINs set with browser plugin 0.2.0 to convert"
+            ),
+            Err(e) => {
+                warn!(error = %e, "uv-pin: could not convert the PINs set with browser plugin 0.2.0; those PINs are refused until a later boot converts them")
+            }
+        }
+
         // Key records written before owner namespaces get an owner before
         // anything is served (VTI-B084): the creator the audit log names, the
         // VTA otherwise. Idempotent and marked done; a failure is logged and
@@ -2806,11 +2825,15 @@ pub async fn run_with(
             info!("server shut down");
             return Ok(());
         }
+        // Whatever became of a staged restore, only a boot applies or discards it.
+        if crate::restore::stage_is_there(&store).await {
+            crate::restore::request_reboot();
+        }
         if crate::restore::reboot_requested() {
-            // A committed restore: a soft restart would keep this process's
+            // A staged restore: a soft restart would keep this process's
             // storage key, which the restore may have changed. Return, and let
             // the binary boot again from the top (`restore::reexec`).
-            info!("server stopped for a reboot to apply a committed restore");
+            info!("server stopped for a reboot to settle a staged restore");
             return Ok(());
         }
 

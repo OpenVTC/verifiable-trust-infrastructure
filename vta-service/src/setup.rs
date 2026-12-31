@@ -53,9 +53,10 @@ pub trait SetupUi {
     /// One progress or summary line for the operator (empty for a blank
     /// line). The default writes it to stderr, as `vta setup` always has; an
     /// application that runs setup under its own interface — a TUI, where
-    /// stderr would draw over the screen — captures it instead.
+    /// stderr would draw over the screen — captures it instead. Setup makes each with
+    /// [`own_text!`](vti_common::own_text), so a further line in it is one of setup's own.
     fn progress(&self, line: &str) {
-        eprintln!("{line}");
+        vti_common::terminal::eprint_own(&vti_common::terminal::OwnText::of(line, usize::MAX));
     }
 }
 

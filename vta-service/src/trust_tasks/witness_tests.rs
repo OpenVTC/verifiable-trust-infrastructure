@@ -8,6 +8,8 @@
 //! mints), the member DID a `did:key` the VTA holds, and the witness and the community are
 //! `did:key`s held by the test. Every proof verifies with no network.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::acl::Role;
 use crate::operations::persona::{PersonaStores, Relationship, persona_key_for};
@@ -85,7 +87,10 @@ impl Key {
     }
 
     fn holder(&self) -> HolderKey {
-        HolderKey::from_did_key(&self.did, &self.multibase).expect("holder")
+        if self.did.starts_with("did:key:") {
+            return HolderKey::from_did_key(&self.did, &self.multibase).expect("holder");
+        }
+        HolderKey::new(format!("{}#k", self.did), &self.multibase).expect("holder")
     }
 }
 
@@ -97,8 +102,7 @@ struct Witness {
 }
 
 impl Witness {
-    fn new(communities: Vec<String>) -> Self {
-        let key = Key::new();
+    fn new(key: Key, communities: Vec<String>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = vti_common::store::test_fixture::open_with_keyspaces(dir.path(), wstore::ALL)
             .expect("witness store");
@@ -159,6 +163,10 @@ impl World {
     /// `member_link`: whether the VMC names a separate member DID (the member link) or the
     /// relationship DID itself.
     async fn new(member_link: bool) -> Self {
+        Self::witnessed_by(Key::new(), member_link).await
+    }
+
+    async fn witnessed_by(key: Key, member_link: bool) -> Self {
         let (state, dir) = build_signing_test_app_state().await;
         for ctx in [CTX, OTHER] {
             crate::contexts::create_context(&state.contexts_ks, ctx, ctx)
@@ -166,7 +174,7 @@ impl World {
                 .expect("create context");
         }
         let community = Key::new();
-        let witness = Witness::new(vec![community.did.clone()]);
+        let witness = Witness::new(key, vec![community.did.clone()]);
 
         // The relationship DID: a did:peer:2 over a key minted in CTX.
         let raw = crate::operations::persona::test_fixture::mint_key(
@@ -968,4 +976,129 @@ async fn present_refuses_a_credential_changed_since_open() {
     w.store("vrc-1", reissued).await;
     let out = w.present_as(&w.auth, session, &answer).await;
     assert_eq!(code(&out), "vta/witness/present:credentialMismatch");
+}
+
+/// The witness's document, and whose entry is removed the next time it is looked up.
+struct WitnessDocument {
+    document: Value,
+    ends: Arc<std::sync::Mutex<Option<(vti_common::store::KeyspaceHandle, String)>>>,
+}
+
+impl affinidi_did_resolver_cache_sdk::AsyncResolver for WitnessDocument {
+    fn name(&self) -> &str {
+        "test-witness-document"
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        did: &'a affinidi_tdk::did_common::DID,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = affinidi_did_resolver_cache_sdk::Resolution>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if self.document["id"] != did.to_string() {
+                return None;
+            }
+            let ends = self.ends.lock().unwrap().take();
+            if let Some((acl_ks, caller)) = ends {
+                vti_common::acl::delete_acl_entry(&acl_ks, &caller)
+                    .await
+                    .unwrap();
+            }
+            Some(Ok(serde_json::from_value(self.document.clone()).unwrap()))
+        })
+    }
+}
+
+/// The witness's answers are read, signed for and stored only for a caller whose access is
+/// as it was once the witness is looked up.
+#[tokio::test]
+async fn the_witnesss_answers_are_used_only_for_a_caller_who_still_stands() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use affinidi_did_resolver_cache_sdk::{
+        DIDCacheClient, MethodName, config::DIDCacheConfigBuilder,
+    };
+    use vti_common::acl::{AclEntry, store_acl_entry};
+    const WITNESS: &str = "did:web:witness.example";
+    for ends in [None, Some("present"), Some("accept"), Some("accept again")] {
+        let mut key = Key::new();
+        let public = key.did.strip_prefix("did:key:").unwrap().to_string();
+        key.did = WITNESS.into();
+        let vm = format!("{WITNESS}#k");
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"], "id": WITNESS,
+            "verificationMethod": [{ "id": vm, "type": "Multikey",
+                "controller": WITNESS, "publicKeyMultibase": public }],
+            "authentication": [vm], "assertionMethod": [vm],
+        });
+        let mut w = World::witnessed_by(key, true).await;
+        let removes = Arc::new(std::sync::Mutex::new(None));
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let looked_up = WitnessDocument {
+            document,
+            ends: removes.clone(),
+        };
+        resolver
+            .prepend_resolver(MethodName::Web, Box::new(looked_up))
+            .unwrap();
+        w.state.did_resolver = Some(resolver);
+
+        let caller = Key::new().did;
+        let entry = AclEntry::new(&caller, Role::Admin, "test").with_contexts(vec![CTX.into()]);
+        store_acl_entry(&w.state.acl_ks, &entry).await.unwrap();
+        let auth =
+            crate::messaging::auth::auth_from_did(&caller, &w.state.acl_ks, &w.state.sessions_ks)
+                .await
+                .unwrap();
+        let step = async |name: &str, session: &str, response: &Value| {
+            // Looked up afresh, for its entry to be removed meanwhile.
+            w.state.did_resolver.as_ref().unwrap().remove(WITNESS).await;
+            if ends == Some(name) {
+                *removes.lock().unwrap() = Some((w.state.acl_ks.clone(), caller.clone()));
+            }
+            let ask = async {
+                match name {
+                    "present" => w.present_as(&auth, session, response).await,
+                    _ => w.accept_as(&auth, session, response).await,
+                }
+            };
+            let out = with_dispatch(&w.state, ClaimsSource::Sender, &auth, Vec::new(), ask).await;
+            assert!(removes.lock().unwrap().is_none(), "{name}: looked up");
+            assert_eq!(
+                code(&out) == "permissionDenied",
+                ends == Some(name),
+                "{name}: {}",
+                body(&out)
+            );
+            out
+        };
+        let opened = ok(&w.open_as(&w.auth, w.open_payload(true)).await);
+        let session = opened["sessionId"].as_str().unwrap();
+        let answer = w.witness.carry(&w.relationship, &opened["document"]).await;
+        let presented = step("present", session, &answer).await;
+        if ends == Some("present") {
+            continue;
+        }
+        let outcome = w
+            .witness
+            .carry(&w.relationship, &ok(&presented)["document"])
+            .await;
+        let held = async || {
+            let all = w.state.vault_ks.prefix_iter_raw(Vec::new()).await.unwrap();
+            all.len()
+        };
+        let before = held().await;
+        step("accept", session, &outcome).await;
+        let stored = ends != Some("accept");
+        assert_eq!(held().await > before, stored, "{ends:?}");
+        if stored {
+            step("accept again", session, &outcome).await;
+        }
+    }
 }

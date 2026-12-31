@@ -20,8 +20,9 @@ use serde_json::json;
 use vta_cli_common::display::did_cell;
 use vta_cli_common::render::{
     BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name, is_full_display, is_json_output,
-    print_full_entry, print_full_list_title, print_json, print_widget,
+    print_full_entry, print_full_list_title, print_json, print_widget, shown,
 };
+use vta_cli_common::tell;
 
 use super::plan::{Action, PlanRow, Roster, plan};
 use super::wot::{CertStats, Keyring, LinkCheck, check_link, mark_ambiguous, shortest_paths};
@@ -330,7 +331,7 @@ fn print_summary(s: &Summary) {
         s.keys, s.unusable_keys
     );
     for skipped in &s.skipped {
-        println!("                {DIM}skipped: {skipped}{RESET}");
+        tell!("                {DIM}skipped: {}{RESET}", shown(skipped));
     }
     println!(
         "{BOLD}Certifications{RESET}  {} counted; ignored {} expired, {} revoked, {} invalid, \
@@ -437,13 +438,13 @@ fn print_rows(rows: &[PlanRow], outcomes: Option<&[Option<GrantOutcome>]>) {
                 ),
                 _ => return None,
             };
-            Some(format!("  {}: {reason}", row.source))
+            Some(format!("  {}: {}", shown(&row.source), shown(&reason)))
         })
         .collect();
     if !notes.is_empty() {
         println!("{BOLD}Notes{RESET}");
         for note in notes {
-            println!("{note}");
+            tell!("{note}");
         }
     }
     if !is_full_display() {

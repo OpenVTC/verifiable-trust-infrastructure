@@ -50,6 +50,8 @@ client does what only it can (speak on the relationship DID's connection).
 evidence of the session. Keep it with the VWC: a VTC counts a VWC only with that
 evidence beside it, in `vtc/members/personhood/assert/0.2`'s
 `outcomeEvidence`, and only from a witness it has listed as trusted ([trusted witnesses](../03-vtc/trusted-witnesses.md)).
+It also counts a VWC only when its subject, the DID the session was opened with, is
+the DID the member asserts personhood with.
 
 ## Reading back what was stored
 

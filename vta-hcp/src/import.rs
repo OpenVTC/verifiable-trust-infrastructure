@@ -275,6 +275,13 @@ pub async fn import(
         }
     }
 
+    // The credentials' issuers were asked, one entry after another.
+    if let Err(err) = crate::check::recheck(ctx, None, Some(by), &[]).await {
+        events::record_best_effort(ctx, &HcpEvent::denied(HcpEventKind::ContextImported, &err))
+            .await;
+        return Err(err);
+    }
+
     // A dry run reports the outcomes and changes nothing (HCP 5.4.3).
     if dry_run {
         return Ok(ImportOutcome {

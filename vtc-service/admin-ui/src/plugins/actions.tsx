@@ -39,9 +39,11 @@ import { Tabs } from "@/components/Tabs";
 import {
   ABSENT,
   SUMMARY_REFUSED_MESSAGE,
+  SUMMARY_UNKNOWN_MESSAGE,
   SummaryRefusal,
   humanizeFieldName,
   matchCode,
+  payloadText,
   verifySummary,
   type VerifiedSummary,
 } from "@/lib/action-summary";
@@ -360,7 +362,14 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
         {summary.state === "refused" && (
           <section className="card error" role="alert">
             <h3>Summary refused</h3>
-            <p>{SUMMARY_REFUSED_MESSAGE}</p>
+            {summary.refusal.reason === "unpinnedTemplate" ? (
+              <>
+                <p>{SUMMARY_UNKNOWN_MESSAGE}</p>
+                <pre>{payloadText(action.payload)}</pre>
+              </>
+            ) : (
+              <p>{SUMMARY_REFUSED_MESSAGE}</p>
+            )}
           </section>
         )}
         {summary.state === "ok" && <SummaryView summary={summary.summary} />}
