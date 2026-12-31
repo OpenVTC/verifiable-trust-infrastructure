@@ -104,6 +104,7 @@ pub(crate) async fn run(
             no_watchers,
             label,
             no_confirm,
+            approve,
         } => {
             let flags = vta_cli_common::commands::webvh_edit::EditFlags {
                 document_file: document,
@@ -114,7 +115,7 @@ pub(crate) async fn run(
                 no_watchers,
                 label,
             };
-            webvh::cmd_webvh_did_edit(client, &did, flags, no_confirm).await
+            webvh::cmd_webvh_did_edit(client, &did, flags, no_confirm, approve).await
         }
         WebvhCommands::ScidAliasDid {
             did,

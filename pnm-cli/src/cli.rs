@@ -4215,7 +4215,7 @@ pub(crate) enum WebvhCommands {
         /// `--watcher`).
         #[arg(long)]
         no_watchers: bool,
-        /// Audit label for this update.
+        /// Audit label for this update. Not for a DID with key roles.
         #[arg(long)]
         label: Option<String>,
         /// Skip the final "Publish?" confirmation prompt. Useful
@@ -4223,6 +4223,11 @@ pub(crate) enum WebvhCommands {
         /// other command; `--no-confirm` is still accepted (#2591).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// For a DID with key roles (level 2): approve the change yourself
+        /// without the question "Approve this change?". An identity with a
+        /// passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// List or remove the did:scid alias of an existing DID
     /// (`vta/webvh/dids/update/1.1`).
@@ -4929,13 +4934,18 @@ pub(crate) enum DidMgmtDidCommands {
         /// `--watcher`).
         #[arg(long)]
         no_watchers: bool,
-        /// Audit label for this update.
+        /// Audit label for this update. Not for a DID with key roles.
         #[arg(long)]
         label: Option<String>,
         /// Skip the final "Publish?" confirmation prompt. `--yes`, as on every
         /// other command; `--no-confirm` is still accepted (#2591).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// For a DID with key roles (level 2): approve the change yourself
+        /// without the question "Approve this change?". An identity with a
+        /// passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// List or remove the did:scid alias of an existing DID
     /// (`vta/webvh/dids/update/1.1`).
@@ -5347,6 +5357,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     no_watchers,
                     label,
                     no_confirm,
+                    approve,
                 } => WebvhCommands::EditDid {
                     did,
                     document,
@@ -5357,6 +5368,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     no_watchers,
                     label,
                     no_confirm,
+                    approve,
                 },
                 DidMgmtDidCommands::ScidAlias {
                     did,

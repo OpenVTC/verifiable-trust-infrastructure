@@ -489,7 +489,7 @@ pub use crate::did_templates::{
 mod types;
 pub use dids::{
     DidListFilter, DidListing, PostureRequest, RotateRoleRequest, UNREADABLE_DIDS_EXT,
-    UnreadableDid, UpgradeRequest,
+    UnreadableDid, UpdateDidRequest, UpgradeRequest,
 };
 pub use role_keys::{AddRoleKeyRequest, RetireRoleKeyRequest, RevokeRoleKeyRequest};
 pub use types::*;
@@ -3526,6 +3526,22 @@ impl VtaClient {
         if code == "unsupportedType" || code == "unsupportedVersion" {
             use crate::protocols::trust_task_reject_details as d;
             let detail = |k: &str| payload.get("details").and_then(|v| v.get(k)).cloned();
+            // The type is served, but not for this subject: the peer says so in
+            // the message and names no other version. Nobody has to upgrade, and
+            // the message is the answer.
+            if let Some(uri) = detail(d::REQUESTED_TYPE).as_ref().and_then(|v| v.as_str())
+                && detail(d::SERVED_VERSIONS).is_none()
+                && message
+                    .strip_prefix("unsupported version: ")
+                    .and_then(|m| m.strip_prefix(uri))
+                    .is_some_and(|why| !why.trim().is_empty() && !why.starts_with(" — "))
+            {
+                return Some(VtaError::Rejected {
+                    code: code.to_string(),
+                    message: message.to_string(),
+                    details: payload.get("details").cloned(),
+                });
+            }
             let served_versions = detail(d::SERVED_VERSIONS)
                 .and_then(|v| v.as_array().cloned())
                 .map(|a| {
@@ -4388,6 +4404,32 @@ mod tests {
             }
             other => panic!("expected UnsupportedTaskType, got {other:?}"),
         }
+    }
+
+    /// A version refused for the subject, not for being unknown, keeps the
+    /// peer's explanation: "upgrade something" would send the caller the wrong
+    /// way.
+    #[test]
+    fn a_version_refused_for_its_subject_keeps_the_explanation() {
+        let uri = crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0;
+        let mut payload = serde_json::json!({
+            "code": "unsupportedVersion",
+            "message": format!(
+                "unsupported version: {uri} changes a single-key (level-1) identity, and \
+                 did:webvh:Q:a.example is a key-role identity"
+            ),
+            "details": { "requestedType": uri },
+        });
+        let err = VtaClient::trust_task_error(&payload).expect("an error");
+        assert_eq!(err.rejection_code(), Some("unsupportedVersion"));
+        assert!(err.to_string().contains("is a key-role identity"), "{err}");
+
+        // The message names the type and no more.
+        payload["message"] = serde_json::json!(format!("unsupported version: {uri}"));
+        assert!(matches!(
+            VtaClient::trust_task_error(&payload),
+            Some(VtaError::UnsupportedTaskType { .. })
+        ));
     }
 
     /// A peer too old to send `details` still yields a usable `type_uri`.

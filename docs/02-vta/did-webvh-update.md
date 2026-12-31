@@ -323,6 +323,15 @@ every change of the plan (`addKey`, `retireKey`, `rotateUpdateKey`,
 to ten minutes). A refusal is printed with its code. SDK:
 `VtaClient::upgrade_did(&UpgradeRequest)`.
 
+**Changing the document of a DID with key roles.** `pnm did-mgmt dids edit` works
+at every level. For a level-2 DID it sends `vta/dids/update` and, like `dids
+posture`, shows the preview, asks, and waits for the approval (`--approve` gives
+it without a further question). Addresses and services can be changed. Keys are
+not changed here: `dids posture`, `key-changes` and the `role-keys` commands do
+that. The time to live, the watchers and the witnesses of a level-2 DID can't be
+changed yet, because the preview an approver sees has no place for them. The VTA
+refuses with `vta/dids:methodParameterUnsupported`, and pnm shows its reason.
+
 **Replacing a key a service holds itself.** A VTC at level 2 holds its
 `operational` and its `messaging` key. Give it a second key before the first one
 goes, so that it can always sign and read:
