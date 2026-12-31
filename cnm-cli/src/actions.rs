@@ -19,6 +19,7 @@ use vta_sdk::session::TransportChoice;
 use vtc_client::actions::VerifiedAction;
 use vtc_client::election_disclosure::{plain, plain_json};
 
+use crate::action_payload;
 use crate::vtc::{self, VtcTarget};
 
 type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -145,13 +146,25 @@ pub async fn run(
             }
             ActionsCommands::Show { action_id } => {
                 let raw = vtc.client.show_action(&action_id).await?;
+                let json = vta_cli_common::render::is_json_output();
+                // An action this program cannot describe is still shown, by
+                // its payload; that it cannot be described is the error.
+                if let Some(unknown) = vtc_client::actions::unknown_template(&raw) {
+                    if json {
+                        vta_cli_common::render::print_json(&raw)?;
+                    } else {
+                        action_payload::print_undescribed(&raw);
+                    }
+                    return Err(unknown.into());
+                }
                 // Verified either way: the summary is re-derived from the
                 // payload, and JSON output is no excuse to skip that.
                 let verified = verified(raw.clone())?;
-                if vta_cli_common::render::is_json_output() {
+                if json {
                     vta_cli_common::render::print_json(&raw)?;
                 } else {
                     render(&verified);
+                    action_payload::print(&verified.action);
                 }
                 Ok(())
             }
@@ -258,8 +271,13 @@ pub fn lands_in(lands_at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-/// `action`, its summary re-derived from its payload — or refused.
+/// `action`, its summary re-derived from its payload — or refused. One that
+/// this program cannot describe is refused too, once its payload is shown.
 pub fn verified(action: Value) -> CliResult<VerifiedAction> {
+    if let Some(unknown) = vtc_client::actions::unknown_template(&action) {
+        action_payload::print_undescribed(&action);
+        return Err(format!("{unknown}. Nothing was decided.").into());
+    }
     vtc_client::actions::verify_action(&action).map_err(|e| {
         format!(
             "{RED}refusing this action{RESET}: {e}. What it says is not what would run; do \

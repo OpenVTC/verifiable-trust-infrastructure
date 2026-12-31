@@ -85,6 +85,7 @@ pub async fn run(
             vtc.client.shutdown().await;
             let verified = crate::actions::verified(shown?)?;
             crate::actions::render(&verified);
+            crate::action_payload::print(&verified.action);
             Ok(())
         }
         ConsentCommands::Approve {
@@ -169,21 +170,33 @@ async fn decide_action(
 ) -> CliResult<()> {
     let vtc = vtc::connect_for_tasks(keyring_key, target, transport).await?;
     let result = async {
-        let verified = crate::actions::verified(vtc.client.show_action(id).await?)?;
-        crate::actions::render(&verified);
-        if approve {
-            crate::actions::confirm_match_code(&verified, match_code.as_deref())?;
-        }
-        let decision =
-            vtc_client::actions::decision_for(&verified.action, approve, reason.as_deref())?
-                .ok_or_else(|| {
-                    format!(
-                        "{} cannot decide {id} now: it is not open, it is not waiting for this \
+        let action = vtc.client.show_action(id).await?;
+        let action = match vtc_client::actions::unknown_template(&action) {
+            // Declining gives nothing away, so it needs no description.
+            Some(unknown) if !approve => {
+                crate::action_payload::print_undescribed(&action);
+                crate::action_payload::print_unknown(&unknown);
+                action
+            }
+            _ => {
+                let verified = crate::actions::verified(action)?;
+                crate::actions::render(&verified);
+                crate::action_payload::print(&verified.action);
+                if approve {
+                    crate::actions::confirm_match_code(&verified, match_code.as_deref())?;
+                }
+                verified.action
+            }
+        };
+        let decision = vtc_client::actions::decision_for(&action, approve, reason.as_deref())?
+            .ok_or_else(|| {
+                format!(
+                    "{} cannot decide {id} now: it is not open, it is not waiting for this \
                          profile ({}), or this profile has already decided it",
-                        bin_name(),
-                        vtc.client_did
-                    )
-                })?;
+                    bin_name(),
+                    vtc.client_did
+                )
+            })?;
         let response = vtc
             .client
             .decide_action(&decision)

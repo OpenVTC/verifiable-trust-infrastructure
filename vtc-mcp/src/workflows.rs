@@ -799,6 +799,16 @@ impl VtcMcp {
         let client = self.client()?;
         // `show_action` answers the action itself, unwrapped.
         let action = outcome(self.health.observe(client.show_action(&p.action_id).await))?;
+        if let Some(unknown) = vtc_client::actions::unknown_template(&action) {
+            return Err(ToolError::new(
+                "unknownTemplate",
+                format!("cannot decide {} from here: {unknown}.", p.action_id),
+            )
+            .with_next(
+                "nothing was decided. Tell the operator to upgrade this bridge; \
+                 vtc_actions_show answers the payload that would run. Do not retry.",
+            ));
+        }
         let verified = vtc_client::actions::verify_action(&action).map_err(|e| {
             ToolError::new(
                 "actionMismatch",
@@ -2076,14 +2086,23 @@ mod tests {
     async fn deciding_is_never_sent_without_the_operator() {
         let action = json!({
             "actionId": "act_1",
+            "kind": "acl.grant.authority",
             "typeUri": "https://trusttasks.org/spec/acl/grant/0.2",
             "requester": "did:key:zBob",
             "challenge": "c".repeat(32),
             "payload": { "entry": { "subject": "did:key:zAlice", "role": "moderator" } },
-            "summary": { "title": "Grant {role} to {subject}", "templateDigest": "z", "fields": {
-                "role": { "format": "text", "pointer": "/entry/role", "value": "moderator" },
-                "subject": { "format": "did", "pointer": "/entry/subject", "value": "did:key:zAlice" }
-            } },
+            "summary": {
+                "title": "Make {subject} a {role}",
+                "effect": "{subject} will hold capabilities that create authority in this \
+                           community: they can grant, change or approve what others hold.",
+                "templateDigest": "zQmNiciJtH7xnKdQUxEwp44mpbCrVt8tfBrt1XKg7VfAc71",
+                "fields": {
+                    "role": { "format": "text", "pointer": "/entry/role", "value": "moderator" },
+                    "subject": { "format": "did", "pointer": "/entry/subject", "value": "did:key:zAlice" },
+                    "capabilities": { "format": "text", "pointer": "/entry/capabilities", "value": null },
+                    "expiresAt": { "format": "datetime", "pointer": "/entry/expiresAt", "value": null }
+                }
+            },
         });
         let mut action = action;
         action["payloadDigest"] =
@@ -2120,7 +2139,7 @@ mod tests {
             err.message
         );
         assert!(
-            err.message.contains("Grant moderator to did:key:zAlice"),
+            err.message.contains("Make did:key:zAlice a moderator"),
             "{}",
             err.message
         );

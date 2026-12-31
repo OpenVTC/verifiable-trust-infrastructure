@@ -1588,6 +1588,33 @@ mod tests {
         );
     }
 
+    /// The client library (`cnm`, `vtc-mcp`) refuses an action described by a template it does
+    /// not know. Every template must be in its list, and pass there as an approver's client
+    /// receives it.
+    #[test]
+    fn the_client_knows_every_template() {
+        let payload = json!({});
+        let mut refused = Vec::new();
+        for t in TEMPLATES {
+            let action = json!({
+                "kind": t.kind,
+                "typeUri": t.type_uri,
+                "payload": payload,
+                "payloadDigest": payload_digest(&payload).unwrap(),
+                "summary": render(t.kind, t.type_uri, &payload),
+            });
+            if let Err(e) = vtc_client::actions::verify_action(&action) {
+                let digest = template_digest(t);
+                refused.push(format!("({}, {}) => {digest}: {e}", t.kind, t.type_uri));
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "`vtc-client/src/action_templates.rs` lacks:\n{}",
+            refused.join("\n")
+        );
+    }
+
     /// The closed format set, and pointers a renderer can parse.
     #[test]
     fn every_field_uses_a_closed_format_and_a_valid_pointer() {

@@ -8,8 +8,9 @@
 // the VTC filled in. It:
 //
 //  1. checks the template is the one pinned for the action's `(kind, typeUri)`
-//     in this build ([`PINNED_TEMPLATE_DIGESTS`]) — a template the VTC could
-//     rewrite per action could say anything;
+//     in this build ([`PINNED_TEMPLATE_DIGESTS`]), by taking the digest of the
+//     words and pointers it received, not by reading the digest sent with them
+//     — a template the VTC could rewrite per action could say anything;
 //  2. recomputes the payload digest (multibase sha2-256 multihash of
 //     JCS(payload)) and compares it with the action's `payloadDigest` — the
 //     digest is what an approval is bound to, so a summary of other bytes is a
@@ -300,6 +301,7 @@ export class VerifiedSummary {
 
 export type SummaryRefusalReason =
   | "unpinnedTemplate"
+  | "templateMismatch"
   | "payloadDigestMismatch"
   | "fieldMismatch"
   | "badFormat"
@@ -313,7 +315,11 @@ export class SummaryRefusal {
   ) {}
 }
 
-/** The single sentence a refused summary is shown as. */
+/** Shown for a template this console has no pin for, above the payload itself. */
+export const SUMMARY_UNKNOWN_MESSAGE =
+  "This console does not know the description the community sent for this kind of action, so it cannot check it, and does not offer to approve. Reload the page to get the community's current console. The payload below is what would run.";
+
+/** The sentence any other refused summary is shown as. */
 export const SUMMARY_REFUSED_MESSAGE =
   "This action's summary does not match its payload — do not approve it.";
 
@@ -332,6 +338,13 @@ export async function verifySummary(
     return new SummaryRefusal(
       "unpinnedTemplate",
       `template ${String(summary.templateDigest)} is not pinned for ${kind} / ${typeUri}`,
+    );
+  }
+  const received = await templateDigestOf(kind, typeUri, summary);
+  if (received !== pinned) {
+    return new SummaryRefusal(
+      "templateMismatch",
+      `the title, effect and fields received digest to ${received}, not to the pinned ${pinned}`,
     );
   }
 
@@ -584,6 +597,44 @@ function multibaseSha256(digest: Uint8Array): string {
   mh.set(SHA256_MULTIHASH, 0);
   mh.set(digest, 2);
   return `z${base58btcEncode(mh)}`;
+}
+
+/**
+ * The digest of the template a summary was made from, over what is read from it:
+ * the title, the effect, and each field's name, pointer and format.
+ */
+async function templateDigestOf(
+  kind: string,
+  typeUri: string,
+  summary: ActionSummaryWire,
+): Promise<string> {
+  const fields = Object.fromEntries(
+    Object.entries(summary.fields ?? {}).map(([name, f]) => [
+      name,
+      { pointer: f?.pointer ?? null, format: f?.format ?? null },
+    ]),
+  );
+  return payloadDigestOf({
+    kind,
+    typeUri,
+    title: summary.title,
+    effect: summary.effect ?? "",
+    fields,
+  });
+}
+
+/**
+ * A payload as JSON for a reader: characters that show nothing or reorder the text
+ * around them are written as escapes.
+ */
+export function payloadText(payload: unknown): string {
+  return (JSON.stringify(payload, null, 2) ?? "").replace(
+    /[^\n\P{C}]|[\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu,
+    (c) =>
+      Array.from({ length: c.length }, (_, i) =>
+        `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`,
+      ).join(""),
+  );
 }
 
 /** An action's `payloadDigest`: multibase sha2-256 multihash of JCS(payload). */
