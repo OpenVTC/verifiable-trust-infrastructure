@@ -522,6 +522,7 @@ impl HeldKey<'_> {
     /// Whether `document` marks this key `revoked`, in `verificationMethod` or
     /// embedded in a verification relationship. The key is known by its public
     /// key, under any id; where that cannot be compared, by its id.
+    #[cfg(feature = "integration")]
     pub(crate) fn revoked_in(&self, did: &str, document: &serde_json::Value) -> bool {
         let pair = self.key_pair();
         let names_it = |method: &serde_json::Value| {
