@@ -27,7 +27,7 @@ use vta_sdk::protocols::backup_management::descriptors::{
     CompleteExportResultBody, FinalizeImportBody, FinalizeImportResultBody, InitiateExportBody,
     InitiateExportResultBody, InitiateImportBody, InitiateImportResultBody,
 };
-use vta_sdk::protocols::backup_management::types::BackupEnvelope;
+use vta_sdk::protocols::backup_management::types::{BackupEnvelope, ImportResult};
 
 use crate::backup_bundle_store::{
     self, BundleKind, BundleRecord, BundleState, BundleToken, mint_token,
@@ -397,20 +397,10 @@ pub async fn finalize_import(
         }
         record.state = BundleState::ImportCommitted;
         record.blob_path = None;
-        backup_bundle_store::store_bundle(deps.bundles_ks, &record).await?;
+        let recorded = backup_bundle_store::store_bundle(deps.bundles_ks, &record).await;
 
         info!(bundle_id = %bundle_id, "finalize-import: committed");
-        Ok(FinalizeImportResultBody {
-            bundle_id: bundle_id.to_string(),
-            status: "committed".into(),
-            source_did: result.source_did,
-            key_count: result.key_count,
-            acl_count: result.acl_count,
-            context_count: result.context_count,
-            audit_count: result.audit_count,
-            imported_secret_count: result.imported_secret_count,
-            message: result.message,
-        })
+        Ok(committed_body(&bundle_id, result, recorded))
     } else {
         // Preview path — decrypt + validate but don't mutate state.
         let running_did = deps.config.read().await.vta_did.clone();
@@ -436,6 +426,37 @@ pub async fn finalize_import(
             imported_secret_count: result.imported_secret_count,
             message: result.message,
         })
+    }
+}
+
+/// The answer to a committed import. The restore is committed whether or not the
+/// bundle's record could be brought up to date (`recorded`), so a failure there
+/// is a warning in the answer and not the import's.
+fn committed_body(
+    bundle_id: &Uuid,
+    result: ImportResult,
+    recorded: Result<(), AppError>,
+) -> FinalizeImportResultBody {
+    let mut message = result.message;
+    if let Err(e) = recorded {
+        tracing::error!(
+            bundle_id = %bundle_id,
+            error = %e,
+            "finalize-import: the restore is committed, but the bundle's record is not updated"
+        );
+        let text = message.get_or_insert_default();
+        text.push_str(" Warning: the upload's own record could not be updated, so it is not shown as committed.");
+    }
+    FinalizeImportResultBody {
+        bundle_id: bundle_id.to_string(),
+        status: "committed".into(),
+        source_did: result.source_did,
+        key_count: result.key_count,
+        acl_count: result.acl_count,
+        context_count: result.context_count,
+        audit_count: result.audit_count,
+        imported_secret_count: result.imported_secret_count,
+        message,
     }
 }
 
@@ -587,6 +608,35 @@ mod tests {
             amr: Vec::new(),
             acr: String::new(),
         }
+    }
+
+    /// A committed import is answered as committed also where the bundle's record
+    /// could not be written, and the answer says so.
+    #[test]
+    fn a_committed_import_is_reported_as_committed() {
+        let result = || ImportResult {
+            status: "imported".into(),
+            source_did: None,
+            key_count: 1,
+            acl_count: 2,
+            context_count: 3,
+            audit_count: 4,
+            imported_secret_count: 5,
+            message: Some("Restore committed.".into()),
+        };
+        let id = Uuid::new_v4();
+        let body = committed_body(&id, result(), Ok(()));
+        assert_eq!(body.status, "committed");
+        assert_eq!(body.message.as_deref(), Some("Restore committed."));
+        let failed = Err(AppError::Internal("disk full".into()));
+        let body = committed_body(&id, result(), failed);
+        assert_eq!(body.status, "committed");
+        let message = body.message.unwrap();
+        assert!(
+            message.starts_with("Restore committed. Warning"),
+            "{message}"
+        );
+        assert!(!message.contains("disk full"), "{message}");
     }
 
     async fn open_bundles_ks() -> (tempfile::TempDir, KeyspaceHandle) {
