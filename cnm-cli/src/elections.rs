@@ -399,11 +399,9 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             if is_json_output() {
                 return Ok(print_json(&created)?);
             }
-            let state = created.state.to_string();
-            tell!(
-                "{GREEN}created{RESET} {BOLD}{id}{RESET} — {state} (manifest {})",
-                created.manifest_digest.as_str()
-            );
+            #[allow(deprecated)] // create/0.5 is what this client sends
+            let (state, digest) = (created.state.to_string(), created.manifest_digest.as_str());
+            tell!("{GREEN}created{RESET} {BOLD}{id}{RESET} — {state} (manifest {digest})");
             if state == "pendingRegistration" {
                 tell!(
                     "  {DIM}the ballot box has not answered yet; the community keeps delivering the \
