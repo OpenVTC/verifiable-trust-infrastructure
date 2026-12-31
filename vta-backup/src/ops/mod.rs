@@ -38,13 +38,13 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::Argon2;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use vta_keys::KeyOrigin;
 use vta_keys::imported;
 use vta_keys::seed_store::SeedStore;
 use vta_keys::seeds::{SeedRecord, get_active_seed_id, save_seed_record, set_active_seed_id};
-use vta_support::restore_stage::{self, StageMeta};
+use vta_support::restore_stage::{self, StageMeta, StageState};
 use vta_support::seal::SealRecord;
 use vta_support::ties;
 use vti_common::auth::AuthClaims;
@@ -53,7 +53,7 @@ use vti_common::store::KeyspaceHandle;
 
 use vta_sdk::protocols::backup_management::types::*;
 
-use crate::{BackupTarget, RestoreCommitter, RestoredSecrets};
+use crate::{BackupTarget, BeforeCommit, RestoreCommitter, RestoredSecrets};
 
 // ── Argon2id parameters (OWASP recommended) ────────────────────────
 
@@ -518,14 +518,24 @@ pub struct StageRequest<'a> {
     pub move_identity: bool,
 }
 
+/// One import is staged and committed at a time: each replaces the stage of the
+/// one before it.
+static STAGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Commit an import: stage the restore, have the target adopt the restored
 /// seed, and return. **The caller must then reboot the VTA** — the restore is
 /// applied by the next boot, not by this call (see `vta_support::restore_stage`
 /// for why it cannot be applied in place).
 ///
-/// Nothing in the running store is changed. If this returns an error before the
-/// commit, the VTA carries on exactly as it was; the stage it may have written
-/// cannot be opened and the next boot discards it.
+/// Nothing in the running store is changed. If this returns an error, the VTA
+/// carries on exactly as it was, and the next boot applies nothing: the stage is
+/// removed, or cannot be opened and is discarded by that boot. The exception is
+/// a seed store that fails and cannot say whether it took the restored seed. The
+/// error then says that the restore is applied if it did.
+///
+/// Refused with `Conflict` while an earlier restore waits for its boot, and
+/// while the stage of an import with another seed is there: that seed may be in
+/// place, or land yet, and its stage is then what makes the store readable.
 pub async fn stage_import(
     payload: BackupPayload,
     req: StageRequest<'_>,
@@ -560,7 +570,39 @@ pub async fn stage_import(
         vta_did: restored_did.as_deref(),
     };
 
+    let bootstrap = req.target.bootstrap()?;
+    let _staging = STAGING.lock().await;
+    let stage_can_go = match req.committer.before_commit(&bootstrap, &seed).await? {
+        BeforeCommit::Waiting { restore_id } => {
+            return Err(AppError::Conflict(format!(
+                "restore {restore_id} is committed and waits for a restart, which applies it. \
+                 Restart the VTA before importing another backup"
+            )));
+        }
+        BeforeCommit::StageCanGo => true,
+        BeforeCommit::StageMustStay => false,
+    };
+    // A stage this seed opens may be replaced: whichever import put the seed in
+    // place, the new stage serves it. Any other is left to the next boot.
+    if let StageState::Uncommitted { restore_id } =
+        restore_stage::open_stage(&bootstrap, &seed).await?
+    {
+        return Err(AppError::Conflict(format!(
+            "import {restore_id} of another backup did not finish, and its seed may be in \
+             place. Restart the VTA first: that applies the import or discards it. The same \
+             backup can be imported again without a restart"
+        )));
+    }
+
     let prepared = req.committer.prepare(&secrets).await?;
+    let known = async { ties::carried(&req.target.tied()?).await };
+    let known = match known.await {
+        Ok(known) => known,
+        Err(e) => {
+            req.committer.abort().await;
+            return Err(e);
+        }
+    };
     let restore_id = uuid::Uuid::new_v4().to_string();
     let meta = StageMeta {
         restore_id: restore_id.clone(),
@@ -574,7 +616,7 @@ pub async fn stage_import(
             .as_deref()
             .map(restore_stage::sha256_hex),
         anchor: prepared.anchor.clone(),
-        ties: ties::carried(&req.target.tied()?).await?,
+        ties: known,
     };
     let result = import_result(
         &payload,
@@ -583,13 +625,29 @@ pub async fn stage_import(
     );
 
     let staged = async {
-        restore_stage::write_stage(&req.target.bootstrap()?, &seed, meta, payload).await?;
+        restore_stage::write_stage(&bootstrap, &seed, meta, payload).await?;
+        #[cfg(test)]
+        crate::fault::at(crate::fault::At::Stage)?;
         // The point of no return: from here the next boot opens the stage.
         req.committer.commit(&secrets, prepared).await
     }
     .await;
     if let Err(e) = staged {
+        // Sealed under the restored seed, the stage opens wherever that seed is
+        // the one in place already: a failed import must not leave it there.
+        let cleared = if stage_can_go {
+            restore_stage::clear_stage(&bootstrap).await
+        } else {
+            Ok(())
+        };
         req.committer.abort().await;
+        if let Err(left) = cleared {
+            error!(restore_id, error = %left, "a failed import's stage could not be removed");
+            return Err(AppError::Internal(format!(
+                "{e}. The staged restore could not be removed either ({left}): the next start \
+                 may apply it"
+            )));
+        }
         return Err(e);
     }
 

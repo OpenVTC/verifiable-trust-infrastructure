@@ -173,7 +173,8 @@ impl SetupPrompter for TerminalPrompter {
         allow_empty: bool,
         validate: Option<&dyn Fn(&str) -> Result<(), String>>,
     ) -> Result<String, PromptError> {
-        let mut input = dialoguer::Input::<String>::new().with_prompt(prompt);
+        let mut input =
+            dialoguer::Input::<String>::new().with_prompt(vti_common::terminal::shown(prompt));
         if let Some(d) = default {
             input = input.default(d.to_owned());
         }
@@ -191,15 +192,15 @@ impl SetupPrompter for TerminalPrompter {
 
     fn confirm(&self, prompt: &str, default: bool) -> Result<bool, PromptError> {
         Ok(dialoguer::Confirm::new()
-            .with_prompt(prompt)
+            .with_prompt(vti_common::terminal::shown(prompt))
             .default(default)
             .interact()?)
     }
 
     fn select(&self, prompt: &str, items: &[&str], default: usize) -> Result<usize, PromptError> {
         Ok(dialoguer::Select::new()
-            .with_prompt(prompt)
-            .items(items)
+            .with_prompt(vti_common::terminal::shown(prompt))
+            .items(items.iter().map(|item| vti_common::terminal::shown(item)))
             .default(default)
             .interact()?)
     }

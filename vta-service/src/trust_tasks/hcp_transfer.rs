@@ -51,8 +51,8 @@ use vti_specs::hcp::transfer::get_chunk::v0_1 as get_chunk;
 use vti_specs::hcp::transfer::put_chunk::v0_1 as put_chunk;
 
 use super::{
-    ctx, governance, live_policy, management_authority, origin_of, refuse_unbound, send_notice,
-    to_wire,
+    ctx, ctx_asking, governance, live_policy, management_authority, origin_of, refuse_unbound,
+    send_notice, to_wire,
 };
 use crate::auth::AuthClaims;
 use crate::server::AppState;
@@ -719,7 +719,7 @@ pub(in crate::trust_tasks) async fn handle_import_finalize(
     // Order (*Rules*): the transfer, every chunk held, the assembled bytes,
     // and only then the document.
     let policy = live_policy(state).await;
-    let ctx = ctx(state, &policy, &origin);
+    let ctx = ctx_asking(state, auth, &policy, &origin);
     let (id, mut meta) =
         match bound_transfer(state, auth, &doc, &ctx, bundle_id, &[TransferKind::Import]).await {
             Ok(t) => t,

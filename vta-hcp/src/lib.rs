@@ -153,7 +153,7 @@ mod tests;
 mod vc_evidence_tests;
 
 pub use check::{CategoryDemand, Demand, VerifiedGrant};
-pub use ctx::{HcpCtx, HcpKeys, ManagementAuthority, RequestOrigin, Transport, Vid};
+pub use ctx::{HcpCtx, HcpKeys, ManagementAuthority, RequestOrigin, Standing, Transport, Vid};
 pub use error::{HcpError, HcpRefusal, RefusalCode};
 pub use events::{HcpEvent, HcpEventKind};
 pub use policy::HcpPolicy;

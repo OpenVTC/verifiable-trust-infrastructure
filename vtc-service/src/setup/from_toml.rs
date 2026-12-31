@@ -562,8 +562,11 @@ fn one_line(text: &str) -> String {
 /// + claim code are the actionable outputs.
 fn print_setup_summary_terse(outcome: &SetupOutcome) {
     println!("VTC setup complete.");
-    println!("vtc_did={}", outcome.vtc_did);
-    println!("admin_did={}", outcome.admin_did);
+    println!("vtc_did={}", vti_common::terminal::shown(&outcome.vtc_did));
+    println!(
+        "admin_did={}",
+        vti_common::terminal::shown(&outcome.admin_did)
+    );
     println!("config_path={}", outcome.config_path.display());
     println!("data_dir={}", outcome.data_dir.display());
     println!("install_url={}", outcome.install_url);
@@ -588,7 +591,10 @@ fn print_setup_summary_terse(outcome: &SetupOutcome) {
         Some(AttestationGrant::NotWritten { reason, command }) => {
             println!("attestation_grant=not_written");
             println!("attestation_grant_error={}", one_line(reason));
-            println!("attestation_grant_command={command}");
+            println!(
+                "attestation_grant_command={command}",
+                command = vti_common::terminal::shown(command)
+            );
         }
         None => {}
     }

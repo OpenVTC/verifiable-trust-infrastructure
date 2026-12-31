@@ -15,6 +15,24 @@
 //! `crate::contexts::…` / `crate::seal::…` / `crate::sealed_nonce_store::…`
 //! paths are unchanged.
 
+// What this crate prints may hold what is in the store: see `vti_common::terminal`.
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($arg:tt)*) => { ::vti_common::terminal_println!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => { ::vti_common::terminal_print!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::vti_common::terminal_eprintln!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::vti_common::terminal_eprint!($($arg)*) };
+}
+
 pub mod contexts;
 pub mod did_templates;
 pub mod restore_gap;

@@ -3802,7 +3802,8 @@ async fn the_printed_recovery_of_an_interrupted_import_restores_the_election() {
         for args in [&[][..], &again[..]] {
             let (ok, text) = said(vtc(&config, args));
             assert!(!ok && text.contains("is damaged"), "{left:?}: {text}");
-            let command = text.lines().find(|l| l.starts_with("cp ")).expect(&text);
+            let at = text.find("`cp ").expect(&text) + 1;
+            let command = text[at..].split('`').next().unwrap();
             assert_eq!(std::fs::read_to_string(&config).unwrap(), left);
             if args.is_empty() {
                 continue;

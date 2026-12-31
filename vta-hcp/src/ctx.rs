@@ -27,7 +27,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use vta_audit::SharedAuditSink;
 
 use crate::error::{HcpError, NotPermittedCause};
@@ -286,6 +286,16 @@ pub trait HcpKeys: Send + Sync {
     async fn disclosure_ref(&self, grant: &GrantId, entry: &EntryId) -> Result<String, HcpError>;
 }
 
+/// Whether the party a request came from still stands, asked again after a wait
+/// on another party. The spine holds what the answer is read from.
+#[async_trait]
+pub trait Standing: Send + Sync {
+    /// Refuse when the access the sender had as the request started has changed.
+    /// `by` is the Management Client the request acts as, where it acts as one:
+    /// it must still be on the list in effect.
+    async fn recheck(&self, by: Option<&ManagementAuthority>) -> Result<(), HcpError>;
+}
+
 /// Everything one HCP operation may touch.
 ///
 /// One per request, built by the spine. Fields are private so the set can
@@ -297,7 +307,10 @@ pub struct HcpCtx<'a> {
     policy: &'a HcpPolicy,
     origin: &'a RequestOrigin,
     now: SystemTime,
+    /// When `now` was read, to tell the time later in the request.
+    started: Instant,
     credentials: Option<CredentialSources>,
+    standing: Option<Box<dyn Standing + 'a>>,
 }
 
 impl<'a> HcpCtx<'a> {
@@ -319,7 +332,9 @@ impl<'a> HcpCtx<'a> {
             policy,
             origin,
             now,
+            started: Instant::now(),
             credentials: None,
+            standing: None,
         }
     }
 
@@ -330,6 +345,32 @@ impl<'a> HcpCtx<'a> {
     pub fn with_credentials(mut self, sources: CredentialSources) -> Self {
         self.credentials = Some(sources);
         self
+    }
+
+    /// The same context, asking `standing` about the request's sender again
+    /// after a wait. Without it an operation that has to ask is refused.
+    #[must_use]
+    pub fn with_standing(mut self, standing: impl Standing + 'a) -> Self {
+        self.standing = Some(Box::new(standing));
+        self
+    }
+
+    /// [`Standing::recheck`]; a refusal where the spine supplied none.
+    pub(crate) async fn recheck_sender(
+        &self,
+        by: Option<&ManagementAuthority>,
+    ) -> Result<(), HcpError> {
+        match &self.standing {
+            Some(standing) => standing.recheck(by).await,
+            None => Err(HcpError::Internal(
+                "the sender's standing was asked for, and the request was given none".into(),
+            )),
+        }
+    }
+
+    /// The time as it is by now: [`Self::now`], and what has passed since.
+    pub(crate) fn time(&self) -> SystemTime {
+        crate::clock::add(self.now, self.started.elapsed())
     }
 
     /// What VC Evidence credentials are verified with, where the spine

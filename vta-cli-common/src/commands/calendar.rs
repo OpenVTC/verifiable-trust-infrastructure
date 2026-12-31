@@ -17,7 +17,9 @@ use vta_sdk::error::VtaError;
 use vta_sdk::prelude::*;
 use vta_sdk::trust_tasks as tt;
 
-use crate::render::{BOLD, CYAN, DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
+use crate::render::{
+    BOLD, CYAN, DIM, GREEN, RESET, YELLOW, is_json_output, print_json, shown_json,
+};
 
 type CmdResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -158,6 +160,7 @@ pub async fn cmd_calendar_list(client: &VtaClient, opts: &ListOptions) -> CmdRes
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         println!("Nothing in the calendar for this range.");
@@ -233,6 +236,7 @@ pub async fn cmd_calendar_sync(client: &VtaClient, context: Option<&str>) -> Cmd
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let results = resp["results"].as_array().cloned().unwrap_or_default();
     if results.is_empty() {
         println!(
@@ -269,6 +273,7 @@ pub async fn cmd_calendar_settings_show(client: &VtaClient, context: &str) -> Cm
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     print_settings(&resp["settings"]);
     Ok(())
 }
@@ -348,6 +353,7 @@ pub async fn cmd_calendar_settings_update(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     println!("{GREEN}\u{2713}{RESET} Settings saved.");
     print_settings(&resp["settings"]);
     Ok(())
@@ -366,6 +372,7 @@ pub async fn cmd_calendar_polls_show(client: &VtaClient, context: &str) -> CmdRe
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let choices = resp["choices"].as_array().cloned().unwrap_or_default();
     println!();
     if choices.is_empty() {
@@ -419,6 +426,7 @@ pub async fn cmd_calendar_polls_set(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     if enabled {
         println!(
             "{GREEN}\u{2713}{RESET} Your VTA will answer this community's scheduling polls from \
@@ -484,6 +492,7 @@ pub async fn cmd_calendar_alerts_clear(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     if resp["changed"].as_bool() == Some(true) {
         println!(
             "{GREEN}\u{2713}{RESET} {event_id} follows the context's default reminders again."
@@ -522,6 +531,7 @@ pub async fn cmd_calendar_feeds_create(client: &VtaClient, opts: &FeedCreate) ->
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     println!(
         "{GREEN}\u{2713}{RESET} Feed {BOLD}{}{RESET} expires {}.",
         resp["feed"]["feedId"].as_str().unwrap_or("?"),
@@ -550,6 +560,7 @@ pub async fn cmd_calendar_feeds_list(client: &VtaClient, include_revoked: bool) 
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         println!("No feeds. `pnm calendar feeds create --context <id>` makes one.");
@@ -610,7 +621,7 @@ pub async fn cmd_calendar_export(
     }
     let ics = resp["ics"].as_str().unwrap_or_default();
     if out == "-" {
-        print!("{ics}");
+        crate::render::print_data(ics);
     } else {
         std::fs::write(out, ics)?;
         println!("{GREEN}\u{2713}{RESET} Wrote {out}.");
@@ -681,6 +692,7 @@ pub async fn cmd_calendar_invited_list(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         println!("{DIM}No invitations held in {context}.{RESET}");
@@ -726,6 +738,7 @@ pub async fn cmd_calendar_invited_show(
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     let e = &resp["event"];
     println!("{BOLD}{}{RESET}", e["title"].as_str().unwrap_or_default());
     println!(
@@ -784,6 +797,7 @@ pub async fn cmd_calendar_invited_respond(client: &VtaClient, o: &RespondOptions
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
+    let resp = shown_json(&resp);
     println!(
         "{GREEN}\u{2713}{RESET} {} — you are {}. The host's reply is kept as a receipt.",
         resp["event"]["title"].as_str().unwrap_or_default(),

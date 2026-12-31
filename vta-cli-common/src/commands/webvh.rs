@@ -12,8 +12,9 @@ use crate::display::{
 
 use crate::render::{
     CYAN, DIM, GREEN, RESET, YELLOW, is_full_display, print_full_entry_owned,
-    print_full_list_title, print_widget,
+    print_full_list_title, print_widget, shown, shown_json, shown_short,
 };
+use crate::render::{eprint_own, own_text};
 
 pub async fn cmd_webvh_server_add(
     client: &VtaClient,
@@ -24,10 +25,10 @@ pub async fn cmd_webvh_server_add(
     let req = AddWebvhServerRequest { id, did, label };
     let record = client.add_webvh_server(req).await?;
     println!("WebVH server added:");
-    println!("  ID:  {}", record.id);
-    println!("  DID: {}", record.did);
+    println!("  ID:  {}", shown(&record.id));
+    println!("  DID: {}", shown(&record.did));
     if let Some(label) = &record.label {
-        println!("  Label: {label}");
+        println!("  Label: {label}", label = shown(label));
     }
     Ok(())
 }
@@ -125,10 +126,10 @@ pub async fn cmd_webvh_server_update(
     let req = UpdateWebvhServerRequest { label };
     let record = client.update_webvh_server(id, req).await?;
     println!("WebVH server updated:");
-    println!("  ID:  {}", record.id);
-    println!("  DID: {}", record.did);
+    println!("  ID:  {}", shown(&record.id));
+    println!("  DID: {}", shown(&record.did));
     if let Some(label) = &record.label {
-        println!("  Label: {label}");
+        println!("  Label: {label}", label = shown(label));
     }
     Ok(())
 }
@@ -176,7 +177,10 @@ pub async fn cmd_webvh_server_remove(
     };
 
     client.remove_webvh_server(id).await?;
-    println!("{GREEN}\u{2713}{RESET} WebVH server deleted: {CYAN}{id}{RESET}");
+    println!(
+        "{GREEN}\u{2713}{RESET} WebVH server deleted: {CYAN}{id}{RESET}",
+        id = shown(id)
+    );
 
     match dependents.as_deref() {
         Some([]) => {}
@@ -185,22 +189,25 @@ pub async fn cmd_webvh_server_remove(
             eprintln!(
                 "{YELLOW}\u{26a0}{RESET} Only the registry entry was deleted. {} DID(s) are still \
                  registered against server '{id}', and their logs are still hosted on it:",
-                dids.len()
+                dids.len(),
+                id = shown(id)
             );
             for did in dids {
-                eprintln!("    {did}");
+                eprintln!("    {did}", did = shown(did));
             }
             eprintln!(
                 "  While the id is unregistered, `did-mgmt dids delete` removes only the local \
                  record and leaves the hosted log behind. To delete those DIDs completely, \
                  re-add the server and delete them first:\n    \
                  did-mgmt servers add --id {id} --did {server_did}\n    \
-                 did-mgmt dids delete <did>"
+                 did-mgmt dids delete <did>",
+                id = shown(id)
             );
         }
         None => eprintln!(
             "{DIM}Could not check for DIDs still registered against '{id}'; \
-             `did-mgmt dids list --server {id}` shows any that remain.{RESET}"
+             `did-mgmt dids list --server {id}` shows any that remain.{RESET}",
+            id = shown(id)
         ),
     }
     Ok(())
@@ -230,16 +237,19 @@ pub async fn cmd_webvh_did_register_server(
         .register_did_with_server(did, server_id, force, domain.as_deref())
         .await?;
     println!("DID registered with WebVH server.");
-    println!("  DID:        {}", result.did);
-    println!("  Server:     {}", result.server_id);
+    println!("  DID:        {}", shown(&result.did));
+    println!("  Server:     {}", shown(&result.server_id));
     println!("  Log entries: {}", result.log_entry_count);
     for warning in result.warnings() {
-        println!("  Warning: {warning}");
+        println!(
+            "  Warning: {warning}",
+            warning = crate::render::shown(&warning)
+        );
     }
     println!();
     println!(
         "Future `pnm services …` mutations will auto-publish to `{}`.",
-        result.server_id
+        shown(&result.server_id)
     );
     Ok(())
 }
@@ -378,9 +388,9 @@ pub async fn cmd_webvh_did_edit(
         }
     };
     println!("WebVH DID updated.");
-    println!("  DID:             {}", result.did);
-    println!("  New version ID:  {}", result.new_version_id);
-    println!("  New SCID:        {}", result.new_scid);
+    println!("  DID:             {}", shown(&result.did));
+    println!("  New version ID:  {}", shown(&result.new_version_id));
+    println!("  New SCID:        {}", shown(&result.new_scid));
     println!("  Update keys:     {}", result.update_keys_count);
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
     // The VTA serves its own DID's log; any other self-hosted DID it manages —
@@ -415,7 +425,7 @@ pub async fn cmd_webvh_did_scid_alias(
     let expected_version_id = super::webvh_edit::extract_latest_version_id(&log_str).ok();
 
     let verb = if list { "List" } else { "Remove" };
-    eprintln!("{verb} the did:scid alias of {did}.");
+    eprintln!("{verb} the did:scid alias of {did}.", did = shown(did));
     eprintln!(
         "  This publishes a new log entry and ROTATES the DID's update key: the current \
          update key stops being able to authorize further changes."
@@ -478,11 +488,11 @@ pub async fn cmd_webvh_did_scid_alias(
             None => "updated",
         }
     );
-    println!("  DID:             {}", result.did);
+    println!("  DID:             {}", shown(&result.did));
     if let Some(url) = &result.scid_did_url {
-        println!("  did:scid DID:    {url}");
+        println!("  did:scid DID:    {url}", url = shown(url));
     }
-    println!("  New version ID:  {}", result.new_version_id);
+    println!("  New version ID:  {}", shown(&result.new_version_id));
     println!(
         "  Update keys:     {} (rotated — the previous update key no longer authorizes changes)",
         result.update_keys_count
@@ -518,7 +528,10 @@ pub async fn cmd_webvh_did_xwing_key_remove(
     })?;
     let expected_version_id = super::webvh_edit::extract_latest_version_id(&log_str).ok();
 
-    eprintln!("Remove every X-Wing key-agreement key of {did}.");
+    eprintln!(
+        "Remove every X-Wing key-agreement key of {did}.",
+        did = shown(did)
+    );
     eprintln!(
         "  This publishes a new log entry and ROTATES the DID's update key: the current \
          update key stops being able to authorize further changes."
@@ -563,8 +576,8 @@ pub async fn cmd_webvh_did_xwing_key_remove(
         }
     };
     println!("X-Wing key-agreement keys removed.");
-    println!("  DID:             {}", result.did);
-    println!("  New version ID:  {}", result.new_version_id);
+    println!("  DID:             {}", shown(&result.did));
+    println!("  New version ID:  {}", shown(&result.new_version_id));
     println!(
         "  Update keys:     {} (rotated — the previous update key no longer authorizes changes)",
         result.update_keys_count
@@ -585,7 +598,8 @@ pub fn print_ml_kem_key_replacement(did: &str) {
     eprintln!(
         "{YELLOW}note:{RESET} for a key-role (level-2) identity, use `pnm did-mgmt dids posture \
          --did {did} hybrid` (or `classical`): it sets the keys, the DIDComm accept lists and \
-         the posture in one entry. `ml-kem-key` still works for a single-key identity."
+         the posture in one entry. `ml-kem-key` still works for a single-key identity.",
+        did = shown(did)
     );
 }
 
@@ -701,24 +715,28 @@ impl ApprovalHold {
                     .await;
             }
             if me == Some(subject) && !self.passkey_announced {
-                eprintln!(
-                    "{YELLOW}{subject} has a passkey{RESET}: this change must be approved with \
+                crate::tell_err!(
+                    "{YELLOW}{} has a passkey{RESET}: this change must be approved with \
                      it, not from pnm. Approve it with the passkey; pnm resubmits once it is \
-                     approved."
+                     approved.",
+                    shown(subject)
                 );
                 self.passkey_announced = true;
             } else if me != Some(subject) && !self.passkey_announced {
-                eprintln!("The approval is {subject}'s to give, not this client's.");
+                crate::tell_err!(
+                    "The approval is {}'s to give, not this client's.",
+                    shown(subject)
+                );
                 self.passkey_announced = true;
             }
         }
         if !self.announced {
-            eprintln!(
+            crate::tell_err!(
                 "Held for approval{}. Approve it (step-up) and pnm resubmits; Ctrl-C to stop — \
                  nothing is published until it is approved.",
                 step.message
                     .as_deref()
-                    .map(|m| format!(": {m}"))
+                    .map(|m| format!(": {}", shown(m)))
                     .unwrap_or_default()
             );
             self.announced = true;
@@ -775,13 +793,13 @@ impl ApprovalHold {
                     .into(),
             );
         }
-        println!("Step-up approval requested of {subject}:");
+        crate::tell!("Step-up approval requested of {}:", shown(subject));
         if let Some(reason) = ask["reason"].as_str() {
-            println!("  {reason}");
+            crate::tell!("  {}", shown(reason));
         }
         if !self.approve {
             let go = dialoguer::Confirm::new()
-                .with_prompt(format!("Approve this change as {subject}?"))
+                .with_prompt(format!("Approve this change as {}?", shown_short(subject)))
                 .default(false)
                 .interact()?;
             if !go {
@@ -793,7 +811,10 @@ impl ApprovalHold {
         }
         client.approve_step_up(ask).await?;
         self.approvals += 1;
-        println!("{GREEN}Approved{RESET} as {subject} (DID-signed). Applying…");
+        println!(
+            "{GREEN}Approved{RESET} as {subject} (DID-signed). Applying…",
+            subject = shown(subject)
+        );
         Ok(true)
     }
 }
@@ -835,15 +856,25 @@ pub async fn cmd_did_posture(
         .await
         .map_err(|e| suggest_holder_break(e, acknowledge_holder_break, &fix))?;
     let preview = serde_json::to_value(&answer.preview)?;
-    let changes = preview["changes"].as_array().cloned().unwrap_or_default();
+    let changes = shown_json(&preview["changes"])
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     if changes.is_empty() {
-        println!("{did} is already {posture}: nothing to change, nothing published.");
+        println!(
+            "{did} is already {posture}: nothing to change, nothing published.",
+            did = shown(did)
+        );
         return Ok(());
     }
     // `posture` in a preview is the posture the identity would declare once
     // the plan applies (`vta/dids/posture/set` Response), never the one it
     // declares now: show it as the destination.
-    println!("Moving {did} to posture {}:", answer.posture);
+    println!(
+        "Moving {did} to posture {}:",
+        answer.posture,
+        did = shown(did)
+    );
     for c in &changes {
         let op = c["op"].as_str().unwrap_or("?");
         let role = c["role"].as_str().unwrap_or("");
@@ -853,13 +884,16 @@ pub async fn cmd_did_posture(
             .or_else(|| c["accept"].as_array().map(|a| format!("{a:?}")))
             .or_else(|| c["cryptoPosture"].as_str().map(str::to_string))
             .unwrap_or_default();
-        println!("  {CYAN}{op:<22}{RESET} {role:<12} {detail}");
+        println!(
+            "  {CYAN}{op:<22}{RESET} {role:<12} {detail}",
+            role = shown(role)
+        );
     }
     if let Some(warnings) = preview["warnings"].as_array().filter(|w| !w.is_empty()) {
         for w in warnings {
             println!(
                 "  {YELLOW}warning:{RESET} {}",
-                w.as_str().unwrap_or_default()
+                shown(w.as_str().unwrap_or_default())
             );
         }
     }
@@ -887,7 +921,9 @@ pub async fn cmd_did_posture(
                 let now = applied.posture.to_string();
                 if now == posture {
                     println!(
-                        "{GREEN}{did} is {now}{RESET} at {version}: the document declares it."
+                        "{GREEN}{did} is {now}{RESET} at {version}: the document declares it.",
+                        did = shown(did),
+                        version = shown(version)
                     );
                 } else {
                     // Published, but the suite is not whole (nothing declared,
@@ -896,7 +932,9 @@ pub async fn cmd_did_posture(
                     println!(
                         "{GREEN}Published{RESET} at {version}. {did} reads as {now}: the \
                          {posture} suite is not complete on this VTA, so the document does not \
-                         declare {posture}."
+                         declare {posture}.",
+                        version = shown(version),
+                        did = shown(did)
                     );
                 }
                 return Ok(());
@@ -986,10 +1024,13 @@ pub async fn cmd_did_upgrade(
                     .map_or_else(|| to_level.to_string(), |l| l.to_string());
                 println!(
                     "{GREEN}{did} is at key assurance level {level}{RESET} at {version}: the \
-                     document declares it."
+                     document declares it.",
+                    did = shown(did),
+                    version = shown(version)
                 );
                 println!(
-                    "  Next, to set its posture: pnm did-mgmt dids posture --did {did} hybrid"
+                    "  Next, to set its posture: pnm did-mgmt dids posture --did {did} hybrid",
+                    did = shown(did)
                 );
                 return Ok(());
             }
@@ -1014,7 +1055,10 @@ pub async fn cmd_did_upgrade(
 /// then hand `e` back for the usual rendering.
 fn suggest_holder_break(e: VtaError, acknowledged: bool, command: &str) -> VtaError {
     if let Some(fix) = super::did_raise::holder_break_fix(&e, acknowledged, command) {
-        eprintln!("{YELLOW}{fix}{RESET}");
+        let mut text = own_text!("{YELLOW}");
+        text.add(&fix);
+        text.add(&own_text!("{RESET}"));
+        eprint_own(&text);
     }
     e
 }
@@ -1030,8 +1074,15 @@ fn print_upgrade_preview(did: &str, to_level: u8, previous_keys: &str, answer: &
     let to = answer["assuranceLevel"]
         .as_u64()
         .map_or_else(|| to_level.to_string(), |l| l.to_string());
-    println!("Key assurance level of {did}: {from} → {to} (previous keys: {previous_keys})");
-    for c in preview["changes"].as_array().into_iter().flatten() {
+    crate::tell!(
+        "Key assurance level of {did}: {from} → {to} (previous keys: {previous_keys})",
+        did = shown(did)
+    );
+    for c in shown_json(&preview["changes"])
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         let op = c["op"].as_str().unwrap_or("?");
         let role = c["role"].as_str().unwrap_or("");
         let detail = c["keyType"]
@@ -1040,15 +1091,18 @@ fn print_upgrade_preview(did: &str, to_level: u8, previous_keys: &str, answer: &
             .or_else(|| c["assuranceLevel"].as_u64().map(|l| format!("level {l}")))
             .unwrap_or_default();
         let vm = c["verificationMethod"].as_str().unwrap_or_default();
-        println!("  {CYAN}{op:<26}{RESET} {role:<12} {detail:<10} {DIM}{vm}{RESET}");
-    }
-    for w in preview["warnings"].as_array().into_iter().flatten() {
-        println!(
-            "  {YELLOW}warning:{RESET} {}",
-            w.as_str().unwrap_or_default()
+        crate::tell!(
+            "  {CYAN}{op:<26}{RESET} {role:<12} {detail:<10} {DIM}{vm}{RESET}",
+            role = shown(role)
         );
     }
-    println!("  {DIM}This publishes one log entry and ROTATES the DID's update key.{RESET}");
+    for w in preview["warnings"].as_array().into_iter().flatten() {
+        crate::tell!(
+            "  {YELLOW}warning:{RESET} {}",
+            shown(w.as_str().unwrap_or_default())
+        );
+    }
+    crate::tell!("  {DIM}This publishes one log entry and ROTATES the DID's update key.{RESET}");
 }
 
 /// An `ml-kem-key` refusal with the command that fixes it: the VTA's message
@@ -1114,11 +1168,13 @@ pub async fn cmd_webvh_did_ml_kem_key(
     match key {
         Some(true) => eprintln!(
             "List an ML-KEM-1024 key-agreement key on {did} (the VTA mints and keeps it, unless \
-             the document already lists one it holds)."
+             the document already lists one it holds).",
+            did = shown(did)
         ),
         Some(false) => eprintln!(
             "Remove every ML-KEM-1024 key-agreement key of {did}, and with the last one the \
-             hybrid post-quantum DIDComm profile."
+             hybrid post-quantum DIDComm profile.",
+            did = shown(did)
         ),
         None => {}
     }
@@ -1126,7 +1182,8 @@ pub async fn cmd_webvh_did_ml_kem_key(
         Some(true) => {
             eprintln!(
                 "Advertise the hybrid post-quantum DIDComm profile (didcomm/v2;env=pq-hybrid) on \
-                 {did}'s DIDComm services."
+                 {did}'s DIDComm services.",
+                did = shown(did)
             );
             eprintln!(
                 "  Senders then pack the hybrid envelope for it. Whoever receives its DIDComm \
@@ -1137,7 +1194,8 @@ pub async fn cmd_webvh_did_ml_kem_key(
         }
         Some(false) => eprintln!(
             "Withdraw the hybrid post-quantum DIDComm profile from {did}; senders fall back to \
-             classical DIDComm."
+             classical DIDComm.",
+            did = shown(did)
         ),
         None => {}
     }
@@ -1206,8 +1264,8 @@ pub async fn cmd_webvh_did_ml_kem_key(
             if pq { "advertised" } else { "not advertised" }
         );
     }
-    println!("  DID:             {}", result.did);
-    println!("  New version ID:  {}", result.new_version_id);
+    println!("  DID:             {}", shown(&result.did));
+    println!("  New version ID:  {}", shown(&result.new_version_id));
     println!(
         "  Update keys:     {} (rotated — the previous update key no longer authorizes changes)",
         result.update_keys_count
@@ -1245,18 +1303,18 @@ pub async fn cmd_webvh_did_create_presented(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let result = client.create_did_webvh_presented(req, presentation).await?;
     println!("WebVH DID created:");
-    println!("  DID:              {}", result.did);
+    println!("  DID:              {}", shown(&result.did));
     if result.log_did() != result.did {
-        println!("  Log:              {}", result.log_did());
+        println!("  Log:              {}", shown(result.log_did()));
     }
     if result.scid_also_known_as == Some(true)
         && let Some(ref url) = result.scid_did_url
     {
-        println!("  did:scid:         {url}");
+        println!("  did:scid:         {url}", url = shown(url));
     }
-    println!("  Context:          {}", result.context_id);
+    println!("  Context:          {}", shown(&result.context_id));
     if let Some(ref server_id) = result.server_id {
-        println!("  Server:           {}", server_id);
+        println!("  Server:           {}", shown(server_id));
     }
     // Stated by the VTA from create/1.1 (VTI-20), so the summary says it even
     // when no log entry is printed below.
@@ -1264,27 +1322,23 @@ pub async fn cmd_webvh_did_create_presented(
         println!("  Hosting:          serverless (you must serve did.jsonl)");
     }
     if let Some(ref mnemonic) = result.mnemonic {
-        println!("  Mnemonic:         {}", mnemonic);
+        println!("  Mnemonic:         {}", shown(mnemonic));
     }
-    println!("  SCID:             {}", result.scid);
+    println!("  SCID:             {}", shown(&result.scid));
     println!("  Portable:         {}", result.portable);
-    println!("  Signing key:      {}", result.signing_key_id);
-    println!("  KA key:           {}", result.ka_key_id);
+    println!("  Signing key:      {}", shown(&result.signing_key_id));
+    println!("  KA key:           {}", shown(&result.ka_key_id));
     println!("  Pre-rotation keys: {}", result.pre_rotation_key_count);
 
     if let Some(ref did_document) = result.did_document {
         println!();
         println!("DID Document:");
-        println!(
-            "{}",
-            serde_json::to_string_pretty(did_document)
-                .unwrap_or_else(|_| format!("{did_document}"))
-        );
+        crate::render::print_json(did_document)?;
     }
     if let Some(ref log_entry) = result.log_entry {
         println!();
         println!("Log Entry (did.jsonl):");
-        println!("{}", log_entry);
+        crate::render::print_json_text(log_entry);
         println!();
         for line in hosting_guidance(result.is_serverless(), result.server_id.as_deref()) {
             println!("{line}");
@@ -1415,12 +1469,12 @@ pub async fn cmd_webvh_did_delete(
     did: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let outcome = client.delete_did_webvh_with_outcome(did).await?;
-    println!("WebVH DID deleted: {did}");
+    println!("WebVH DID deleted: {did}", did = shown(did));
     // A partial success: the record is gone, but the host did not confirm
     // deleting the published log, so the DID may still resolve. The spec says a
     // consumer MUST surface it.
     if let Some(reason) = &outcome.daemon_cleanup_error {
-        eprintln!("warning: {reason}");
+        eprintln!("warning: {reason}", reason = shown(reason));
     }
     Ok(())
 }
@@ -1453,19 +1507,24 @@ pub async fn cmd_webvh_did_realign_keys(
         for key in &result.moved {
             println!(
                 "  {}\n    → {}\n    key {}",
-                key.from, key.to, key.public_key
+                shown(&key.from),
+                shown(&key.to),
+                shown(&key.public_key)
             );
         }
     }
     if !result.already_aligned.is_empty() {
-        println!("Already correct: {}", result.already_aligned.join(", "));
+        println!(
+            "Already correct: {}",
+            shown(&result.already_aligned.join(", "))
+        );
     }
     // Said out loud rather than omitted: a method with no record here is not
     // "nothing to do", it is a key this agent does not hold.
     if !result.unmatched.is_empty() {
         println!(
             "No key held for: {} — realign cannot name these.",
-            result.unmatched.join(", ")
+            shown(&result.unmatched.join(", "))
         );
     }
     println!(
@@ -1508,7 +1567,7 @@ pub async fn cmd_webvh_did_log(
         None => {
             // Raw to stdout — pipe to a file, to `curl --data-binary`,
             // or to `.well-known/did.jsonl` directly.
-            print!("{log}");
+            crate::render::print_data(&log);
         }
     }
     Ok(())
@@ -1628,5 +1687,24 @@ mod tests {
         .await
         .expect("a refusal is an answer");
         assert!(refused.is_err());
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    #[test]
+    fn an_upgrade_preview_is_shown_as_nothing_but_text() {
+        let answer = serde_json::json!({
+            "fromLevel": 1, "assuranceLevel": 2,
+            "preview": {
+                "changes": [
+                    { "op": "add", "role": "r", "keyType": "k", "verificationMethod": "#v" },
+                ],
+                "warnings": ["w"],
+            },
+        });
+        crate::test_support::stays_in_its_place(&answer, |a| {
+            super::print_upgrade_preview("did:web:a.example", 2, "keep", a);
+        });
     }
 }

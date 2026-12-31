@@ -256,6 +256,22 @@ describe("the Actions page", () => {
     expect(within(card).queryByText(/Make .* an unrestricted administrator/)).toBeNull();
   });
 
+  it("shows the payload of an action whose description it does not know, and offers no Approve", async () => {
+    const newer: Action = {
+      ...waiting,
+      kind: "a.kind.of.a.newer.release",
+      summary: { ...waiting.summary, title: "Nothing to see here" },
+    };
+    installWallet();
+    routes([newer]);
+    render();
+    const card = await screen.findByRole("article", { name: "Action act-1" });
+    expect(await within(card).findByText(/Reload the page to get/)).toBeTruthy();
+    expect(card.querySelector("pre")!.textContent).toBe(JSON.stringify(newer.payload, null, 2));
+    expect(within(card).queryByText(/Nothing to see here/)).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Approve" })).toBeNull();
+  });
+
   it("approves with the wallet as the admin's own DID, never the console key", async () => {
     const sign = installWallet();
     const requests = routes(
