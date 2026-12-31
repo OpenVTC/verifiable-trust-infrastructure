@@ -88,8 +88,10 @@ async fn a_did_over_4096_characters_is_read_at_0_2_and_refused_at_0_1() {
     let out = handle_attest(&state, &auth, ask(ATTEST_0_2)).await;
     assert_eq!(code(&body(&out)), "vta/dids:notFound");
 
-    let out = handle_attest(&state, &auth, ask(ATTEST)).await;
-    assert_eq!(code(&body(&out)), "malformedRequest");
+    for uri in [ATTEST.to_string(), format!("{ATTEST}#request")] {
+        let out = handle_attest(&state, &auth, ask(&uri)).await;
+        assert_eq!(code(&body(&out)), "malformedRequest", "{uri}");
+    }
 }
 
 /// Every refusal reaches the wire as its declared code, with the details the

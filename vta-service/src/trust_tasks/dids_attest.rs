@@ -21,7 +21,9 @@ pub(super) async fn handle_attest(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let is_0_1 = doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_1;
+    // Compared as dispatch does: `…/0.1#request` is 0.1 too.
+    let is_0_1 =
+        doc.type_uri.for_routing().to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_1;
     let parsed = if is_0_1 {
         parse_payload::<v0_1::Payload>(&doc).map(|p| (p.did.to_string(), p.kind))
     } else {
