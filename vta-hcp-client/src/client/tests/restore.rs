@@ -356,3 +356,64 @@ async fn the_visitors_confirmation_is_kept_with_the_grant() {
     let restored = second.restore_grants().await.unwrap();
     assert!(matches!(&restored[0], GrantStatus::Granted(i) if i.confirmed));
 }
+
+/// The check of a restored temporary grant follows the renewal's rule: a
+/// refusal only for now leaves it kept, unchecked and unserved, and the VTA is
+/// asked again only after the wait.
+#[tokio::test]
+async fn a_check_refused_for_now_keeps_the_grant_unserved() {
+    let dir = tmp("check-put-off");
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    let me = identity();
+    vta.script([granted(&v)]);
+    let (first, _) = client_over(&vta, &me, file_store(dir.path(), &vta, true));
+    let handle = granted_handle(&first).await;
+    drop(first);
+
+    vta.script([refused(&v, "unavailable", &format!("busy {TOKEN}"))]);
+    let (second, _) = client_over(&vta, &me, file_store(dir.path(), &vta, true));
+    let err = second.restore_grants().await.unwrap_err();
+    assert!(
+        matches!(&err, HcpError::PutOff { operation: Operation::ReadGrant, retry_after, .. }
+            if *retry_after <= Duration::from_secs(1)),
+        "{err:?}"
+    );
+    assert!(!format!("{err} {err:?}").contains(TOKEN));
+    // Within the wait nothing is sent, neither the check nor the query.
+    let err = second.query(&handle, query_args()).await.unwrap_err();
+    assert!(matches!(err, HcpError::PutOff { .. }), "{err:?}");
+    assert_eq!(vta.sent().len(), 2);
+    assert_eq!(file_store(dir.path(), &vta, true).load_all().len(), 1);
+
+    second.ready_now(&handle).await;
+    vta.script([read_own_answer(&v), query_answer(&v)]);
+    second.query(&handle, query_args()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_check_refused_for_good_ends_the_handle() {
+    for code in [
+        "hcp:invalidToken",
+        "hcp/grants/read-own:grantRevoked",
+        "hcp/grants/read-own:grantExpired",
+        "permissionDenied",
+    ] {
+        let dir = tmp("check-final");
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        let me = identity();
+        vta.script([granted(&v)]);
+        let (first, _) = client_over(&vta, &me, file_store(dir.path(), &vta, true));
+        granted_handle(&first).await;
+        drop(first);
+        vta.script([refused(&v, code, "no")]);
+        let (second, _) = client_over(&vta, &me, file_store(dir.path(), &vta, true));
+        let restored = second.restore_grants().await.unwrap();
+        assert!(
+            matches!(&restored[0], GrantStatus::Ended { reason: EndReason::TokenRefused { code: c }, .. } if c == code),
+            "{restored:?}"
+        );
+        assert!(file_store(dir.path(), &vta, true).load_all().is_empty());
+    }
+}

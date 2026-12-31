@@ -339,6 +339,13 @@ pub fn authcrypt_claimed_sender(jwe: &str) -> Option<String> {
 /// ([`FRESH_RESOLVE_MIN_INTERVAL`]). A body naming no sender, an uncached
 /// sender, or a sender refreshed moments ago gets the first error unchanged,
 /// with no second attempt.
+///
+/// `unpack` itself fetches a sender's document again, but at most once a minute
+/// for one DID, and answers [`ATMError::KeyNotAvailable`] in between: a message
+/// at the mediator can wait for that, the request handled here cannot. So only
+/// that answer leads to a refresh; after any other, the document was current.
+///
+/// [`ATMError::KeyNotAvailable`]: affinidi_tdk::messaging::errors::ATMError::KeyNotAvailable
 #[cfg(feature = "didcomm")]
 pub async fn unpack_refreshing_sender(
     atm: &affinidi_tdk::messaging::ATM,
@@ -358,7 +365,8 @@ pub async fn unpack_refreshing_sender(
     let target = resolver.and_then(|r| refresh_target(r, body).map(|did| (r, did)));
     let first = match atm.unpack(body).await {
         Ok(unpacked) => return Ok(unpacked),
-        Err(e) => e,
+        Err(e @ affinidi_tdk::messaging::errors::ATMError::KeyNotAvailable(_)) => e,
+        Err(e) => return Err(e),
     };
     let Some((resolver, sender)) = target else {
         return Err(first);
@@ -810,5 +818,139 @@ mod changed_document_tests {
             assert!(cached.cache_hit);
             assert!(lists_vm(&cached.doc, &format!("{did}#key-1")));
         }
+    }
+
+    /// One party's DID document as its host serves it now, and how often it was
+    /// read.
+    #[cfg(feature = "didcomm")]
+    #[derive(Clone, Default)]
+    struct Hosted {
+        docs: std::sync::Arc<Mutex<HashMap<String, serde_json::Value>>>,
+        reads: std::sync::Arc<Mutex<HashMap<String, usize>>>,
+    }
+
+    #[cfg(feature = "didcomm")]
+    impl affinidi_did_resolver_cache_sdk::Resolver for Hosted {
+        fn name(&self) -> &str {
+            "hosted"
+        }
+        fn resolve(
+            &self,
+            did: &affinidi_did_common::DID,
+        ) -> affinidi_did_resolver_cache_sdk::Resolution {
+            let did = did.to_string();
+            *self.reads.lock().unwrap().entry(did.clone()).or_default() += 1;
+            let doc = self.docs.lock().unwrap().get(&did).cloned()?;
+            Some(Ok(serde_json::from_value(doc).unwrap()))
+        }
+    }
+
+    #[cfg(feature = "didcomm")]
+    impl Hosted {
+        /// Publish a new key-agreement key for `did`; the secret goes to `atm`.
+        async fn rotate(&self, did: &str, key: &str, atm: &affinidi_tdk::messaging::ATM) {
+            use affinidi_tdk::secrets_resolver::{SecretsResolver as _, secrets::Secret};
+            let id = format!("{did}#{key}");
+            let secret = Secret::generate_x25519(Some(&id), None).unwrap();
+            let doc = serde_json::json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": did,
+                "verificationMethod": [{
+                    "id": id, "type": "Multikey", "controller": did,
+                    "publicKeyMultibase": secret.get_public_keymultibase().unwrap(),
+                }],
+                "keyAgreement": [id],
+            });
+            self.docs.lock().unwrap().insert(did.to_string(), doc);
+            atm.get_tdk().secrets_resolver().insert(secret).await;
+        }
+
+        fn reads(&self, did: &str) -> usize {
+            self.reads.lock().unwrap().get(did).copied().unwrap_or(0)
+        }
+
+        async fn node(&self) -> (DIDCacheClient, affinidi_tdk::messaging::ATM) {
+            use affinidi_did_resolver_cache_sdk::{MethodName, config::DIDCacheConfigBuilder};
+            use affinidi_tdk::common::{TDKSharedState, config::TDKConfig};
+            let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap();
+            resolver.set_resolver(MethodName::Webvh, Box::new(self.clone()));
+            let config = TDKConfig::builder()
+                .with_load_environment(false)
+                .with_did_resolver(resolver.clone())
+                .build()
+                .unwrap();
+            let atm = affinidi_tdk::messaging::ATM::new(
+                affinidi_tdk::messaging::config::ATMConfig::builder()
+                    .build()
+                    .unwrap(),
+                std::sync::Arc::new(TDKSharedState::new(config).await.unwrap()),
+            )
+            .await
+            .unwrap();
+            (resolver, atm)
+        }
+    }
+
+    /// `body` with a tag that does not check out.
+    #[cfg(feature = "didcomm")]
+    fn spoilt(body: &str) -> String {
+        let mut jwe: serde_json::Value = serde_json::from_str(body).unwrap();
+        let tag: String = jwe["tag"].as_str().unwrap().chars().rev().collect();
+        jwe["tag"] = tag.into();
+        jwe.to_string()
+    }
+
+    /// A sender that rotates twice within a minute is read both times, though
+    /// `unpack` alone fetches its document only once; and a message that is
+    /// simply bad costs one fetch, not two.
+    #[cfg(feature = "didcomm")]
+    #[tokio::test]
+    async fn a_second_rotation_is_followed_and_a_bad_message_fetches_once() {
+        use affinidi_tdk::messaging::errors::ATMError;
+        let hosted = Hosted::default();
+        let (_, sender) = hosted.node().await;
+        let (resolver, node) = hosted.node().await;
+        let (from, other, to) = (
+            "did:webvh:QmRotates:sender.test",
+            "did:webvh:QmSteady:sender.test",
+            "did:webvh:QmNode:node.test",
+        );
+        hosted.rotate(to, "k", &node).await;
+        let pack = async |from: &str| {
+            sender.get_tdk().did_resolver().remove(from).await;
+            let message =
+                affinidi_tdk::didcomm::Message::build("m", "example/v1", serde_json::json!({}))
+                    .from(from.to_string())
+                    .to(to.to_string())
+                    .finalize();
+            let packed = sender.pack_encrypted(&message, to, Some(from), None).await;
+            packed.unwrap().0
+        };
+
+        for key in ["k0", "k1"] {
+            hosted.rotate(from, key, &sender).await;
+            let body = pack(from).await;
+            node.unpack(&body).await.expect(key);
+        }
+        hosted.rotate(from, "k2", &sender).await;
+        let body = pack(from).await;
+        assert!(matches!(
+            node.unpack(&body).await,
+            Err(ATMError::KeyNotAvailable(_))
+        ));
+        unpack_refreshing_sender(&node, Some(&resolver), &body)
+            .await
+            .expect("the second rotation is followed");
+
+        hosted.rotate(other, "k0", &sender).await;
+        let body = pack(other).await;
+        node.unpack(&body).await.unwrap();
+        let before = hosted.reads(other);
+        unpack_refreshing_sender(&node, Some(&resolver), &spoilt(&body))
+            .await
+            .expect_err("a bad message");
+        assert_eq!(hosted.reads(other) - before, 1);
     }
 }

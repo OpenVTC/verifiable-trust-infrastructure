@@ -136,7 +136,8 @@ fn tsp_feature_missing(vta_did: &str, tsp_mediator_did: &str) -> String {
 ///
 /// - an explicit `WEBVH_SERVER` already in the ask's
 ///   `integration_template_vars` wins (this is what `vtc-service`'s wizard
-///   does to bypass auto-pick);
+///   does to bypass auto-pick), JSON null included: the integration serves
+///   its own log;
 /// - otherwise 0 or 1 catalogue entries auto-pick;
 /// - 2+ entries with no explicit choice is refused rather than guessed,
 ///   naming `WEBVH_SERVER` as the fix.
@@ -402,7 +403,8 @@ async fn tsp_full_setup(
                 let msg = format!(
                     "VTA has {n} registered webvh servers and the provisioning ask names \
                      none, so the choice is ambiguous. Set `WEBVH_SERVER` in the ask's \
-                     integration_template_vars to the id you want. (The interactive \
+                     integration_template_vars to the id you want, or to null to serve the \
+                     DID's log yourself. (The interactive \
                      picker is driven off VtaEvent::PreflightDone, which the TSP leg \
                      does not emit.)"
                 );

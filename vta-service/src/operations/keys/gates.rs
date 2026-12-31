@@ -213,7 +213,7 @@ pub(super) fn key_export_fix(entry: Option<&vti_common::acl::AclEntry>, did: &st
             "pnm acl change-role --did {did} --from {} --to admin",
             entry.role
         );
-        let narrowed = restated_narrowing(entry);
+        let narrowed = restated_narrowing(entry, Capability::KeyExport);
         return match (entry.act_scope(), narrowed) {
             (ActScope::Contexts(_), None) => format!("Grant it with: {promote}"),
             (ActScope::Contexts(_), Some(caps)) => {
@@ -226,7 +226,7 @@ pub(super) fn key_export_fix(entry: Option<&vti_common::acl::AclEntry>, did: &st
             ),
         };
     }
-    match restated_narrowing(entry) {
+    match restated_narrowing(entry, Capability::KeyExport) {
         Some(caps) => format!("Grant it with: pnm acl update {did} --capabilities {caps}"),
         // An un-narrowed admin derives `KeyExport`, so reaching here means something other
         // than the narrowing withheld it — say what to look at rather than guess a command.
@@ -234,12 +234,15 @@ pub(super) fn key_export_fix(entry: Option<&vti_common::acl::AclEntry>, did: &st
     }
 }
 
-/// The entry's stored capability list with `key-export` added, as the comma-separated
+/// The entry's stored capability list with `add` added, as the comma-separated
 /// value `pnm acl update --capabilities` takes — or `None` when the entry is not narrowed.
 ///
 /// `--capabilities` *replaces* the list, so the command has to carry every name already
 /// there; a bare `--capabilities key-export` would narrow an admin to that one power.
-pub(super) fn restated_narrowing(entry: &vti_common::acl::AclEntry) -> Option<String> {
+pub(super) fn restated_narrowing(
+    entry: &vti_common::acl::AclEntry,
+    add: Capability,
+) -> Option<String> {
     if entry.capabilities.is_empty() {
         return None;
     }
@@ -249,10 +252,10 @@ pub(super) fn restated_narrowing(entry: &vti_common::acl::AclEntry) -> Option<St
             .and_then(|v| v.as_str().map(str::to_string))
     };
     let mut names: Vec<String> = entry.capabilities.iter().filter_map(name).collect();
-    if let Some(key_export) = name(&Capability::KeyExport)
-        && !names.contains(&key_export)
+    if let Some(add) = name(&add)
+        && !names.contains(&add)
     {
-        names.push(key_export);
+        names.push(add);
     }
     Some(names.join(","))
 }

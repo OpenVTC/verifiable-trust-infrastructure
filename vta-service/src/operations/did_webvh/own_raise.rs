@@ -422,8 +422,9 @@ async fn read_host_log(did: &str, base_log: &str, full_log: &str) -> HostLog {
 }
 
 /// Whether the host serves `full_log` — the base log with the raise's entry —
-/// read from its public log, unsigned: the apply's read-back of a publish
-/// whose reply it did not get (#3342 review, L1).
+/// read from its public log, unsigned: the read-back of a publish whose reply
+/// did not come (#3342 review, L1), for the VTA's own identity and for one
+/// whose host gives no answer the VTA can take.
 pub(super) async fn host_serves_log(did: &str, base_log: &str, full_log: &str) -> bool {
     read_host_log(did, base_log, full_log).await == HostLog::ServesEntry
 }

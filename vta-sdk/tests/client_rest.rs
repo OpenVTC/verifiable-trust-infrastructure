@@ -2714,6 +2714,55 @@ async fn mount_unsupported(
         .await
 }
 
+/// Templates are read on the newest version the VTA serves: one that serves
+/// 3.3 is asked 3.4 first, and one that serves 3.1 alone each version once.
+#[tokio::test]
+async fn did_template_reads_fall_back_to_the_newest_version_served() {
+    const LIST: [&str; 4] = [
+        "https://trusttasks.org/spec/vta/did-templates/list/3.4",
+        "https://trusttasks.org/spec/vta/did-templates/list/3.3",
+        "https://trusttasks.org/spec/vta/did-templates/list/3.2",
+        "https://trusttasks.org/spec/vta/did-templates/list/3.1",
+    ];
+    const GET: [&str; 4] = [
+        "https://trusttasks.org/spec/vta/did-templates/get/3.4",
+        "https://trusttasks.org/spec/vta/did-templates/get/3.3",
+        "https://trusttasks.org/spec/vta/did-templates/get/3.2",
+        "https://trusttasks.org/spec/vta/did-templates/get/3.1",
+    ];
+    for served in [1, 3] {
+        let server = MockServer::start().await;
+        let mut refusals = Vec::new();
+        for uri in LIST[..served].iter().chain(&GET[..served]) {
+            refusals.push(mount_unsupported(&server, uri, 2).await);
+        }
+        let record = template_record_json("custom-1");
+        for (uri, answer) in [
+            (LIST[served], json!({ "templates": [record.clone()] })),
+            (GET[served], record),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/trust-tasks"))
+                .and(task_type(uri))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(signed_response(answer).await),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+        }
+        let c = client(&server).await;
+        assert_eq!(c.list_did_templates().await.unwrap().len(), 1);
+        assert_eq!(c.list_context_did_templates("a").await.unwrap().len(), 1);
+        assert_eq!(
+            c.get_did_template("custom-1").await.unwrap().template.name,
+            "custom-1"
+        );
+        let one = c.get_context_did_template("a", "custom-1").await.unwrap();
+        assert_eq!(one.template.name, "custom-1");
+    }
+}
+
 /// A VTA that serves neither `rooms/keys/list/0.4` nor 0.3 is asked at 0.2, with the same
 /// request, and its answer read as 0.4's without `readMarker`.
 #[tokio::test]

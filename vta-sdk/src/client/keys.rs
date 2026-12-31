@@ -386,7 +386,8 @@ impl VtaClient {
     /// SSHSIG blob from it and the public key it already holds, and should
     /// verify the signature over the same signed data before using it.
     ///
-    /// Needs the `sign-sshsig` capability (or `sign`, which confers more).
+    /// Needs the `sign-sshsig` capability. A VTA may still accept `sign` for a
+    /// transition period; grant `sign-sshsig`.
     pub async fn sign_sshsig<'a>(
         &self,
         key: impl Into<KeyRef<'a>>,

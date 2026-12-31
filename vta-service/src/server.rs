@@ -5662,6 +5662,9 @@ fn claim_startup_recovery(claimed: &mut bool, may_run: impl FnOnce() -> bool) ->
 /// fetches the queued messages over REST and deletes them, clearing the wedge
 /// before the live listener starts. Each cleared message is logged; a batch that
 /// can't be fetched is logged loudly and stops the drain (so it can't spin).
+/// A message that may still become readable, such as one sealed to a key not
+/// loaded yet, is left at the mediator and not returned by the SDK: it waits for
+/// an hour at most, so an ended drain does not mean an empty inbox.
 /// Returns how many were cleared. Never panics — a failure just skips the drain.
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 async fn drain_mediator_inbox(atm: &ATM, mediator_did: &str, vta_did: &str) -> usize {

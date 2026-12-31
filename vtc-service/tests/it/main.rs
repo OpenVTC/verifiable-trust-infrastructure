@@ -133,6 +133,7 @@ mod removal;
 mod removal_notice_didcomm;
 mod renewal;
 mod resources;
+mod room_catch_up;
 mod room_rate_limits;
 mod room_storage_auth;
 mod room_storage_configs;

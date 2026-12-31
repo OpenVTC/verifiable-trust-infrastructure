@@ -128,6 +128,7 @@ minimum:
 | Capability        | Why an agent needs it                                              |
 |-------------------|-------------------------------------------------------------------|
 | `SignTrustTask`   | Per-envelope signing via `vault/sign-trust-task/0.2`. Smaller blast radius than `Sign`/`ProxyLogin`. Usually the only signing cap an agent needs. |
+| `SignSshsig`      | Sign git commits and tags as a persona (`keys/sign-sshsig`). `Sign` is not a substitute. |
 | `VaultRead`       | Read the specific secrets/API keys it needs (`vault/get`).        |
 | `FillRelease`     | Release a stored secret into a sealed envelope (`vault/release`). |
 | `ProxyLogin`      | *Only if* the agent must act **as the user** (mints a session).   |
