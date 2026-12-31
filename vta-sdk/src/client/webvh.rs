@@ -289,8 +289,9 @@ impl VtaClient {
     ///
     /// Sends canonical `webvh/dids/update/1.0` on **every** transport, `1.1`
     /// when `body.scid_also_known_as` is set — the one member 1.0 does not
-    /// have — or `1.4` when any post-quantum member is
-    /// ([`update_task_for`]). An
+    /// have — `1.4` when any post-quantum member is, or `1.5` when
+    /// `body.acknowledge_holder_break` is ([`update_task_for`]). A VTA without
+    /// 1.5 is asked the version before, the acknowledgement in `ext`. An
     /// unset member keeps the request a 1.0 request, so it still
     /// reaches a VTA that serves only 1.0 (the same rule as
     /// [`create_did_webvh_presented`](Self::create_did_webvh_presented) and
@@ -307,7 +308,15 @@ impl VtaClient {
     ) -> Result<crate::protocols::did_management::update::UpdateDidWebvhResultBody, VtaError> {
         let task = update_task_for(&body);
         let payload = flatten_with_did(did, &body)?;
-        let response = self.dispatch_trust_task(task, payload, 60).await?;
+        let response = if body.acknowledge_holder_break.is_some() {
+            let before = update_task_for(&did_management::update::UpdateDidWebvhBody {
+                acknowledge_holder_break: None,
+                ..body
+            });
+            self.dispatch_held_keys(task, before, payload, 60).await?
+        } else {
+            self.dispatch_trust_task(task, payload, 60).await?
+        };
         serde_json::from_value(response)
             .map_err(|e| VtaError::Protocol(format!("webvh/dids/update response decode: {e}")))
     }
@@ -317,20 +326,22 @@ impl VtaClient {
     ///
     /// The canonical `webvh/dids/rotate-keys/1.0` form of
     /// [`rotate_did_webvh_keys`](Self::rotate_did_webvh_keys), and likewise the
-    /// only one that reaches a TSP client.
+    /// only one that reaches a TSP client. `rotate-keys/1.1` when
+    /// `body.acknowledge_holder_break` is set; a VTA without it is asked 1.0,
+    /// the acknowledgement in `ext`.
     pub async fn rotate_did_webvh_keys_by_did(
         &self,
         did: &str,
         body: crate::protocols::did_management::update::RotateDidWebvhKeysBody,
     ) -> Result<crate::protocols::did_management::update::UpdateDidWebvhResultBody, VtaError> {
         let payload = flatten_with_did(did, &body)?;
-        let response = self
-            .dispatch_trust_task(
-                crate::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
-                payload,
-                60,
-            )
-            .await?;
+        let older = crate::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0;
+        let response = if body.acknowledge_holder_break.is_some() {
+            let newest = crate::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1;
+            self.dispatch_held_keys(newest, older, payload, 60).await?
+        } else {
+            self.dispatch_trust_task(older, payload, 60).await?
+        };
         serde_json::from_value(response)
             .map_err(|e| VtaError::Protocol(format!("webvh/dids/rotate-keys response decode: {e}")))
     }
@@ -556,7 +567,8 @@ pub fn flatten_with_did<T: serde::Serialize>(
     Ok(serde_json::Value::Object(map))
 }
 
-/// The `vta/webvh/dids/update` version a body needs: `1.4` when it sets any
+/// The `vta/webvh/dids/update` version a body needs: `1.5` when it sets
+/// `acknowledgeHolderBreak`, `1.4` when it sets any
 /// post-quantum member (`xwingKeyAgreement`, `mlKem1024KeyAgreement`,
 /// `pqHybridDidcomm`), `1.1` when it sets
 /// `scidAlsoKnownAs` (the one member 1.0 does not define), and `1.0`
@@ -568,7 +580,9 @@ pub fn flatten_with_did<T: serde::Serialize>(
 pub fn update_task_for(
     body: &crate::protocols::did_management::update::UpdateDidWebvhBody,
 ) -> &'static str {
-    if body.xwing_key_agreement.is_some()
+    if body.acknowledge_holder_break.is_some() {
+        crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5
+    } else if body.xwing_key_agreement.is_some()
         || body.ml_kem_1024_key_agreement.is_some()
         || body.pq_hybrid_didcomm.is_some()
     {
