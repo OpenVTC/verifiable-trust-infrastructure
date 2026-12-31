@@ -36,6 +36,8 @@ const MAX_REST_REDIRECTS: usize = 10;
 /// (positive integers, seconds); anything missing/zero/unparseable falls back to
 /// the defaults. Use this instead of `reqwest::Client::new()` for any REST call
 /// to a VTA so a wedged peer surfaces as a timeout error, not an unbounded hang.
+/// `VtaClient` puts a Trust Task's own time, where longer, in place of the request
+/// timeout.
 ///
 /// Redirects are followed only while they stay on the origin (scheme, host and
 /// port) of the original request. A VTA's REST API has no reason to send a
@@ -87,6 +89,14 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// How long to wait over REST for a call that allows `secs` itself: that long, and
+/// never less than the default of every other request. `VTA_REST_TIMEOUT_SECS`, where
+/// the operator set it, holds for every call.
+#[cfg(feature = "client")]
+pub(crate) fn call_timeout(secs: u64) -> Duration {
+    env_secs("VTA_REST_TIMEOUT_SECS", secs.max(DEFAULT_REST_TIMEOUT_SECS))
 }
 
 /// Read a positive-integer seconds value from `var`, falling back to `default`.
