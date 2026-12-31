@@ -1960,8 +1960,7 @@ pub(super) async fn require_post_quantum_signer(
     };
     let signed_by_ml_dsa = proofs
         .iter()
-        .filter_map(|p| p.get("verificationMethod").and_then(Value::as_str))
-        .any(|m| ml_dsa.contains(&absolute_method_id(signer, m)));
+        .any(|proof| is_ml_dsa_proof_by_one_of(proof, signer, &ml_dsa));
     if signed_by_ml_dsa {
         return Ok(());
     }
@@ -1970,6 +1969,16 @@ pub(super) async fn require_post_quantum_signer(
          one of them; sign it with one of: {}",
         ml_dsa.join(", ")
     ))
+}
+
+/// Whether `proof` is under an ML-DSA cryptosuite and names one of `methods`:
+/// both, so that what the proof was verified as and what the method was read as
+/// are the same kind of key.
+fn is_ml_dsa_proof_by_one_of(proof: &Value, signer: &str, methods: &[String]) -> bool {
+    let text = |member: &str| proof.get(member).and_then(Value::as_str);
+    text("cryptosuite").is_some_and(|suite| suite.starts_with("mldsa"))
+        && text("verificationMethod")
+            .is_some_and(|m| methods.contains(&absolute_method_id(signer, m)))
 }
 
 /// The absolute ids of the ML-DSA methods `document` lists under
@@ -2018,44 +2027,14 @@ fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Result<Vec<Stri
         if has_ended(&vm) {
             continue;
         }
-        let ml_dsa = is_ml_dsa_method(&vm).map_err(|e| {
+        let key = vta_sdk::trust_task_proof::method_key_type_of_json(&vm).map_err(|e| {
             format!("{id}, listed under authentication, has a key that cannot be read: {e}")
         })?;
-        if ml_dsa && !out.contains(&id) {
+        if key.is_ml_dsa() && !out.contains(&id) {
             out.push(id);
         }
     }
     Ok(out)
-}
-
-/// Whether `method` publishes an ML-DSA key, read as the proof verifier reads
-/// it. An error is a key that cannot be read, unless the method shows it is of
-/// another type: a JWK whose `kty` is `EC`, `OKP` or `RSA`, or a method of an
-/// older type, which publishes neither `publicKeyMultibase` nor `publicKeyJwk`.
-fn is_ml_dsa_method(method: &Value) -> Result<bool, String> {
-    use affinidi_crypto::ml_dsa::ParameterSet;
-    let read =
-        serde_json::from_value::<affinidi_did_common::verification_method::VerificationMethod>(
-            method.clone(),
-        )
-        .map_err(|e| e.to_string())
-        .and_then(|m| m.decode_public_key().map_err(|e| e.to_string()));
-    let error = match read {
-        Ok((codec, _)) => {
-            return Ok(ParameterSet::from_public_codec(codec).is_some());
-        }
-        Err(e) => e,
-    };
-    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_owned();
-    let another_type = match (method.get("publicKeyMultibase"), method.get("publicKeyJwk")) {
-        (None, None) => !matches!(
-            text(method.get("type")).as_str(),
-            "Multikey" | "JsonWebKey" | "JsonWebKey2020"
-        ),
-        (None, Some(jwk)) => matches!(text(jwk.get("kty")).as_str(), "EC" | "OKP" | "RSA"),
-        (Some(_), _) => false,
-    };
-    if another_type { Ok(false) } else { Err(error) }
 }
 
 /// A method id made absolute against `did` (`#key-2` → `<did>#key-2`).
@@ -2262,6 +2241,27 @@ mod tests {
         .await
         .unwrap();
         (armored, key.kid)
+    }
+
+    /// A post-quantum proof is one under an ML-DSA suite, by an ML-DSA method.
+    #[test]
+    fn an_ml_dsa_proof_names_the_suite_and_the_method() {
+        let did = "did:web:a.example";
+        let methods = [format!("{did}#pq")];
+        let by = |suite: &str, method: &str| {
+            let proof = json!({ "cryptosuite": suite, "verificationMethod": method });
+            is_ml_dsa_proof_by_one_of(&proof, did, &methods)
+        };
+        assert!(by("mldsa65-jcs-2024", &methods[0]));
+        assert!(by("mldsa65-jcs-2024", "#pq"));
+        assert!(!by("eddsa-jcs-2022", &methods[0]));
+        assert!(!by("mldsa65-jcs-2024", &format!("{did}#op")));
+        assert!(!by("mldsa65-jcs-2024", "did:web:b.example#pq"));
+        assert!(!is_ml_dsa_proof_by_one_of(
+            &json!({ "verificationMethod": methods[0] }),
+            did,
+            &methods
+        ));
     }
 
     /// A `DidSigned` producer assertion over a v2 bundle binds the wrapping
@@ -2673,6 +2673,13 @@ mod tests {
                 "{set}"
             );
         }
+        // One of the wrong length counts too: its proof is asked for, and none
+        // can verify.
+        let short = json!({ "kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA" });
+        assert_eq!(
+            ml_dsa_methods_of(json!({ "publicKeyJwk": short })).unwrap(),
+            ["did:web:issuer.example#pq"]
+        );
         let x = "Xx4_L89E6RsyvDTzN9wuN3cDwgifPkXMgFJv_HMIxdk";
         for other in [
             json!({ "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519", "x": x } }),
@@ -2696,7 +2703,6 @@ mod tests {
         for key in [
             json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-87" } }),
             json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-99", "pub": "AAAA" } }),
-            json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA" } }),
             json!({ "publicKeyJwk": { "alg": "ML-DSA-87", "pub": "AAAA" } }),
             json!({ "publicKeyJwk": { "kty": "akp", "alg": "ML-DSA-87", "pub": "AAAA" } }),
             json!({ "type": "Multikey" }),
