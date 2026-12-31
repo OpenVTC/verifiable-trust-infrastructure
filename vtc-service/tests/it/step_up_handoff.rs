@@ -368,7 +368,14 @@ async fn vti_lnk_126_the_subjects_proof_must_be_made_for_authentication() {
 /// any other set spends nothing.
 #[tokio::test]
 async fn vti_lnk_126_a_subject_that_signs_with_two_keys_reads_its_hand_off() {
-    let vtc = vtc().await;
+    // An approver counts only while the subject's document resolves.
+    let vtc = TestVtc::builder()
+        .with_public_url(RP_ORIGIN)
+        .with_audit(true)
+        .with_signers(true)
+        .with_did_resolver(true)
+        .build()
+        .await;
     let community = vtc_did(&vtc).await;
     let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
     let key = vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap();
