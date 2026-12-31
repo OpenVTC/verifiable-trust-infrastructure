@@ -194,12 +194,13 @@ async fn keep_ties(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
     ties::keep(ks, &Tie::of_webvh(did, record.as_deref(), log.as_deref())).await
 }
 
-/// Delete what is kept of `did`: its log, the version last confirmed at its host
-/// and that it was imported, then its record, which is what a deletion run again
+/// Delete what is kept of `did`: its log, its witnesses' proofs, the version last
+/// confirmed at its host and that it was imported, then its record, which is what a deletion run again
 /// starts from. What the DID stated stays, in [`vta_support::ties`].
 pub async fn delete_did(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
     keep_ties(ks, did).await?;
     ks.remove(log_key(did)).await?;
+    crate::witness_store::delete_proofs(ks, did).await?;
     ks.remove(published_key(did)).await?;
     ks.remove(imported_key(did)).await?;
     ks.remove(did_key(did)).await
