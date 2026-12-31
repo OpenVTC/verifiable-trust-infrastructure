@@ -4299,10 +4299,20 @@ pub const TASK_VTA_PCS_VOTER_REGISTER_0_5: &str = spec_uri!(
 /// `vta/pcs/voter/register/0.6` — [`TASK_VTA_PCS_VOTER_REGISTER_0_5`] whose manifest may be the
 /// voting/_shared/0.5 one or its projection without text (VTI-VOT-011, VTI-VOT-012), and which
 /// refuses a small group vote unless `smallGroupConfirmed` is true (VTI-VOT-067).
+#[allow(deprecated)] // superseded by vta/pcs/voter/register/0.7, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTER_REGISTER_0_6: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::voter::register::v0_6::Payload,
     "https://trusttasks.org/spec/vta/pcs/voter/register/0.6"
+);
+
+/// `vta/pcs/voter/register/0.7` — [`TASK_VTA_PCS_VOTER_REGISTER_0_6`] with the whole manifest only,
+/// so that one whose texts were left out is never taken for it (VTI-VOT-014). The task's own DIDs
+/// may have 8,192 characters; those in the manifest still 2,048.
+pub const TASK_VTA_PCS_VOTER_REGISTER_0_7: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::register::v0_7::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/register/0.7"
 );
 
 /// `vta/pcs/voter/read/0.2` — `vtc/elections/list` or `show`, signed as the member.
@@ -4445,10 +4455,19 @@ pub const TASK_VTA_PCS_VOTE_0_4: &str = spec_uri!(
 /// `vta/pcs/vote/0.6` — [`TASK_VTA_PCS_VOTE_0_4`] over the voting/_shared/0.5 manifest or its
 /// projection, building a `voting/ballot/cast/0.2` request, whose receipt carries the board entry
 /// a committed cast is checked by (VTI-VOT-061).
+#[allow(deprecated)] // superseded by vta/pcs/vote/0.7, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTE_0_6: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::vote::v0_6::Payload,
     "https://trusttasks.org/spec/vta/pcs/vote/0.6"
+);
+
+/// `vta/pcs/vote/0.7` — [`TASK_VTA_PCS_VOTE_0_6`] with the whole manifest only (VTI-VOT-014). The
+/// task's own DIDs may have 8,192 characters; those in the manifest still 2,048.
+pub const TASK_VTA_PCS_VOTE_0_7: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote::v0_7::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote/0.7"
 );
 
 /// `vta/pcs/voter/receipt/0.1` — keep a cast's receipt and check its inclusion.
@@ -6334,6 +6353,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTER_REGISTER_0_3,
     TASK_VTA_PCS_VOTER_REGISTER_0_5,
     TASK_VTA_PCS_VOTER_REGISTER_0_6,
+    TASK_VTA_PCS_VOTER_REGISTER_0_7,
     TASK_VTA_PCS_VOTER_READ_0_2,
     TASK_VTA_PCS_VOTER_READ_0_3,
     TASK_VTA_PCS_VOTER_READ_0_6,
@@ -6351,6 +6371,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTE_0_3,
     TASK_VTA_PCS_VOTE_0_4,
     TASK_VTA_PCS_VOTE_0_6,
+    TASK_VTA_PCS_VOTE_0_7,
     TASK_VTA_PCS_VOTER_RECEIPT_0_1,
     TASK_VTA_PCS_VOTER_RECEIPT_0_2,
     TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1,

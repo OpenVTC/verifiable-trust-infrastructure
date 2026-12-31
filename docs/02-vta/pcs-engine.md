@@ -129,24 +129,28 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
 | 7 | client → VTA → ballot box → VTA | after close (VTI-VOT-053): `vta/pcs/voter/receipts/list` returns the receipts kept and the ballot box; the client reads the head the community kept at close from `show` — or, once the election's board is deleted, from `vtc/elections/tombstones/show` (VTI-BRD-009) — fetches each cast's `voting/board/inclusion` from the ballot box over its own connection, unsigned, with the receipt's token, and hands both to `voter/receipt`, which answers `included` or `notIncluded` (or, of a reveal, as below). A head smaller than the cast's leaf omits it, with no path to fetch |
 
 **Elections registered under `voting/election/register/0.5`.** The voter's tasks for these are
-`voter/register/0.6`, `voter/read/0.9` (which signs `vtc/elections/show/0.9`), `vote/0.6`,
-`vote-encrypted/0.6` and `voter/receipt/0.2`.
+`voter/register/0.7` (or 0.6), `voter/read/0.9` (which signs `vtc/elections/show/0.9`),
+`vote/0.7` (or 0.6), `vote-encrypted/0.6` and `voter/receipt/0.2`.
 
 - **The rules are recorded at registration** and never read from a later request. Such an election
   is known by the digest of its manifest's *projection*, which leaves the texts out (CONVENTIONS
-  §10.1); an earlier one by the digest of the whole manifest. `voter/register/0.6` takes the digest
-  the election was registered under as `manifestDigest`. Without it, the election is taken for one
-  registered under 0.5, and naming the other digest later is `electionChanged`, so a client always
-  names it. A digest of neither form is `manifestMismatch`.
+  §10.1); an earlier one by the digest of the whole manifest. `voter/register`, from
+  0.6, takes the digest the election was registered under as `manifestDigest`. Without it, the
+  election is taken for one registered under 0.5, and naming the other digest later is
+  `electionChanged`, so a client always names it. A digest of neither form is `manifestMismatch`.
+- **The manifest is passed with its texts** (VTI-VOT-014). The projection has the same digest, so
+  the digest cannot show that they were left out. `voter/register` and `vote` take the whole
+  manifest only: from 0.6 on, one with a digest in place of a text is refused with
+  `malformedRequest`.
 - **A small group vote** (`smallGroup`, VTI-VOT-067) is registered for only with
   `smallGroupConfirmed: true`: the member was told that others may work out their vote, and
   agreed. Without it the engine refuses `smallGroupNotConfirmed`, and no client may send it on its
   own account. `voter/register/0.5` and earlier cannot carry it, so they refuse such a manifest
   with `malformedRequest`.
 - **A cast is committed until close, then revealed** (VTI-VOT-061). An open election's board holds
-  a commitment to each cast, so its receipt names an entry the VTA did not make. `vote/0.6` builds
-  a `voting/ballot/cast/0.2` request, whose receipt carries that `entry`; the client passes it on
-  to `voter/receipt/0.2`. The engine recognises the entry by the tag of the casts it built.
+  a commitment to each cast, so its receipt names an entry the VTA did not make. `vote`, from 0.6,
+  builds a `voting/ballot/cast/0.2` request, whose receipt carries that `entry`; the client passes
+  it on to `voter/receipt/0.2`. The engine recognises the entry by the tag of the casts it built.
 - **After the result**, `voter/receipt/0.2` also takes the `reveal` at its board position and its
   `revealInclusion`. It answers `revealed` when the reveal opens the commitment and is
   exactly the cast the receipt answers, by the one-time key it is addressed to, or one of the

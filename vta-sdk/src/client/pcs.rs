@@ -597,6 +597,7 @@ impl VtaClient {
     /// registered under (`manifestDigest`). A small group vote is refused `smallGroupNotConfirmed`
     /// unless `smallGroupConfirmed` is true: set it only once the member has read the warning and
     /// confirmed it for this election, never by default (VTI-VOT-067).
+    #[allow(deprecated)] // superseded by 0.7, which only a newer VTA serves
     pub async fn pcs_voter_register_0_6(
         &self,
         req: &pcs::voter::register::v0_6::Payload,
@@ -624,6 +625,7 @@ impl VtaClient {
 
     /// `vta/pcs/vote/0.6` — [`Self::pcs_vote`] building `voting/ballot/cast/0.2`, whose receipt
     /// carries the board entry (`entry`) [`Self::pcs_voter_receipt_0_2_json`] checks it by.
+    #[allow(deprecated)] // superseded by 0.7, which only a newer VTA serves
     pub async fn pcs_vote_0_6(
         &self,
         req: &pcs::vote::v0_6::Payload,
