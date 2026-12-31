@@ -52,10 +52,13 @@ use vta_sdk::provision_client::{
 
 use vti_common::config::StoreConfig;
 use vti_common::error::AppError;
+use vti_common::own_text;
 use vti_common::setup::secrets_prompt::{
     BackendResolvers, SecretsBackendChoice, SecretsPromptError,
 };
 use vti_common::store::Store;
+use vti_common::terminal::{OwnText, print_own};
+use vti_common::terminal::{one_word, shown_short};
 use vti_secrets::setup::SetupPrompter;
 
 use crate::config::{AppConfig, AuthConfig, LogConfig, MessagingConfig, SecretsConfig};
@@ -63,7 +66,7 @@ use crate::install::{
     INSTALL_TOKEN_DEFAULT_TTL_SECS, InstallTokenSigner, InstallTokenStore,
     mint_passkey_install_token,
 };
-use crate::keys::seed_store::create_secret_store;
+use crate::keys::seed_store::{create_secret_store, secret_is_in_config, variable_supplies_keys};
 use crate::setup::VtcKeyBundle;
 
 /// Entry point bound to `Commands::Setup` in `main.rs`.
@@ -269,6 +272,12 @@ pub(crate) async fn apply(plan: WizardPlan) -> Result<SetupOutcome, AppError> {
         setup_key,
     } = plan;
 
+    // Before the VTA is asked: its answer spends the setup key.
+    check_keys_last(
+        &secrets,
+        crate::config::SecretVar::KeyBundle.value().as_deref(),
+    )?;
+
     // Drive the provision-integration round-trip. Capture and discard
     // event traffic so the setup UX stays terse — long-form progress UX
     // is for `pnm`, not the daemon setup flow.
@@ -365,6 +374,20 @@ where
         outcome.attestation_grant = Some(write(target).await);
     }
     Ok(outcome)
+}
+
+/// Refuse where the service would not start with the keys setup is about to
+/// get: `variable`, the value of [`crate::config::SecretVar::KeyBundle`], would
+/// supply others.
+fn check_keys_last(secrets: &SecretsConfig, variable: Option<&str>) -> Result<(), AppError> {
+    if !variable_supplies_keys(secrets, variable) {
+        return Ok(());
+    }
+    Err(AppError::Config(format!(
+        "{name} is set, and this VTC would take its keys from it and not use those that setup \
+         creates. Nothing was changed. Unset {name} and run setup again",
+        name = crate::config::SecretVar::KeyBundle.name()
+    )))
 }
 
 /// Everything [`apply`] does once the VTA has answered: the VTC's DID log (a
@@ -472,20 +495,14 @@ pub(crate) async fn persist_provisioned(
     //    `ConfigSecretStore::set` deliberately errors. For that backend we
     //    hex-encode the bundle into the config and let the config write
     //    carry it to disk instead of calling `.set()`.
+    //    Which one it is, `secret_is_in_config` says as the factory does:
     //    `secrets_choice_to_config` seeds `secret = Some("")` when the
-    //    interactive operator picks the inline backend, so an `is_some()`
-    //    secret is one signal we took that path; an explicit
-    //    `backend = "config"` (the non-interactive selector, where the
-    //    operator leaves `secret` empty because the bundle is minted here)
-    //    is the other. Mirrors the VTA wizard's config-seed handling in
-    //    `vta-service/src/setup/interactive.rs`.
+    //    interactive operator picks the inline backend, and a setup file names
+    //    `backend = "config"` and leaves `secret` empty. A `secret` beside
+    //    another backend is not read, and gets no keys. Mirrors the VTA
+    //    wizard's config-seed handling in `vta-service/src/setup/interactive.rs`.
     let bundle_bytes = bundle.to_secret_store_bytes()?;
-    let inline_config_backend = app_config.secrets.secret.is_some()
-        || matches!(
-            app_config.secrets.backend,
-            Some(crate::config::SecretBackend::Config)
-        );
-    if inline_config_backend {
+    if secret_is_in_config(&app_config.secrets) {
         app_config.secrets.secret = Some(hex::encode(&bundle_bytes));
         write_config_toml(&config_path, &app_config)?;
     } else {
@@ -587,8 +604,14 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
     println!();
     println!("\x1b[1;32m✅ VTC setup complete.\x1b[0m");
     println!();
-    println!("VTC DID:       {}", outcome.vtc_did);
-    println!("Admin DID:     {}", outcome.admin_did);
+    println!(
+        "VTC DID:       {}",
+        vti_common::terminal::shown(&outcome.vtc_did)
+    );
+    println!(
+        "Admin DID:     {}",
+        vti_common::terminal::shown(&outcome.admin_did)
+    );
     println!("Config:        {}", outcome.config_path.display());
     println!("Data dir:      {}", outcome.data_dir.display());
     if outcome.single_admin_mode {
@@ -615,13 +638,19 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
             println!();
         }
         Some(AttestationGrant::NotWritten { reason, command }) => {
-            println!("\x1b[1;33mThe VTC's entry at the VTA was not written\x1b[0m ({reason}).");
+            println!(
+                "\x1b[1;33mThe VTC's entry at the VTA was not written\x1b[0m ({reason}).",
+                reason = vti_common::terminal::shown(reason)
+            );
             println!("Until it is, the community can issue no credential, invitation or status");
             println!(
                 "list: at level 2 the VTA signs them, and only for an entry holding its seal."
             );
             println!("Run, as an administrator of this context at the VTA:");
-            println!("  {command}");
+            println!(
+                "  {command}",
+                command = vti_common::terminal::shown(command)
+            );
             println!(
                 "(If the entry may already exist, `pnm acl get <vtc-did>` says; then use \
                  `pnm acl update <vtc-did> --attestation-grant <vtc-did>` instead.)"
@@ -1264,7 +1293,7 @@ fn prompt_messaging(
     if let Some(med) = vta_mediator.as_ref() {
         labels.push(format!(
             "Use the VTA's mediator ({}, {})",
-            med.did,
+            one_word(&med.did),
             transport_names(&med.transports)
         ));
         tags.push("vta-mediator");
@@ -1365,7 +1394,10 @@ fn prompt_transports(mediator_did: &str) -> Result<Vec<Transport>, AppError> {
     println!("  Which transports should this community advertise in its DID document?");
     println!();
     println!("  Both entries point at your mediator:");
-    println!("    {mediator_did}");
+    println!(
+        "    {mediator_did}",
+        mediator_did = vti_common::terminal::shown(mediator_did)
+    );
     println!();
     println!("  ⚠ Advertising a transport your mediator does not route makes this");
     println!("    community unreachable on it — clients will prefer it and fail.");
@@ -1482,7 +1514,8 @@ async fn select_webvh_target(
                 warn!(error = %e, "could not connect to the VTA to list did-hosting servers");
                 println!(
                     "  Could not reach the VTA to list did-hosting servers ({e}); for a \
-                     did:webvh the VTA will auto-select one (or self-host)."
+                     did:webvh the VTA will auto-select one (or self-host).",
+                    e = vti_common::terminal::shown(&e.to_string())
                 );
                 None
             }
@@ -1772,7 +1805,10 @@ async fn prompt_webvh_server(
             )));
         }
         Err(e) => {
-            println!("  Could not list did-hosting servers ({e}); defaulting to serverless.");
+            println!(
+                "  Could not list did-hosting servers ({e}); defaulting to serverless.",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             return Ok(None);
         }
     };
@@ -1790,10 +1826,7 @@ async fn prompt_webvh_server(
 
     let mut labels: Vec<String> = servers
         .iter()
-        .map(|s| match s.label.as_deref() {
-            Some(label) if !label.is_empty() => format!("{} — {label}  ({})", s.id, s.did),
-            _ => format!("{}  ({})", s.id, s.did),
-        })
+        .map(|s| hosting_choice(&s.id, s.label.as_deref(), &s.did))
         .collect();
     if method == IdentityMethod::Webvh {
         labels.push("Serverless — self-host did.jsonl at the VTC base URL".to_string());
@@ -1813,6 +1846,26 @@ async fn prompt_webvh_server(
     }
 }
 
+/// A hosting server as the operator chooses it. The VTA's administrators wrote its name and label.
+fn hosting_choice(id: &str, label: Option<&str>, did: &str) -> String {
+    let (id, did) = (shown_short(id), one_word(did));
+    match label.map(shown_short).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{id} — {label}  ({did})"),
+        None => format!("{id}  ({did})"),
+    }
+}
+
+/// A hosting server's domain as the operator chooses it. The server wrote its name and label.
+fn domain_choice(name: &str, default: bool, disabled: bool, label: Option<&str>) -> String {
+    let name = one_word(name);
+    let default = if default { " (default)" } else { "" };
+    let disabled = if disabled { " [disabled]" } else { "" };
+    match label.map(shown_short).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{name}{default}{disabled} — {label}"),
+        None => format!("{name}{default}{disabled}"),
+    }
+}
+
 /// On a multi-domain hosting server, let the operator pick the tenant
 /// domain the DID is allocated under. A 0-or-1-domain server (or a
 /// listing error) returns `None` so the server resolves its own default.
@@ -1829,7 +1882,9 @@ async fn prompt_webvh_domain(
             warn!(error = %e, server_id, "could not list hosting domains");
             println!(
                 "  Could not list hosting domains on `{server_id}` ({e}); using the \
-                 server's default domain."
+                 server's default domain.",
+                server_id = vti_common::terminal::shown(server_id),
+                e = vti_common::terminal::shown(&e.to_string())
             );
             return Ok(None);
         }
@@ -1845,16 +1900,12 @@ async fn prompt_webvh_domain(
         .domains
         .iter()
         .map(|d| {
-            let default = if d.default_domain { " (default)" } else { "" };
-            let disabled = if d.status == "disabled" {
-                " [disabled]"
-            } else {
-                ""
-            };
-            match d.label.as_deref() {
-                Some(l) if !l.is_empty() => format!("{}{default}{disabled} — {l}", d.name),
-                _ => format!("{}{default}{disabled}", d.name),
-            }
+            domain_choice(
+                &d.name,
+                d.default_domain,
+                d.status == "disabled",
+                d.label.as_deref(),
+            )
         })
         .collect();
     labels.push("Use the server's default domain".to_string());
@@ -1868,7 +1919,7 @@ async fn prompt_webvh_domain(
         .unwrap_or(domains.domains.len());
 
     let idx = Select::new()
-        .with_prompt(format!("Tenant domain on `{server_id}`"))
+        .with_prompt(format!("Tenant domain on `{}`", shown_short(server_id)))
         .items(&labels)
         .default(default_idx)
         .interact()
@@ -1886,11 +1937,13 @@ async fn prompt_webvh_domain(
 /// hosted mode: serverless self-hosting always resolves at
 /// `<host>/.well-known/did.jsonl`, so it has no path to pick.
 fn prompt_hosted_path(method: IdentityMethod, server_id: &str) -> Result<Option<String>, AppError> {
-    let (explanation, prompt) = hosted_path_text(method, server_id);
+    let (explanation, prompt) = hosted_path_text(method, &shown_short(server_id));
     println!();
-    println!("{explanation}");
+    for line in explanation.lines() {
+        println!("{line}");
+    }
     let raw: String = Input::new()
-        .with_prompt(prompt)
+        .with_prompt(vti_common::terminal::shown(prompt))
         .default(String::new())
         .allow_empty(true)
         .validate_with(|s: &String| check_hosted_path(method, s))
@@ -2001,7 +2054,7 @@ fn aws_resolver() -> Result<(String, Option<String>), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -2022,7 +2075,10 @@ fn aws_resolver() -> Result<(String, Option<String>), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list AWS secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("AWS Secrets Manager secret name")
                 .default(default_name.into())
@@ -2054,7 +2110,7 @@ fn gcp_resolver() -> Result<(String, String), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -2075,7 +2131,10 @@ fn gcp_resolver() -> Result<(String, String), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list GCP secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("GCP Secret Manager secret name")
                 .default(default_name.into())
@@ -2114,7 +2173,7 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -2135,7 +2194,10 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list Azure secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("Azure Key Vault secret name")
                 .default(default_name.into())
@@ -3205,11 +3267,16 @@ impl OperatorMessages for VtcHostMessages {
         // form failed against a fresh VTA where the target context
         // hadn't been created yet — the VTA returned "context not
         // found" and the wizard hung.
-        format!(
-            "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
-             --admin-did {setup_did} --admin-claim-by 1h"
-        )
+        context_command(context_id, setup_did).to_string()
     }
+}
+
+/// [`OperatorMessages::pnm_admin_command_hint`] of the VTC, as text of this program.
+fn context_command(context_id: &str, setup_did: &str) -> OwnText {
+    own_text!(
+        "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
+         --admin-did {setup_did} --admin-claim-by 1h"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3445,15 +3512,12 @@ fn intro_banner() {
 fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey, needs_super_admin: bool) {
     println!();
     println!("\x1b[1;33m── Operator action required ──\x1b[0m");
-    print!(
-        "{}",
-        acl_step_text(
-            &inputs.context,
-            &inputs.vta_did,
-            &setup_key.did,
-            needs_super_admin
-        )
-    );
+    print_own(&acl_step_text(
+        &inputs.context,
+        &inputs.vta_did,
+        &setup_key.did,
+        needs_super_admin,
+    ));
 }
 
 /// What the wizard says first about a level-2 VTA, before any grant: the
@@ -3472,68 +3536,71 @@ const LEVEL_TWO_VTA_NOTE: [&str; 3] = [
 /// which needs `sign-attestation` for it — a super-admin's — so a grant
 /// scoped to the context can never pass: print the super-admin form, no
 /// `--contexts`, with why and the level-1 alternative.
-fn acl_step_text(context: &str, vta_did: &str, setup_did: &str, needs_super_admin: bool) -> String {
-    use std::fmt::Write as _;
+fn acl_step_text(
+    context: &str,
+    vta_did: &str,
+    setup_did: &str,
+    needs_super_admin: bool,
+) -> OwnText {
     use vta_sdk::provision_client::grant;
 
-    let mut out = String::new();
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Authorize this ephemeral DID at the VTA before continuing:"
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "  DID:      {setup_did}");
-    let _ = writeln!(out, "  Context:  {context}");
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Run on a machine with PNM admin access to the VTA ({vta_did}):"
-    );
-    let _ = writeln!(out);
+    let mut out = OwnText::default();
+    out.add(&own_text!("\n"));
+    out.add(&own_text!(
+        "Authorize this ephemeral DID at the VTA before continuing:\n"
+    ));
+    out.add(&own_text!("\n"));
+    out.add(&own_text!("  DID:      {setup_did}\n"));
+    out.add(&own_text!("  Context:  {context}\n"));
+    out.add(&own_text!("\n"));
+    out.add(&own_text!(
+        "Run on a machine with PNM admin access to the VTA ({vta_did}):\n"
+    ));
+    out.add(&own_text!("\n"));
     if needs_super_admin {
         // Said first, before any command (#3382 review, L4): the operator must
         // not be walked into a super-admin grant without hearing why.
         for line in LEVEL_TWO_VTA_NOTE {
-            let _ = writeln!(out, "  {line}");
+            out.add(&own_text!("  {line}\n"));
         }
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "  The ephemeral DID therefore needs a super-admin grant (no --contexts)."
-        );
-        let _ = writeln!(out, "  Create the context if it does not exist yet:");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  pnm contexts create --id {context} --name \"VTC\"");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  then grant the ephemeral DID:");
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "  {}",
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  The ephemeral DID therefore needs a super-admin grant (no --contexts).\n"
+        ));
+        out.add(&own_text!(
+            "  Create the context if it does not exist yet:\n"
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  pnm contexts create --id {context} --name \"VTC\"\n"
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!("  then grant the ephemeral DID:\n"));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  {}\n",
             grant::super_admin_grant_command(setup_did, true, false)
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  Why: {}.", grant::SUPER_ADMIN_GRANT_WHY);
-        let _ = writeln!(out, "  {}", grant::SUPER_ADMIN_GRANT_RISK);
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!("  Why: {}.\n", grant::SUPER_ADMIN_GRANT_WHY));
+        out.add(&own_text!("  {}\n", grant::SUPER_ADMIN_GRANT_RISK));
     } else {
-        let _ = writeln!(
-            out,
-            "  {}",
-            VtcHostMessages.pnm_admin_command_hint(context, setup_did)
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "  If the context already exists, grant admin access to the ephemeral DID instead:"
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "  pnm acl create --did {setup_did} \\\n    --role admin --contexts {context} --claim-by 1h"
-        );
+        out.add(&own_text!("  "));
+        out.add(&context_command(context, setup_did));
+        out.add(&own_text!(
+            "
+"
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  If the context already exists, grant admin access to the ephemeral DID instead:\n"
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  pnm acl create --did {setup_did} \\\n    --role admin --contexts {context} --claim-by 1h\n"
+        ));
     }
-    let _ = writeln!(out);
+    out.add(&own_text!("\n"));
     out
 }
 
@@ -3660,6 +3727,29 @@ mod tests {
 
     /// #2593: without a terminal the wizard refuses before its first prompt,
     /// naming both phases of the unattended setup.
+    #[test]
+    fn a_hosting_choice_is_one_plain_line() {
+        assert_eq!(
+            hosting_choice("main", Some("Our host"), "did:web:host.example"),
+            "main — Our host  (did:web:host.example)"
+        );
+        assert_eq!(
+            domain_choice("dids.example", true, true, None),
+            "dids.example (default) [disabled]"
+        );
+        let said = "x\u{1b}[2J\r\n\u{202e}          y";
+        for choice in [
+            hosting_choice(said, Some(said), said),
+            domain_choice(said, false, false, Some(said)),
+        ] {
+            assert!(!choice.chars().any(char::is_control), "{choice:?}");
+            assert!(
+                !choice.contains('\u{202e}') && !choice.contains("   "),
+                "{choice:?}"
+            );
+        }
+    }
+
     #[test]
     fn without_a_terminal_the_wizard_names_the_unattended_setup() {
         assert!(require_terminal(true).is_ok());
@@ -4163,6 +4253,53 @@ mod tests {
         crate::server::offline_storage_key(&config)
             .await
             .expect("the at-rest storage key derives as at boot");
+    }
+
+    /// Setup stops where a variable would supply other keys: with the config
+    /// backend, and where no backend is named.
+    #[test]
+    fn setup_stops_where_a_variable_supplies_the_keys() {
+        let keyring = secrets_choice_to_config(SecretsBackendChoice::Keyring {
+            service: "vtc".into(),
+        });
+        for read in [inline_secrets(), keyring] {
+            let said = check_keys_last(&read, Some("aabb"))
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("VTC_SECRETS_SECRET"), "{said}");
+            assert!(!said.contains("aabb"), "{said}");
+            assert!(check_keys_last(&read, None).is_ok());
+        }
+        let mut unread = inline_secrets();
+        unread.backend = Some(crate::config::SecretBackend::EncryptedFile);
+        assert!(check_keys_last(&unread, Some("aabb")).is_ok());
+    }
+
+    /// The minted keys go to the backend that is named, not into the file because
+    /// it also holds a `secret`.
+    #[tokio::test]
+    async fn setup_keeps_the_keys_in_the_backend_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let (provision, document) = webs_provision_result();
+        let did = document["id"].as_str().unwrap().to_string();
+        let mut secrets: SecretsConfig = toml::from_str("").unwrap();
+        secrets.backend = Some(crate::config::SecretBackend::Plaintext);
+        secrets.secret = Some("aa".into());
+        persist_provisioned(
+            config_path.clone(),
+            webs_inputs(IdentityMethod::Webs),
+            secrets,
+            Some(mediator()),
+            provision,
+        )
+        .await
+        .expect("setup completes");
+        let config = AppConfig::load(Some(config_path)).unwrap();
+        assert_eq!(config.secrets.secret.as_deref(), Some("aa"));
+        let store = create_secret_store(&config).unwrap();
+        let stored = store.get().await.unwrap().expect("the bundle was written");
+        crate::setup::bundle::own_key_material(&did, &stored).expect("it is this VTC's bundle");
     }
 
     /// A VTA that ignores `DID_METHOD=webs` and mints a did:webvh is refused,
@@ -5013,5 +5150,27 @@ mod key_assurance_tests {
                 if reason.contains("no") && command.starts_with("pnm acl create")),
             "{refused:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod copied_command_tests {
+    #[test]
+    fn the_commands_of_the_setup_can_be_copied() {
+        let command = super::context_command("vtc", "did:key:z6MkSetup");
+        assert!(
+            command.contains("\\\n  --admin-did did:key:z6MkSetup"),
+            "{command}"
+        );
+        vti_common::terminal::commands_can_be_copied(&command.to_print(true));
+        for needs_super_admin in [false, true] {
+            let text = super::acl_step_text(
+                "vtc",
+                "did:web:vta.example",
+                "did:key:z6MkSetup",
+                needs_super_admin,
+            );
+            vti_common::terminal::commands_can_be_copied(&text.to_print(true));
+        }
     }
 }

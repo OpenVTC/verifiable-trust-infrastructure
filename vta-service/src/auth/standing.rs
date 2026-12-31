@@ -7,7 +7,9 @@
 //! ([`reread`]), and an access control entry is written only by a caller whose
 //! own entry still says what its claims do ([`require_unchanged`]). A step that
 //! waits for another host and then acts (hands out a secret, signs, sends,
-//! stores, publishes) asks once more ([`recheck`]).
+//! stores, publishes) asks once more ([`recheck`]). An answer to a task that
+//! only reads is asked about in one place, the dispatcher, just before it leaves
+//! ([`before_answer`]).
 //!
 //! Work the node does on its own has no caller to ask about. It says so in its
 //! claims (`operations::internal_authority`); a step that runs later on what an
@@ -18,6 +20,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use vti_common::acl::{AclEntry, get_acl_entry};
 use vti_common::auth::session::{SessionState, get_session};
@@ -115,6 +118,8 @@ struct Dispatch {
     /// What the caller's entry gave it as the dispatch started ([`given_by`]);
     /// `None` where no entry stands behind the claims, or none could be read.
     given: Option<String>,
+    /// Whether [`recheck`] has refused in this dispatch.
+    refused: Arc<AtomicBool>,
 }
 
 tokio::task_local! {
@@ -153,6 +158,7 @@ pub(crate) fn with_dispatch<F: Future>(
             delegated,
             vta_did,
             given,
+            refused: Arc::default(),
         };
         DISPATCH.scope(dispatch, f).await
     }
@@ -249,6 +255,38 @@ pub(crate) async fn recheck(auth: &AuthClaims) -> Result<(), AppError> {
         return Ok(());
     }
     let Here(d) = here(auth)?;
+    let asked = stands(&d, auth).await;
+    if asked.is_err() {
+        d.refused.store(true, Ordering::Relaxed);
+    }
+    asked
+}
+
+/// The last question of a dispatch, once its handler has an answer. `reads` for a
+/// task that only discloses: nothing it answers is handed to a caller that no
+/// longer stands, whatever its handler waited for. For a task that acts, a
+/// success stands, for what was done is done and its caller is told so; one that
+/// `failed` in a dispatch where [`recheck`] refused is answered with that
+/// refusal, under whatever name a step reported it.
+pub(crate) async fn before_answer(
+    auth: &AuthClaims,
+    reads: bool,
+    failed: bool,
+) -> Result<(), AppError> {
+    if reads {
+        return recheck(auth).await;
+    }
+    let refused = DISPATCH
+        .try_with(|d| d.refused.load(Ordering::Relaxed))
+        .unwrap_or(false);
+    if failed && refused {
+        recheck(auth).await?;
+        return Err(changed(auth));
+    }
+    Ok(())
+}
+
+async fn stands(d: &Dispatch, auth: &AuthClaims) -> Result<(), AppError> {
     // On the heap: the callers' futures are large already.
     let now = Box::pin(reread(&d.state, d.source, auth)).await?;
     if d.source == ClaimsSource::Unbacked {

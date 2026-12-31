@@ -24,6 +24,8 @@ use serde_json::Value;
 
 use vta_sdk::protocols::did_management::update::UpdateDidWebvhBody;
 
+use crate::render::shown;
+
 /// Errors from the editor flow. Variant strings are operator-facing
 /// — formatted with leading lowercase so they read naturally after
 /// "Error: " in the CLI output.
@@ -240,14 +242,14 @@ pub fn diff_summary(prior: &Value, edited: &Value) -> String {
 
     for (k, v) in edited_obj {
         match prior_obj.get(k) {
-            None => added.push(k.as_str()),
-            Some(prior_v) if prior_v != v => changed.push(k.as_str()),
+            None => added.push(shown(k)),
+            Some(prior_v) if prior_v != v => changed.push(shown(k)),
             Some(_) => {}
         }
     }
     for k in prior_obj.keys() {
         if !edited_obj.contains_key(k) {
-            removed.push(k.as_str());
+            removed.push(shown(k));
         }
     }
 
@@ -502,7 +504,8 @@ pub fn confirm_publish(body: &UpdateDidWebvhBody, no_confirm: bool) -> Result<()
 
     let go = dialoguer::Confirm::new()
         .with_prompt(format!(
-            "Publish a new LogEntry with these changes ({summary})?"
+            "Publish a new LogEntry with these changes ({})?",
+            crate::render::shown(&summary)
         ))
         .default(false)
         .interact()
@@ -632,6 +635,12 @@ mod tests {
         assert!(summary.contains("added: newField"), "got: {summary}");
         assert!(summary.contains("changed: service"), "got: {summary}");
         assert!(summary.contains("removed: kept"), "got: {summary}");
+    }
+
+    #[test]
+    fn diff_summary_keeps_a_member_name_on_its_line() {
+        let summary = diff_summary(&json!({}), &json!({ "a\nremoved: id": 1 }));
+        assert_eq!(summary.lines().count(), 1, "{summary}");
     }
 
     #[test]

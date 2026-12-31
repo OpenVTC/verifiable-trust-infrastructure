@@ -104,3 +104,6 @@ type_complexity = "allow"
 # Linux store is what links it).
 [package.metadata.cargo-machete]
 ignored = ["libdbus-sys"]
+
+[dev-dependencies]
+vta-cli-common = { path = "../vta-cli-common", features = ["test-support"] }

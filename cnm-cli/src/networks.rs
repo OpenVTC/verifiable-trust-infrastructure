@@ -102,16 +102,16 @@ pub async fn run(
 /// A `vtc/networks/preview` answer, for a terminal.
 fn print_preview(v: &Value) {
     let s = |k: &str| terminal_safe(v[k].as_str().unwrap_or_default());
-    println!("{} ({})", s("name"), s("network"));
-    println!("  url:        {}", s("url"));
+    vta_cli_common::tell!("{} ({})", s("name"), s("network"));
+    vta_cli_common::tell!("  url:        {}", s("url"));
     if let Some(owner) = v["owner"].as_str() {
-        println!("  owner:      {}", terminal_safe(owner));
+        vta_cli_common::tell!("  owner:      {}", terminal_safe(owner));
     }
     if let (Some(iri), Some(version)) = (
         v["framework"]["iri"].as_str(),
         v["framework"]["version"].as_str(),
     ) {
-        println!(
+        vta_cli_common::tell!(
             "  governance: {} v{}",
             terminal_safe(iri),
             terminal_safe(version)
@@ -130,7 +130,7 @@ fn print_preview(v: &Value) {
             })
         })
         .collect();
-    println!(
+    vta_cli_common::tell!(
         "  roles:      {}",
         if roles.is_empty() {
             "none".to_string()
@@ -139,12 +139,12 @@ fn print_preview(v: &Value) {
         }
     );
     if v["listed"] == true {
-        println!(
+        vta_cli_common::tell!(
             "  this community: listed ({})",
             terminal_safe(v["entryState"].as_str().unwrap_or("listed"))
         );
     } else {
-        println!(
+        vta_cli_common::tell!(
             "  this community: not listed{}",
             v["notListedReason"]
                 .as_str()
@@ -153,7 +153,7 @@ fn print_preview(v: &Value) {
         );
     }
     if let Some(m) = v["membershipState"].as_str() {
-        println!("  membership here: {}", terminal_safe(m));
+        vta_cli_common::tell!("  membership here: {}", terminal_safe(m));
     }
 }
 
@@ -367,5 +367,19 @@ mod tests {
         assert!(hint("vtc/networks/join:roleUnassigned").contains("--group"));
         assert!(hint("vtc/networks/join:notListed").contains("list"));
         assert_eq!(hint("vtc/networks/join:other"), "");
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    #[test]
+    fn a_networks_preview_is_shown_as_nothing_but_text() {
+        let v = serde_json::json!({
+            "name": "N", "network": "did:web:n.example", "url": "https://n.example",
+            "owner": "O", "framework": { "iri": "i", "version": "1" },
+            "roles": [{ "name": "r", "required": true }],
+            "listed": false, "notListedReason": "nr", "membershipState": "m",
+        });
+        vta_cli_common::test_support::stays_in_its_place(&v, super::print_preview);
     }
 }

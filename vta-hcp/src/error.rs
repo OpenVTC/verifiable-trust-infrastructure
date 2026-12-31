@@ -171,6 +171,9 @@ pub enum NotPermittedCause {
     /// person's Management Client included, since a holder is not the
     /// issuer. Attestation authorizations (HCP 14.10) are not built.
     NotIssuer,
+    /// The access of the party that sent the request changed while the request
+    /// waited for another party.
+    AccessChanged,
 }
 
 /// A failure of an HCP operation.

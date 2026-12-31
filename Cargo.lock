@@ -11757,11 +11757,13 @@ name = "vta-cli-common"
 version = "0.96.0"
 dependencies = [
  "affinidi-crypto",
+ "affinidi-secrets-resolver",
  "affinidi-time",
  "base64 0.23.1",
  "clap",
  "clap_complete",
  "dialoguer",
+ "didwebvh-rs",
  "ed25519-dalek 3.0.0",
  "jiff 1.1.1",
  "multibase",

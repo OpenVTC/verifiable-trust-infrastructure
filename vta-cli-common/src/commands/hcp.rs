@@ -8,6 +8,7 @@
 //! protocol: the operator removes `[hcp] management_client` from the VTA's
 //! configuration.
 
+use crate::render::shown;
 use serde_json::Value;
 use vta_sdk::prelude::*;
 
@@ -47,7 +48,11 @@ fn print_get(response: &Value) {
     let did = response["managementClient"].as_str();
     let source = response["source"].as_str().unwrap_or("?");
     match did {
-        Some(did) => println!("{BOLD}Primary:{RESET} {did} {DIM}({source}){RESET}"),
+        Some(did) => println!(
+            "{BOLD}Primary:{RESET} {did} {DIM}({source}){RESET}",
+            did = shown(did),
+            source = shown(source)
+        ),
         None => println!("{BOLD}Management Client:{RESET} none"),
     }
     let keys = response["keys"].as_array().cloned().unwrap_or_default();
@@ -59,9 +64,9 @@ fn print_get(response: &Value) {
         for k in &keys {
             println!(
                 "  {} {DIM}added {} by {}{RESET}",
-                k["did"].as_str().unwrap_or("?"),
-                k["addedAt"].as_str().unwrap_or("?"),
-                k["addedBy"].as_str().unwrap_or("?"),
+                shown(k["did"].as_str().unwrap_or("?")),
+                shown(k["addedAt"].as_str().unwrap_or("?")),
+                shown(k["addedBy"].as_str().unwrap_or("?"))
             );
         }
     }
@@ -69,14 +74,14 @@ fn print_get(response: &Value) {
         println!("{BOLD}Former keys:{RESET}");
         for f in former {
             let mark = match f["compromisedSince"].as_str() {
-                Some(since) => format!(" {YELLOW}compromised since {since}{RESET}"),
+                Some(since) => format!(" {YELLOW}compromised since {}{RESET}", shown(since)),
                 None => String::new(),
             };
             println!(
                 "  {} {DIM}{} – {}{RESET}{mark}",
-                f["did"].as_str().unwrap_or("?"),
-                f["from"].as_str().unwrap_or("?"),
-                f["until"].as_str().unwrap_or("?"),
+                shown(f["did"].as_str().unwrap_or("?")),
+                shown(f["from"].as_str().unwrap_or("?")),
+                shown(f["until"].as_str().unwrap_or("?"))
             );
         }
     }
@@ -103,8 +108,8 @@ fn print_get(response: &Value) {
             for s in seen {
                 println!(
                     "  {DIM}last seen on{RESET} {} {DIM}at{RESET} {}",
-                    s["transport"].as_str().unwrap_or("?"),
-                    s["lastSeenAt"].as_str().unwrap_or("?"),
+                    shown(s["transport"].as_str().unwrap_or("?")),
+                    shown(s["lastSeenAt"].as_str().unwrap_or("?"))
                 );
             }
         }
@@ -179,14 +184,17 @@ fn print_change(response: &Value) {
         .as_array()
         .map(|k| k.iter().filter_map(|k| k["did"].as_str()).collect())
         .unwrap_or_default();
-    println!("{GREEN}Primary:{RESET} {primary}");
-    println!("{BOLD}Keys:{RESET} {}", keys.join(", "));
+    println!("{GREEN}Primary:{RESET} {primary}", primary = shown(primary));
+    println!("{BOLD}Keys:{RESET} {}", shown(&keys.join(", ")));
     if let Some(previous) = response["previous"].as_str() {
-        println!("{DIM}Replaced the list whose primary was {previous}{RESET}");
+        println!(
+            "{DIM}Replaced the list whose primary was {previous}{RESET}",
+            previous = shown(previous)
+        );
     }
     if let Some(removed) = response["removed"].as_array() {
         let removed: Vec<&str> = removed.iter().filter_map(Value::as_str).collect();
-        println!("{DIM}Removed: {}{RESET}", removed.join(", "));
+        println!("{DIM}Removed: {}{RESET}", shown(&removed.join(", ")));
     }
     print_pending(response);
 }
@@ -207,7 +215,7 @@ fn print_pending(response: &Value) {
                 " {YELLOW}marks it compromised{}{RESET}",
                 p["compromisedSince"]
                     .as_str()
-                    .map(|s| format!(" since {s}"))
+                    .map(|s| format!(" since {}", shown(s)))
                     .unwrap_or_default()
             )
         } else {
@@ -216,10 +224,14 @@ fn print_pending(response: &Value) {
         let did = p["did"].as_str().unwrap_or("?");
         println!(
             "  {did} {DIM}takes effect {} (asked by {}){RESET}{mark}",
-            p["effectiveAt"].as_str().unwrap_or("?"),
-            p["requestedBy"].as_str().unwrap_or("?"),
+            shown(p["effectiveAt"].as_str().unwrap_or("?")),
+            shown(p["requestedBy"].as_str().unwrap_or("?")),
+            did = shown(did)
         );
-        println!("    {DIM}cancel: pnm hcp management-client cancel-removal {did}{RESET}");
+        println!(
+            "    {DIM}cancel: pnm hcp management-client cancel-removal {did}{RESET}",
+            did = shown(did)
+        );
     }
 }
 

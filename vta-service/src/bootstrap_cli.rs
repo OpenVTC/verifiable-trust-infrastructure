@@ -12,6 +12,8 @@
 
 use std::path::PathBuf;
 
+use vta_cli_common::render::{BOLD, RESET, YELLOW, shown};
+use vta_cli_common::tell;
 use vta_sdk::provision_integration::http::AdminScope;
 use vta_sdk::sealed_transfer::{
     AssertionProof, BootstrapRequest, ProducerAssertion, SealedPayloadV1, armor, bundle_digest,
@@ -282,7 +284,7 @@ pub async fn run_open(
         no_verify_digest,
     )?;
 
-    print_opened(&opened, expect_vta_did.as_deref())?;
+    print_opened(&opened, expect_vta_did.as_deref(), !no_verify_digest)?;
     println!();
     println!(
         "The request seed was kept at {} so the bundle can still be installed.",
@@ -294,278 +296,259 @@ pub async fn run_open(
 fn print_opened(
     opened: &vta_cli_common::sealed_consumer::OpenedArmored,
     expect_vta_did: Option<&str>,
+    digest_checked: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Sealed bundle opened.");
-    println!();
-    println!("  Bundle-Id:       {}", opened.bundle_id_hex);
-    println!("  Digest (sha256): {}", opened.digest);
-    println!("  Producer DID:    {}", opened.producer.producer_did);
-    println!("  Producer proof:  {:?}", opened.producer.proof);
-    println!();
+    only_tell!();
+    // Checked and said before anything that the bundle says of itself.
+    let checked = check_opened(opened, expect_vta_did, digest_checked)?;
+    tell!("Sealed bundle opened.");
+    tell!();
+    for line in &checked {
+        tell!("  {line}");
+    }
+    if !checked.is_empty() {
+        tell!();
+    }
+    tell!("  Bundle-Id:       {}", opened.bundle_id_hex);
+    tell!("  Digest (sha256): {}", opened.digest);
+    tell!(
+        "  Producer DID:    {}",
+        shown(&opened.producer.producer_did)
+    );
+    tell!(
+        "  Producer proof:  {}",
+        shown(&format!("{:?}", opened.producer.proof))
+    );
+    tell!();
     match &opened.payload {
         SealedPayloadV1::AdminCredential(c) => {
-            println!("Payload: AdminCredential");
-            println!("  DID:     {}", c.did);
-            println!("  VTA DID: {}", c.vta_did);
+            tell!("Payload: AdminCredential");
+            tell!("  DID:     {}", shown(&c.did));
+            tell!("  VTA DID: {}", shown(&c.vta_did));
             if let Some(ref u) = c.vta_url {
-                println!("  VTA URL: {u}");
+                tell!("  VTA URL: {}", shown(u));
             }
         }
         SealedPayloadV1::ContextProvision(p) => {
-            println!("Payload: ContextProvision");
-            println!("  Context:   {} ({})", p.context_id, p.context_name);
-            println!("  Admin DID: {}", p.admin_did);
+            tell!("Payload: ContextProvision");
+            tell!(
+                "  Context:   {} ({})",
+                shown(&p.context_id),
+                shown(&p.context_name)
+            );
+            tell!("  Admin DID: {}", shown(&p.admin_did));
         }
         SealedPayloadV1::DidSecrets(s) => {
-            println!("Payload: DidSecrets");
-            println!("  DID:     {}", s.did);
-            println!("  Secrets: {}", s.secrets.len());
+            tell!("Payload: DidSecrets");
+            tell!("  DID:     {}", shown(&s.did));
+            tell!("  Secrets: {}", s.secrets.len());
         }
         SealedPayloadV1::AdminKeySet(keys) => {
-            println!("Payload: AdminKeySet ({} keys)", keys.len());
+            tell!("Payload: AdminKeySet ({} keys)", keys.len());
             for k in keys {
-                println!("  - {}", k.label);
+                tell!("  - {}", shown(&k.label));
             }
         }
         SealedPayloadV1::RawPrivateKey(k) => {
-            println!("Payload: RawPrivateKey ({})", k.key_type);
+            tell!(
+                "Payload: RawPrivateKey ({})",
+                shown(&k.key_type.to_string())
+            );
         }
         SealedPayloadV1::TemplateBootstrapKeyRoles(p) => {
-            // Checked before anything is listed: a bundle carrying an
-            // attestation or update key (VTI-VTA-033) is refused, never
-            // described as one that does not.
-            p.integration
-                .check_deliverable()
-                .map_err(|refusal| format!("refusing this bundle: {refusal}"))?;
-            println!("Payload: TemplateBootstrapKeyRoles");
-            println!("  Template:     {}", p.config.template_name);
-            println!("  Kind:         {}", p.config.template_kind);
-            println!(
+            tell!("Payload: TemplateBootstrapKeyRoles");
+            tell!("  Template:     {}", shown(&p.config.template_name));
+            tell!("  Kind:         {}", shown(&p.config.template_kind));
+            tell!(
                 "  Integration:  {} (key assurance level {})",
-                p.integration.did, p.integration.assurance_level
+                shown(&p.integration.did),
+                p.integration.assurance_level
             );
-            println!("  Outputs:      {}", p.config.outputs.len());
+            tell!("  Outputs:      {}", p.config.outputs.len());
             // Name every key by role: the bundle carries only operational and
             // messaging keys; the attestation and update keys stay in the VTA
             // (VTI-VTA-033), and an operator should see that before installing.
             for key in &p.integration.keys {
-                println!("    {} ({:?}) {}", key.role, key.key_type, key.key_id);
-            }
-            println!("    attestation and update keys: held by the VTA, not in this bundle");
-            for (did, material) in &p.secrets {
-                println!("  {did}");
-                println!(
-                    "    {} (signing, {:?})",
-                    material.signing_key.slot, material.signing_key.key_type
+                tell!(
+                    "    {} ({:?}) {}",
+                    shown(&key.role.to_string()),
+                    key.key_type,
+                    shown(&key.key_id)
                 );
-                println!(
+            }
+            tell!("    attestation and update keys: held by the VTA, not in this bundle");
+            for (did, material) in &p.secrets {
+                tell!("  {}", shown(did));
+                tell!(
+                    "    {} (signing, {:?})",
+                    shown(&material.signing_key.slot),
+                    material.signing_key.key_type
+                );
+                tell!(
                     "    {} (key agreement, {:?})",
-                    material.ka_key.slot, material.ka_key.key_type
+                    shown(&material.ka_key.slot),
+                    material.ka_key.key_type
                 );
             }
             if let Some(ref u) = p.config.vta_url {
-                println!("  VTA URL:      {u}");
+                tell!("  VTA URL:      {}", shown(u));
             }
         }
         SealedPayloadV1::TemplateBootstrapV2(p) => {
-            println!("Payload: TemplateBootstrapV2");
-            println!("  Template:     {}", p.config.template_name);
-            println!("  Kind:         {}", p.config.template_kind);
-            println!("  Secrets for:  {} DID(s)", p.secrets.len());
-            println!("  Outputs:      {}", p.config.outputs.len());
+            tell!("Payload: TemplateBootstrapV2");
+            tell!("  Template:     {}", shown(&p.config.template_name));
+            tell!("  Kind:         {}", shown(&p.config.template_kind));
+            tell!("  Secrets for:  {} DID(s)", p.secrets.len());
+            tell!("  Outputs:      {}", p.config.outputs.len());
             // Name every key held, because the extra one is the whole reason
             // this variant exists — an operator should see it before
             // installing, not infer it from its absence.
             for (did, material) in &p.secrets {
-                println!("  {did}");
-                println!(
+                tell!("  {}", shown(did));
+                tell!(
                     "    {} (signing, {:?})",
-                    material.signing_key.slot, material.signing_key.key_type
+                    shown(&material.signing_key.slot),
+                    material.signing_key.key_type
                 );
                 for extra in &material.additional_signing_keys {
-                    println!("    {} (signing, {:?})", extra.slot, extra.key_type);
+                    tell!("    {} (signing, {:?})", shown(&extra.slot), extra.key_type);
                 }
-                println!(
+                tell!(
                     "    {} (key agreement, {:?})",
-                    material.ka_key.slot, material.ka_key.key_type
+                    shown(&material.ka_key.slot),
+                    material.ka_key.key_type
                 );
             }
             if let Some(ref u) = p.config.vta_url {
-                println!("  VTA URL:      {u}");
+                tell!("  VTA URL:      {}", shown(u));
             }
         }
         SealedPayloadV1::TemplateBootstrap(p) => {
-            println!("Payload: TemplateBootstrap");
-            println!("  Template:     {}", p.config.template_name);
-            println!("  Kind:         {}", p.config.template_kind);
-            println!("  Secrets for:  {} DID(s)", p.secrets.len());
-            println!("  Outputs:      {}", p.config.outputs.len());
+            tell!("Payload: TemplateBootstrap");
+            tell!("  Template:     {}", shown(&p.config.template_name));
+            tell!("  Kind:         {}", shown(&p.config.template_kind));
+            tell!("  Secrets for:  {} DID(s)", p.secrets.len());
+            tell!("  Outputs:      {}", p.config.outputs.len());
             if let Some(ref u) = p.config.vta_url {
-                println!("  VTA URL:      {u}");
-            }
-            // End-to-end verification when the operator pinned a DID.
-            match expect_vta_did {
-                Some(pinned) => {
-                    verify_template_bundle(opened, p.as_ref(), pinned)?;
-                    println!();
-                    println!("  \x1b[1;32m✓ VC verified against pinned VTA DID\x1b[0m");
-                }
-                None => {
-                    println!();
-                    println!("  \x1b[1;33m⚠ VC NOT verified — digest-only trust anchor.\x1b[0m");
-                    println!("    Re-run with --expect-vta-did <did> to verify the authorization");
-                    println!("    VC + DidSigned producer assertion end-to-end.");
-                }
+                tell!("  VTA URL:      {}", shown(u));
             }
         }
         SealedPayloadV1::AdminRotation(p) => {
-            println!("Payload: AdminRotation");
-            println!("  Admin DID:    {}", p.admin.did);
-            println!("  VTA DID:      {}", p.vta_trust.vta_did);
+            tell!("Payload: AdminRotation");
+            tell!("  Admin DID:    {}", shown(&p.admin.did));
+            tell!("  VTA DID:      {}", shown(&p.vta_trust.vta_did));
             if let Some(ref u) = p.vta_url {
-                println!("  VTA URL:      {u}");
+                tell!("  VTA URL:      {}", shown(u));
             }
-            // End-to-end verification of the AdminRotation VC parallels
-            // the TemplateBootstrap path. Plumbing it through is left to
-            // a future patch — the digest-pinning anchor still applies
-            // by default.
-            println!();
-            println!(
-                "  \x1b[1;33m⚠ VC verification not yet wired for AdminRotation — relying on digest pinning.\x1b[0m"
-            );
         }
         SealedPayloadV1::IssuedCredential(c) => {
-            println!("Payload: IssuedCredential");
-            println!("  Issuer DID: {}", c.issuer_did);
+            tell!("Payload: IssuedCredential");
+            tell!("  Issuer DID: {}", shown(&c.issuer_did));
             if let Some(ref label) = c.label {
-                println!("  Label:      {label}");
+                tell!("  Label:      {}", shown(label));
             }
             let kind = if c.credential.is_string() {
                 "SD-JWT-VC (compact)"
             } else {
                 "W3C Data-Integrity VC"
             };
-            println!("  Format:     {kind}");
+            tell!("  Format:     {kind}");
         }
         SealedPayloadV1::MessagingBridgeCredentials(b) => {
-            println!("Payload: MessagingBridgeCredentials");
-            println!("  Platform:   {}", b.platform);
-            println!("  Fields:     {}", b.fields.len());
+            tell!("Payload: MessagingBridgeCredentials");
+            tell!("  Platform:   {}", shown(&b.platform));
+            tell!("  Fields:     {}", b.fields.len());
         }
         SealedPayloadV1::SeedMnemonic(m) => {
-            println!("Payload: SeedMnemonic");
+            tell!("Payload: SeedMnemonic");
             if let Some(ref did) = m.vta_did {
-                println!("  VTA DID:    {did}");
+                tell!("  VTA DID:    {}", shown(did));
             }
-            println!("  Words:      {}", m.mnemonic.split_whitespace().count());
-            println!(
+            tell!("  Words:      {}", m.mnemonic.split_whitespace().count());
+            tell!(
                 "  Open with `pnm bootstrap open` on the offline machine that will hold the backup."
             );
         }
         // Never print the secret or the credential, here or anywhere.
         SealedPayloadV1::ExternalSecret(b) => {
-            println!("Payload: ExternalSecret");
-            println!("  Account:    {}/{}", b.context, b.account);
+            tell!("Payload: ExternalSecret");
+            tell!("  Account:    {}/{}", shown(&b.context), shown(&b.account));
         }
         SealedPayloadV1::ExternalCredential(c) => {
-            println!("Payload: ExternalCredential");
-            println!("  Expires at: {}", c.expires_at());
+            tell!("Payload: ExternalCredential");
+            tell!("  Expires at: {}", c.expires_at());
         }
         // `SealedPayloadV1` is `#[non_exhaustive]`: a payload kind newer than
         // this binary is opened but not described.
-        _ => println!("Payload: a kind this version of vta does not describe"),
+        _ => tell!("Payload: a kind this version of vta does not describe"),
     }
     Ok(())
 }
 
-/// End-to-end verify a TemplateBootstrap bundle against a pinned VTA DID.
-///
-/// Two checks, both fail-closed:
-///
-/// 1. **VC verification** — the `VtaAuthorizationCredential` inside the
-///    payload is verified against the pinned VTA DID: bundle
-///    `vta_trust.vta_did == pinned == claim.admin_of.vta`, issuer
-///    pubkey extracted from the bundled DID doc's
-///    `verificationMethod[]`, Data Integrity proof verified, validity
-///    window fresh.
-/// 2. **Producer assertion verification** — when the chunk-0 producer
-///    assertion is `DidSigned`, we confirm the signature was produced
-///    by the key bound to `{vta_did}#key-0` in the bundled DID doc.
-///    This defends against bundle re-sealing (an attacker with the
-///    recipient's pubkey can HPKE-seal arbitrary content; the
-///    DidSigned layer over `client_x25519_pub || bundle_id` proves the
-///    VTA was the sealer). `PinnedOnly` short-circuits (caller is
-///    trusting OOB digest by design); `Attested` defers to the
-///    `attest-verify` feature path.
-///
-/// Both verifications use the same issuer pubkey derived from the
-/// verified trust bundle, so they share cryptographic grounding.
-fn verify_template_bundle(
+/// What vouches for the bundle, in this program's own words. An error if the VC was to be verified
+/// against `expect_vta_did` and does not verify.
+fn check_opened(
     opened: &vta_cli_common::sealed_consumer::OpenedArmored,
-    payload: &vta_sdk::sealed_transfer::TemplateBootstrapPayload,
-    pinned_vta_did: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
-    use vta_sdk::sealed_transfer::AssertionProof;
-    use vta_sdk::sealed_transfer::verify::VerifiedAssertion;
-
-    // VC + claim verification against pinned DID. Runs first so the
-    // trust anchor is established before we authenticate the producer
-    // assertion with a key extracted from the same doc.
-    let _verified = verify_template_bootstrap(
-        payload.clone(),
-        pinned_vta_did,
-        std::time::Duration::from_secs(5 * 60),
-    )?;
-
-    // Producer assertion verification. Extract the producer's Ed25519
-    // pubkey from its did:key form (VTA default; for did:webvh
-    // producers a resolver-threading follow-up is tracked).
-    let producer_pubkey = if let AssertionProof::DidSigned(_) = opened.producer.proof {
-        match affinidi_crypto::did_key::did_key_to_ed25519_pub(&opened.producer.producer_did) {
-            Ok(pk) => Some(pk),
-            Err(e) => {
-                return Err(format!(
-                    "cannot decode producer DID '{}' as did:key for assertion verification: {e}. \
-                     did:webvh producers need resolver threading (follow-up).",
-                    opened.producer.producer_did
-                )
-                .into());
-            }
-        }
-    } else {
-        None
-    };
-
-    let verdict = opened.verify_producer(producer_pubkey.as_ref())?;
-
-    // Exhaustively match so that a future variant addition forces this
-    // code site to make an explicit decision rather than silently
-    // accept the bundle.
-    match verdict {
-        VerifiedAssertion::DidSignedVerified(_) => {
-            // Signature check succeeded — producer is cryptographically bound.
-        }
-        VerifiedAssertion::PinnedOnlyAcknowledged(_) => {
-            // The digest-pinning check in `vta_cli_common::sealed_consumer::open_bundle`
-            // is the sole integrity anchor for this variant. `--expect-digest` is
-            // required by default at the CLI surface; if the caller opted out, they
-            // accept the trust tradeoff.
-        }
-        VerifiedAssertion::AttestedNeedsNitroCheck(_) => {
-            // `vta bootstrap provision-integration` does not currently accept
-            // Attested producer assertions from the offline CLI. Refuse rather
-            // than silently treat this as verified.
-            return Err(
-                "Attested producer assertion is not supported in the offline provision \
-                 path — use the TEE Mode B bootstrap (`pnm bootstrap connect`) for \
-                 attested-quote flows."
-                    .into(),
-            );
-        }
+    expect_vta_did: Option<&str>,
+    digest_checked: bool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    // A bundle carrying an attestation or update key (VTI-VTA-033) is refused,
+    // never described as one that does not.
+    if let SealedPayloadV1::TemplateBootstrapKeyRoles(p) = &opened.payload {
+        p.integration
+            .check_deliverable()
+            .map_err(|refusal| format!("refusing this bundle: {}", shown(&refusal.to_string())))?;
     }
-
-    Ok(())
+    use vta_cli_common::sealed_consumer::check_template_bundle;
+    let not_verified = if digest_checked {
+        "VC NOT verified — digest-only trust anchor."
+    } else {
+        "VC NOT verified and digest NOT checked — nothing vouches for this bundle."
+    };
+    let not_verified = format!("{BOLD}{YELLOW}⚠ {not_verified}{RESET}");
+    let unused = match expect_vta_did {
+        Some(_) => ", so --expect-vta-did was not used",
+        None => "",
+    };
+    let mut said = match (&opened.payload, expect_vta_did) {
+        (SealedPayloadV1::TemplateBootstrap(_), Some(pinned)) => {
+            check_template_bundle(opened, pinned, digest_checked)
+                .map_err(|e| shown(&e.to_string()))?
+        }
+        (SealedPayloadV1::TemplateBootstrap(_), None) => vec![
+            not_verified,
+            "  Re-run with --expect-vta-did <did> to verify the authorization".into(),
+            "  VC + DidSigned producer assertion end-to-end.".into(),
+        ],
+        (
+            SealedPayloadV1::TemplateBootstrapKeyRoles(_)
+            | SealedPayloadV1::TemplateBootstrapV2(_)
+            | SealedPayloadV1::AdminRotation(_),
+            _,
+        ) => vec![
+            not_verified,
+            format!("  This command does not verify the VC of this kind of bundle{unused}."),
+        ],
+        (_, Some(_)) => vec![format!(
+            "{BOLD}{YELLOW}⚠ Not verified against --expect-vta-did: this kind of bundle holds no \
+             authorization VC.{RESET}"
+        )],
+        (_, None) => Vec::new(),
+    };
+    let has_vc = matches!(
+        opened.payload,
+        SealedPayloadV1::TemplateBootstrap(_)
+            | SealedPayloadV1::TemplateBootstrapV2(_)
+            | SealedPayloadV1::TemplateBootstrapKeyRoles(_)
+            | SealedPayloadV1::AdminRotation(_)
+    );
+    if !has_vc && !digest_checked {
+        said.insert(
+            0,
+            format!("{BOLD}{YELLOW}⚠ Digest NOT checked — nothing vouches for this bundle.{RESET}"),
+        );
+    }
+    Ok(said)
 }
 
 use vta_sdk::hex::lower as hex_lower;
@@ -1468,7 +1451,8 @@ pub async fn run_context_reprovision(
         eprintln!(
             "WARNING: this bundle will NOT contain {key}. The DID's document lists that key, but \
              the host has not confirmed the entry that adds it, so it is not in force. Start the \
-             VTA, publish the entry (docs/02-vta/did-webvh-update.md), and reprovision again."
+             VTA, publish the entry (docs/02-vta/did-webvh-update.md), and reprovision again.",
+            key = vti_common::terminal::shown(&key)
         );
     }
 
@@ -1756,17 +1740,22 @@ async fn revoke_previous_offline(
     previous: &[(String, Option<String>)],
 ) {
     for (did, _) in previous {
-        let fix = format!("Revoke it with:\n  vta acl delete {did}");
         let written = match vti_common::acl::get_acl_entry_with_bytes(&state.acl_ks, did).await {
             Ok(Some((_, bytes))) => bytes,
             Ok(None) => continue,
             Err(e) => {
-                eprintln!("Could not read the earlier admin entry for {did} ({e}). {fix}");
+                eprintln!(
+                    "Could not read the earlier admin entry for {did} ({e}). Revoke it with:\n  vta acl delete {did}",
+                    e = vti_common::terminal::shown(&e.to_string())
+                );
                 continue;
             }
         };
         if let Err(e) = undo_created_entry(&state.acl_ks, did, written).await {
-            eprintln!("Could not revoke the earlier admin entry for {did} ({e}). {fix}");
+            eprintln!(
+                "Could not revoke the earlier admin entry for {did} ({e}). Revoke it with:\n  vta acl delete {did}",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
             continue;
         }
         if let Err(e) = vta_audit::record_with_detail(
@@ -1781,11 +1770,17 @@ async fn revoke_previous_offline(
         )
         .await
         {
-            eprintln!("Revoked the earlier admin entry for {did}, but its audit row failed ({e}).");
+            eprintln!(
+                "Revoked the earlier admin entry for {did}, but its audit row failed ({e}).",
+                e = vti_common::terminal::shown(&e.to_string())
+            );
         }
         match cs.persist().await {
             Ok(()) => eprintln!("Revoked the earlier admin entry for {did}."),
-            Err(e) => eprintln!("The revocation of {did} was not persisted ({e}). {fix}"),
+            Err(e) => eprintln!(
+                "The revocation of {did} was not persisted ({e}). Revoke it with:\n  vta acl delete {did}",
+                e = vti_common::terminal::shown(&e.to_string())
+            ),
         }
     }
 }
@@ -1801,12 +1796,11 @@ async fn withdraw_unissued_admin_entry(
     admin_did: &str,
     written: Vec<u8>,
 ) {
-    let fix = format!(
-        "Its key was never handed out, so nobody can use it. Remove it with:\n\n  \
-         vta acl delete {admin_did}"
-    );
     if let Err(e) = undo_created_entry(&state.acl_ks, admin_did, written).await {
-        eprintln!("The admin entry for {admin_did} could not be removed ({e}). {fix}");
+        eprintln!(
+            "The admin entry for {admin_did} could not be removed ({e}). Its key was never handed out, so nobody can use it. Remove it with:\n\n  vta acl delete {admin_did}",
+            e = vti_common::terminal::shown(&e.to_string())
+        );
         return;
     }
     if let Err(e) = vta_audit::record(
@@ -1820,12 +1814,18 @@ async fn withdraw_unissued_admin_entry(
     )
     .await
     {
-        eprintln!("Removed the admin entry for {admin_did}, but its audit row failed ({e}).");
+        eprintln!(
+            "Removed the admin entry for {admin_did}, but its audit row failed ({e}).",
+            e = vti_common::terminal::shown(&e.to_string())
+        );
     }
     match cs.persist().await {
         Ok(()) => eprintln!("Removed the admin entry for {admin_did}; nothing was left behind."),
         Err(e) => {
-            eprintln!("The removal of {admin_did}'s admin entry was not persisted ({e}). {fix}")
+            eprintln!(
+                "The removal of {admin_did}'s admin entry was not persisted ({e}). Its key was never handed out, so nobody can use it. Remove it with:\n\n  vta acl delete {admin_did}",
+                e = vti_common::terminal::shown(&e.to_string())
+            )
         }
     }
 }
@@ -1918,6 +1918,119 @@ mod tests {
             .keyspace(crate::keyspaces::CONTEXTS)
             .expect("contexts keyspace");
         (dir, store, ks)
+    }
+
+    fn opened(v: &Value) -> vta_cli_common::sealed_consumer::OpenedArmored {
+        vta_cli_common::sealed_consumer::OpenedArmored {
+            payload: serde_json::from_value(v["payload"].clone()).unwrap(),
+            producer: vta_sdk::sealed_transfer::ProducerAssertion {
+                producer_did: v["producer"].as_str().unwrap().into(),
+                proof: vta_sdk::sealed_transfer::AssertionProof::PinnedOnly,
+            },
+            bundle_id: [0; 16],
+            bundle_id_hex: "00".into(),
+            digest: "ab".into(),
+            client_x25519_pub: [0; 32],
+            kem_key: None,
+            ml_kem_1024_key: None,
+        }
+    }
+
+    fn template_bundle() -> vta_sdk::sealed_transfer::TemplateBootstrapPayload {
+        serde_json::from_value(serde_json::json!({
+            "authorization": {}, "secrets": {},
+            "config": {
+                "template_name": "didcomm-mediator", "template_kind": "mediator",
+                "did_document": {}, "outputs": [], "vta_url": "https://vta.example.com",
+                "vta_trust": { "vta_did": "did:webvh:QmA:vta.example.com", "vta_did_document": {} },
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn what_a_bundle_says_stays_in_its_place() {
+        use vta_sdk::sealed_transfer::SealedPayloadV1;
+        let payload = SealedPayloadV1::TemplateBootstrap(Box::new(template_bundle()));
+        let mut values = serde_json::json!({
+            "producer": "did:key:z6MkA", "template_name": "didcomm-mediator",
+            "template_kind": "mediator", "vta_url": "https://vta.example.com",
+        });
+        values["did"] = "did:webvh:QmB:mediator.example.com".into();
+        vta_cli_common::test_support::stays_in_its_place(&values, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let mut bundle = opened(&serde_json::json!({
+                "payload": serde_json::to_value(&payload).unwrap(), "producer": is("producer"),
+            }));
+            if let SealedPayloadV1::TemplateBootstrap(p) = &mut bundle.payload {
+                p.config.template_name = is("template_name");
+                p.config.template_kind = is("template_kind");
+                p.config.vta_url = Some(is("vta_url"));
+            }
+            super::print_opened(&bundle, None, true).unwrap();
+            let bundle = opened(&serde_json::json!({
+                "payload": { "did_secrets": { "did": is("did"), "secrets": [] } },
+                "producer": is("producer"),
+            }));
+            super::print_opened(&bundle, None, true).unwrap();
+        });
+    }
+
+    #[test]
+    fn what_was_checked_is_said_before_what_the_bundle_says() {
+        use vta_cli_common::render::overheard;
+        use vta_sdk::sealed_transfer::SealedPayloadV1;
+        let payload = SealedPayloadV1::TemplateBootstrap(Box::new(template_bundle()));
+        let bundle = opened(&serde_json::json!({
+            "payload": serde_json::to_value(&payload).unwrap(), "producer": "did:key:z6MkA",
+        }));
+        for (digest_checked, words) in [(true, "digest-only"), (false, "digest NOT checked")] {
+            let said = overheard(|| super::print_opened(&bundle, None, digest_checked).unwrap());
+            let at = said.find("VC NOT verified").expect("the result is shown");
+            assert!(said.contains(words), "{said}");
+            assert!(at < said.find("did:key:z6MkA").unwrap(), "{said}");
+            assert!(at < said.find("didcomm-mediator").unwrap(), "{said}");
+        }
+        // One that does not verify shows nothing of the bundle.
+        let mut refused = false;
+        let said = overheard(|| {
+            refused =
+                super::print_opened(&bundle, Some("did:webvh:QmC:other.example"), true).is_err();
+        });
+        assert!(refused && said.is_empty(), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_template_bundle_is_judged_by_the_pinned_vta() {
+        vta_cli_common::test_bundles::check_open(|bundle, digest_checked, vta| {
+            let mut refusal = None;
+            let said = vta_cli_common::render::overheard(|| {
+                refusal = super::print_opened(bundle, Some(vta), digest_checked)
+                    .err()
+                    .map(|e| e.to_string());
+            });
+            (said, refusal)
+        })
+        .await;
+    }
+
+    #[test]
+    fn what_was_not_checked_is_said() {
+        let bundle = opened(&serde_json::json!({
+            "payload": { "did_secrets": { "did": "did:key:z6MkB", "secrets": [] } },
+            "producer": "did:key:z6MkA",
+        }));
+        let said = vta_cli_common::render::overheard(|| {
+            super::print_opened(&bundle, Some("did:key:z6MkC"), true).unwrap();
+        });
+        let unchecked = vta_cli_common::render::overheard(|| {
+            super::print_opened(&bundle, None, false).unwrap();
+        });
+        assert!(unchecked.contains("Digest NOT checked"), "{unchecked}");
+        assert!(
+            said.contains("Not verified against --expect-vta-did"),
+            "{said}"
+        );
     }
 
     #[test]

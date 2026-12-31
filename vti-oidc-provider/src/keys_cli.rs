@@ -21,6 +21,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use vti_common::terminal::{OwnText, print_own};
+
 use crate::config::ProviderConfig;
 use crate::keys::{ImportReport, ProviderKeyring, RetirePolicy};
 
@@ -63,7 +65,7 @@ pub async fn run_request(config_path: &Path, out: Option<PathBuf>) -> anyhow::Re
             std::fs::write(path, &json)
                 .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
         }
-        None => println!("{json}"),
+        None => print_own(&OwnText::json(&request)?),
     }
     let did = ring.did();
     eprintln!();

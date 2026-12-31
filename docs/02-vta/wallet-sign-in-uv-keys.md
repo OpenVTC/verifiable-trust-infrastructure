@@ -88,8 +88,9 @@ that row — a backup, a replica, a log that slipped — could make a valid proo
 for any grant without the PIN and without meeting the guess limit. A public
 key cannot sign. What a copied verifier still allows is offline guessing
 against the PBKDF2 cost, which no verifier can prevent; it stays redacted for
-that reason. v1 is not accepted: the plugin and the VTA cut over together, and
-a v1 enrolment must be re-made.
+that reason. A v1 proof is not accepted. A PIN enrolled as v1 is converted when
+the VTA starts, or has to be set again: see
+[PINs set with browser plugin 0.2.0](#pins-set-with-browser-plugin-020).
 
 **Approval.** `pinProof = base64url(Ed25519-Sign(seed, utf8("org.openvtc.uv-pin/v2|" + D)))`
 (64 bytes), beside a decision approving `D` signed by the device's transport
@@ -144,20 +145,64 @@ with a PIN needs that key's approval ([Replacing a UV key](#replacing-a-uv-key))
 the device (`device/disable`, `device/wipe`) and the browser registers again
 as a new device.
 
+### PINs set with browser plugin 0.2.0
+
+Plugin 0.2.0, the one of release VTI Fig, enrolled `K` itself as `verifier`
+(v1). At every start, before anything is served,
+`operations::uv_pin::convert_old_pins` replaces such a verifier with the public
+key derived from it. The same PIN then works with a current plugin, and the
+person notices nothing. Update the plugin before or after the VTA. The guess
+count and any lock stay.
+
+A record doesn't say which form it has, so only the verifier itself can tell:
+
+| Salt | Stored verifier | What it is | What happens |
+|---|---|---|---|
+| 16 bytes | not the canonical encoding of a point of Ed25519's prime-order subgroup | `K`: every public key is such a point | converted; audit `device.uv-pin.converted` |
+| 16 bytes | such a point | `K` in about 1 of 16 old records, or the key of a PIN set with a plugin built between 0.2.0 and the 32-byte salt | left as it is; audit `device.uv-pin.undecided` and a log warning, once |
+| any other length | anything | not a PIN of 0.2.0, which used 16 bytes only | left as it is |
+
+The VTA doesn't try both readings of the second kind. Taking a public key for
+`K` would lock its owner out, and accepting either would let anyone with a copy
+of a public verifier make a proof.
+
+If a PIN of the second kind was set with 0.2.0, the VTA refuses it as wrong,
+and the refusal's message says what to do:
+
+1. In the plugin, choose "+ Add VTA" with the same VTA, run the command it
+   prints, and connect.
+2. Set a PIN.
+3. Disable the old device: `pnm device disable <id>`.
+
+To avoid this, update the plugin first and sign in once with the PIN before you
+update the VTA: at a VTA of release VTI Fig, the plugin then sets the same PIN
+again in the new form.
+
+A copy of the store made before the conversion still contains `K`: a backup, a
+disk copy or a snapshot. Whoever has `K` and also the browser's own key can
+approve without the PIN. A backup is encrypted with its password. A disk copy or
+snapshot of a VTA that keeps its seed in plaintext can be read without a key.
+A new salt makes that `K` useless at the VTA. Change the PIN if somebody may
+have read such a copy, and delete the copies you don't need. The conversion runs
+at every start, so a VTA restored from an old backup converts its PINs too.
+
+Don't go back to a VTA of release VTI Fig after the conversion: it can't check
+a converted PIN that was set with 0.2.0.
+
 ### Threat model
 
 - **A copied browser profile** carries the device's transport key, so it can
   sign decisions as the device. What it lacks is the PIN, and it cannot guess
   offline: `K` is never on the device after enrolment, and every guess must be
-  an HMAC the VTA checks and counts. Five guesses, then a lock that doubles. A
+  a signature the VTA checks and counts. Five guesses, then a lock that doubles. A
   six-digit PIN is therefore safe against this attacker in a way it would not
   be if the browser held anything derived from it.
 - **Malware in the running browser** can capture the PIN as it is typed and
   then approve as the member. A PIN is something the person knows, entered
   into the very software it protects against; it is weaker than a key a secure
   element or an authenticator holds. That is why it is a kind of its own.
-- **The VTA holds `K`**, a password equivalent. The VTA already holds the
-  member's keys; a VTA compromise is total either way.
+- **The VTA holds no `K`** once a PIN is in the v2 form, only a public key. The
+  VTA already holds the member's keys; a VTA compromise is total either way.
 
 ## `remoteApprover` — approve on the phone
 

@@ -21,6 +21,8 @@
 use std::path::{Path, PathBuf};
 
 use vta_config::retired::{self, Disposition, LineEdit, RetiredSetting, Rewrite, Stamp};
+use vti_common::own_text;
+use vti_common::terminal::{OwnText, print_own};
 
 use crate::config::AppConfig;
 
@@ -169,20 +171,22 @@ pub async fn unconverted_store_refusal(
 }
 
 /// Render the edits of `rewrite` as a unified-style diff of `path`.
-pub fn render_diff(path: &Path, rewrite: &Rewrite) -> String {
-    let mut out = format!("--- {0}\n+++ {0} (migrated)\n", path.display());
+pub fn render_diff(path: &Path, rewrite: &Rewrite) -> OwnText {
+    let mut out = own_text!("--- {0}\n+++ {0} (migrated)\n", path.display());
     for e in &rewrite.edits {
-        out.push_str(&format!(
+        out.add(&own_text!(
             "@@ -{0},1 +{0},2 @@ {1}\n",
             e.line,
             e.setting.display()
         ));
         match &e.original {
-            Some(line) => out.push_str(&format!("-{line}\n")),
-            None => out.push_str("-<this line's value is a secret and is not shown>\n"),
+            Some(line) => out.add(&own_text!("-{line}\n")),
+            None => out.add(&own_text!(
+                "-<this line's value is a secret and is not shown>\n"
+            )),
         }
         for line in &e.replacement {
-            out.push_str(&format!("+{line}\n"));
+            out.add(&own_text!("+{line}\n"));
         }
     }
     out
@@ -259,7 +263,7 @@ pub fn run_migrate(
         return Ok(());
     }
     if !m.rewrite.edits.is_empty() {
-        print!("{}", render_diff(&path, &m.rewrite));
+        print_own(&render_diff(&path, &m.rewrite));
         match &m.written {
             Some(w) => {
                 println!("\nWrote {}.", w.path.display());
