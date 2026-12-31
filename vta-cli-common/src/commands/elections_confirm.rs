@@ -240,7 +240,7 @@ mod tests {
     /// The voter reads the label their answer stands for, and only a yes goes on.
     #[test]
     fn vti_vot_090_the_answers_are_confirmed_by_their_labels() {
-        let lines = answer_lines(&shown("No, reject\u{202e} it")["manifest"], &ballot()).unwrap();
+        let lines = answer_lines(&shown("No,\u{a0} \n reject it")["manifest"], &ballot()).unwrap();
         assert_eq!(lines[0], "  Carry it?  (question carry)");
         assert_eq!(lines[1], "    -> No, reject it  (carry=yes)");
         for (typed, goes) in [

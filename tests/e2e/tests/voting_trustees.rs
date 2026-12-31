@@ -18,6 +18,9 @@
 //! 2. A voter casts a sealed ballot under that key at the HTTPS door.
 //! 3. After the community closes, two trustees' `step` decrypts and the result is out; a third
 //!    step finds nothing left to do.
+//! 4. The same for an election registered under `voting/election/register/0.5`: nothing is
+//!    decrypted until the community has counted its tickets, nor ever below the crowd floor
+//!    (VTI-VOT-066).
 //!
 //! Hermetic: `MockVta::start` (REST), the voting service's router on a loopback port, and a
 //! `did:peer` naming it as `TrustTaskHTTPS` — so the client finds the door the way it would in
@@ -39,8 +42,9 @@ use vti_voting::{
     election::{Election, ElectionId},
     rand::{SeedableRng, rngs::StdRng},
     registrar::Registrar,
-    rules::{digest_multibase, manifest_digest},
-    service::Caller,
+    rule_set::{self, CrowdRules, RuleSet},
+    rules::digest_multibase,
+    service::{Caller, TaskVersion},
     trustees::Threshold,
     voter::{Voter, encrypted_form},
     wire,
@@ -54,13 +58,29 @@ fn stamp(t: SystemTime) -> String {
     vta_sdk::tt_time::stamp_secs(t)
 }
 
+/// The rules the election is registered under.
+#[derive(Clone, Copy, PartialEq)]
+enum Under {
+    Earlier,
+    /// `voting/election/register/0.5` with a crowd floor of 10, and the community's ticket count.
+    Floor10 {
+        tickets: u64,
+    },
+}
+
 /// A request to the ballot box, signed by `signer`.
 async fn signed(task: &str, to: &str, signer: &Identity, payload: Value) -> Value {
     let mut doc: TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": format!(
-            "https://trusttasks.org/spec/voting/{task}/{}",
-            if matches!(task, "election/register" | "election/show") { "0.2" } else { "0.1" }
+            "https://trusttasks.org/spec/voting/{task}{}",
+            if task.contains("/0.") {
+                ""
+            } else if matches!(task, "election/register" | "election/show") {
+                "/0.2"
+            } else {
+                "/0.1"
+            }
         ),
         "issuer": signer.did,
         "recipient": to,
@@ -88,6 +108,24 @@ async fn post(url: &str, doc: &Value) -> (u16, Value) {
 
 #[tokio::test]
 async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
+    run(Under::Earlier).await;
+}
+
+#[tokio::test]
+async fn vti_vot_066_trustees_decrypt_once_the_community_has_counted_its_tickets() {
+    run(Under::Floor10 { tickets: 10 }).await;
+}
+
+#[tokio::test]
+async fn vti_vot_066_trustees_never_decrypt_below_the_crowd_floor() {
+    run(Under::Floor10 { tickets: 9 }).await;
+}
+
+async fn run(under: Under) {
+    let version = match under {
+        Under::Earlier => TaskVersion::Earlier,
+        Under::Floor10 { .. } => TaskVersion::V0_5,
+    };
     // The VTA, holding three trustee keys in one context.
     let vta = MockVta::start_provisionable().await;
     let client = vta.signing_client(0x91, "admin", Vec::new()).await;
@@ -181,19 +219,25 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         "binding": false, "allowEarlyClose": true, "resultsBeforeClose": false,
         "textReleaseThreshold": 10,
     });
-    let digest = manifest_digest(&manifest).unwrap();
+    let rules = match under {
+        Under::Earlier => RuleSet::Earlier,
+        Under::Floor10 { .. } => RuleSet::V0_5(CrowdRules::registered(&manifest, 10).unwrap()),
+    };
+    let digest = rule_set::election_digest(&rules, &manifest).unwrap();
     // Each election has its own registrar key (`pcreds`): the key it registers is this one's.
     let election =
         Election::new(&community.did, ElectionId::new(ELECTION).unwrap(), digest).unwrap();
-    let register = signed(
-        "election/register",
-        &box_did,
-        &community,
-        json!({ "community": community.did, "manifest": manifest,
-                "manifestDigest": digest_multibase(&digest),
-                "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&election).unwrap() } }),
-    )
-    .await;
+    let mut p = json!({ "community": community.did, "manifest": manifest,
+        "manifestDigest": digest_multibase(&digest),
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&election).unwrap() } });
+    let task = match under {
+        Under::Earlier => "election/register",
+        Under::Floor10 { .. } => {
+            p["crowdFloor"] = json!(10);
+            "election/register/0.5"
+        }
+    };
+    let register = signed(task, &box_did, &community, p).await;
     let (status, answer) = post(&url, &register).await;
     assert_eq!(status, 200, "{answer}");
 
@@ -205,7 +249,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
             .unwrap()
             .lock()
             .unwrap()
-            .trustees_status(Caller::Did(&community.did), &sel, at)
+            .trustees_status_at(version, Caller::Did(&community.did), &sel, at)
             .unwrap()
     };
     fn target<'a>(community: &'a str, ballot_box: &'a str, trustee: &'a str) -> TrusteeTarget<'a> {
@@ -214,6 +258,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
             ballot_box,
             trustee,
             context: CTX,
+            community_door: None,
         }
     }
 
@@ -242,7 +287,8 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .unwrap()
         .lock()
         .unwrap()
-        .board_read(
+        .board_read_at(
+            version,
             Caller::Did(&community.did),
             &json!({ "community": community.did, "electionId": ELECTION, "from": 0, "limit": 100 }),
             SystemTime::now(),
@@ -253,7 +299,14 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .iter()
         .filter(|e| e["entry"]["kind"] == "trusteeStep")
         .count();
-    assert_eq!(steps, 9);
+    if under == Under::Earlier {
+        assert_eq!(steps, 9);
+    } else {
+        // Published once an hour, so not yet (VTI-VOT-054); the parties read them in the status.
+        assert_eq!(steps, 0);
+        let status = status_now(SystemTime::now());
+        assert_eq!(status["steps"].as_array().unwrap().len(), 9);
+    }
 
     // 2. Once voting opens, a voter casts a sealed ballot under the key the trustees formed.
     let opens = now + Duration::from_secs(26);
@@ -292,9 +345,43 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     assert_eq!(receipt["payload"]["outcome"], "counted");
 
     // 3. The community closes; two trustees' `step` decrypts, and the result is out.
-    let close = signed("election/close", &box_did, &community, sel.clone()).await;
+    let close = match under {
+        Under::Earlier => "election/close",
+        Under::Floor10 { .. } => "election/close/0.2",
+    };
+    let close = signed(close, &box_did, &community, sel.clone()).await;
     let (status, answer) = post(&url, &close).await;
     assert_eq!(status, 200, "{answer}");
+    if let Under::Floor10 { tickets } = under {
+        let step = async || {
+            cmd_step(
+                &client,
+                target(&community.did, &box_did, &trustees[0]),
+                ELECTION,
+                false,
+            )
+            .await
+            .expect("waiting for the count, or withheld, is no error");
+            assert_eq!(status_now(SystemTime::now())["decrypted"], json!([]));
+        };
+        // Until the community states its ticket count nothing is decrypted.
+        step().await;
+        let count = signed(
+            "election/ticket-count/0.1",
+            &box_did,
+            &community,
+            json!({ "community": community.did, "electionId": ELECTION,
+                    "manifestDigest": digest_multibase(&digest), "ticketsIssued": tickets }),
+        )
+        .await;
+        let (status, answer) = post(&url, &count).await;
+        assert_eq!(status, 200, "{answer}");
+        if tickets < 10 {
+            step().await;
+            server.abort();
+            return;
+        }
+    }
     assert_eq!(status_now(SystemTime::now())["phase"], "decrypting");
     // Until the community authorizes the decryption, a trustee's step decrypts nothing.
     cmd_step(
@@ -314,7 +401,8 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .unwrap()
         .lock()
         .unwrap()
-        .board_read(
+        .board_read_at(
+            version,
             Caller::Did(&community.did),
             &json!({ "community": community.did, "electionId": ELECTION, "from": 0, "limit": 1000 }),
             SystemTime::now(),
@@ -333,15 +421,10 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
             .ok()
     })
     .await;
-    let closing = vti_voting::audit::decryption(
-        &vti_voting::rule_set::RuleSet::Earlier,
-        &manifest,
-        &reg.params(&election),
-        &entries,
-        &proven,
-    )
-    .unwrap()
-    .expect("the board has closed");
+    let closing =
+        vti_voting::audit::decryption(&rules, &manifest, &reg.params(&election), &entries, &proven)
+            .unwrap()
+            .expect("the board has closed");
     let size = closing.index as usize + 1;
     let mut board = vti_voting::board::Board::new();
     for e in &entries[..size] {
@@ -380,7 +463,12 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .unwrap()
         .lock()
         .unwrap()
-        .result(Caller::Did(&community.did), &sel, SystemTime::now())
+        .result_at(
+            version,
+            Caller::Did(&community.did),
+            &sel,
+            SystemTime::now(),
+        )
         .unwrap();
     assert_eq!(result["result"]["ballotsCounted"], 1);
     assert_eq!(
