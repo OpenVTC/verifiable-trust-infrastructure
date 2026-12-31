@@ -37,7 +37,9 @@ pub static MALLOC_CONF: &[u8; 63] =
 use std::time::SystemTime;
 use vtc_service::clock;
 use vtc_service::store::keyspaces;
-use vtc_service::{acl_cli, config, did_key, keys, server, status, store, sync_jobs_cli};
+use vtc_service::{
+    acl_cli, config, did_key, keys, personhood_cli, server, status, store, sync_jobs_cli,
+};
 #[cfg(feature = "setup")]
 use vtc_service::{emergency, setup};
 
@@ -137,6 +139,16 @@ enum Commands {
     Acl {
         #[command(subcommand)]
         command: AclCommands,
+    },
+    /// Personhood marks and pseudonym bindings (offline — run on a
+    /// **stopped** daemon).
+    ///
+    /// `list` shows what each mark rests on; `release` removes a binding, so
+    /// that its member needs a new one to assert personhood where the
+    /// community admits a person once.
+    Personhood {
+        #[command(subcommand)]
+        command: PersonhoodCommands,
     },
     /// Triage the trust-registry membership-sync queue (offline — run on
     /// a **stopped** daemon).
@@ -521,6 +533,26 @@ enum AdminCommands {
 }
 
 #[derive(Subcommand)]
+enum PersonhoodCommands {
+    /// List every member with a personhood mark or a pseudonym binding, and
+    /// the community's own identity checks of them.
+    List,
+    /// Release a member's pseudonym binding. Audited when the daemon next
+    /// starts. The person behind it can then join under another DID.
+    Release {
+        /// The member's DID.
+        #[arg(long)]
+        did: String,
+        /// The binding, from `personhood list`.
+        #[arg(long, conflicts_with = "all")]
+        binding: Option<String>,
+        /// Release every binding the member holds.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SyncJobCommands {
     /// List failed sync jobs — job id, kind, member DID, and the
     /// registry's verbatim error.
@@ -695,6 +727,18 @@ async fn main() {
                     .await
                 }
                 AclCommands::Remove { did } => acl_cli::run_acl_remove(cli.config, did).await,
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Personhood { command }) => {
+            let result = match command {
+                PersonhoodCommands::List => personhood_cli::run_list(cli.config).await,
+                PersonhoodCommands::Release { did, binding, all } => {
+                    personhood_cli::run_release(cli.config, did, binding, all).await
+                }
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");

@@ -121,6 +121,7 @@ mod operation_budget;
 mod passkey_state;
 mod passkey_step_up;
 mod personhood;
+mod personhood_cli;
 mod policies;
 mod policy_canonical;
 mod policy_spine;

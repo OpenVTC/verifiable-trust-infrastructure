@@ -73,6 +73,7 @@ pub mod oid4vp_cli;
 /// The one place this service packs a Trust Task for the wire.
 mod outbound;
 pub mod passkey_attestation;
+pub mod personhood_cli;
 pub mod policy;
 pub mod recognition;
 pub mod registry;

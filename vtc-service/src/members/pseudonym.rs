@@ -316,6 +316,47 @@ pub async fn is_bound(members_ks: &KeyspaceHandle, member_did: &str) -> Result<b
         .any(|(_, _, c)| c.member_did == member_did))
 }
 
+/// The `action` the audit log records for a binding an operator released on the
+/// host (`vtc personhood release`).
+pub(crate) const RELEASE_ACTION: &str = "releasePersonhoodBinding";
+
+/// A claim as an operator is shown it.
+pub(crate) struct Binding {
+    /// The first digits of its storage key: enough to name it, and no more of
+    /// the digest than that.
+    pub id: String,
+    pub claim: PseudonymClaim,
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+/// Every readable claim, oldest first.
+pub(crate) async fn bindings(members_ks: &KeyspaceHandle) -> Result<Vec<Binding>, AppError> {
+    let mut out: Vec<Binding> = all_claims(members_ks)
+        .await?
+        .into_iter()
+        .map(|(key, bytes, claim)| {
+            let digest = key.get(PSEUDONYM_PREFIX.len()..).unwrap_or_default();
+            Binding {
+                id: String::from_utf8_lossy(&digest[..digest.len().min(12)]).into_owned(),
+                claim,
+                key,
+                bytes,
+            }
+        })
+        .collect();
+    out.sort_by_key(|b| b.claim.claimed_at);
+    Ok(out)
+}
+
+/// Release one binding, while it is still the one that was read.
+pub(crate) async fn release_binding(
+    members_ks: &KeyspaceHandle,
+    binding: Binding,
+) -> Result<bool, AppError> {
+    remove_if_unchanged(members_ks, binding.key, binding.bytes).await
+}
+
 /// Release the binding the community made when it issued the `vetted/1`
 /// statement `endorsement_id` — the statement was revoked, so the check it
 /// recorded no longer stands. Returns how many were freed (0 or 1 in
