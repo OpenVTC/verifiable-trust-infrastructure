@@ -998,6 +998,9 @@ impl HostState {
     /// once (#2382), to the current one ([`vti_rooms::storage::migrate_room_keys`]). Run
     /// at boot, before a room is served. A row that cannot be attributed to one room is
     /// left where it is and logged; nothing reads it.
+    ///
+    /// Then gives records that share a version one each
+    /// ([`vti_rooms::storage::repair_shared_versions`]).
     pub async fn migrate_room_keys(&self) -> anyhow::Result<()> {
         let out = vti_rooms::storage::migrate_room_keys(&self.records, &self.epoch_links).await?;
         if out.records + out.epoch_links + out.commits > 0 {
@@ -1012,6 +1015,35 @@ impl HostState {
             tracing::warn!(
                 row,
                 "a room row in the earlier key layout was left in place"
+            );
+        }
+        let repair =
+            vti_rooms::storage::repair_shared_versions(&self.rooms, &self.records, &self.files)
+                .await?;
+        for m in &repair.moved {
+            tracing::info!(
+                room = %m.room_id,
+                record = ?m.key,
+                from = m.from,
+                to = m.to,
+                "a room record that shared its version with another was given its own"
+            );
+        }
+        for (room, record, version) in &repair.left {
+            tracing::warn!(
+                room,
+                ?record,
+                version,
+                "a room record shares its version with another and is missing from listings; it \
+                 was sealed before hosts kept the version of a body, so it is left as it is. \
+                 Writing it again lists it"
+            );
+        }
+        for room in &repair.failed {
+            tracing::warn!(
+                room,
+                "a room could not be checked for records that share a version; the next start \
+                 tries again"
             );
         }
         Ok(())
@@ -1049,6 +1081,34 @@ mod tests {
         // These tests register rooms as whoever they mint.
         state.set_room_creation(crate::creation::RoomCreation::any_creator());
         (dir, state)
+    }
+
+    /// Two records left at one version are told apart where a host starts, before it serves
+    /// a room, and both are listed.
+    #[tokio::test]
+    async fn a_start_gives_records_that_share_a_version_one_each() {
+        let (_dir, state) = state();
+        let fix = RoomFixture::new(Visibility::Open).await;
+        let mut room = fix.room.clone();
+        room.next_version = 2;
+        let id = room.room_id.clone();
+        storage::create_room(&state.rooms, &room).await.unwrap();
+        for key in ["a", "b"] {
+            let record = json!({ "key": key, "version": 1, "epoch": null, "status": "active",
+                "cleartext": { "body": key }, "updatedAt": 1 });
+            let at = storage::record_storage_key(&id, key);
+            state.records.insert(at, &record).await.unwrap();
+        }
+        state.migrate_room_keys().await.unwrap();
+        let page = storage::list_records_page(&state.records, &id, None, None, None, None)
+            .await
+            .unwrap();
+        let listed: Vec<_> = page
+            .records
+            .iter()
+            .map(|r| (r.key.as_str(), r.version))
+            .collect();
+        assert_eq!(listed, [("a", 2), ("b", 3)]);
     }
 
     /// The `did:key` for a one-byte test seed, plus the private-key

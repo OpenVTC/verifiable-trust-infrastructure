@@ -35,6 +35,8 @@ pub use vti_rooms::{
 /// is served, and after a backup import, which may restore rows written in that layout. A
 /// row that cannot be attributed to exactly one room is left where it is and logged;
 /// nothing reads it. `how` names the caller in the log.
+///
+/// Then gives records that share a version one each ([`storage::repair_shared_versions`]).
 pub async fn migrate_room_keys(
     state: &crate::server::AppState,
     how: &str,
@@ -55,6 +57,38 @@ pub async fn migrate_room_keys(
             how,
             row,
             "a room row in the earlier key layout was left in place"
+        );
+    }
+    let repair =
+        storage::repair_shared_versions(&state.rooms_ks, &state.room_records_ks, &state.room_files)
+            .await?;
+    for m in &repair.moved {
+        tracing::info!(
+            how,
+            room = %m.room_id,
+            record = ?m.key,
+            from = m.from,
+            to = m.to,
+            "a room record that shared its version with another was given its own"
+        );
+    }
+    for (room, record, version) in &repair.left {
+        tracing::warn!(
+            how,
+            room,
+            ?record,
+            version,
+            "a room record shares its version with another and is missing from listings; it \
+             was sealed before hosts kept the version of a body, so it is left as it is. \
+             Writing it again lists it"
+        );
+    }
+    for room in &repair.failed {
+        tracing::warn!(
+            how,
+            room,
+            "a room could not be checked for records that share a version; the next start \
+             tries again"
         );
     }
     Ok(out)
