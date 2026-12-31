@@ -27,6 +27,18 @@
 # workspace's integration tests exercise the assert flow without
 # operator setup.
 #
+# ## Relationship DIDs
+#
+# A witness statement may be about a relationship DID of the member
+# instead of the member's own DID, where the member proves in the same
+# assertion that it controls that DID
+# (`vtc/members/personhood/assert/0.3`, `relationshipProofs`). This
+# community keeps no record of the relationship DIDs that counted.
+# One relationship DID may count for more than one member.
+#
+# A policy that replaces this one must say the same: the
+# specification requires it of a community that keeps no such record.
+#
 # ## Input shape
 #
 # Driven from two call sites:
@@ -44,14 +56,17 @@
 #    `credentials` holds only what the host has verified, each entry as a
 #    credential in a join request is: the issuer's proof under the issuer's
 #    own published key, the validity window, the revocation status, and that
-#    the subject is the applicant. One that fails is left out and logged. So
-#    `issuer` is the DID whose key signed, here and in a custom policy.
+#    the subject is the applicant — or, for a `witnessed/1` statement, a
+#    relationship DID the applicant proved it controls. One that fails is
+#    left out and logged. So `issuer` is the DID whose key signed, here and
+#    in a custom policy.
 #
-#    Every `witnessed/1` statement entry also carries the host-computed
-#    `"witness_binding": { "state": "untrustedWitness" |
-#    "noOutcomeEvidence" | "outcomeInvalid" | "bound" | "subjectMismatch" |
-#    "unresolved" | "absent" | "malformed", "relationship_id": "<uuid>"
-#    (bound and subjectMismatch only) }`. A statement under a predicate
+#    A `witnessed/1` statement is here only if its witness is trusted and
+#    its session's outcome evidence pairs with it. Every such entry carries
+#    the host-computed `"witness_binding": { "state": "bound" |
+#    "subjectMismatch" | "unresolved" | "absent" | "malformed",
+#    "relationship_id": "<uuid>" (bound and subjectMismatch only) }`. A
+#    statement under a predicate
 #    the community does not accept never reaches this policy: the host
 #    refuses the assertion first.
 #
@@ -91,8 +106,8 @@ asserted if allow
 # daemon refuses a witness the community has not listed as trusted
 # (`untrustedWitness` — the list is empty by default) and one whose
 # session's outcome evidence did not travel with it or does not pair
-# (`noOutcomeEvidence`, `outcomeInvalid`; VTI-CMP-023). Every state below
-# implies both checks passed. Then it recomputes the VWC's
+# (`noOutcomeEvidence`, `outcomeInvalid`; VTI-CMP-023): such a statement
+# is left out of the input. Then it recomputes the VWC's
 # `credentialSubject.object.digestMultibase` against every
 # relationship credential it stores, comparing decoded
 # digest bytes, checks the `witnessed/1` subject–object rule (the

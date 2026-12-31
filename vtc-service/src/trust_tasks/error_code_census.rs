@@ -1773,19 +1773,19 @@ fn witnesses() -> Vec<Witness> {
             "personhood_challenge_and_revoke_for_a_non_member_are_the_declared_not_found"
         ),
         witness!(
-            s::members::personhood::assert::v0_1::error_codes::NOT_FOUND,
+            s::members::personhood::assert::v0_3::error_codes::NOT_FOUND,
             crate::members::ops::personhood::ASSERT_ERR_NOT_FOUND,
             "personhood.rs",
             "the_personhood_assert_task_answers_with_the_codes_its_spec_declares"
         ),
         witness!(
-            s::members::personhood::assert::v0_1::error_codes::CHALLENGE_EXPIRED,
+            s::members::personhood::assert::v0_3::error_codes::CHALLENGE_EXPIRED,
             crate::members::ops::personhood::ASSERT_ERR_CHALLENGE_EXPIRED,
             "personhood.rs",
             "the_personhood_assert_task_answers_with_the_codes_its_spec_declares"
         ),
         witness!(
-            s::members::personhood::assert::v0_1::error_codes::PRESENTATION_INVALID,
+            s::members::personhood::assert::v0_3::error_codes::PRESENTATION_INVALID,
             crate::members::ops::personhood::ASSERT_ERR_PRESENTATION_INVALID,
             "personhood.rs",
             "the_personhood_assert_task_answers_with_the_codes_its_spec_declares"

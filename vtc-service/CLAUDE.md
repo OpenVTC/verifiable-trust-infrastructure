@@ -953,11 +953,15 @@ When adding a flow, add it here and a line to the root index.
   (`noOutcomeEvidence` / `outcomeInvalid`, VTI-CMP-023), then the digest
   binding — so every later state implies the earlier checks passed and no
   policy can accept what the host refused (VTI-VTC-022). Evidence rides
-  `outcomeEvidence` on `vtc/members/personhood/assert/0.2` only (the `evidence`
+  `outcomeEvidence` on `vtc/members/personhood/assert/{0.2,0.3}` only (the `evidence`
   `vta/witness/accept` returns; 0.1 and its `ext` stop-gap are not served), read
   as received, and an entry's terminal type is the one its session document's own
   version declares (`submit/0.1` for a 0.1 session, `/0.2` for 0.2, never
-  crossed); the join paths carry none, so a VWC meets no criterion there. Never compare witness DIDs other than verbatim,
+  crossed); the join paths carry none, so a VWC meets no criterion there. In a personhood
+  assertion a VWC with one of the first three verdicts is left out before the
+  policy runs. One about a relationship DID counts only with its entry in
+  `relationshipProofs` (0.3, `credentials/relationship_proof.rs`); never store,
+  log or audit an entry or the pair of DIDs it joins. Never compare witness DIDs other than verbatim,
   never let a community list its own DID.
 - **Code**: `vtc-service/src/credentials/{trusted_witnesses,witness}.rs`,
   `vtc-service/src/config_store.rs`, `vtc-service/src/members/ops/personhood.rs`,

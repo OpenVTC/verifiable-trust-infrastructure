@@ -260,7 +260,10 @@ mod payload_type_census;
 mod response_record_census;
 
 use serde_json::Value;
-use vti_specs::vtc::members::personhood::{assert::v0_2 as pa, challenge::v0_1 as pc};
+use vti_specs::vtc::members::personhood::{
+    assert::{v0_2 as pa_v0_2, v0_3 as pa},
+    challenge::v0_1 as pc,
+};
 // The admin-facing member verbs (#1641 phase 2). Their wire types are
 // generated from the published schemas, so there is no hand-written SDK
 // constant to import and the Type URIs below are read off the payload types.
@@ -1242,9 +1245,10 @@ use vti_trust_task_server::typed::parse_spec_payload;
 pub(crate) const PERSONHOOD_CHALLENGE_TYPE: &str =
     <pc::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// `vtc/members/personhood/assert/0.2` — present the evidence, with the outcome evidence of
-/// each witnessing session a VWC in it cites (`outcomeEvidence`). 0.1, which had no member for
-/// that evidence, is not served.
+/// `vtc/members/personhood/assert/0.3` — present the evidence, with the outcome evidence of
+/// each witnessing session a VWC in it cites (`outcomeEvidence`) and a proof of control for each
+/// VWC about a relationship DID (`relationshipProofs`). 0.2, without the latter, is served as
+/// before; 0.1, which had no member for the outcome evidence, is not served.
 #[cfg(test)]
 pub(crate) const PERSONHOOD_ASSERT_TYPE: &str = <pa::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -1523,7 +1527,11 @@ mod tests {
     /// DIDComm/TSP and holds no bearer token — could not reach it at all.
     #[test]
     fn personhood_verbs_are_dispatched() {
-        for u in [PERSONHOOD_CHALLENGE_TYPE, PERSONHOOD_ASSERT_TYPE] {
+        for u in [
+            PERSONHOOD_CHALLENGE_TYPE,
+            PERSONHOOD_ASSERT_TYPE,
+            <pa_v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+        ] {
             assert!(
                 dispatched_uris().contains(&u),
                 "personhood verb not reachable over TSP: {u}"
@@ -1802,14 +1810,14 @@ mod tests {
             assert_eq!(doc["proof"]["proofPurpose"], "authentication", "{doc}");
         }
 
-        /// `assert/0.2` declares `actsAsSubject: true`. On a transport that
+        /// `assert/0.3` declares `actsAsSubject: true`. On a transport that
         /// proves the sender, one member must not be able to assert
         /// personhood in another's name — even though the presentation gate
         /// would also stop them, because a caller should be refused before
         /// the daemon starts verifying someone else's credentials.
         ///
         /// The document is **signed**, and that is the point of the fixture
-        /// change #1672 made here. `assert/0.2` declares `proof` REQUIRED; this
+        /// change #1672 made here. `assert/0.3` declares `proof` REQUIRED; this
         /// test used to send an unsigned one over DIDComm, which reached the
         /// handler only through the transitional allowance the same change
         /// removes. Left alone it would now stop at `proofRequired` and go on

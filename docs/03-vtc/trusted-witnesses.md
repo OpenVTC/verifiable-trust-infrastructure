@@ -41,9 +41,16 @@ A VWC's subject is the DID that side of the relationship was held under, and it
 counts only when that is the DID the member is known by here. A member who used
 a **relationship DID** of its own for the relationship, which `openvtc` does
 unless told otherwise, holds a VWC about that DID. The VTC keeps no
-record of whose it is, so it does not count, at a join or for personhood.
+record of whose it is.
 
-The way out is the member's: form the relationship under the persona DID they
+- **For personhood** it counts if the member proves in the same assertion that it
+  controls the relationship DID: `relationshipProofs` of
+  `vtc/members/personhood/assert/0.3`
+  ([how](personhood-and-graph.md#a-witness-statement-about-a-relationship-did)).
+  The member's client must send that. Without it the VWC doesn't count.
+- **At a join** it doesn't count: a join carries no such proof.
+
+Where the proof isn't available, the way out is the member's: form the relationship under the persona DID they
 are a member with (in `openvtc`: *Contact you as* → *Your persona DID*, or `p`
 when accepting), publish it, and have it witnessed again. That relationship is
 then linked to the member's persona, which is what the statement is to show.
@@ -143,7 +150,7 @@ document and the witness's `witness/session/submit#response`, at the version
 the session was opened at.
 
 The member presents both beside the VWC, in the
-`vtc/members/personhood/assert/0.2` payload's own `outcomeEvidence`:
+`vtc/members/personhood/assert/0.3` payload's own `outcomeEvidence`:
 
 ```json
 {
@@ -160,7 +167,7 @@ This is the `evidence` object that `vta/witness/accept/0.2` returns, so a client
 passes on what its VTA gave it, exactly as stored. Between 1 and 16 entries are
 accepted (omit the member when no VWC is to count); anything else is
 `malformedRequest`. An entry that pairs with no VWC in the presentation is
-ignored. Only `assert/0.2` is served: 0.1 had no member for the evidence, and the
+ignored. `assert/0.2` and `assert/0.3` are served: 0.1 had no member for the evidence, and the
 `ext["org.openvtc.witness"]` stop-gap that carried it is retired. The member sends
 only the VWCs, and the evidence, it chose to present.
 
@@ -177,7 +184,8 @@ The VTC pairs an entry with the VWC whose `taskContext` is the entry's session
 4. the response's proof verifies under the session's `recipient`, and that
    recipient is the VWC's issuer;
 5. the session was opened by, and the response addressed to, the VWC's subject
-   — which must be the DID the member asserts with;
+   — which must be the DID the member asserts with, or a relationship DID the
+   member [proves to control](personhood-and-graph.md#a-witness-statement-about-a-relationship-did);
 6. the response's `vwcDigestMultibase` is the digest of the VWC it delivers,
    proof included, and that VWC is the one presented.
 

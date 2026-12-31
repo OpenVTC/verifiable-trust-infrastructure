@@ -78,7 +78,8 @@ the check a credential in a join request gets:
 - it is inside its validity window;
 - its `credentialStatus`, where it has one, was read and is clear — a revoked
   credential does not count, nor does one whose status list cannot be read;
-- its `credentialSubject.id` is the member who asserts.
+- its `credentialSubject.id` is the member who asserts, or, for a witness
+  statement, a relationship DID the member [proved to control](#a-witness-statement-about-a-relationship-did).
 
 A credential that fails is left out and logged with the reason; it does not
 spoil the others. If nothing is left that the policy accepts, the assertion is
@@ -128,8 +129,9 @@ its top-level `proof` removed (DTG Credentials §Digest Encoding), and its
 subject–object rule). Before policy runs, the VTC refuses any statement under a
 predicate the community does not accept (the fail-closed accept list), and
 leaves out any credential that does not verify ([above](#what-the-policy-reads)).
-A VWC is no exception: its subject must be the DID the member asserts with, so
-one about a relationship DID of theirs does not count, as at a join ([what to
+A VWC's subject must be the DID the member asserts with, or a relationship DID
+the member [proves to control](#a-witness-statement-about-a-relationship-did) in
+the same assertion. A join has no such proof ([what to
 do](trusted-witnesses.md#which-did-the-witness-must-name)). Then,
 for each `witnessed/1` entry, in this order, it checks that the issuer is a
 witness this community [trusts](trusted-witnesses.md), that the outcome
@@ -153,11 +155,50 @@ Every state after the first three implies the first three checks passed. The
 verdict is the VTC's, not the presenter's: a `witness_binding` member inside a
 presented credential never reaches the policy, and no policy can accept a VWC
 the VTC refused as `untrustedWitness`, `noOutcomeEvidence` or `outcomeInvalid`.
+In a personhood assertion such a VWC is left out before the policy runs, so the
+policy doesn't see it at all.
 
-The outcome evidence travels in the `vtc/members/personhood/assert/0.2`
-payload's own `outcomeEvidence`: an array of `{ "session", "outcome" }` objects,
+The outcome evidence travels in the `vtc/members/personhood/assert` payload's own `outcomeEvidence`: an array of `{ "session", "outcome" }` objects,
 one per VWC the member wants counted — the `evidence` that
 `vta/witness/accept/0.2` returns. See [Trusted witnesses](trusted-witnesses.md).
+
+#### A witness statement about a relationship DID
+
+A member may keep a separate DID for each relationship, and a witness then names
+that DID. `vtc/members/personhood/assert/0.3` lets such a VWC count: the member
+adds `relationshipProofs`, one entry for each VWC about a relationship DID, at
+most 16. An entry names the community, the member, the relationship DID, the
+challenge and the digest of the VWC, and the relationship DID signs it. The VTC
+counts the VWC only if every one of those is this assertion's own, and the proof
+verifies under a key the relationship DID publishes. So an entry made for another
+challenge, member or community counts for nothing. `assert/0.2` is still served;
+there a VWC about a relationship DID doesn't count.
+
+**The community keeps neither the entry nor the link between the two DIDs.** They
+are read, checked and dropped: not stored, not logged, not in the audit trail. So
+the VTC can't notice when the same relationship DID counts for a second member,
+and the specification requires the community's policy to say that. The shipped
+policy does:
+
+> One relationship DID may count for more than one member
+
+**If you uploaded a personhood policy of your own, add that sentence to it, as a
+comment.** The VTC doesn't change your policy. It logs a warning at start while
+the sentence is missing. A shipped default from an earlier release is replaced
+by the current one.
+
+#### What a refusal says
+
+When the policy refuses, the answer says for each witness credential that didn't
+count which one it was, by its position in the presentation, and why: for
+example that its witness isn't trusted here, or that a relationship proof is
+missing. It names no other person: a digest of an edge somebody else issued
+(`subjectMismatch`) gets the same words as one that names no edge held here.
+
+| Code | When |
+|---|---|
+| `presentationInvalid` | the presentation carries no challenge, or another one than the assertion names |
+| `challengeExpired` | the challenge is unknown, used, past its ten minutes, or was opened for another member (that one stays good for its member) |
 
 The **default policy accepts only `bound`**. A community that trusts
 witnesses of edges held elsewhere can accept `unresolved` in its own
@@ -793,7 +834,7 @@ cnm member relationships revoke <id>
 
 Challenging and asserting personhood has no CLI verb: the member's wallet
 sends `vtc/members/personhood/challenge/0.1` and then
-`vtc/members/personhood/assert/0.2` with the evidence.
+`vtc/members/personhood/assert/0.3` with the evidence.
 
 ## See also
 

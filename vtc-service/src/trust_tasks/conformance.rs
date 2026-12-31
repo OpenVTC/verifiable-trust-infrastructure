@@ -2926,6 +2926,21 @@ fn table() -> Vec<Conformance> {
                     "vmc": credential(), "roleVac": credential() })
         ),
         checked!(
+            s::members::personhood::assert::v0_3::Payload,
+            s::members::personhood::assert::v0_3::Response,
+            // `relationshipProofs`, read by credentials/relationship_proof.rs.
+            json!({ "did": DID, "presentation": { "type": ["VerifiablePresentation"] },
+                    "relationshipProofs": [{
+                        "type": "personhoodRelationshipControl",
+                        "community": DID, "member": DID, "relationshipDid": DID,
+                        "challenge": REQUEST_ID,
+                        "vwcDigestMultibase": "zQmaQE1SywXPQ5SR57zKKzTd8yrLQVDyumDzxZBS5sy7mWV",
+                        "proof": { "type": "DataIntegrityProof" } }] }),
+            // `AssertResponse`, as for 0.2.
+            json!({ "did": DID, "personhood": true,
+                    "vmc": credential(), "roleVac": credential() })
+        ),
+        checked!(
             s::members::personhood::revoke::v0_1::Payload,
             s::members::personhood::revoke::v0_1::Response,
             json!({ "did": DID }),
