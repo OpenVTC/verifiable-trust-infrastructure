@@ -716,7 +716,12 @@ describe("a cooling-off", () => {
     ]);
     render();
     const card = await screen.findByRole("article", { name: "Action cool-1" });
-    fireEvent.click(await within(card).findByRole("button", { name: "Land now" }));
+    const land = (await within(card).findByRole("button", {
+      name: "Land now",
+    })) as HTMLButtonElement;
+    // It is disabled until the card has checked its summary, and a click before that does nothing.
+    await waitFor(() => expect(land.disabled).toBe(false));
+    fireEvent.click(land);
     const dialog = await screen.findByRole("dialog");
     const submit = within(dialog).getByRole("button", { name: "Land now" }) as HTMLButtonElement;
     const input = within(dialog).getByRole("textbox");
