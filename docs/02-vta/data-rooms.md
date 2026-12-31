@@ -1517,6 +1517,15 @@ and both are visible to a client watching the version watermark. Writes are
 refused naming the primary; even `admin` is refused, because a mirror that
 accepted an epoch mint would fork the lifecycle clock its primary owns.
 
+**A pull copies a record only at the version the primary listed.** One that is
+rewritten between the listing and the fetch is listed again, so the mirror's
+watermark never passes a record it has not stored. After each start, the host also
+compares every mirrored room with its primary once and fetches what is missing
+below the watermark. That costs a listing of the whole room (500 records to a
+request, no bodies) and one request for each missing record. If a record can't be
+filled, the comparison is repeated, after a wait that doubles each time up to a
+day. It stops early when the primary itself fails three requests in a row.
+
 Multi-primary replication remains a non-goal, not a gap: replicated
 multi-writer room state needs state-resolution machinery whose failure modes
 took Matrix years to shake out.
