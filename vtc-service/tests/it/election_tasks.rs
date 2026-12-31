@@ -1595,6 +1595,7 @@ async fn a_binding_election_is_not_created_on_the_requesters_word_alone() {
 
 /// A binding election of `chair`, parked for another administrator's consent: its action's id.
 async fn parked_election(tv: &TestVtc, chair: &Party, id: &str) -> String {
+    enough_members(tv).await;
     let mut gesturer = Gesturer::new();
     gesturer.enrol(tv, &chair.did).await;
     let doc = signed_to(
