@@ -129,7 +129,7 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
 | 7 | client → VTA → ballot box → VTA | after close (VTI-VOT-053): `vta/pcs/voter/receipts/list` returns the receipts kept and the ballot box; the client reads the head the community kept at close from `show` — or, once the election's board is deleted, from `vtc/elections/tombstones/show` (VTI-BRD-009) — fetches each cast's `voting/board/inclusion` from the ballot box over its own connection, unsigned, with the receipt's token, and hands both to `voter/receipt`, which answers `included` or `notIncluded` (or, of a reveal, as below). A head smaller than the cast's leaf omits it, with no path to fetch |
 
 **Elections registered under `voting/election/register/0.5`.** The voter's tasks for these are
-`voter/register/0.6`, `voter/read/0.8` (which signs `vtc/elections/show/0.8`), `vote/0.6`,
+`voter/register/0.6`, `voter/read/0.9` (which signs `vtc/elections/show/0.9`), `vote/0.6`,
 `vote-encrypted/0.7` (or 0.6) and `voter/receipt/0.2`.
 
 - **The rules are recorded at registration** and never read from a later request. Such an election
