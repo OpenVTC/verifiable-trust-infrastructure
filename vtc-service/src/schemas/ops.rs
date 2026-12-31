@@ -170,6 +170,13 @@ pub(crate) async fn register_accepts_inner(
         }
     }
     let criterion = store_accepts(&state.schemas_ks, &criterion).await?;
+    match crate::credentials::statement_rule::StatementRule::load(state).await {
+        Ok(rule) => {
+            crate::schemas::warn_unregistered_predicates_of(&criterion, &rule);
+        }
+        Err(e) => tracing::warn!(id = %id, error = %e,
+            "could not check the predicates an accepts criterion asks for"),
+    }
     if let Some(writer) = state.audit_writer.as_ref() {
         writer
             .write(

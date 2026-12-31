@@ -139,6 +139,47 @@ pub fn statement_predicate(claims: &JsonValue) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Every `predicate` a credential or the claims of a verified presentation
+/// state, wherever a criterion's query could read one: in the subject (or one of
+/// the subjects) under `credentialSubject`, beside it, and in the same two places
+/// under `vc`. One given as a list states each of its members. Single values come
+/// first.
+///
+/// For claims narrowed to a credential's subject, where a `credentialSubject` is
+/// a claim like any other and does not say where the statement is, so
+/// [`statement_predicate`]'s one place is not enough.
+pub(crate) fn stated_predicates(claims: &JsonValue) -> Vec<&str> {
+    let members = || predicate_members(claims);
+    let listed = members()
+        .filter_map(JsonValue::as_array)
+        .flatten()
+        .filter_map(JsonValue::as_str);
+    members()
+        .filter_map(JsonValue::as_str)
+        .chain(listed)
+        .collect()
+}
+
+/// Whether the claims state a predicate as DTG Credentials defines it: a string.
+pub(crate) fn states_a_predicate(claims: &JsonValue) -> bool {
+    predicate_members(claims).any(JsonValue::is_string)
+}
+
+fn predicate_members(claims: &JsonValue) -> impl Iterator<Item = &JsonValue> {
+    [Some(claims), claims.get("vc")]
+        .into_iter()
+        .flatten()
+        .flat_map(|place| {
+            let nested: &[JsonValue] = match place.get("credentialSubject") {
+                Some(JsonValue::Array(subjects)) => subjects,
+                Some(subject) => std::slice::from_ref(subject),
+                None => &[],
+            };
+            nested.iter().chain([place])
+        })
+        .filter_map(|place| place.get("predicate"))
+}
+
 /// Check the DTG common structure and return the concrete subtype.
 ///
 /// Says nothing about signatures, validity windows or revocation. This answers

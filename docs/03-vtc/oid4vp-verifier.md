@@ -411,9 +411,19 @@ holder's DID as its `credentialSubject.id`, a bbs-2023 credential by a pseudonym
 proof. A basic bbs-2023 proof shows possession alone and is refused, also where
 the criterion's query sets `require_cryptographic_holder_binding` to `false`. A
 `witnessed/1` statement answers no query here, because a wallet session carries
-no evidence that the witnessing completed. **Upgrading:** a criterion that relied
+no evidence that the witnessing completed. A `StatementCredential` counts only
+under a predicate the community has registered
+(`vtc/endorsement-types/register`) and only if it shows that predicate, as on the
+credential-exchange path. Any other one answers no query, so the session usually
+ends `queryNotSatisfied`; the log names the predicate. If your issuers make
+`predicate` selectively disclosable, let the criterion's query ask for it, or a
+wallet may leave it out. **Upgrading:** a criterion that relied
 on any of these is met by wallet no longer, and evidence recorded earlier is read
-by the same rules.
+by the same rules. Members admitted earlier are not affected. The VTC warns at
+start, and whenever a criterion is registered or replaced, about each criterion
+that asks for an unregistered predicate by value: register the predicate, or
+change the criterion. A criterion that asks for a statement without naming the
+predicate's values gives no warning; check those yourself.
 
 - **With `requestId`**, the evidence is recorded on that request. A `deferred`
   request — typically one waiting for exactly this credential — is decided

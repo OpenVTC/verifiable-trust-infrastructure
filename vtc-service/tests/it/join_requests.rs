@@ -1319,10 +1319,16 @@ fn build_vp_token(
     // Issuer-protected and always disclosed — `taskContext` rides here, not in
     // the `_sd` frame, because a selectively-disclosable binding is one the
     // holder can withhold from the verifier that has to enforce it.
+    // A claim named `~key` is selectively disclosable, and left out.
+    let mut hidden = vec!["givenName"];
     for (key, value) in extra_claims {
-        claims[*key] = value.clone();
+        let name = key.trim_start_matches('~');
+        claims[name] = value.clone();
+        if name != *key {
+            hidden.push(name);
+        }
     }
-    let frame = json!({ "_sd": ["givenName"] });
+    let frame = json!({ "_sd": hidden });
     let hasher = Sha256Hasher;
     let holder_jwk = json!({
         "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(holder_vk.to_bytes())
@@ -1593,6 +1599,185 @@ async fn a_presented_credential_counts_only_for_its_subject() {
             .is_some();
         if (outcome.admit.is_some(), member) != (counts, counts) {
             wrong.push(format!("{subject}: member {member}, expected {counts}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A statement is read by every predicate its claims state: beside them, or in a
+/// `credentialSubject` among them. One the community has not registered, or one
+/// whose profile requires a `taskContext` the credential lacks, is refused
+/// wherever it is stated.
+#[tokio::test]
+async fn a_presented_statement_is_read_by_every_predicate_it_states() {
+    use vtc_service::join::JoinTransport;
+    use vtc_service::join::ops::present::present_and_decide_join;
+
+    let unregistered = "https://community.example/predicates/unregistered/1";
+    let endorses = dtg_credentials::ENDORSES_V1;
+    let vetted = dtg_credentials::VETTED_V1;
+    let mut wrong = Vec::new();
+    for (n, (stated, accepted)) in [
+        (json!({ "predicate": endorses }), true),
+        (
+            json!({ "predicate": endorses, "credentialSubject": { "id": "did:example:x" } }),
+            true,
+        ),
+        (json!({ "predicate": unregistered }), false),
+        (
+            json!({ "predicate": unregistered, "credentialSubject": { "id": "did:example:x" } }),
+            false,
+        ),
+        (
+            json!({ "predicate": unregistered, "credentialSubject": { "predicate": endorses } }),
+            false,
+        ),
+        (
+            json!({ "credentialSubject": [{ "predicate": unregistered }] }),
+            false,
+        ),
+        (
+            json!({ "predicate": vetted, "credentialSubject": { "id": "did:example:x" } }),
+            false,
+        ),
+        (
+            json!({ "vc": { "credentialSubject": { "predicate": endorses } } }),
+            true,
+        ),
+        (
+            json!({ "vc": { "credentialSubject": { "predicate": unregistered } } }),
+            false,
+        ),
+        // No predicate that can be read: as a list, left out, or none at all.
+        (json!({ "predicate": [endorses] }), false),
+        (json!({ "~predicate": endorses }), false),
+        (json!({}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fix = build_fixture().await;
+        admit_automatically(&fix).await;
+        let now = vti_rooms::clock::now();
+        let claims: Vec<(&str, Value)> = stated
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let (_, vp_token) = build_vp_token(
+            0x70 + n as u8,
+            VTC_AUD,
+            "n",
+            affinidi_time::unix_seconds(now),
+            "StatementCredential",
+            &claims,
+        );
+        let outcome = present_and_decide_join(
+            &fix.state,
+            &vp_token,
+            VTC_AUD,
+            "n",
+            "query-thread",
+            None,
+            JoinTransport::DIDComm,
+            now,
+        )
+        .await;
+        if outcome.is_ok() != accepted {
+            wrong.push(format!(
+                "{stated}: accepted {}, expected {accepted}",
+                outcome.is_ok()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A witness statement embedded in a submission counts only on the host's
+/// verdict, whatever type it names and wherever it states its predicate.
+#[tokio::test]
+async fn an_embedded_witness_statement_is_known_by_its_predicate() {
+    use vtc_service::schemas::accepts::{
+        AcceptsCriterion, Admission, CredentialIssuers, store_accepts,
+    };
+    use vti_rooms_dtg::test_support::{Party, sign_as};
+
+    let witnessed = dtg_credentials::WITNESSED_V1;
+    let endorses = dtg_credentials::ENDORSES_V1;
+    let iri = "https://example.org/t#StatementCredential";
+    let (_sk, me) = applicant_pair();
+    let mut wrong = Vec::new();
+    for (types, predicate, counts) in [
+        (
+            json!([
+                "VerifiableCredential",
+                "DTGCredential",
+                "StatementCredential"
+            ]),
+            json!(witnessed),
+            false,
+        ),
+        (
+            json!(["VerifiableCredential", "Other"]),
+            json!(witnessed),
+            false,
+        ),
+        (
+            json!(["VerifiableCredential", "Other", "StatementCredential"]),
+            json!([witnessed]),
+            false,
+        ),
+        (
+            json!(["VerifiableCredential", iri]),
+            json!(witnessed),
+            false,
+        ),
+        (
+            json!(["VerifiableCredential", "Other"]),
+            json!(endorses),
+            true,
+        ),
+    ] {
+        let fix = build_fixture().await;
+        clear_criteria(&fix).await;
+        vtc_service::schemas::defaults::seed_default_issues(&fix.state.schemas_ks)
+            .await
+            .unwrap();
+        let mut c = AcceptsCriterion::new("statement", Admission::Automatic, ADMIN_DID);
+        c.query = Some(json!({
+            "credentials": [{
+                "id": "statement",
+                "format": "ldp_vc",
+                "claims": [{ "path": ["credentialSubject", "predicate"] }]
+            }]
+        }));
+        c.credential_issuers = Some(CredentialIssuers::Any);
+        store_accepts(&fix.state.schemas_ks, &c).await.unwrap();
+        let issuer = Party::new();
+        let vc = sign_as(
+            &issuer,
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": types,
+                "issuer": issuer.did,
+                "validFrom": "2026-01-01T00:00:00Z",
+                "taskContext": "session",
+                "credentialSubject": { "id": me, "predicate": predicate }
+            }),
+        )
+        .await;
+        let vp = json!({
+            "type": "VerifiablePresentation", "holder": me, "verifiableCredential": [vc]
+        });
+        let (_, doc) = submit_doc(&vp).await;
+        let (status, body) = post_tt(&fix.router, doc).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let member = get_acl_entry(&fix.acl_ks, &me).await.unwrap().is_some();
+        if member != counts {
+            wrong.push(format!(
+                "{types} {predicate}: admitted {member}, expected {counts}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

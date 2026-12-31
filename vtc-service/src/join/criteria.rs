@@ -752,7 +752,7 @@ pub async fn verify_embedded_credentials(
     for vc in vcs.iter().filter(|v| v.is_object()) {
         match verify_one_credential(vc, applicant_did, &resolver, &fetcher, now).await {
             Ok((issuer, _))
-                if crate::credentials::witness::is_witness_statement(vc)
+                if crate::credentials::witness::claims_state_witnessed(vc)
                     && witnesses_resolved
                         >= crate::credentials::witness::MAX_WITNESS_STATEMENTS_PER_PRESENTATION =>
             {
@@ -764,7 +764,7 @@ pub async fn verify_embedded_credentials(
                      join criterion"
                 );
             }
-            Ok((issuer, concrete)) if crate::credentials::witness::is_witness_statement(vc) => {
+            Ok((issuer, concrete)) if crate::credentials::witness::claims_state_witnessed(vc) => {
                 witnesses_resolved += 1;
                 let verdict =
                     crate::credentials::witness::assess_or_unresolved(&witness_ctx, &issuer, vc)

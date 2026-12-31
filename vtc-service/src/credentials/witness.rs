@@ -320,23 +320,14 @@ pub fn is_witness_statement(credential: &JsonValue) -> bool {
             == Some(dtg_credentials::WITNESSED_V1)
 }
 
-/// Whether the claims of a verified presentation state the `witnessed/1`
-/// predicate, wherever a criterion's query could read it: beside the claims, or
-/// in the subject (or one of the subjects) under `credentialSubject`.
+/// Whether a credential, or the claims of a verified presentation, state the
+/// `witnessed/1` predicate, wherever a criterion's query could read it
+/// ([`stated_predicates`](crate::credentials::ingress::stated_predicates)).
 ///
-/// For claims narrowed to the credential's subject, where [`is_witness_statement`]
-/// does not serve: a `type` or a `credentialSubject` found there is a claim like
-/// any other and says nothing about what the credential is.
+/// What a join criterion is read by: whatever type the credential names, a
+/// witness statement counts there only on the host's verdict.
 pub(crate) fn claims_state_witnessed(claims: &JsonValue) -> bool {
-    let states = |v: &JsonValue| {
-        v.get("predicate").and_then(JsonValue::as_str) == Some(dtg_credentials::WITNESSED_V1)
-    };
-    states(claims)
-        || match claims.get("credentialSubject") {
-            Some(JsonValue::Array(subjects)) => subjects.iter().any(states),
-            Some(subject) => states(subject),
-            None => false,
-        }
+    crate::credentials::ingress::stated_predicates(claims).contains(&dtg_credentials::WITNESSED_V1)
 }
 
 const STATEMENT_TYPE: &str = vta_sdk::protocols::members::STATEMENT_CREDENTIAL_TYPE;
@@ -1804,6 +1795,8 @@ mod tests {
             json!({ "predicate": dtg_credentials::WITNESSED_V1, "credentialSubject": {} }),
             json!({ "type": "Other", "credentialSubject": witnessed }),
             json!({ "credentialSubject": [{}, witnessed] }),
+            json!({ "vc": { "credentialSubject": witnessed } }),
+            json!({ "predicate": [dtg_credentials::WITNESSED_V1] }),
         ] {
             assert!(claims_state_witnessed(&claims), "{claims}");
         }
@@ -1834,5 +1827,10 @@ mod tests {
             std::iter::repeat_n(vwc, MAX_WITNESS_STATEMENTS_PER_PRESENTATION + 1).collect();
         let err = refuse_excess_witness_statements(&over).unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        // Whatever type each one names, and wherever it states the predicate.
+        let claims = json!({ "type": "Other", "predicate": dtg_credentials::WITNESSED_V1 });
+        let over: Vec<_> =
+            std::iter::repeat_n(claims, MAX_WITNESS_STATEMENTS_PER_PRESENTATION + 1).collect();
+        refuse_excess_witness_statements(&over).unwrap_err();
     }
 }
