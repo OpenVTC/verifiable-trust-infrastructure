@@ -150,17 +150,23 @@ pub fn note_refusal(sender: &str) -> bool {
 }
 
 /// Take the `trust-task-error` in `body`, from `sender`, as the refusal of a
-/// wake request, if this VTA asked `sender` for one just now and `sender`
-/// signed the error ([`crate::trust_tasks::error_is_proven`]). `false`, with
-/// nothing changed, for any other.
+/// wake request, if this VTA asked `sender` for one just now, the error says
+/// that `sender` does not serve the task (`unsupportedType`, not marked
+/// retryable), and `sender` signed it ([`crate::trust_tasks::error_is_proven`]).
+/// `false`, with nothing changed, for any other: a mediator that is busy, or
+/// refuses this one request, is asked for the next message.
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 pub(crate) async fn refused_by(state: &crate::server::AppState, sender: &str, body: &[u8]) -> bool {
     if !WAKE.awaits_answer(sender, now_ms()) {
         return false;
     }
-    let Ok(error) = serde_json::from_slice(body) else {
+    let Ok(error) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
+    let payload = &error["payload"];
+    if payload["code"] != "unsupportedType" || payload["retryable"] == true {
+        return false;
+    }
     crate::trust_tasks::error_is_proven(state, sender, &error).await && note_refusal(sender)
 }
 

@@ -2089,20 +2089,27 @@ async fn accept_proven(
                     Some(format!("{code}: {message}"))
                 })
                 .unwrap_or_else(|| "<unreadable payload>".to_string());
-            // A mediator this VTA just asked to wake a device, refusing the
-            // task: an older mediator. Expected, and the fallback (the device
-            // collects on its next connection) is today's behaviour, so it is
-            // consumed quietly and the mediator is not asked again for a while
-            // (`messaging::mediator_wake`, #2663).
+            // What an error may end or change, it does only when its sender
+            // signed it ([`error_is_proven`]).
             //
-            // Both act only on an error its sender signed ([`error_is_proven`]).
             // A client refusing an HCP revocation notice: a non-retryable
             // error ends its delivery as abandoned (hcp.md §8).
             #[cfg(feature = "hcp")]
             if boxed_task(|| hcp::notice_error(state, sender_vid, body)).await {
                 return silent();
             }
-            if crate::messaging::mediator_wake::refused_by(state, sender_vid, body).await {
+            // A failed request should fail now rather than sit out its timeout.
+            // First, so that an error which answers a waiting request is never
+            // taken for a wake refusal.
+            let delivered = deliver(state, body).await;
+            // A mediator this VTA just asked to wake a device, refusing the
+            // task: an older mediator. Expected, and the fallback (the device
+            // collects on its next connection) is today's behaviour, so it is
+            // consumed quietly and the mediator is not asked again for a while
+            // (`messaging::mediator_wake`, #2663).
+            if !delivered
+                && crate::messaging::mediator_wake::refused_by(state, sender_vid, body).await
+            {
                 tracing::debug!(
                     sender = %sender_vid,
                     %reason,
@@ -2115,8 +2122,6 @@ async fn accept_proven(
                 %reason,
                 "inbound trust-task error from a peer — terminal, not answered"
             );
-            // A failed request should fail now rather than sit out its timeout.
-            deliver(state, body).await;
             silent()
         }
         // Threaded, so it *may* answer something we sent — but threading alone
@@ -2318,29 +2323,75 @@ fn issuer_if_signer(doc: &TrustTask<Value>, signer: &str) -> Option<String> {
     (doc.issuer.as_deref() == Some(signer)).then(|| signer.to_string())
 }
 
-/// Whether `error`, received from `sender`, is `sender`'s own word: its proof
-/// verifies as its `issuer`, and that is `sender`. The same as is asked of an
-/// acknowledgement ([`bind_document_to_sender`]).
+/// Whether `error`, received from `sender`, counts as signed by `sender`: its
+/// proof verifies as its `issuer`, that is `sender`, and there is a proof under
+/// every algorithm `sender` publishes for the purpose and this VTA accepts. An
+/// error that names a `recipient` other than this VTA does not count either.
 ///
-/// Only such an error may end or change anything. One without a proof, or whose
-/// proof does not verify, is logged and no more: what it answers stays open, and
-/// ends by its own time limit. Asked only of an error that would change
-/// something, as the check may read `sender`'s DID document.
+/// It says who wrote the error and for whom, not what it answers: the caller
+/// compares the thread and the party asked. An error that does not count is
+/// logged and changes nothing (Trust Tasks conventions,
+/// `vta/dids/_shared/0.7` §21.5 item 7): what it answers stays open, and ends by
+/// its own time limit. Asked only of an error that would change something, as
+/// the check may read `sender`'s DID document.
 #[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
 pub(crate) async fn error_is_proven(state: &AppState, sender: &str, error: &Value) -> bool {
     let sender = sender.split('#').next().unwrap_or(sender);
     let proven = match TrustTask::<Value>::deserialize(error) {
-        Ok(doc) => verified_issuer(state, error, &doc).await.as_deref() == Some(sender),
+        Ok(doc) => {
+            names_no_other_recipient(state, &doc).await
+                && verified_issuer(state, error, &doc).await.as_deref() == Some(sender)
+                && carries_every_published_proof(state, sender, error).await
+        }
         Err(_) => false,
     };
     if !proven {
         tracing::warn!(
             sender = %sender,
             signed = error.get("proof").is_some_and(|p| !p.is_null()),
-            "an error without a proof that verifies as its sender's changes nothing"
+            "an error that is not fully signed by its sender for this VTA changes nothing"
         );
     }
     proven
+}
+
+/// Whether `doc` names this VTA as its `recipient`, or names none.
+#[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
+async fn names_no_other_recipient(state: &AppState, doc: &TrustTask<Value>) -> bool {
+    let Some(recipient) = doc.recipient.as_deref() else {
+        return true;
+    };
+    let recipient = recipient.split('#').next().unwrap_or(recipient);
+    let config = state.config.read().await;
+    config
+        .vta_did
+        .as_deref()
+        .is_some_and(|own| vta_sdk::did_scid::same_reference(recipient, own))
+}
+
+/// Whether `received`, whose proofs verify as `signer`'s, has one under every
+/// algorithm `signer` publishes for their purpose and this VTA accepts. A
+/// `did:key` publishes one. `false` where `signer`'s document cannot be read.
+#[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
+async fn carries_every_published_proof(state: &AppState, signer: &str, received: &Value) -> bool {
+    use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver as _, proof_set};
+    let Some(Ok(proofs)) = received.get("proof").map(proof_set::proof_set) else {
+        return false;
+    };
+    let Some(Ok(purpose)) = proofs
+        .first()
+        .map(|p| ProofPurpose::parse(&p.proof_purpose))
+    else {
+        return false;
+    };
+    match state
+        .trust_task_vm_resolver()
+        .published_key_types(signer, purpose)
+        .await
+    {
+        Ok(published) => proof_set::require_published_algorithms(&proofs, &published).is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// Hand a reply to its waiter, if the peer the request went to signed it.
@@ -9467,7 +9518,7 @@ mod didcomm_sender_binding {
         // Claimed; no session in a unit test, so nothing is sent.
         assert_eq!(ask("stored-id-refusal-1").await, WakeSend::NoMessaging);
 
-        let refusal = |issuer: &str| {
+        let error = |issuer: &str, payload: Value| {
             serde_json::json!({
                 "id": "urn:uuid:wake-refusal",
                 "type": framework_error_type_uri().to_string(),
@@ -9475,9 +9526,11 @@ mod didcomm_sender_binding {
                 "recipient": vta_did,
                 "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "threadId": "urn:uuid:wake-request",
-                "payload": { "code": "unsupportedType", "message": "not served" },
+                "payload": payload,
             })
         };
+        let not_served = serde_json::json!({ "code": "unsupportedType", "message": "not served" });
+        let refusal = |issuer: &str| error(issuer, not_served.clone());
         let signed_by = |mut doc: Value, signer: Party| async move {
             let proof = affinidi_data_integrity::DataIntegrityProof::sign(
                 &doc,
@@ -9511,9 +9564,102 @@ mod didcomm_sender_binding {
         assert!(receive(anothers).await.is_empty());
         assert_eq!(ask("stored-id-refusal-3").await, WakeSend::NoMessaging);
 
+        // Nor does a signed one that does not say the task is not served.
+        for (id, payload) in [
+            (
+                "stored-id-refusal-4",
+                serde_json::json!({ "code": "unavailable", "message": "busy", "retryable": true }),
+            ),
+            (
+                "stored-id-refusal-5",
+                serde_json::json!({ "code": "unavailable", "message": "busy" }),
+            ),
+            (
+                "stored-id-refusal-6",
+                serde_json::json!({
+                    "code": "unsupportedType", "message": "not yet", "retryable": true,
+                }),
+            ),
+            (
+                "stored-id-refusal-7",
+                serde_json::json!({ "code": "permissionDenied", "message": "not this one" }),
+            ),
+        ] {
+            let other = signed_by(error(&mediator.did, payload), party(0x7A)).await;
+            assert!(receive(other).await.is_empty());
+            assert_eq!(ask(id).await, WakeSend::NoMessaging, "{id}");
+        }
+
+        // The same refusal, of a request this VTA waits on, is that request's
+        // answer and says nothing about waking.
+        let mut waiting = state
+            .pending_replies
+            .register("urn:uuid:another-request", &mediator.did);
+        let mut answer = refusal(&mediator.did);
+        answer["threadId"] = "urn:uuid:another-request".into();
+        assert!(
+            receive(signed_by(answer, party(0x7A)).await)
+                .await
+                .is_empty()
+        );
+        assert!(waiting.try_recv().is_ok(), "it was delivered");
+        assert_eq!(ask("stored-id-refusal-8").await, WakeSend::NoMessaging);
+
         let signed = signed_by(refusal(&mediator.did), party(0x7A)).await;
         assert!(receive(signed).await.is_empty());
-        assert_eq!(ask("stored-id-refusal-4").await, WakeSend::NotAsked);
+        assert_eq!(ask("stored-id-refusal-9").await, WakeSend::NotAsked);
+    }
+
+    /// `vta/dids/_shared/0.7` §21.5 item 7: an error from a sender that
+    /// publishes an Ed25519 and an ML-DSA key counts as signed only with a proof
+    /// under each. With one of the two it verifies, and still counts as unsigned.
+    #[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
+    #[tokio::test]
+    async fn an_error_counts_as_signed_only_with_every_published_proof() {
+        use vta_sdk::did_peer::{PqSignatureLevel, mint_pq_client_peer_with, pq_client_holder_key};
+        let (state, _dir, _victim, attacker, vta_did) = setup().await;
+        for level in [PqSignatureLevel::MlDsa65, PqSignatureLevel::MlDsa87] {
+            let peer = mint_pq_client_peer_with(None, level, false).unwrap();
+            let holder = pq_client_holder_key(&peer).unwrap();
+            let signed = async |recipient: Option<&str>| {
+                let mut doc = TrustTask::new(
+                    "urn:uuid:an-error".to_string(),
+                    framework_error_type_uri(),
+                    serde_json::json!({ "code": "permissionDenied", "message": "no" }),
+                );
+                doc.issuer = Some(peer.did.clone());
+                doc.recipient = recipient.map(str::to_owned);
+                doc.issued_at = Some(trust_tasks_rs::issued_at_now());
+                doc.thread_id = Some("urn:uuid:a-request".to_string());
+                vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &holder)
+                    .await
+                    .unwrap();
+                serde_json::to_value(&doc).unwrap()
+            };
+            let counts = async |doc: &Value| error_is_proven(&state, &peer.did, doc).await;
+
+            let full = signed(Some(&vta_did)).await;
+            assert_eq!(full["proof"].as_array().map(Vec::len), Some(2));
+            assert!(counts(&full).await, "{level:?}: both proofs");
+            for keep in [0, 1] {
+                let mut one = full.clone();
+                let proof = full["proof"][keep].clone();
+                one["proof"] = proof;
+                let doc = TrustTask::<Value>::deserialize(&one).unwrap();
+                assert_eq!(
+                    verified_issuer(&state, &one, &doc).await.as_deref(),
+                    Some(peer.did.as_str()),
+                    "{level:?}: the one proof verifies"
+                );
+                assert!(!counts(&one).await, "{level:?}: only proof {keep}");
+            }
+
+            assert!(counts(&signed(None).await).await, "no recipient named");
+            assert!(
+                !counts(&signed(Some(&attacker.did)).await).await,
+                "for another recipient"
+            );
+        }
     }
 
     fn public_task(issuer: &str, vta_did: &str) -> Vec<u8> {

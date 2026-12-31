@@ -292,6 +292,123 @@ async fn hcp_question_78_the_sites_non_retryable_error_ends_the_push() {
     );
 }
 
+/// The site acknowledges the grant while its refusal of an earlier attempt is
+/// still being checked: the acknowledgement stands, and the grant, which the
+/// site now holds, is not revoked.
+#[tokio::test]
+async fn hcp_question_78_a_refusal_overtaken_by_the_acknowledgement_revokes_nothing() {
+    const SITE: u8 = 0xDB;
+    let vta = vta().await;
+    fetch_and_decide(&vta, SITE, "urn:uuid:thread-fetch-overtaken", "approve").await;
+    let push = pushed_grants(&vta).remove(0);
+    let grant_id = vta.state.hcp.stores.grants().await.unwrap()[0].grant_id();
+    let ack = signed_answer(
+        &vta,
+        SITE,
+        &push,
+        &format!("{}#response", uris::TASK_HCP_GRANTS_ISSUED_0_1),
+        json!({ "grantId": grant_id }),
+    );
+    let state = vta.state.clone();
+    let happened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = happened.clone();
+    test_seam::have_happen_meanwhile(push["threadId"].as_str().unwrap(), async move {
+        transport::with_binding(
+            "tsp",
+            accept_from_proven_sender(
+                &state,
+                &did(SITE),
+                &bytes(&ack),
+                TransportConfidentiality::EndToEnd,
+            ),
+        )
+        .await;
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    answer_notice(
+        &vta,
+        SITE,
+        &push,
+        ERROR_TYPE,
+        json!({
+            "code": "hcp/grants/issued:unknownRequest",
+            "message": "no such request",
+            "retryable": false,
+        }),
+    )
+    .await;
+
+    assert!(happened.load(std::sync::atomic::Ordering::SeqCst));
+    let row = vta.hcp_fetched().await.remove(0);
+    assert!(
+        matches!(
+            row.delivery,
+            vta_hcp::model::FetchedDelivery::Acknowledged { .. }
+        ),
+        "{:?}",
+        row.delivery
+    );
+    let tombstone = vta.state.hcp.stores.tombstone(&grant_id).await.unwrap();
+    assert!(tombstone.is_none(), "the grant the site took stands");
+}
+
+/// The other way round: the site's refusal is recorded while its
+/// acknowledgement is being handled. The refusal stands, and no row says that
+/// the grant was acknowledged.
+#[tokio::test]
+async fn hcp_question_78_an_acknowledgement_overtaken_by_the_refusal_is_not_recorded() {
+    const SITE: u8 = 0xDC;
+    let vta = vta().await;
+    fetch_and_decide(&vta, SITE, "urn:uuid:thread-fetch-overtaken-2", "approve").await;
+    let push = pushed_grants(&vta).remove(0);
+    let grant_id = vta.state.hcp.stores.grants().await.unwrap()[0].grant_id();
+    let refusal = signed_answer(
+        &vta,
+        SITE,
+        &push,
+        ERROR_TYPE,
+        json!({
+            "code": "hcp/grants/issued:unknownRequest",
+            "message": "no such request",
+            "retryable": false,
+        }),
+    );
+    let state = vta.state.clone();
+    test_seam::have_happen_meanwhile(push["threadId"].as_str().unwrap(), async move {
+        transport::with_binding(
+            "tsp",
+            accept_from_proven_sender(
+                &state,
+                &did(SITE),
+                &bytes(&refusal),
+                TransportConfidentiality::EndToEnd,
+            ),
+        )
+        .await;
+    });
+
+    let ack = format!("{}#response", uris::TASK_HCP_GRANTS_ISSUED_0_1);
+    let body = answer_notice(&vta, SITE, &push, &ack, json!({ "grantId": grant_id })).await;
+
+    assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
+    let row = vta.hcp_fetched().await.remove(0);
+    assert!(
+        matches!(
+            row.delivery,
+            vta_hcp::model::FetchedDelivery::Refused { .. }
+        ),
+        "{:?}",
+        row.delivery
+    );
+    let rows = vta.audit.0.lock().unwrap().clone();
+    assert!(
+        rows.iter()
+            .all(|r| r.action != "hcp_grant_push.acknowledged"),
+        "nothing was acknowledged"
+    );
+}
+
 /// hcp.md §4.2: leg A over REST is refused, and nothing is fetched.
 #[tokio::test]
 async fn hcp_question_77_a_fetch_over_rest_is_refused() {

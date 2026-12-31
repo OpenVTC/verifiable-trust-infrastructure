@@ -2919,8 +2919,9 @@ async fn receive_from(vta: &Vta, seed: u8, doc: &Value) -> Vec<u8> {
 }
 
 /// The error `payload` on the notice's thread, arriving from `seed`, in each
-/// form that is not proven to be `seed`'s: no proof, `null` for one, changed
-/// after it was signed, and signed by `other`.
+/// form that does not count as `seed`'s word to this VTA: no proof, `null` for
+/// one, changed after it was signed, signed by `other`, and signed for another
+/// recipient.
 fn unproven_errors(
     vta: &Vta,
     seed: u8,
@@ -2939,12 +2940,18 @@ fn unproven_errors(
     changed["payload"]["message"] = json!("another reason");
     let mut in_anothers_name = signed(other);
     in_anothers_name["issuer"] = json!(did(seed));
+    let mut for_another = signed_answer(vta, seed, notice, ERROR, payload.clone());
+    for_another.proof = None;
+    for_another.recipient = Some(did(other));
+    sign_as_for(seed, "authentication", &mut for_another);
+    let for_another = serde_json::to_value(for_another).unwrap();
     vec![
         ("no proof", unsigned),
         ("a null proof", null),
         ("changed after signing", changed),
         ("another's document", signed(other)),
         ("another's signature", in_anothers_name),
+        ("for another recipient", for_another),
     ]
 }
 
