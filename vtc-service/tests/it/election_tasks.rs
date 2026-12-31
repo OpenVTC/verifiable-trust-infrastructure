@@ -2531,25 +2531,44 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
 ///
 /// Certification then re-verifies the board from the community's own key: the member's vote is
 /// on it, counted once, and the community never saw it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_votes_from_pnm_through_their_own_vta() {
-    a_member_votes_from_pnm(Rules::Earlier).await;
+#[test]
+fn a_member_votes_from_pnm_through_their_own_vta() {
+    vote_from_pnm(Rules::Earlier);
 }
 
 /// The same, for an election held to a crowd floor: `pnm` and the VTA read it at `show/0.9`, the
 /// ballot box is told how many tickets were issued over the mediator, in a request this
 /// community signed, and only then is there a result to certify (VTI-VOT-066, VTI-VOT-072).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn vti_vot_066_a_member_votes_from_pnm_in_an_election_under_a_crowd_floor() {
-    a_member_votes_from_pnm(Rules::CrowdFloor).await;
+#[test]
+fn vti_vot_066_a_member_votes_from_pnm_in_an_election_under_a_crowd_floor() {
+    vote_from_pnm(Rules::CrowdFloor);
 }
 
 /// The same, for a small group vote of two: whoever reads it is told that it is not secret, no
 /// ticket is taken until the member confirms that they accept it, and its published result says
 /// what it is (VTI-VOT-067).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn vti_vot_067_two_members_hold_a_small_group_vote_from_pnm() {
-    a_member_votes_from_pnm(Rules::SmallGroup).await;
+#[test]
+fn vti_vot_067_two_members_hold_a_small_group_vote_from_pnm() {
+    vote_from_pnm(Rules::SmallGroup);
+}
+
+/// [`a_member_votes_from_pnm`], on a thread with the 8 MiB stack a program's main thread has. The
+/// test calls the clients, the community and the ballot box from one frame, which without
+/// optimization outgrows the 2 MiB of a test thread.
+fn vote_from_pnm(rules: Rules) {
+    const STACK: usize = 8 * 1024 * 1024;
+    let run = move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(a_member_votes_from_pnm(rules));
+    };
+    let test = std::thread::Builder::new().stack_size(STACK);
+    if let Err(panic) = test.spawn(run).unwrap().join() {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// What the election of [`a_member_votes_from_pnm`] is created under.
