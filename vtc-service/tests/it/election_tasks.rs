@@ -2776,6 +2776,8 @@ async fn a_member_votes_from_pnm(rules: Rules) {
         for _ in 0..if small_group { 1 } else { 9 } {
             others.push(member(tv).await);
         }
+    } else {
+        enough_members(tv).await;
     }
     let task = |task: &str| match (task, crowd_floor) {
         ("create", true) => format!("{SPEC}vtc/elections/create/0.6"),
