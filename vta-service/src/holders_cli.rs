@@ -135,19 +135,19 @@ fn describe(r: &HolderRecord) -> OwnText {
 
 /// The revocations of `r`'s keys whose holders have not all answered, and
 /// those they are still to be told of.
-fn describe_revocations(did: &str, changes: &[HeldChange], owed: &[OwedRevocation]) -> String {
-    let mut out = String::new();
+fn describe_revocations(did: &str, changes: &[HeldChange], owed: &[OwedRevocation]) -> OwnText {
+    let mut out = OwnText::default();
     for c in changes
         .iter()
         .filter(|c| c.is_revocation() && c.state.is_open())
     {
         let keys: Vec<&str> = c.remove.iter().map(|k| k.key_id.as_str()).collect();
-        out += &format!(
+        out.add(&own_text!(
             "\n  revoked:    {} (change {}, since {})",
-            keys.join(", "),
-            c.change_id,
+            shown(&keys.join(", ")),
+            shown(&c.change_id),
             when(u64::try_from(c.started_at).unwrap_or_default())
-        );
+        ));
         for h in &c.holders {
             let said = if h.has_met(Gate::Revoked) {
                 "said that it destroyed it"
@@ -158,16 +158,16 @@ fn describe_revocations(did: &str, changes: &[HeldChange], owed: &[OwedRevocatio
             } else {
                 "told, has not answered"
             };
-            out += &format!("\n    ACL entry {}: {said}", h.entry);
+            out.add(&own_text!("\n    ACL entry {}: {said}", shown(&h.entry)));
         }
     }
     for o in owed.iter().filter(|o| o.did == did) {
         let keys: Vec<&str> = o.revoked.iter().map(|k| k.key_id.as_str()).collect();
-        out += &format!(
+        out.add(&own_text!(
             "\n  revoked:    {} ({}): its holders are still to be told",
-            keys.join(", "),
+            shown(&keys.join(", ")),
             when(u64::try_from(o.at).unwrap_or_default())
-        );
+        ));
     }
     out
 }
@@ -196,11 +196,9 @@ pub async fn run_list(config_path: Option<PathBuf>, did: Option<String>) -> CliR
     let owed: Vec<OwedRevocation> = owed.rows.into_iter().map(|(o, _)| o).collect();
     for r in &records {
         let changes = held_change::changes(&stores.webvh, &r.did).await?;
-        print_own(&format!(
-            "{}{}",
-            describe(r),
-            describe_revocations(&r.did, &changes, &owed)
-        ));
+        let mut text = describe(r);
+        text.add(&describe_revocations(&r.did, &changes, &owed));
+        print_own(&text);
     }
     Ok(())
 }
