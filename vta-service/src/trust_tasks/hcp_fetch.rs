@@ -907,9 +907,20 @@ pub(crate) async fn handle_issued_answer(
         grant_id: GrantId::new(grant_id.as_str()),
         at: std::time::SystemTime::now(),
     };
-    if let Err(e) = state.hcp.stores.replace_fetched(&read, &acked).await {
-        tracing::warn!(error = %e, "a grant acknowledgement not recorded");
-        return silence();
+    #[cfg(test)]
+    test_seam::meanwhile(thread).await;
+    // Audited only when this is what ended the push: where a refusal or
+    // another copy of the acknowledgement was recorded first, that one stands.
+    match state.hcp.stores.replace_fetched(&read, &acked).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(id = %doc.id, "a grant acknowledgement for a push that already ended");
+            return silence();
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "a grant acknowledgement not recorded");
+            return silence();
+        }
     }
     vta_audit::record_with_detail_best_effort(
         &state.audit_sink,
@@ -927,7 +938,9 @@ pub(crate) async fn handle_issued_answer(
 
 /// The site's `trust-task-error` on a grant push's thread: a non-retryable
 /// one (`hcp/grants/issued:unknownRequest`) ends the push; a retryable one
-/// leaves it to be retried. Honoured only from the VID the push went to.
+/// leaves it to be retried. Honoured only from the VID the push went to, and
+/// only with that VID's proof (`error_is_proven`): without one the push goes on
+/// until it is acknowledged or its hour ends, and the grant stays.
 /// `true` when the error answered a push, so the spine consumes it.
 pub(crate) async fn error(state: &AppState, sender: &str, doc: &Value) -> bool {
     let Some(thread) = doc.get("threadId").and_then(Value::as_str) else {
@@ -950,6 +963,11 @@ pub(crate) async fn error(state: &AppState, sender: &str, doc: &Value) -> bool {
     if retryable || code == "unavailable" || !read.record.owed() {
         return true;
     }
+    if !super::super::error_is_proven(state, sender, doc).await {
+        return true;
+    }
+    #[cfg(test)]
+    test_seam::meanwhile(thread).await;
     tracing::warn!(
         code,
         site = read.record.key.issuer.as_str(),
@@ -964,8 +982,15 @@ pub(crate) async fn error(state: &AppState, sender: &str, doc: &Value) -> bool {
         thread: thread.to_owned(),
         at: std::time::SystemTime::now(),
     };
-    if let Err(e) = state.hcp.stores.replace_fetched(&read, &refused).await {
-        tracing::warn!(error = %e, "a grant push refusal not recorded");
+    // Only the refusal that ended the push revokes: where the site took the
+    // grant while this error's proof was checked, the grant is in use.
+    match state.hcp.stores.replace_fetched(&read, &refused).await {
+        Ok(true) => {}
+        Ok(false) => return true,
+        Err(e) => {
+            tracing::warn!(error = %e, "a grant push refusal not recorded");
+            return true;
+        }
     }
     // `hcp/grants/issued:unknownRequest`: "The provider stops pushing and
     // SHOULD revoke the grant, since no client is using it." Any other
@@ -1039,9 +1064,34 @@ async fn revoke_refused_push(state: &AppState, site: &Vid, grant_id: &GrantId) {
 pub(crate) mod test_seam {
     use serde_json::Value;
     use std::collections::HashMap;
+    use std::pin::Pin;
     use std::sync::{Arc, LazyLock, Mutex};
 
     type Answer = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+    type Event = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// What happens while an answer on a push's thread is being handled.
+    static MEANWHILE: LazyLock<Mutex<HashMap<String, Event>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// Have `event` happen, once, after the next answer on `thread` was checked
+    /// and before it is recorded.
+    pub(crate) fn have_happen_meanwhile(
+        thread: &str,
+        event: impl Future<Output = ()> + Send + 'static,
+    ) {
+        MEANWHILE
+            .lock()
+            .unwrap()
+            .insert(thread.to_string(), Box::pin(event));
+    }
+
+    pub(super) async fn meanwhile(thread: &str) {
+        let event = MEANWHILE.lock().unwrap().remove(thread);
+        if let Some(event) = event {
+            event.await;
+        }
+    }
 
     static SITES: LazyLock<Mutex<HashMap<String, Answer>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));

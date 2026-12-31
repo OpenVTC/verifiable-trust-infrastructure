@@ -856,6 +856,8 @@ mod upgrade_tests {
             let _ = self.0.dispatch(type_uri, payload);
             if type_uri == crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
                 || type_uri == crate::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1
+                || type_uri == crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5
+                || type_uri == crate::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1
             {
                 return Err(crate::error::VtaError::UnsupportedTaskType {
                     type_uri: type_uri.to_string(),
@@ -932,6 +934,18 @@ mod upgrade_tests {
         let mut posture = super::PostureRequest::new("did:webvh:scid:h.example", "classical");
         posture.acknowledge_holder_break = true;
         let _ = client.set_did_posture(&posture).await;
+        let did = "did:webvh:scid:h.example";
+        let update = crate::protocols::did_management::update::UpdateDidWebvhBody {
+            scid_also_known_as: Some(true),
+            acknowledge_holder_break: Some(true),
+            ..Default::default()
+        };
+        let _ = client.update_did_webvh_by_did(did, update).await;
+        let rotate = crate::protocols::did_management::update::RotateDidWebvhKeysBody {
+            acknowledge_holder_break: Some(true),
+            ..Default::default()
+        };
+        let _ = client.rotate_did_webvh_keys_by_did(did, rotate).await;
 
         let seen = sink.0.recorded();
         let uris: Vec<&str> = seen.iter().map(|(u, _)| u.as_str()).collect();
@@ -942,6 +956,10 @@ mod upgrade_tests {
                 crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
                 crate::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1,
                 crate::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+                crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+                crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
+                crate::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
+                crate::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
             ]
         );
         for (i, (_, payload)) in seen.iter().enumerate() {

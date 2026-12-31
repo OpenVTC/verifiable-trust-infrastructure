@@ -42,7 +42,7 @@ export const KIND_OPERATOR_WRITE = "operator.offlineWrite";
  * document type (payload `{command, dids, host, at}`), never a task anybody
  * sends.
  */
-export const OPERATOR_OFFLINE_WRITE_URI = "https://trusttasks.org/spec/vtc/operator/offline-write/0.2";
+export const OPERATOR_OFFLINE_WRITE_URI = "https://trusttasks.org/spec/vtc/operator/offline-write/0.3";
 
 /** The `typeUri` the boot-time ACL migration's acknowledge item is recorded under. */
 export const OPERATOR_ACL_MIGRATION_URI = "urn:openvtc:vtc:operator:acl-migration";
@@ -202,7 +202,7 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmTqKd5UoQZfTy7giJU9KFWFyhUbqxAtr5XWoUB9BLncBL",
   // An operator's offline write, raised for acknowledgement (VTI-VTC-023).
   [pinKey(KIND_OPERATOR_WRITE, OPERATOR_OFFLINE_WRITE_URI)]:
-    "zQmaFWSdUF1Ais5qw1yGuSM6oxkarq9VQ4ZKd52ikKXiRcR",
+    "zQmW1XdJcCdwM5caRgmG8ACMPNRREm8XF3krrheoCRYAnmD",
   [pinKey(KIND_OPERATOR_WRITE, OPERATOR_ACL_MIGRATION_URI)]:
     "zQmcx336K693LHuAKosCP9avuLZWauw1vome6VBxWBFDiqK",
   // Custom administrative roles (`vtc-admin-roles.md` §6.2).

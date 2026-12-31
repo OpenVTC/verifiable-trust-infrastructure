@@ -536,17 +536,7 @@ impl From<CheckError> for AppError {
     }
 }
 
-/// Whether a holder outside this VTA can hold a key of `role`: never an
-/// `attestation` or `update` key, which never leave the VTA (CONVENTIONS
-/// §5.5, `ExportPolicy::never_exportable`), so a change to one strands
-/// nobody.
-pub fn holder_may_hold(role: vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole) -> bool {
-    !vta_key_roles::role_keys::ExportPolicy::of(
-        role,
-        vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
-    )
-    .never_exportable
-}
+pub use crate::operations::dids::role_keys::holder_may_hold;
 
 /// The verification methods of `document` as `(absolute id, key material)`.
 fn methods(document: &Value, did: &str) -> Vec<(String, String)> {

@@ -166,7 +166,8 @@ Nothing acts on an election while an import runs. It waits until what is under w
 a ticket or an election being created, and from then until it completes the community issues no
 ticket, states no count, and creates, closes, cancels and certifies no election. Where the backup
 holds other keys than the service runs with, this lasts until the restart: until then the service
-would register an election under its earlier voting key.
+would register an election under its earlier voting key. No backup can be exported from the
+community while an import runs, or after one that did not complete.
 
 **If the ballot box lost data too**, or was itself restored from a backup, it cannot say what it
 held. The community then creates the election as a new one and issues its tickets again, and a
@@ -204,7 +205,9 @@ host, as the user the service runs as:
 
 `vtc admin import-backup` makes the checks the service's own import makes, closes ticket issuance
 on the same elections, and writes the same audit entries, with `system:offline-backup-import` as
-the actor. It needs what the service needs to start: its configuration, its data directory and its
+the actor. It also raises an item in the action list that every administrator of the restored
+community is asked to acknowledge (VTI-VTC-023), since nobody approved the import there. It needs
+what the service needs to start: its configuration, its data directory and its
 secret store. It asks for no step-up, since whoever holds those already holds the community. Keep
 the backup file until it has completed.
 

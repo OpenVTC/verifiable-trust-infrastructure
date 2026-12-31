@@ -731,7 +731,7 @@ fn sample_storage_facts_v2() -> serde_json::Value {
 }
 
 /// An operator's offline write as an acknowledge item names it: the record
-/// type `vtc/operator/offline-write/0.2`, with the record as its payload.
+/// type `vtc/operator/offline-write/0.3`, with the record as its payload.
 /// A replaced custom role, as `crate::acl::roles` stores it.
 fn sample_role() -> crate::acl::roles::RoleDefinition {
     crate::acl::roles::RoleDefinition {
@@ -1325,7 +1325,7 @@ fn table() -> Vec<Conformance> {
         ),
         // ─── the action list (`crate::admin_actions`) ────────────────
         // `_shared/0.3` Actions: an approval, a cooling-off in the schema's own
-        // terms, and an operator's offline write (`offline-write/0.2`).
+        // terms, and an operator's offline write (`offline-write/0.3`).
         checked!(
             s::admin::actions::list::v0_3::Payload,
             s::admin::actions::list::v0_3::Response,

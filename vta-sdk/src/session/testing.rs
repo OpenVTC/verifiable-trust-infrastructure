@@ -34,8 +34,8 @@ impl InMemorySessionBackend {
 }
 
 impl SessionBackend for InMemorySessionBackend {
-    fn load(&self, key: &str) -> Option<String> {
-        self.data.lock().unwrap().get(key).cloned()
+    fn load(&self, key: &str) -> Option<zeroize::Zeroizing<String>> {
+        self.data.lock().unwrap().get(key).cloned().map(Into::into)
     }
 
     fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>> {

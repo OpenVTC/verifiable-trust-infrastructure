@@ -280,6 +280,16 @@ A new election is recorded and registered **remote first**:
 (`ballotBoxRefused`); no answer leaves it `pendingRegistration`, and the community's own sweeper
 is the one retry owner, with a capped backoff. No ticket is issued before registration.
 
+A **binding** election that is approved while its ballot box does not answer is not lost. Its
+action stays open with its approvals, and the community asks the ballot box again by itself:
+after 30 seconds, then at growing intervals up to an hour (the sweeper looks once a minute). The
+action says what it waits for and when the next attempt is. Every attempt repeats every check of
+the first one: the approvals must still count and suffice, the ballot box must still be trusted,
+and the election's times must still hold. If an approval no longer counts, the action waits for
+another approver instead. The election keeps its identifier throughout, so it is created at most
+once. The requester can cancel the action, and it ends at its normal expiry. Any other refusal,
+the ballot box's own among them, ends it `failed`.
+
 ### The crowd floor
 
 An election created under `create/0.6` is held to a **crowd floor** for as long as it runs: with

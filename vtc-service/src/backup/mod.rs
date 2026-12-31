@@ -295,14 +295,35 @@ pub async fn import_backup(
     import_backup_for(state, secret_store, envelope, password, confirm, None).await
 }
 
-/// [`import_backup`], audited as `actor`'s before the import counts as complete.
+/// Who imports a backup into a community that keeps a record of it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ImportedBy<'a> {
+    /// The administrator who signed the request, by DID.
+    Administrator(&'a str),
+    /// Whoever ran `vtc admin import-backup` on the host, where nobody signs.
+    Operator,
+}
+
+impl ImportedBy<'_> {
+    /// Who the audit log names.
+    fn audited_as(&self) -> &str {
+        match self {
+            Self::Administrator(did) => did,
+            Self::Operator => "system:offline-backup-import",
+        }
+    }
+}
+
+/// [`import_backup`], recorded as `by`'s before the import counts as complete:
+/// audited, and an operator's also raised for the restored community's
+/// administrators to acknowledge (VTI-VTC-023).
 pub(crate) async fn import_backup_for(
     state: &AppState,
     secret_store: &dyn SecretStore,
     envelope: &BackupEnvelope,
     password: &str,
     confirm: bool,
-    actor: Option<&str>,
+    by: Option<ImportedBy<'_>>,
 ) -> Result<ImportResult, TaskError> {
     // One restore at a time: a second would clear what the first replays, and take down the
     // sentinel the first still needs.
@@ -317,7 +338,7 @@ pub(crate) async fn import_backup_for(
     } else {
         None
     };
-    let done = import(state, secret_store, envelope, password, confirm, actor).await;
+    let done = import(state, secret_store, envelope, password, confirm, by).await;
     if confirm && done.is_err() {
         config_copy::remove_if_untouched(&state.config.read().await.config_path);
     }
@@ -424,7 +445,7 @@ async fn import(
     envelope: &BackupEnvelope,
     password: &str,
     confirm: bool,
-    actor: Option<&str>,
+    by: Option<ImportedBy<'_>>,
 ) -> Result<ImportResult, TaskError> {
     let (running, secrets) = {
         let config = state.config.read().await;
@@ -570,10 +591,10 @@ async fn import(
         }
     }
     // Before the sentinel goes too: a completed import is always in the audit log.
-    if let (Some(actor), Some(writer)) = (actor, state.audit_writer.as_ref()) {
+    if let (Some(by), Some(writer)) = (by, state.audit_writer.as_ref()) {
         writer
             .write(
-                actor,
+                by.audited_as(),
                 None,
                 vtc_audit::AuditEvent::BackupImported(vtc_audit::BackupData {
                     keyspace_count: counts.len() as u32,
@@ -581,6 +602,9 @@ async fn import(
                 }),
             )
             .await?;
+    }
+    if let Some(ImportedBy::Operator) = by {
+        raise_offline_import(state, &stamp, payload.config.vtc_did.clone().or(running)).await?;
     }
 
     // Done — clear the sentinel + flush. Only this import's own: another's says that its
@@ -704,6 +728,32 @@ const ELECTIONS_AFTER_IMPORT: &str = "Elections that could have issued tickets s
      election created after it is not in it, but its ballot box still holds it: to take it back, \
      create it again from the same manifest and identifier. It then issues no ticket either, and \
      can be cancelled.";
+
+/// Raise the import the operator ran on the host for every administrator of the
+/// restored community to acknowledge (VTI-VTC-023): it replaced the whole access
+/// list and nobody approved it there. `stamp` is this import's own, so each run
+/// of the command raises one item.
+///
+/// The record names the community and no entry of the list (`offline-write/0.3`
+/// Conformance item 3). Every administrator the restored list has is asked, so
+/// none is recorded by name.
+async fn raise_offline_import(
+    state: &AppState,
+    stamp: &str,
+    community: Option<String>,
+) -> Result<(), AppError> {
+    let write = crate::admin_actions::OperatorWrite {
+        marker: format!("import-backup:{stamp}"),
+        command: "vtc admin import-backup".into(),
+        action: "importBackup".into(),
+        dids: community.into_iter().collect(),
+        operator_host: gethostname::gethostname().to_string_lossy().into_owned(),
+        invoked_at: SystemTime::now(),
+        acknowledgers: None,
+    };
+    crate::admin_actions::raise_operator_item(state, &write).await?;
+    Ok(())
+}
 
 /// Close ticket issuance on every restored election that could have issued a ticket since the
 /// backup was taken, auditing each ([`crate::elections::Elections::close_issuance_after_restore`]).

@@ -232,6 +232,7 @@ async fn raise(state: &AppState, spec: QueueSpec) -> Result<Option<String>, AppE
         consent_waived: false,
         queue_key: Some(spec.key.clone()),
         landed_now: None,
+        ballot_box_wait: None,
     };
     {
         let _guard = ACTION_LOCK.lock().await;

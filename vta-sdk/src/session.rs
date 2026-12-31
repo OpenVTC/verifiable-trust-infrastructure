@@ -420,7 +420,10 @@ impl std::fmt::Debug for TokenResult {
 /// and cached tokens.
 pub trait SessionBackend: Send + Sync {
     /// Load a session by key. Returns `None` if not found.
-    fn load(&self, key: &str) -> Option<String>;
+    ///
+    /// The session holds a private key, so the copy handed out is zeroized when
+    /// it drops. Read it into the `Zeroizing` at once, and keep no other copy.
+    fn load(&self, key: &str) -> Option<zeroize::Zeroizing<String>>;
     /// Store a session. The value is JSON-serialized session data.
     fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>>;
     /// Remove a session by key.
@@ -505,7 +508,7 @@ impl SessionStore {
     }
 
     fn save_session(&self, key: &str, session: &Session) -> Result<(), Box<dyn std::error::Error>> {
-        let json = serde_json::to_string(session)?;
+        let json = zeroize::Zeroizing::new(serde_json::to_string(session)?);
         self.backend.save(key, &json)
     }
 

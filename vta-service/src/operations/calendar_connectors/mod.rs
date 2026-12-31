@@ -107,6 +107,12 @@ pub fn now() -> SystemTime {
 /// Serializes every read-modify-write of a connector record.
 static WRITE_LOCK: Mutex<()> = Mutex::const_new(());
 
+/// Keep every other writer of a connector record waiting, as a test's own change to one has to.
+#[cfg(test)]
+pub(crate) async fn hold_writes() -> tokio::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().await
+}
+
 /// One pass at a time per connector: the sweeper and a task's kick must not both delete a
 /// calendar or write the same entry.
 static PASSES: LazyLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> =
@@ -2479,6 +2485,17 @@ pub async fn begin_remove(
     now: SystemTime,
 ) -> Result<Connector, Refusal> {
     let id = str_of(p, "connectorId").unwrap_or_default();
+    let c = visible_one(state, auth, id).await?;
+    if c.state == ConnectorState::Removing {
+        return Ok(c);
+    }
+    // Busy time stops counting at once; an open device authorization is no longer polled.
+    state.calendar_ks.remove(busy_key(id)).await?;
+    erase(state, &auth_key(id)).await?;
+    erase(state, &device_key(id)).await?;
+    let _g = WRITE_LOCK.lock().await;
+    // As it is now, never as read above: what was changed since is removed with it, and a
+    // connector removed since is not brought back.
     let mut c = visible_one(state, auth, id).await?;
     if c.state == ConnectorState::Removing {
         return Ok(c);
@@ -2491,12 +2508,7 @@ pub async fn begin_remove(
     c.updated_at = now;
     c.next_attempt_at = None;
     c.attempts = 0;
-    // Busy time stops counting at once; an open device authorization is no longer polled.
-    state.calendar_ks.remove(busy_key(id)).await?;
-    erase(state, &auth_key(id)).await?;
-    erase(state, &device_key(id)).await?;
     c.device = None;
-    let _g = WRITE_LOCK.lock().await;
     put(&state.calendar_ks, &c).await?;
     drop(_g);
     audit(state, "calendar.connector.remove", &auth.did, &c, "").await;

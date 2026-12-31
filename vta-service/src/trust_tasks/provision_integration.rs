@@ -28,7 +28,7 @@ use crate::auth::AuthClaims;
 use crate::operations::provision_integration::{
     AmbiguousContext, ProvisionIntegrationDeps, ProvisionIntegrationParams,
     ensure_target_context_or_create, infer_target_context,
-    provision_integration as provision_integration_op,
+    provision_integration as provision_integration_op, require_claim_window,
 };
 use crate::server::AppState;
 
@@ -167,6 +167,11 @@ pub(super) async fn handle_request(
             Err(e) => return app_error_to_reject(&doc, e),
         },
     };
+
+    // Before the context is created: a refusal leaves nothing behind.
+    if let Err(e) = require_claim_window(&deps, auth, &verified, &context).await {
+        return app_error_to_reject(&doc, e);
+    }
 
     // `create_context: true` — create the target context inline if it
     // doesn't exist. Hits the super-admin gate inside

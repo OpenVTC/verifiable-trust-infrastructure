@@ -8,7 +8,7 @@
 //! an HTTPS answer only when it is; the fake does not check the request's proof,
 //! it records who each document was from.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::Router;
 use axum::extract::State;
@@ -24,7 +24,15 @@ use vti_oidc_provider::config::VtcConfig;
 use vti_oidc_provider::store::ProviderStore;
 use vti_oidc_provider::vtc::{ClientSource, ContinuityStore, VtcMembers, VtcSettings};
 
-const SERVICE_DID: &str = "did:webvh:QmSCID:signin.example.org";
+/// The provider's service DID: a `did:key` of the seed `[1; 32]`, which resolves with no
+/// network. Which key signs is read from its document.
+static SERVICE_DID: LazyLock<String> = LazyLock::new(|| format!("did:key:{}", service_key()));
+
+fn service_key() -> String {
+    let public = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+    vta_sdk::did_key::ed25519_multibase_pubkey(public.as_bytes())
+}
+
 // The community `FakeVtc::classical` signs as: a `did:key`, which the client checks with no resolver.
 const VTC_DID: &str = CLASSICAL_DID;
 const ALICE: &str = "did:webvh:QmAlice:people.example.org:alice";
@@ -44,6 +52,7 @@ struct Fake {
     list_calls: usize,
     audit_allowed: bool,
     issuers: Vec<String>,
+    signers: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -80,6 +89,8 @@ fn row(did: &str, role: &str, n: usize) -> Value {
 /// The answer to `doc`: a status and an unsigned document, or `None` for a
 /// plain-text outage. Kept free of `.await` so the lock is never held across one.
 fn answer(f: &mut Fake, vtc: &FakeVtc, doc: &Value) -> Option<(StatusCode, Value)> {
+    let signer = &doc["proof"]["verificationMethod"];
+    f.signers.push(signer.as_str().unwrap_or_default().into());
     f.issuers
         .push(doc["issuer"].as_str().unwrap_or_default().to_string());
     let thread = doc["id"].as_str().unwrap_or_default();
@@ -187,6 +198,7 @@ async fn serve(members: &[(&str, &str)], page: usize) -> (String, Shared) {
         list_calls: 0,
         audit_allowed: false,
         issuers: Vec::new(),
+        signers: Vec::new(),
     }));
     let app = Router::new()
         .route("/v1/trust-tasks", post(trust_tasks))
@@ -202,15 +214,17 @@ fn bundle() -> DidSecretsBundle {
         let mut bytes = kt.multicodec_private().to_vec();
         bytes.extend_from_slice(&[b; 32]);
         SecretEntry {
-            key_id: format!("{SERVICE_DID}#{frag}"),
+            key_id: format!("{}#{frag}", *SERVICE_DID),
             key_type: kt,
             private_key_multibase: multibase::encode(multibase::Base::Base58Btc, bytes),
         }
     };
     DidSecretsBundle {
-        did: SERVICE_DID.into(),
+        did: SERVICE_DID.clone(),
         secrets: vec![
-            entry("key-0", KeyType::Ed25519, 1),
+            // Named as a signing key often is, but not in the DID's document.
+            entry("key-0", KeyType::Ed25519, 5),
+            entry(&service_key(), KeyType::Ed25519, 1),
             entry("key-1", KeyType::X25519, 2),
             entry("id-token-es256", KeyType::P256, 3),
             entry("id-token-eddsa", KeyType::Ed25519, 4),
@@ -283,7 +297,11 @@ async fn a_member_signs_in_as_the_providers_own_did_and_no_roster_field_leaks() 
     );
     // The documents were signed as the provider's service DID (note §3).
     let issuers = fake.lock().unwrap().issuers.clone();
-    assert!(issuers.iter().all(|i| i == SERVICE_DID), "{issuers:?}");
+    assert!(issuers.iter().all(|i| *i == *SERVICE_DID), "{issuers:?}");
+    // With the key that DID's document lists, not the held one called `#key-0`.
+    let signers = fake.lock().unwrap().signers.clone();
+    let listed = format!("{}#{}", *SERVICE_DID, service_key());
+    assert!(signers.iter().all(|s| *s == listed), "{signers:?}");
     // Neither the label nor the extensions are anywhere a claim or log could read.
     let shown = format!("{decision:?} {:?}", a.members);
     assert!(!shown.contains("SECRET"), "{shown}");

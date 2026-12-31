@@ -72,17 +72,18 @@ impl SessionIdentity {
     }
 
     /// The key that signs a document posted over HTTPS: the `did:key` itself,
-    /// or, for a bundle, the Ed25519 key that the identity's own DID document
-    /// lists first under `authentication` or, at key level 2 or 3, binds first
-    /// to `operational` (VTI-KEY-087). Where the document lists several, its
-    /// order decides. The document is resolved through the process's shared DID
+    /// or, for a bundle, the first key that the identity's own DID document
+    /// lists under `authentication` or, at key level 2 or 3, binds to
+    /// `operational` (VTI-KEY-087) and that the bundle holds as an Ed25519 key.
+    /// Where it holds several, the document's order decides. The document is resolved
+    /// through the process's shared DID
     /// resolver; [`Self::holder_key_in`] takes it from the caller.
     ///
     /// # Errors
     ///
     /// [`VtcError::Signing`] when the identity's DID document cannot be read,
-    /// or the bundle does not hold that key: another key the document lists is
-    /// never used in its place.
+    /// or the bundle holds none of those keys: a key the document does not list
+    /// for this is never used in their place.
     pub async fn holder_key(&self) -> Result<HolderKey, VtcError> {
         let signing =
             |e: vta_sdk::trust_task_sign::TrustTaskSignError| VtcError::Signing(e.to_string());
@@ -144,14 +145,17 @@ impl SessionIdentity {
 ///
 /// The rule is the first key `document` lists under `authentication` (a signed
 /// request is an authentication, VTI-KEY-022) or, when the document separates
-/// its keys by role (key level 2 or 3), the first bound to `operational`
-/// (VTI-KEY-087). The key's fragment is never consulted: a persona whose keys
-/// are named by role, or by their multibase, is chosen the same as one whose
+/// its keys by role (key level 2 or 3), binds to `operational` (VTI-KEY-087),
+/// that the bundle holds as an Ed25519 key. A listed key it does not hold is
+/// passed over, and so is one marked as revoked or expired: a rotation publishes
+/// the old key and the new, and an ML-DSA key may stand first. The VTC accepts
+/// an Ed25519 key so listed, unless the DID declares the `pq` posture. The key's
+/// fragment is never consulted: a persona whose keys are named by role, or by their multibase, is chosen the same as one whose
 /// signing key is `#key-0`, and a key the document lists under no relationship
 /// (an ID-token key) is never taken.
 ///
 /// Refused, never guessed: a document that is not the bundle's DID's, a bundle
-/// that does not hold that key as an Ed25519 key, and a `keyRoles` or
+/// that holds no such key, and a `keyRoles` or
 /// `keyAssurance` that cannot be read.
 fn select_holder_key(
     bundle: &DidSecretsBundle,
@@ -663,6 +667,48 @@ mod tests {
             entry("b", KeyType::Ed25519),
         ]);
         assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#b"));
+    }
+
+    /// A rotation publishes the old key and the new one together. A bundle that
+    /// holds only the new one signs with it, though the old is listed first.
+    #[test]
+    fn during_a_rotation_the_held_authentication_key_signs() {
+        let document = serde_json::json!({ "id": DID, "authentication": ["#old", "#new"] });
+        let held = bundle(vec![entry("new", KeyType::Ed25519)]);
+        assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#new"));
+    }
+
+    /// The same at level 2, where only `operational` keys are looked through:
+    /// the held attestation key, listed for authentication too, is not taken.
+    #[test]
+    fn during_a_rotation_the_held_operational_key_signs() {
+        let document = serde_json::json!({
+            "id": DID,
+            "keyAssurance": { "level": 2 },
+            "authentication": ["#att", "#old", "#new"],
+            "keyRoles": { "attestation": ["#att"], "operational": ["#old", "#new"] },
+        });
+        let held = bundle(vec![
+            entry("att", KeyType::Ed25519),
+            entry("new", KeyType::Ed25519),
+        ]);
+        assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#new"));
+        let neither = bundle(vec![entry("att", KeyType::Ed25519)]);
+        assert!(chosen(&neither, &document).is_err());
+    }
+
+    /// A hybrid identity that lists its ML-DSA key first signs with its Ed25519
+    /// key.
+    #[test]
+    fn a_listed_ml_dsa_key_is_passed_over_for_the_ed25519_key() {
+        let document = serde_json::json!({ "id": DID, "authentication": ["#pq", "#ed"] });
+        let held = bundle(vec![
+            entry("pq", KeyType::MlDsa44),
+            entry("ed", KeyType::Ed25519),
+        ]);
+        assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#ed"));
+        let only_pq = bundle(vec![entry("pq", KeyType::MlDsa44)]);
+        assert!(chosen(&only_pq, &document).is_err());
     }
 
     /// Refused, not guessed: nothing listed, a document that is not the

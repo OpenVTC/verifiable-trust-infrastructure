@@ -64,6 +64,7 @@ const KNOWN: &[&str] = &[
     // operator.offlineWrite
     "zQmaFWSdUF1Ais5qw1yGuSM6oxkarq9VQ4ZKd52ikKXiRcR",
     "zQmcx336K693LHuAKosCP9avuLZWauw1vome6VBxWBFDiqK",
+    "zQmW1XdJcCdwM5caRgmG8ACMPNRREm8XF3krrheoCRYAnmD",
     // acl.role.define
     "zQmf6erEaANYgarV9c8frmZSZ8R5XuomNdXxGNQ8FAZ2QUh",
     // acl.role.delete
