@@ -1169,6 +1169,55 @@ pub async fn store_mirrored_record(
     Ok(record)
 }
 
+/// Store a record the primary holds **at or below the mirror's watermark** and the mirror
+/// lacks, or holds at an earlier version; whether it was stored. [`store_mirrored_record`]
+/// is for everything above.
+///
+/// The watermark does not move. Nothing goes backwards either: a record held at this version
+/// or a later one stays as it is (`false`), and a version another record already has here is
+/// refused, since a room never gives one version to two records and a primary that does has
+/// gone back.
+pub async fn fill_mirrored_record(
+    rooms: &KeyspaceHandle,
+    records: &KeyspaceHandle,
+    room_id: &str,
+    record: Record,
+    now: u64,
+) -> Result<bool, AppError> {
+    let room = get_room(rooms, room_id).await?;
+    if !room.is_mirror() {
+        return Err(AppError::Validation(format!(
+            "room `{room_id}` is primaried here; a mirrored record has no meaning on a primary"
+        )));
+    }
+    let version = record.version;
+    if version == 0 || version > room.watermark() {
+        return Err(AppError::Validation(format!(
+            "record `{}` at version {version} is not below this mirror's watermark {}",
+            record.key,
+            room.watermark()
+        )));
+    }
+    let existing = match get_record(records, room_id, &record.key).await {
+        Ok(held) if held.version >= version => return Ok(false),
+        Ok(held) => Some(held),
+        Err(AppError::NotFound(_)) => None,
+        Err(e) => return Err(e),
+    };
+    let order = RecordOrder::OldestFirst;
+    let (above, below) = (Some(version - 1), version.checked_add(1));
+    let there = index::page(records, room_id, None, above, below, order, 1).await?;
+    if let Some(other) = there.first() {
+        return Err(AppError::Conflict(format!(
+            "record `{}` arrived at version {version}, which `{}` has on this mirror",
+            record.key, other.key
+        )));
+    }
+    write_record(records, room_id, existing.as_ref(), &record).await?;
+    take_version(rooms, room_id, version, now).await?;
+    Ok(true)
+}
+
 /// [`get_record`], with the row's stored bytes for a conditional write; `None` when absent.
 async fn get_record_with_bytes(
     records: &KeyspaceHandle,
@@ -3736,6 +3785,50 @@ mod tests {
             matches!(err, AppError::Conflict(ref m) if m.contains("backwards")),
             "got {err:?}"
         );
+    }
+
+    /// What a mirror lacks below its watermark can be added, and nothing it holds is replaced
+    /// by something older or by another record's version.
+    #[tokio::test]
+    async fn a_mirror_takes_a_record_it_lacks_below_its_watermark() {
+        let (_d, rooms, records) = open().await;
+        create_room(&rooms, &mirror("r1", Visibility::Open))
+            .await
+            .unwrap();
+        let at = |key: &str, version| Record {
+            version,
+            ..open_record(key)
+        };
+        for (key, version) in [("k1", 3), ("k2", 42)] {
+            store_mirrored_record(&rooms, &records, "r1", at(key, version), 10)
+                .await
+                .unwrap();
+        }
+        let fill = |r| fill_mirrored_record(&rooms, &records, "r1", r, 11);
+        assert!(fill(at("k3", 41)).await.unwrap(), "missing");
+        assert!(fill(at("k1", 40)).await.unwrap(), "held at an earlier one");
+        assert!(!fill(at("k1", 39)).await.unwrap(), "held at a later one");
+        assert!(!fill(at("k2", 42)).await.unwrap(), "held");
+        assert!(matches!(
+            fill(at("k4", 41)).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(matches!(
+            fill(at("k4", 43)).await,
+            Err(AppError::Validation(_))
+        ));
+        let held = list_records_page(&records, "r1", None, None, None, None)
+            .await
+            .unwrap();
+        let held: Vec<_> = held.records.iter().map(|r| (&*r.key, r.version)).collect();
+        assert_eq!(held, [("k1", 40), ("k3", 41), ("k2", 42)]);
+        assert_eq!(get_room(&rooms, "r1").await.unwrap().watermark(), 42);
+
+        create_room(&rooms, &room("r2", Visibility::Open))
+            .await
+            .unwrap();
+        let primary = fill_mirrored_record(&rooms, &records, "r2", at("k1", 1), 11).await;
+        assert!(matches!(primary, Err(AppError::Validation(_))));
     }
 
     /// A "mirrored" record on a primary would carry a version its own counter
