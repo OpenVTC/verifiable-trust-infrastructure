@@ -4499,6 +4499,7 @@ pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_5: &str = spec_uri!(
 
 /// `vta/pcs/vote-encrypted/0.6` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_5`] over the voting/_shared/0.5
 /// manifest or its projection.
+#[allow(deprecated)] // superseded by vta/pcs/vote-encrypted/0.7, which this VTA does not serve yet
 pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_6: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::vote_encrypted::v0_6::Payload,
