@@ -358,10 +358,11 @@ pnm did-mgmt role-keys retire --did <did> operational --key <old key id> --ackno
 old one. The service cannot take the key before it is published, so the VTA asks
 for the acknowledgement here too. Let the service take it right after. After each
 change, give the new log to whoever serves it. `retire` takes the old key out of
-the role and the document. The VTA cannot see which key the service uses, so without `--acknowledge-holder-break` it refuses a DID whose keys
-are held elsewhere (`vta/dids:heldElsewhere`), and `pnm` says what to do first.
-With the flag, `pnm` asks whether the service already uses the new key and sends
-your answer as the reason. In a script, give it with the flag:
+the role and the document. The VTA cannot see which key the service uses, so
+without `--acknowledge-holder-break` it refuses a DID whose keys are held
+elsewhere (`vta/dids:heldElsewhere`), and `pnm` says what to do first. With the
+flag, `pnm` asks whether the service already uses the new key and sends your
+answer as the reason. In a script, give it with the flag:
 `--acknowledge-holder-break=switched` or `=not-switched`.
 
 Retire the old `operational` key as soon as the service runs with the new one.
