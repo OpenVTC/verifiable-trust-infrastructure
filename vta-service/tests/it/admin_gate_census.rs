@@ -157,6 +157,12 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         "new keys for a document",
     ),
     (
+        "operations/did_webvh/witnesses/mod.rs",
+        2,
+        0,
+        "the list of witnesses: the super-administrator's. A witness on it changes no DID until an update names it",
+    ),
+    (
         "operations/dids/primary.rs",
         1,
         0,
