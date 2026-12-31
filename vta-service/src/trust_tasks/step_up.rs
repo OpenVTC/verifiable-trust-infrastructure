@@ -68,6 +68,7 @@ use crate::auth::AuthClaims;
 use crate::auth::session::{now_epoch, update_session_with};
 use crate::operations::passkey_login::{VtaVmResolver, verify_passkey_login};
 use crate::server::AppState;
+#[cfg(feature = "didcomm")]
 use vti_common::acl::get_acl_entry;
 use vti_common::auth::step_up::{
     ConsumeOutcome, PendingStepUp, consume_pending_step_up, get_pending_step_up,
