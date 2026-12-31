@@ -247,7 +247,7 @@ pub fn refuse_excess_witness_statements<'a>(
 ) -> Result<(), AppError> {
     let count = credentials
         .into_iter()
-        .filter(|c| is_witness_statement(c))
+        .filter(|c| claims_state_witnessed(c))
         .count();
     if count > MAX_WITNESS_STATEMENTS_PER_PRESENTATION {
         return Err(AppError::Validation(format!(
@@ -318,6 +318,25 @@ pub fn is_witness_statement(credential: &JsonValue) -> bool {
             .get("predicate")
             .and_then(JsonValue::as_str)
             == Some(dtg_credentials::WITNESSED_V1)
+}
+
+/// Whether the claims of a verified presentation state the `witnessed/1`
+/// predicate, wherever a criterion's query could read it: beside the claims, or
+/// in the subject (or one of the subjects) under `credentialSubject`.
+///
+/// For claims narrowed to the credential's subject, where [`is_witness_statement`]
+/// does not serve: a `type` or a `credentialSubject` found there is a claim like
+/// any other and says nothing about what the credential is.
+pub(crate) fn claims_state_witnessed(claims: &JsonValue) -> bool {
+    let states = |v: &JsonValue| {
+        v.get("predicate").and_then(JsonValue::as_str) == Some(dtg_credentials::WITNESSED_V1)
+    };
+    states(claims)
+        || match claims.get("credentialSubject") {
+            Some(JsonValue::Array(subjects)) => subjects.iter().any(states),
+            Some(subject) => states(subject),
+            None => false,
+        }
 }
 
 const STATEMENT_TYPE: &str = vta_sdk::protocols::members::STATEMENT_CREDENTIAL_TYPE;
@@ -1772,6 +1791,29 @@ mod tests {
             "credentialSubject": { "predicate": "dtg:witnessed" }
         })));
         assert!(!is_witness_statement(&json!({})));
+    }
+
+    /// Claims narrowed to a subject are read by the predicate alone, in every
+    /// place a query can read it from.
+    #[test]
+    fn claims_are_read_by_the_predicate_alone() {
+        let witnessed = json!({ "predicate": dtg_credentials::WITNESSED_V1 });
+        for claims in [
+            witnessed.clone(),
+            json!({ "predicate": dtg_credentials::WITNESSED_V1, "type": "Other" }),
+            json!({ "predicate": dtg_credentials::WITNESSED_V1, "credentialSubject": {} }),
+            json!({ "type": "Other", "credentialSubject": witnessed }),
+            json!({ "credentialSubject": [{}, witnessed] }),
+        ] {
+            assert!(claims_state_witnessed(&claims), "{claims}");
+        }
+        for claims in [
+            json!({}),
+            json!({ "predicate": dtg_credentials::ENDORSES_V1 }),
+            json!({ "credentialSubject": { "predicate": dtg_credentials::ENDORSES_V1 } }),
+        ] {
+            assert!(!claims_state_witnessed(&claims), "{claims}");
+        }
     }
 
     /// VTI-B128: a presentation may carry at most the cap of witness

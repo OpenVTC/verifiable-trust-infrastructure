@@ -941,6 +941,10 @@ pub fn presented_from_verified(
 /// criterion's query reads them, each counting only toward the criterion the
 /// session was opened for (`requirements_digest`).
 ///
+/// A VWC is left out: it counts only on the host's full verdict
+/// (`credentials::witness::assess`), and a wallet session carries no outcome
+/// evidence for one to rest on.
+///
 /// They are not bound to the applicant by a key — the wallet's holder key is
 /// not theirs (`wallet-session/start/0.1` consumer rule 10) — but by the
 /// session: the applicant opened it with a signed document, and nothing a
@@ -951,6 +955,7 @@ pub fn presented_from_wallet(
 ) -> Vec<PresentedCredential> {
     credentials
         .iter()
+        .filter(|c| !crate::credentials::witness::claims_state_witnessed(&c.claims))
         .filter_map(|c| {
             let format = match c.format.as_str() {
                 SD_JWT_VC_FORMAT => SD_JWT_VC_FORMAT,
