@@ -348,15 +348,17 @@ to ten minutes). A refusal is printed with its code. SDK:
 goes, so that it can always sign and read:
 
 ```sh
-pnm did-mgmt role-keys add --did <did> operational --key-type ed25519   # or: messaging --key-type x25519
+# Or: messaging --key-type x25519
+pnm did-mgmt role-keys add --did <did> operational --key-type ed25519 --acknowledge-holder-break
 # On the VTC host: `vtc keys request`, then `vtc keys refresh --take-newest`.
 pnm did-mgmt role-keys retire --did <did> operational --key <old key id> --acknowledge-holder-break
 ```
 
 `add` publishes the new key last in its role, so most senders go on using the
-old one. After each change, give the new log to whoever serves it. `retire` takes
-the old key out of the role and the document. The VTA cannot see which key the
-service uses, so without `--acknowledge-holder-break` it refuses a DID whose keys
+old one. The service cannot take the key before it is published, so the VTA asks
+for the acknowledgement here too. Let the service take it right after. After each
+change, give the new log to whoever serves it. `retire` takes the old key out of
+the role and the document. The VTA cannot see which key the service uses, so without `--acknowledge-holder-break` it refuses a DID whose keys
 are held elsewhere (`vta/dids:heldElsewhere`), and `pnm` says what to do first.
 With the flag, `pnm` asks whether the service already uses the new key and sends
 your answer as the reason. In a script, give it with the flag:

@@ -22,6 +22,16 @@ use crate::render::{
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
+/// `role-keys add --acknowledge-holder-break`'s long help.
+pub const ADD_HOLDER_BREAK_HELP: &str = "Needed when a service, such as a VTC, holds this DID's \
+    keys itself, outside the VTA, and the key is `operational` or `messaging`. Without it the VTA \
+    refuses, because the service does not have the new key and others may use it as soon as it is \
+    published.\n\nThe service cannot take the key before it is published. So first make sure that \
+    you can run commands at the service, then add the key, then let the service take it at once: \
+    for a VTC, `vtc keys request`, then `vtc keys refresh --take-newest`. Every use is \
+    audited.\n\nOn the mediator this VTA connects through it counts only for an ML-KEM-1024 key, \
+    and only while the hybrid profile is not advertised (VTI-KEY-231).";
+
 /// `role-keys retire --acknowledge-holder-break`'s long help.
 pub const RETIRE_HOLDER_BREAK_HELP: &str = "Retire the key although a service holds this DID's \
     keys outside the VTA. The VTA cannot see which key the service uses, so it asks for this even \
@@ -100,7 +110,9 @@ pub async fn cmd_role_key_add(
     approve: bool,
 ) -> Outcome {
     request.dry_run = true;
-    let answer = client.add_role_key(&request).await?;
+    let acknowledged = request.acknowledge_holder_break;
+    let refused = |e| explain(add_refusal(&e, acknowledged, &acknowledged_command()), e);
+    let answer = client.add_role_key(&request).await.map_err(refused)?;
     crate::tell!(
         "Adding a key to the {} role of {}:",
         shown(&request.role),
@@ -136,7 +148,7 @@ pub async fn cmd_role_key_add(
                     return Ok(());
                 }
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(refused(e).into()),
         }
     }
 }
@@ -289,13 +301,36 @@ fn print_changes(preview: &Value) {
 /// Where the VTA does not retire the key because a service holds it, print what
 /// to do; then hand `e` back for the usual rendering.
 fn explain_retire_refusal(e: VtaError, acknowledged: bool) -> VtaError {
-    if let Some(why) = retire_refusal(&e, acknowledged, &acknowledged_command()) {
+    let why = retire_refusal(&e, acknowledged, &acknowledged_command());
+    explain(why, e)
+}
+
+/// Print `why`, what to do about `e`, and hand `e` back.
+fn explain(why: Option<OwnText>, e: VtaError) -> VtaError {
+    if let Some(why) = why {
         let mut text = own_text!("{YELLOW}");
         text.add(&why);
         text.add(&own_text!("{RESET}"));
         eprint_own(&text);
     }
     e
+}
+
+/// Why the VTA does not add the key, and what to do before and after it.
+fn add_refusal(e: &VtaError, acknowledged: bool, command: &str) -> Option<OwnText> {
+    let overridable = did_raise::held_elsewhere(e).is_some_and(|h| h.overridable);
+    if !overridable {
+        return did_raise::holder_break_fix(e, acknowledged, command);
+    }
+    if acknowledged {
+        return None;
+    }
+    Some(own_text!(
+        "A service holds this DID's keys itself. It does not have the new key until you give it to \
+         it, and others may use the key as soon as it is published.\n  First make sure that you \
+         can run commands at the service. Then add the key:\n  {command}\n  Then let the service \
+         take it at once. For a VTC: `vtc keys request`, then `vtc keys refresh --take-newest`."
+    ))
 }
 
 /// Why the VTA does not retire the key, and what to do first.
@@ -349,6 +384,30 @@ mod tests {
         assert_eq!(
             with_statement(None, Some("yearly".into())).unwrap(),
             "yearly"
+        );
+    }
+
+    /// A refused addition gives the command to repeat and what to do after it,
+    /// and names the acknowledgement only where it helps.
+    #[test]
+    fn a_refused_addition_gives_the_command_and_what_follows() {
+        // As a VTA answers `keys/add/1.4`, which declares no code for it.
+        let held = |m: &str| VtaError::Conflict(format!("vta/dids:heldElsewhere: {m}"));
+        let why = add_refusal(&held("held"), false, "COMMAND").unwrap();
+        let then = why.find("vtc keys refresh --take-newest").unwrap();
+        assert!(why.find("COMMAND").unwrap() < then, "{why}");
+        assert!(add_refusal(&held("held"), true, "COMMAND").is_none());
+        let never = add_refusal(&held("(VTI-KEY-231)"), false, "COMMAND").unwrap();
+        assert!(!never.contains("COMMAND"), "{never}");
+        let other = VtaError::Conflict("another change is open".into());
+        assert!(add_refusal(&other, false, "COMMAND").is_none());
+
+        let argv = "pnm did-mgmt role-keys add --did did:webvh:x:h.example messaging --key-type \
+                    x25519 --yes";
+        let argv: Vec<String> = argv.split_whitespace().map(String::from).collect();
+        assert_eq!(
+            did_raise::rerun_acknowledged(&argv, "pnm", &["role-keys"]).unwrap(),
+            format!("{} --acknowledge-holder-break", argv.join(" "))
         );
     }
 

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use vti_specs::vta::dids;
 
 use super::VtaClient;
-use super::dids::{HOLDER_BREAK_MEMBER, OWN_KEY_CHANGE_TT_TIMEOUT};
+use super::dids::{HOLDER_BREAK_MEMBER, OWN_KEY_CHANGE_TT_TIMEOUT, holder_break_as_ext};
 use crate::error::VtaError;
 use crate::trust_tasks;
 
@@ -24,6 +24,9 @@ pub struct AddRoleKeyRequest {
     /// Apply the plan previewed under this id.
     pub preview_id: Option<String>,
     pub reason: Option<String>,
+    /// Add the key although a holder of the identity's keys outside the VTA
+    /// does not have it.
+    pub acknowledge_holder_break: bool,
 }
 
 impl AddRoleKeyRequest {
@@ -39,12 +42,18 @@ impl AddRoleKeyRequest {
             dry_run: false,
             preview_id: None,
             reason: None,
+            acknowledge_holder_break: false,
         }
     }
 
     fn payload(&self) -> Value {
         let mut p = json!({ "did": self.did, "role": self.role, "keyType": self.key_type });
         common(&mut p, self.dry_run, &self.preview_id, &self.reason);
+        if self.acknowledge_holder_break {
+            // 1.4 has no member for it.
+            p[HOLDER_BREAK_MEMBER] = json!(true);
+            p = holder_break_as_ext(p);
+        }
         p
     }
 }
@@ -227,7 +236,11 @@ mod tests {
             add.dry_run = dry_run;
             add.preview_id = preview_id.clone();
             add.reason = Some("replacing it".into());
-            serde_json::from_value::<dids::keys::add::v1_4::Payload>(add.payload()).unwrap();
+            assert!(add.payload().get("ext").is_none());
+            add.acknowledge_holder_break = true;
+            let p = add.payload();
+            assert_eq!(p["ext"]["org.openvtc.holder-break"]["acknowledge"], true);
+            serde_json::from_value::<dids::keys::add::v1_4::Payload>(p).unwrap();
 
             let mut retire = RetireRoleKeyRequest::new(
                 "did:webvh:Qm:c.example",
