@@ -1451,7 +1451,8 @@ pub async fn run_context_reprovision(
         eprintln!(
             "WARNING: this bundle will NOT contain {key}. The DID's document lists that key, but \
              the host has not confirmed the entry that adds it, so it is not in force. Start the \
-             VTA, publish the entry (docs/02-vta/did-webvh-update.md), and reprovision again."
+             VTA, publish the entry (docs/02-vta/did-webvh-update.md), and reprovision again.",
+            key = vti_common::terminal::shown(&key)
         );
     }
 

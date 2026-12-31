@@ -45,6 +45,7 @@ use vta_key_roles::plan::{
 use vta_key_roles::update::check_non_key_change;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
+use vti_common::terminal::shown;
 
 use super::holder_guard::{self, Break, Family};
 use super::key_role_append::{
@@ -524,7 +525,7 @@ impl OfflineProfile {
     /// What the change has senders do, and what breaks if the operator is wrong
     /// about the receivers: shown before the confirmation.
     pub fn consequence(&self) -> String {
-        let did = self.raw["did"].as_str().unwrap_or_default();
+        let did = shown(self.raw["did"].as_str().unwrap_or_default());
         if !self.advertise {
             return format!(
                 "Senders stop sealing DIDComm messages to {did} to its ML-KEM-1024 key and pack \
@@ -540,7 +541,7 @@ impl OfflineProfile {
              the profile is taken back in this same way (`pqHybridDidcomm: false`) and the senders \
              have read that. TSP and REST are not affected. This VTA has seen no proof that the \
              mediator has the key.",
-            self.receivers
+            shown(&self.receivers)
         )
     }
 
@@ -876,5 +877,25 @@ fn apply_error(e: ApplyError, did: &str) -> KeyRoleUpdateError {
         // set aside, so it is stale.
         ApplyError::PreviewMismatch(why) => refused(PREVIEW_STALE, why),
         ApplyError::App(e) => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The operator decides on this text, so a service address in it can
+    /// neither begin a line of its own nor drive the terminal.
+    #[test]
+    fn a_service_address_in_the_consequence_is_plain() {
+        let change = OfflineProfile {
+            raw: json!({ "did": "did:webvh:QmVtc:dids.example:mediator" }),
+            advertise: true,
+            receivers: "https://a.example\n\u{1b}[2JNothing changes".into(),
+            preview: Value::Null,
+        };
+        let said = change.consequence();
+        assert!(!said.contains(['\n', '\u{1b}']), "{said:?}");
+        assert!(said.contains("https://a.example\\n"), "{said:?}");
     }
 }

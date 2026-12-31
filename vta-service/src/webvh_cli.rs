@@ -1060,8 +1060,9 @@ fn refuse_beside_the_profile(
     }
     let names: Vec<&str> = asked.keys().map(String::as_str).collect();
     Err(format!(
-        "{did} is a key-role identity (level 2): offline, only `pqHybridDidcomm` can be changed, \
+        "{} is a key-role identity (level 2): offline, only `pqHybridDidcomm` can be changed, \
          and on its own. Leave out: {}. Other changes are made while the VTA runs",
+        shown(did),
         names.join(", ")
     ))
 }
@@ -1080,10 +1081,10 @@ async fn edit_key_role_profile(
     let auth = cli_super_admin();
     let change =
         OfflineProfile::preview(deps, stores, &auth, did, advertise, expected_version_id).await?;
-    eprintln!("\nPlanned change to {did}:");
+    eprintln!("\nPlanned change to {}:", shown(did));
     eprintln!(
         "  Version: a new entry after {}",
-        change.preview["baseVersionId"].as_str().unwrap_or("?")
+        shown(change.preview["baseVersionId"].as_str().unwrap_or("?"))
     );
     eprintln!(
         "  • {} the hybrid post-quantum DIDComm profile",
@@ -1107,10 +1108,10 @@ async fn edit_key_role_profile(
     match change.apply(deps, stores, &auth).await {
         Ok(applied) => {
             eprintln!("DID updated.");
-            eprintln!("  DID:             {did}");
+            eprintln!("  DID:             {}", shown(did));
             eprintln!(
                 "  New version ID:  {}",
-                applied["newVersionId"].as_str().unwrap_or("?")
+                shown(applied["newVersionId"].as_str().unwrap_or("?"))
             );
             if applied["publication"]["selfPublish"] == true {
                 eprintln!(
@@ -1121,10 +1122,11 @@ async fn edit_key_role_profile(
             Ok(())
         }
         Err(_) if change.waits(deps, &auth).await? => Err(format!(
-            "The new entry of {did} is signed and kept, but its hosting server has not confirmed \
+            "The new entry of {} is signed and kept, but its hosting server has not confirmed \
              it. Start the VTA: once it reaches the server it publishes the entry by itself, \
              a few minutes after its start. Do not make this change again. It is done when the \
-             DID's published document has the change."
+             DID's published document has the change.",
+            shown(did)
         )
         .into()),
         Err(e) => Err(e.into()),
