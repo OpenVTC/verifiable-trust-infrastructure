@@ -1607,7 +1607,7 @@ async fn a_presented_credential_counts_only_for_its_subject() {
 /// A statement is read by every predicate its claims state: beside them, or in a
 /// `credentialSubject` among them. One the community has not registered, or one
 /// whose profile requires a `taskContext` the credential lacks, is refused
-/// wherever it is stated.
+/// wherever it is stated. A credential of another type may state none.
 #[tokio::test]
 async fn a_presented_statement_is_read_by_every_predicate_it_states() {
     use vtc_service::join::JoinTransport;
@@ -1617,7 +1617,7 @@ async fn a_presented_statement_is_read_by_every_predicate_it_states() {
     let endorses = dtg_credentials::ENDORSES_V1;
     let vetted = dtg_credentials::VETTED_V1;
     let mut wrong = Vec::new();
-    for (n, (stated, accepted)) in [
+    let of_a_statement = [
         (json!({ "predicate": endorses }), true),
         (
             json!({ "predicate": endorses, "credentialSubject": { "id": "did:example:x" } }),
@@ -1652,9 +1652,23 @@ async fn a_presented_statement_is_read_by_every_predicate_it_states() {
         (json!({ "predicate": [endorses] }), false),
         (json!({ "~predicate": endorses }), false),
         (json!({}), false),
-    ]
-    .into_iter()
-    .enumerate()
+    ];
+    let of_another_type = [
+        (json!({ "predicate": endorses }), true),
+        (json!({ "predicate": unregistered }), false),
+        (
+            json!({ "credentialSubject": { "predicate": unregistered } }),
+            false,
+        ),
+        (json!({ "predicate": { "op": "gte" } }), false),
+        (json!({ "~predicate": unregistered }), true),
+        (json!({}), true),
+    ];
+    for (n, (vct, (stated, accepted))) in of_a_statement
+        .into_iter()
+        .map(|case| ("StatementCredential", case))
+        .chain(of_another_type.into_iter().map(|case| ("Permit", case)))
+        .enumerate()
     {
         let fix = build_fixture().await;
         admit_automatically(&fix).await;
@@ -1670,7 +1684,7 @@ async fn a_presented_statement_is_read_by_every_predicate_it_states() {
             VTC_AUD,
             "n",
             affinidi_time::unix_seconds(now),
-            "StatementCredential",
+            vct,
             &claims,
         );
         let outcome = present_and_decide_join(
@@ -1686,7 +1700,7 @@ async fn a_presented_statement_is_read_by_every_predicate_it_states() {
         .await;
         if outcome.is_ok() != accepted {
             wrong.push(format!(
-                "{stated}: accepted {}, expected {accepted}",
+                "{vct} {stated}: accepted {}, expected {accepted}",
                 outcome.is_ok()
             ));
         }
@@ -1781,6 +1795,129 @@ async fn an_embedded_witness_statement_is_known_by_its_predicate() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A credential embedded in a join request is held to the community's list of
+/// predicates as one presented any other way: on submit, on a supplement and
+/// again once the list has changed.
+#[tokio::test]
+async fn an_embedded_credential_counts_only_under_a_registered_predicate() {
+    use vtc_service::join::{JoinStatus, JoinTransport, supplement_inner};
+    use vtc_service::schemas::accepts::{
+        AcceptsCriterion, Admission, CredentialIssuers, store_accepts,
+    };
+    use vti_rooms_dtg::test_support::{Party, sign_as};
+
+    let own = "https://community.example/predicates/resident/1";
+    let endorses = dtg_credentials::ENDORSES_V1;
+    let statement = json!(["VerifiableCredential", "StatementCredential"]);
+    let other = json!(["VerifiableCredential", "Permit"]);
+    let (_sk, me) = applicant_pair();
+    let mut wrong = Vec::new();
+    // Whether it counts, and whether it does once `own` is registered.
+    for (types, stated, counts, later) in [
+        (&statement, json!({ "predicate": endorses }), true, true),
+        (&statement, json!({ "predicate": own }), false, true),
+        (&statement, json!({}), false, false),
+        (&other, json!({ "predicate": endorses }), true, true),
+        (&other, json!({ "predicate": own }), false, true),
+        (&other, json!({ "predicate": [endorses, own] }), false, true),
+        (
+            &other,
+            json!({ "predicate": { "op": "gte" } }),
+            false,
+            false,
+        ),
+        (&other, json!({}), true, true),
+    ] {
+        let fix = build_fixture().await;
+        clear_criteria(&fix).await;
+        let mut c = AcceptsCriterion::new("credential", Admission::Automatic, ADMIN_DID);
+        c.query = Some(json!({
+            "credentials": [{
+                "id": "credential",
+                "format": "ldp_vc",
+                "claims": [{ "path": ["credentialSubject", "id"] }]
+            }]
+        }));
+        c.credential_issuers = Some(CredentialIssuers::Any);
+        store_accepts(&fix.state.schemas_ks, &c).await.unwrap();
+        let issuer = Party::new();
+        let mut subject = stated.clone();
+        subject["id"] = json!(me);
+        let vc = sign_as(
+            &issuer,
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": types,
+                "issuer": issuer.did,
+                "validFrom": "2026-01-01T00:00:00Z",
+                "credentialSubject": subject
+            }),
+        )
+        .await;
+        let vp = json!({
+            "type": "VerifiablePresentation", "holder": me, "verifiableCredential": [vc]
+        });
+        let (_, doc) = submit_doc(&vp).await;
+        let (status, body) = post_tt(&fix.router, doc).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut got = vec![get_acl_entry(&fix.acl_ks, &me).await.unwrap().is_some()];
+        let mut expected = vec![counts];
+        if !got[0] {
+            let request: uuid::Uuid = body["payload"]["requestId"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            for registered in [false, true] {
+                if registered {
+                    register_predicate(&fix, own).await;
+                }
+                supplement_inner(
+                    &fix.state,
+                    &me,
+                    Some(request),
+                    vp.clone(),
+                    json!({}),
+                    JoinTransport::Rest,
+                )
+                .await
+                .expect("a deferred request accepts a supplement");
+                let stored =
+                    vtc_service::join::get_join_request(&fix.state.join_requests_ks, request)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                got.push(stored.status == JoinStatus::Approved);
+                expected.push(registered && later);
+                if got.last() == Some(&true) {
+                    break;
+                }
+            }
+        }
+        if got != expected {
+            wrong.push(format!(
+                "{types} {stated}: counted {got:?}, expected {expected:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+async fn register_predicate(fix: &Fixture, iri: &str) {
+    vtc_service::endorsement_types::storage::store_type(
+        &fix.state.endorsement_types_ks,
+        &vtc_service::endorsement_types::EndorsementType {
+            type_uri: iri.to_string(),
+            claim_schema: None,
+            description: None,
+            created_at: std::time::SystemTime::now(),
+            created_by_did: "did:key:zAdmin".into(),
+        },
+    )
+    .await
+    .unwrap();
 }
 
 /// Under the default join policy a verified presentation lands `pending` (the

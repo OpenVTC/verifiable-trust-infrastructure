@@ -413,18 +413,31 @@ bound the credential to, not that they control the subject's DID. A basic
 bbs-2023 proof shows possession alone and is refused, also where the criterion's
 query sets `require_cryptographic_holder_binding` to `false`.
 
-A `StatementCredential` counts only if it shows a `predicate` the community has
-registered (`vtc/endorsement-types/register`), as on the credential-exchange
-path. Any other one answers no query, and the log names the predicate; the
-session then usually ends `queryNotSatisfied`. If your issuers make `predicate`
+On the credential-exchange path the applicant is the DID the credential names.
+A pseudonym proof there does not show that this DID asked to join. A criterion
+whose `credentialIssuers` is `any` therefore lets anyone who can get a
+credential naming a DID, from any issuer, enter that DID without its holder's
+knowledge. In a build with the `bbs` feature, set `credentialIssuers` to
+`community` or `recognised`, or let such a criterion lead to a review. The VTC
+warns about each criterion with a query and `any`.
+
+A credential of any type that shows a `predicate` counts only if the community
+has registered that predicate (`vtc/endorsement-types/register`), and a
+`StatementCredential` counts only if it shows one. This is the same on the
+credential-exchange path, for a credential embedded in a join request or its
+supplement, and in a personhood assertion. In a wallet's answer, a credential
+that fails this answers no query, and the log names the predicate; the session
+then usually ends `queryNotSatisfied`. If your issuers make `predicate`
 selectively disclosable, let the criterion's query ask for it, or a wallet may
 leave it out. A `witnessed/1` statement answers no query here, because a wallet
 session carries no evidence that the witnessing completed.
 
 The VTC warns at start, and whenever a criterion is registered or replaced,
 about each criterion whose query or vetting names a predicate that is not
-registered. Register the predicate, or change the criterion. A criterion that
-asks for a statement without naming the predicate's values gives no warning.
+registered, whatever credential type it asks for. Register the predicate, or
+change the criterion. It also warns about a criterion that asks for a statement
+and can be met without one of the predicate's values it names, or names none: a
+statement under any registered predicate meets it.
 
 **Upgrading:** check your join criteria against these rules. Evidence recorded
 earlier is read by them at the next decision. In a build with the `bbs` feature,

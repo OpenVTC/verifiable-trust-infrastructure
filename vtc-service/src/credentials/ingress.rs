@@ -160,6 +160,14 @@ pub(crate) fn stated_predicates(claims: &JsonValue) -> Vec<&str> {
         .collect()
 }
 
+/// Whether a `predicate` is shown that names none, or names more than identifiers.
+pub(crate) fn shows_an_unreadable_predicate(claims: &JsonValue) -> bool {
+    predicate_members(claims).any(|shown| match shown {
+        JsonValue::Array(list) => list.is_empty() || !list.iter().all(JsonValue::is_string),
+        one => !one.is_string(),
+    })
+}
+
 /// Whether the claims state a predicate as DTG Credentials defines it: a string.
 pub(crate) fn states_a_predicate(claims: &JsonValue) -> bool {
     predicate_members(claims).any(JsonValue::is_string)

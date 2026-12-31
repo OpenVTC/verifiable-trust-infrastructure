@@ -1190,11 +1190,9 @@ async fn boot(
     if seeded > 0 {
         info!(seeded, "default join criteria registered");
     }
-    // A warning only: the community may mean to register the predicate later.
-    if let Err(e) =
-        crate::schemas::warn_unregistered_predicates(&schemas_ks, &endorsement_types_ks).await
-    {
-        warn!(error = %e, "could not check the predicates the join criteria ask for");
+    // A warning only: the community may mean to register a predicate later.
+    if let Err(e) = crate::schemas::warn_about_criteria(&schemas_ks, &endorsement_types_ks).await {
+        warn!(error = %e, "could not check what the join criteria ask for");
     }
 
     // The local GeoIP database, if configured (base design §12.6). Advisory:
@@ -3606,6 +3604,51 @@ mod p0_9_init_auth_tests {
             tuple.0.is_none() && tuple.2.is_none(),
             "degraded boot yields no resolver / jwt keys"
         );
+    }
+
+    /// A start says what the stored join criteria ask for that the community has
+    /// not registered. The import, which the envelope fails, ends the start
+    /// before anything is served.
+    #[tokio::test]
+    async fn a_start_warns_about_a_criterion_with_an_unregistered_predicate() {
+        use crate::schemas::{AcceptsCriterion, Admission, CredentialIssuers, store_accepts};
+        let own = "https://community.example/predicates/at-start/1";
+        let (store, dir) = temp_store();
+        let mut c = AcceptsCriterion::new("residents", Admission::Automatic, "did:key:zAdmin");
+        c.query = Some(serde_json::json!({ "credentials": [{
+            "id": "s", "format": "dc+sd-jwt", "meta": { "vct_values": ["MembershipCredential"] },
+            "claims": [{ "path": ["predicate"], "values": [own] }]
+        }] }));
+        c.credential_issuers = Some(CredentialIssuers::Any);
+        let schemas_ks = store.keyspace(keyspaces::SCHEMAS).unwrap();
+        crate::schemas::seed_default_issues(&schemas_ks)
+            .await
+            .unwrap();
+        store_accepts(&schemas_ks, &c).await.unwrap();
+        let mut config = config_with_did(None);
+        config.store.data_dir = dir.path().to_path_buf();
+        config.config_path = dir.path().join("config.toml");
+        let envelope = serde_json::from_value(serde_json::json!({
+            "version": 0, "format": "none", "createdAt": "2026-01-01T00:00:00Z",
+            "sourceVersion": "0", "includesAudit": false, "ciphertext": "",
+            "kdf": { "algorithm": "none", "salt": "", "mCost": 0, "tCost": 0, "pCost": 0 },
+            "encryption": { "algorithm": "none", "nonce": "" }
+        }))
+        .unwrap();
+
+        let logs = crate::test_support::CapturedWarnings::start();
+        let started = boot(
+            config,
+            store,
+            Box::new(ErroringStore),
+            Some((&envelope, "password")),
+        )
+        .await;
+        assert!(started.is_err(), "the envelope is no backup");
+        let logs = logs.text();
+        assert!(logs.contains(own), "{logs}");
+        let bbs = cfg!(feature = "bbs");
+        assert_eq!(logs.contains("pseudonym proof"), bbs, "{logs}");
     }
 
     #[tokio::test]

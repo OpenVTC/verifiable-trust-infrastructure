@@ -731,6 +731,7 @@ pub async fn verify_embedded_credentials(
     let resolver = crate::credentials::vm_resolver::DidVmResolver::new(state.did_resolver.clone());
     let fetcher = crate::join::ops::present::credential_status_fetcher(state);
     let aliases = type_aliases(state).await?;
+    let statements = crate::credentials::statement_rule::StatementRule::load(state).await?;
     // A VWC counts toward a criterion only on the host's full verdict
     // (`credentials::witness::assess`). The join submission has no carriage
     // for a witnessing session's outcome evidence yet, so none travels here:
@@ -750,7 +751,17 @@ pub async fn verify_embedded_credentials(
     // relationship; past the cap the rest count for nothing (VTI-B128).
     let mut witnesses_resolved = 0usize;
     for vc in vcs.iter().filter(|v| v.is_object()) {
-        match verify_one_credential(vc, applicant_did, &resolver, &fetcher, now).await {
+        let verified = verify_one_credential(vc, applicant_did, &resolver, &fetcher, now).await;
+        if let (Ok((issuer, _)), Some(refusal)) = (&verified, statements.document_refusal(vc)) {
+            warn!(
+                applicant = %applicant_did,
+                %issuer,
+                %refusal,
+                "presented credential does not count here — it meets no join criterion"
+            );
+            continue;
+        }
+        match verified {
             Ok((issuer, _))
                 if crate::credentials::witness::claims_state_witnessed(vc)
                     && witnesses_resolved

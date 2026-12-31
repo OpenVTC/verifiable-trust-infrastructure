@@ -1391,7 +1391,7 @@ async fn presented_wallet_evidence(
             let refusal = statements.refusal(c.vct.as_deref(), &[], &c.claims);
             if let Some(refusal) = &refusal {
                 warn!(%session, issuer = %c.issuer, %refusal,
-                    "recorded wallet evidence does not count: a presented statement");
+                    "recorded wallet credential does not count");
             }
             refusal.is_none()
         });

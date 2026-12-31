@@ -1620,8 +1620,8 @@ async fn present_statement(
 }
 
 /// A statement in a wallet's answer counts only under a predicate the community
-/// has registered, as on `credential-exchange/present`. A credential of another
-/// type may have a claim of that name.
+/// has registered, as on `credential-exchange/present`. So does a credential of
+/// another type that shows a predicate.
 #[tokio::test]
 async fn a_wallets_statement_counts_only_under_a_registered_predicate() {
     const STATEMENT: &str = "StatementCredential";
@@ -1634,7 +1634,8 @@ async fn a_wallets_statement_counts_only_under_a_registered_predicate() {
         (STATEMENT, json!(["predicate"]), &own, true, true),
         (STATEMENT, nested_path.clone(), &nested, false, false),
         (STATEMENT, nested_path, &nested, true, true),
-        (VCT, json!(["predicate"]), &own, false, true),
+        (VCT, json!(["predicate"]), &own, false, false),
+        (VCT, json!(["predicate"]), &own, true, true),
     ] {
         let f = admitting_fixture().await;
         if registered {

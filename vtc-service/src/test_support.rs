@@ -3151,3 +3151,42 @@ mod transport_harness {
 pub fn dtg_json(dtg: &dtg_credentials::DTGCredential) -> serde_json::Value {
     serde_json::to_value(dtg.credential()).expect("catalog credential serialises")
 }
+
+/// The warnings logged on this thread from [`CapturedWarnings::start`] on, for
+/// the crate's own tests.
+#[cfg(test)]
+pub(crate) struct CapturedWarnings {
+    written: Arc<std::sync::Mutex<Vec<u8>>>,
+    _default: tracing::subscriber::DefaultGuard,
+}
+
+#[cfg(test)]
+impl CapturedWarnings {
+    pub(crate) fn start() -> Self {
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = Arc::<std::sync::Mutex<Vec<u8>>>::default();
+        let sink = written.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || Sink(sink.clone()))
+            .finish();
+        Self {
+            written,
+            _default: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.written.lock().unwrap().clone()).unwrap()
+    }
+}

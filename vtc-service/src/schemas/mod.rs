@@ -29,7 +29,7 @@ pub use accepts::{
     published_criteria, seed_default_criteria, store_accepts, validate_accepts_query,
 };
 pub use defaults::{DEFAULT_ISSUES_TYPES, seed_default_issues};
-pub(crate) use predicates::{warn_unregistered_predicates, warn_unregistered_predicates_of};
+pub(crate) use predicates::{warn_about_criteria, warn_about_criterion};
 use std::time::SystemTime;
 pub use validate::{check_schema, validate_instance, validate_issued};
 

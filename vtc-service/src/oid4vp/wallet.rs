@@ -695,7 +695,7 @@ async fn verify_answer(
         }
         if let Some(refusal) = statements.refusal(p.vct.as_deref(), &p.types, &p.claims) {
             warn!(session = %session.id, issuer = %p.issuer_did, %refusal,
-                "presented statement does not count here — it answers no query");
+                "presented credential does not count here — it answers no query");
             continue;
         }
         answered

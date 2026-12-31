@@ -783,26 +783,24 @@ async fn verify_vp_proof(
     Ok(())
 }
 
-/// Refuse a projection carrying a DTG statement whose predicate this community
-/// has not registered (`crate::endorsement_types::accept_list`). The accept
-/// list fails closed; a statement it does not name is never evidence here.
+/// Refuse a projection carrying a credential that shows a predicate this
+/// community has not registered, or a statement that shows none, by the rule a
+/// join is held to ([`StatementRule`](crate::credentials::statement_rule::StatementRule)).
+/// The accept list fails closed; what it does not name is never evidence here.
 async fn reject_unaccepted_statements(
     state: &AppState,
     vp_claims: &JsonValue,
 ) -> Result<(), AppError> {
-    let accepted = crate::endorsement_types::accept_list(&state.endorsement_types_ks).await?;
+    let statements = crate::credentials::statement_rule::StatementRule::load(state).await?;
     for credential in vp_claims
         .get("credentials")
         .and_then(JsonValue::as_array)
         .into_iter()
         .flatten()
     {
-        if let Some(predicate) = crate::credentials::ingress::statement_predicate(credential)
-            && !accepted.contains(&predicate)
-        {
+        if let Some(refusal) = statements.document_refusal(credential) {
             return Err(AppError::Validation(format!(
-                "personhood-predicate-not-accepted: the presentation carries a statement under \
-                 `{predicate}`, which this community does not accept"
+                "personhood-predicate-not-accepted: a presented credential {refusal}"
             )));
         }
     }
@@ -1208,6 +1206,45 @@ mod single_membership_tests {
             err.to_string().contains("personhood-pseudonym-missing"),
             "an unaccepted pseudonym is absent, not present-and-rejected: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod accepted_predicate_tests {
+    use super::*;
+    use crate::test_support::TestVtc;
+
+    /// An assertion is held to the community's list of predicates by the rule
+    /// a join is held to.
+    #[tokio::test]
+    async fn an_assertion_shows_only_registered_predicates() {
+        let vtc = TestVtc::builder().build().await;
+        crate::endorsement_types::seed_defaults(&vtc.state.endorsement_types_ks)
+            .await
+            .unwrap();
+        let own = "https://community.example/predicates/resident/1";
+        let vetted = dtg_credentials::VETTED_V1;
+        let mut wrong = Vec::new();
+        for (kind, subject, accepted) in [
+            ("StatementCredential", json!({ "predicate": vetted }), true),
+            ("StatementCredential", json!({ "predicate": own }), false),
+            ("StatementCredential", json!({}), false),
+            ("StatementCredential", json!([{ "predicate": own }]), false),
+            ("Permit", json!({ "predicate": own }), false),
+            ("Permit", json!({ "predicate": [vetted, own] }), false),
+            ("Permit", json!({ "predicate": { "op": "gte" } }), false),
+            ("Permit", json!({ "name": "Alice" }), true),
+        ] {
+            let vp = json!({ "verifiableCredential": [{
+                "type": ["VerifiableCredential", kind], "credentialSubject": subject
+            }] });
+            let projected = extract_vp_claims(&vp);
+            let got = reject_unaccepted_statements(&vtc.state, &projected).await;
+            if got.is_ok() != accepted {
+                wrong.push(format!("{kind} {subject}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
 
