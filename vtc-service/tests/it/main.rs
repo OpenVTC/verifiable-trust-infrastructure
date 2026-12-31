@@ -44,6 +44,8 @@ mod auth_forged_plaintext;
 mod backup;
 mod backup_didcomm;
 mod badges;
+#[cfg(feature = "bbs")]
+mod bbs_present;
 mod board_tasks;
 mod ceremonies_list;
 mod ceremony_execute;

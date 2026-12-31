@@ -17,6 +17,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
+#[cfg(feature = "bbs")]
+use vta_sdk::x509_issuer::X509TrustAnchors;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -1191,6 +1193,27 @@ fn bbs_derived_presentation(nonce: &str, subject: &str, disclose: &[&str]) -> (V
     (derived, issuer_did)
 }
 
+/// [`verify_vp_token_from`] a document signed by the DID the tests' credentials name.
+#[cfg(feature = "bbs")]
+async fn verify_signed_by_subject(
+    vp_token: &Value,
+    aud: &str,
+    nonce: &str,
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<VerifiedPresentationSet, AppError> {
+    verify_vp_token_from(
+        vp_token,
+        aud,
+        nonce,
+        did_resolver,
+        &X509TrustAnchors::new(),
+        now,
+        Some("did:key:zApplicant"),
+    )
+    .await
+}
+
 #[cfg(feature = "bbs")]
 #[tokio::test]
 async fn verify_vp_token_accepts_a_bbs_2023_presentation() {
@@ -1201,7 +1224,7 @@ async fn verify_vp_token_accepts_a_bbs_2023_presentation() {
 
     // vp_token is the DCQL map keyed by query id → the derived VC.
     let vp_token = json!({ "membership": derived });
-    let set = verify_vp_token(&vp_token, "did:web:vtc.example", nonce, None, Utc::now())
+    let set = verify_signed_by_subject(&vp_token, "did:web:vtc.example", nonce, None, Utc::now())
         .await
         .expect("a valid bbs-2023 presentation must verify");
 
@@ -1305,7 +1328,7 @@ async fn verify_vp_token_accepts_a_holder_bound_bbs_pseudonym() {
     let vp_token = json!({ "membership": derived });
 
     // Verifies and is reported as holder-bound when aud matches the verifier id.
-    let set = verify_vp_token(&vp_token, aud, nonce, None, Utc::now())
+    let set = verify_signed_by_subject(&vp_token, aud, nonce, None, Utc::now())
         .await
         .expect("a holder-bound bbs-2023 pseudonym must verify");
     assert_eq!(set.holder, subject);
@@ -1317,7 +1340,7 @@ async fn verify_vp_token_accepts_a_holder_bound_bbs_pseudonym() {
     // ... and is REJECTED for a different verifier (per-verifier binding):
     // `aud` is the pseudonym `verifier_id`, so a different VTC can't accept it.
     assert!(
-        verify_vp_token(
+        verify_signed_by_subject(
             &vp_token,
             "did:web:other-vtc.example",
             nonce,
@@ -1401,7 +1424,7 @@ async fn verify_vp_token_refuses_a_bbs_proof_for_another_purpose() {
         )
         .unwrap();
 
-        let outcome = verify_vp_token(
+        let outcome = verify_signed_by_subject(
             &json!({ "membership": derived }),
             "did:web:vtc.example",
             nonce,
@@ -1424,7 +1447,7 @@ async fn verify_vp_token_rejects_a_bbs_presentation_with_a_wrong_nonce() {
     let vp_token = json!({ "membership": derived });
     // The verifier expects a different challenge than the proof was bound to.
     assert!(
-        verify_vp_token(
+        verify_signed_by_subject(
             &vp_token,
             "did:web:vtc.example",
             "a-different-nonce",
@@ -1448,10 +1471,41 @@ async fn verify_vp_token_rejects_a_tampered_bbs_disclosed_claim() {
     derived["credentialSubject"]["memberLevel"] = json!("platinum");
     let vp_token = json!({ "membership": derived });
     assert!(
-        verify_vp_token(&vp_token, "did:web:vtc.example", nonce, None, Utc::now())
+        verify_signed_by_subject(&vp_token, "did:web:vtc.example", nonce, None, Utc::now())
             .await
             .is_err()
     );
+}
+
+/// A bbs-2023 proof proves no key of the DID it names: it counts only in a
+/// document that DID signed, and nowhere else.
+#[cfg(feature = "bbs")]
+#[tokio::test]
+async fn a_bbs_proof_counts_only_for_the_signer_it_names() {
+    let (nonce, aud) = ("vtc-challenge-xyz", "did:web:vtc.example");
+    let subject = "did:key:zApplicant";
+    let disclose = ["/credentialSubject/memberLevel"];
+    let now = chrono::Utc::now();
+    let anchors = X509TrustAnchors::new();
+    for (derived, _) in [
+        bbs_derived_presentation(nonce, subject, &disclose),
+        bbs_pseudonym_presentation(nonce, subject, aud, &disclose),
+    ] {
+        let token = json!({ "membership": derived });
+        for (signer, counts) in [
+            (Some(subject), true),
+            (Some("did:key:zOther"), false),
+            (None, false),
+        ] {
+            let read = verify_vp_token_from(&token, aud, nonce, None, &anchors, now, signer).await;
+            assert_eq!(read.is_ok(), counts, "{signer:?}: {read:?}");
+        }
+        assert!(
+            verify_vp_token(&token, aud, nonce, None, now)
+                .await
+                .is_err()
+        );
+    }
 }
 
 /// Keyring VTI-21/32: an invitation is redeemed by a key of the invited DID,

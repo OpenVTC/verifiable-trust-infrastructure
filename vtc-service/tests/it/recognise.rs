@@ -543,6 +543,49 @@ mod holder_binding {
         );
     }
 
+    /// Recognition takes a presentation its holder signed. A bbs-2023 document
+    /// around the two credentials proves no key of the DID it names, so it
+    /// stands for nobody.
+    #[cfg(feature = "bbs")]
+    #[tokio::test]
+    async fn a_bbs_document_is_no_holders_presentation() {
+        use crate::common::bbs::{Issuer, KINDS};
+        let vtc = test_vtc().await;
+        let issuer = Issuer::new();
+        for kind in KINDS {
+            let nonce = fetch_nonce(&vtc.router).await;
+            let subject = did_for(5);
+            let presentation = issuer.presented(
+                kind,
+                json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2", {
+                        "verifiableCredential": {
+                            "@id": "https://community.example/terms#credentials",
+                            "@type": "@json"
+                        },
+                        "nonce": "https://community.example/terms#nonce",
+                        "note": "https://community.example/terms#note"
+                    }],
+                    "type": ["VerifiableCredential"],
+                    "nonce": nonce,
+                    "verifiableCredential": [
+                        sign_vc(9, AUTHORITY_CREDENTIAL_TYPE, &subject).await,
+                        sign_vc(9, MEMBERSHIP_CREDENTIAL_TYPE, &subject).await,
+                    ],
+                    "credentialSubject": { "id": subject, "note": "n" },
+                }),
+                &nonce,
+                VTC_DID,
+            );
+            let (status, body) = post_recognise(&vtc.router, &presentation).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{kind:?}: {body}");
+            assert!(
+                body.contains("does not prove a key of the DID it names"),
+                "{kind:?}: {body}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_consumed_challenge_cannot_be_replayed() {
         // Single-use: present the same (attacker) VP twice on one nonce. The

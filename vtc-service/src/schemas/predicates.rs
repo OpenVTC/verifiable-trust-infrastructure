@@ -1,16 +1,13 @@
 //! What an administrator is told in the log about a stored join criterion: that
 //! it asks for a predicate the community has not registered, which counts in a
-//! credential of no type; that it asks for a statement and leaves its predicate
-//! open; and that it takes a pseudonym proof over any issuer's credential.
-//! Storing the criterion stays allowed.
+//! credential of no type; and that it asks for a statement and leaves its
+//! predicate open. Storing the criterion stays allowed.
 
 use serde_json::Value;
 use tracing::warn;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
-#[cfg(feature = "bbs")]
-use super::accepts::CredentialIssuers;
 use super::accepts::{AcceptsCriterion, list_accepts};
 use crate::credentials::statement_rule::StatementRule;
 
@@ -26,18 +23,9 @@ pub(crate) async fn warn_about_criteria(
     Ok(())
 }
 
-/// Warn when `criterion` asks for predicates that `rule` does not accept, when
-/// it asks for a statement without naming its predicate, and when it takes a pseudonym proof over a credential of any issuer.
+/// Warn when `criterion` asks for predicates that `rule` does not accept, and
+/// when it asks for a statement without naming its predicate.
 pub(crate) fn warn_about_criterion(criterion: &AcceptsCriterion, rule: &StatementRule) {
-    #[cfg(feature = "bbs")]
-    if criterion.query.is_some() && criterion.credential_issuers == Some(CredentialIssuers::Any) {
-        warn!(
-            criterion = %criterion.id,
-            "a join criterion takes credentials of any issuer: a bbs-2023 pseudonym proof shows \
-             that the presenter holds the credential's secret, not that they control the DID it \
-             names. Set credentialIssuers to community or recognised if that matters here"
-        );
-    }
     let missing = unregistered_predicates(criterion, rule);
     if !missing.is_empty() {
         warn!(
@@ -285,25 +273,6 @@ mod tests {
                 "{:?}",
                 criterion.query
             );
-        }
-    }
-
-    #[cfg(feature = "bbs")]
-    #[test]
-    fn a_query_open_to_any_issuer_is_named() {
-        let rule = StatementRule::of(&[], &[]);
-        let mut c = asking(json!({ "id": "s", "format": "ldp_vc" }));
-        for (issuers, query, named) in [
-            (CredentialIssuers::Any, c.query.clone(), true),
-            (CredentialIssuers::Any, None, false),
-            (CredentialIssuers::Recognised, c.query.clone(), false),
-            (CredentialIssuers::Community, c.query.clone(), false),
-        ] {
-            c.credential_issuers = Some(issuers);
-            c.query = query;
-            let logs = crate::test_support::CapturedWarnings::start();
-            warn_about_criterion(&c, &rule);
-            assert_eq!(logs.text().contains("pseudonym proof"), named, "{c:?}");
         }
     }
 }

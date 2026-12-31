@@ -3455,8 +3455,6 @@ mod p0_9_init_auth_tests {
         assert!(started.is_err(), "the envelope is no backup");
         let logs = logs.text();
         assert!(logs.contains(own), "{logs}");
-        let bbs = cfg!(feature = "bbs");
-        assert_eq!(logs.contains("pseudonym proof"), bbs, "{logs}");
     }
 
     #[tokio::test]

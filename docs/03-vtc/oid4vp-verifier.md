@@ -398,21 +398,19 @@ holder key is recorded beside the applicant DID, never as it.
 
 A credential in a wallet's answer must be bound to the one who presents it: an
 SD-JWT VC by its confirmation key, a Data Integrity credential by naming the
-holder's DID as its `credentialSubject.id`, a bbs-2023 credential by a pseudonym
-proof. A pseudonym proof shows that the presenter holds the secret the issuer
-bound the credential to, not that they control the subject's DID. A basic
-bbs-2023 proof shows possession alone and is refused, also where the criterion's
-query sets `require_cryptographic_holder_binding` to `false`. This release does
+holder's DID as its `credentialSubject.id`. This holds also where the criterion's
+query sets `require_cryptographic_holder_binding` to `false`. A bbs-2023 proof,
+basic or pseudonym, shows no key of the DID its credential names, so a wallet's
+answer with one is refused. This release does
 not read a bare Data Integrity presentation from a wallet, only one under a name
 of its own inside the answer's entry.
 
-On the credential-exchange path the applicant is the DID the credential names.
-A pseudonym proof there does not show that this DID asked to join. A criterion
-whose `credentialIssuers` is `any` therefore lets anyone who can get a
-credential naming a DID, from any issuer, enter that DID without its holder's
-knowledge. In a build with the `bbs` feature, set `credentialIssuers` to
-`community` or `recognised`, or let such a criterion lead to a review. The VTC
-warns about each criterion with a query and `any`.
+In a build with the `bbs` feature, `credential-exchange/present` accepts a
+bbs-2023 proof only when the DID that signed the document is the credential's
+subject. Any other is refused and leaves no request, so nobody can carry such a
+proof for its subject. A basic proof still shows possession alone, and answers
+no criterion's query. Recognition (`auth/recognise`), a
+directory card and a wallet session accept no bbs-2023 proof.
 
 A credential of any type that shows a `predicate` counts only if the community
 has registered that predicate (`vtc/endorsement-types/register`), and a
@@ -434,10 +432,11 @@ statement under any registered predicate meets it.
 
 **Upgrading:** check your join criteria against these rules. Evidence recorded
 earlier is read by them at the next decision. In a build with the `bbs` feature,
-a Data Integrity or bbs-2023 credential recorded before the upgrade does not
-count, and the applicant presents it again. A request already waiting for a
-reviewer is not decided again: check what it rests on before you approve it.
-Members admitted earlier are not affected.
+a Data Integrity or bbs-2023 credential recorded in a wallet session before the
+upgrade does not count, and the applicant presents it again. Such a build also
+accepts fewer bbs-2023 proofs than before, as described above. A request already
+waiting for a reviewer is not decided again: check what it rests on before you
+approve it. Members admitted earlier are not affected.
 
 - **With `requestId`**, the evidence is recorded on that request. A `deferred`
   request — typically one waiting for exactly this credential — is decided

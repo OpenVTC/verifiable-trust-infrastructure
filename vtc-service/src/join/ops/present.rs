@@ -86,6 +86,35 @@ pub async fn present_and_decide_join(
     transport: JoinTransport,
     now: DateTime<Utc>,
 ) -> Result<JoinSubmitOutcome, AppError> {
+    present_and_decide_join_from(
+        state,
+        vp_token,
+        expected_aud,
+        expected_nonce,
+        thread_id,
+        criterion,
+        transport,
+        now,
+        None,
+    )
+    .await
+}
+
+/// [`present_and_decide_join`] for a `vp_token` that arrived in a document signed
+/// by `document_signer`. A bbs-2023 proof counts only for that DID; with `None`,
+/// and for any other DID, it is refused and no request is recorded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn present_and_decide_join_from(
+    state: &AppState,
+    vp_token: &JsonValue,
+    expected_aud: &str,
+    expected_nonce: &str,
+    thread_id: &str,
+    criterion: Option<&str>,
+    transport: JoinTransport,
+    now: DateTime<Utc>,
+    document_signer: Option<&str>,
+) -> Result<JoinSubmitOutcome, AppError> {
     // 0. A keyed vp_token answers the query's credential queries by `id`: a key
     //    naming none of them is refused (`credential-exchange/present/0.2`,
     //    #1358). A bare SD-JWT-VC string answers the only one.
@@ -109,15 +138,17 @@ pub async fn present_and_decide_join(
     .map_err(AppError::Validation)?;
 
     // 1. Cryptographically verify every presentation in the vp_token. The holder
-    //    is proven (kb-jwt / DI holder proof) and consistent across the set.
+    //    is proven (kb-jwt / DI holder proof, or the document's own signature
+    //    for a bbs-2023 proof) and consistent across the set.
     //    did:webvh / did:web issuers + holders resolve through the DID cache.
-    let set = crate::credentials::verify_vp_token_with_anchors(
+    let set = crate::credentials::exchange::verify_vp_token_from(
         vp_token,
         expected_aud,
         expected_nonce,
         state.did_resolver.as_ref(),
         &state.x509_trust_anchors,
         now,
+        document_signer,
     )
     .await?;
     let applicant_did = set.holder.clone();
