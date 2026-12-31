@@ -152,6 +152,18 @@ create an election from outside the community, so that you can tell which these 
 From the start of an import until one completes, the community issues no ticket and creates no
 election.
 
+### Signing keys from an environment variable
+
+A backup restores the community's signing keys into the secret backend the service is configured
+with. With the `config` backend they go into `config.toml`, and `VTC_SECRETS_SECRET` overrides that
+file at every start. So where the variable is set and the backup holds other keys, the import is
+refused before anything is changed. Move the variable's value to `secret` under `[secrets]`, unset
+the variable, restart the service if it is running, and import again.
+
+A command run on the host, such as `vtc admin import-backup` or `vtc keys refresh`, sees only the
+environment it is started with. Give it the variables of the service: one that is set only in the
+service's unit or container cannot be noticed.
+
 ### Interrupted imports
 
 The import stamps a sentinel before it starts clearing and removes it once the restored state is
