@@ -442,7 +442,7 @@ async fn a_witness_is_added_once_its_service_lets_this_vta_ask() {
     assert_eq!(added.witness_did, a.did);
     assert_eq!(
         list_witnesses(&ts.webvh_ks, &auth, "test").await.unwrap(),
-        [added.clone()]
+        std::slice::from_ref(&added)
     );
     // It was asked about that witness, with nothing it could sign.
     let asked = service.asked();
