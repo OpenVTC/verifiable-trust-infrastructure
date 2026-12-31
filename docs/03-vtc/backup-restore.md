@@ -150,7 +150,7 @@ election created since the community's backup: create it under another one. Keep
 create an election from outside the community, so that you can tell which these are.
 
 From the start of an import until one completes, the community issues no ticket and creates no
-election.
+election, and no backup can be exported from it.
 
 ### Signing keys from an environment variable
 
