@@ -522,6 +522,87 @@ async fn a_context_is_deleted_only_for_a_caller_who_still_stands() {
     }
 }
 
+/// An unclaimed caller deletes a context in which only it acts, and not one in which
+/// another entry acts once the hosts of its DIDs are looked up (VTI-ACL-053).
+#[cfg(feature = "webvh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unclaimed_caller_deletes_no_context_in_which_another_acts_by_then() {
+    for joined in [false, true] {
+        let hold = ResolutionHold::new(HOSTED);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let state = &ctx.state;
+        let did = context_with_a_hosted_did(state).await;
+        let caller = did_for_seed(0x76).0;
+        let until = vti_common::auth::session::now_epoch() + 600;
+        let entry = AclEntry::new(&caller, Role::Admin, "test")
+            .with_contexts(vec!["made".into()])
+            .with_claim_by(Some(until));
+        store_acl_entry(&ctx.acl_ks, &entry).await.unwrap();
+        let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &state.sessions_ks)
+            .await
+            .unwrap();
+        let doc = deletion_of_made(&caller);
+        let request = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let delete = contexts::handle_delete(&ctx.state, &auth, doc);
+                with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), delete).await
+            }
+        });
+        hold.reached().await;
+        if joined {
+            let other = AclEntry::new(did_for_seed(0x77).0, Role::Reader, "test")
+                .with_contexts(vec!["made".into()]);
+            store_acl_entry(&ctx.acl_ks, &other).await.unwrap();
+        }
+        hold.release();
+        let text = String::from_utf8_lossy(&request.await.unwrap().body).to_string();
+        let left = crate::contexts::get_context(&state.contexts_ks, "made").await;
+        assert_eq!(left.unwrap().is_some(), joined, "{did}: {text}");
+    }
+}
+
+/// The context `made`, with a DID that the host `HOSTED` serves.
+#[cfg(feature = "webvh")]
+async fn context_with_a_hosted_did(state: &AppState) -> String {
+    use crate::operations::did_webvh as ops;
+    crate::contexts::create_context(&state.contexts_ks, "made", "made")
+        .await
+        .unwrap();
+    let config = state.config.read().await.clone();
+    let resolver = state.did_resolver.as_ref().unwrap();
+    let deps = ops::CreateDidWebvhDeps::from_app_state(state, &config, resolver);
+    let made: vta_sdk::protocols::did_management::create::CreateDidWebvhBody =
+        serde_json::from_value(json!({ "contextId": "made", "url": "https://made.example" }))
+            .unwrap();
+    let node = crate::test_support::super_admin_claims();
+    let did = ops::create_did_webvh(&deps, &node, made.into(), "test")
+        .await
+        .unwrap()
+        .did;
+    crate::test_support::seed_webvh_server(&state.webvh_ks, "host", HOSTED).await;
+    let mut record = crate::webvh_store::get_did(&state.webvh_ks, &did)
+        .await
+        .unwrap()
+        .unwrap();
+    record.server_id = "host".into();
+    crate::webvh_store::store_did(&state.webvh_ks, &record)
+        .await
+        .unwrap();
+    did
+}
+
+#[cfg(feature = "webvh")]
+fn deletion_of_made(caller: &str) -> TrustTask<Value> {
+    serde_json::from_value(json!({
+        "id": "urn:uuid:7c0e9a44-2b1d-4f6e-9a35-1d2c3b4a5e61",
+        "type": vta_sdk::trust_tasks::TASK_CONTEXTS_DELETE_1_2,
+        "issuer": caller, "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+        "payload": { "id": "made", "force": true, "abandonHostCopies": true },
+    }))
+    .unwrap()
+}
+
 /// A status list whose host does not answer, and whose look-up changes the entry
 /// of the caller meanwhile.
 struct ChangesTheCaller {
