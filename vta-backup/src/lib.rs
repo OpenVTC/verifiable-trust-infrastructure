@@ -31,10 +31,37 @@ mod restore_tests;
 #[cfg(test)]
 mod test_support;
 
+/// Failures of the store, put in by a test where the store itself cannot be made
+/// to fail.
+#[cfg(test)]
+pub(crate) mod fault {
+    use vti_common::error::AppError;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        /// The stage of an import is written, and could not be persisted.
+        Stage,
+        /// The bundle of a committed import could not be recorded as such.
+        BundleRecord,
+    }
+
+    tokio::task_local! {
+        pub(crate) static FAILS: At;
+    }
+
+    pub(crate) fn at(here: At) -> Result<(), AppError> {
+        match FAILS.try_with(|at| *at == here) {
+            Ok(true) => Err(AppError::Internal(format!("injected failure: {here:?}"))),
+            _ => Ok(()),
+        }
+    }
+}
+
 use vta_sdk::protocols::backup_management::types::BackupEnvironment;
-use vta_support::restore_stage::AnchorBinding;
+use vta_support::restore_stage::{self, AnchorBinding, StageState};
 use vti_common::error::AppError;
 use vti_common::store::{KeyspaceHandle, Store};
+use zeroize::Zeroizing;
 
 /// The store a backup is read from, or a restore staged into, and how it is
 /// protected at rest.
@@ -91,6 +118,22 @@ pub struct PreparedCommit {
     pub anchor: Option<AnchorBinding>,
 }
 
+/// What a target says of its secrets before a restore is staged
+/// ([`RestoreCommitter::before_commit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeforeCommit {
+    /// A restore committed earlier waits for the boot that applies it. Staging
+    /// another would remove what that boot needs.
+    Waiting { restore_id: String },
+    /// Without its stage a commit has no effect: the next boot starts from the
+    /// secrets in place now. A commit that fails takes its stage with it.
+    StageCanGo,
+    /// A commit that fails may still have put the restored seed in place, or
+    /// may yet, and a store under that seed is readable only once its stage is
+    /// applied. The stage stays; a boot under any other seed discards it.
+    StageMustStay,
+}
+
 /// How a target adopts a restored seed. The seam between this crate and the
 /// deployment: [`SeedStoreCommitter`] for plain and hardened VTAs, and an
 /// enclave implementation in `vta-service` that seals the seed under KMS.
@@ -99,6 +142,17 @@ pub struct PreparedCommit {
 /// produced *before* anything changes which seed the next boot sees.
 #[async_trait::async_trait]
 pub trait RestoreCommitter: Sync {
+    /// How the target stands, asked before [`Self::prepare`]: whether a
+    /// committed restore still waits in `bootstrap`, and what becomes of the
+    /// stage should committing `seed` fail.
+    async fn before_commit(
+        &self,
+        _bootstrap: &KeyspaceHandle,
+        _seed: &[u8],
+    ) -> Result<BeforeCommit, AppError> {
+        Ok(BeforeCommit::StageMustStay)
+    }
+
     /// Validate that the target can adopt `secrets` and compute anything the
     /// stage must bind to. Must not change what the next boot starts from.
     async fn prepare(&self, secrets: &RestoredSecrets<'_>) -> Result<PreparedCommit, AppError>;
@@ -126,6 +180,29 @@ pub struct SeedStoreCommitter<'a> {
 
 #[async_trait::async_trait]
 impl RestoreCommitter for SeedStoreCommitter<'_> {
+    /// Refuses when the seed store cannot be read: which seed is in place
+    /// decides whether a failed import may keep its stage.
+    async fn before_commit(
+        &self,
+        bootstrap: &KeyspaceHandle,
+        seed: &[u8],
+    ) -> Result<BeforeCommit, AppError> {
+        let Some(current) = self.current().await? else {
+            return Ok(BeforeCommit::StageMustStay);
+        };
+        if let StageState::Committed(stage) = restore_stage::open_stage(bootstrap, &current).await?
+        {
+            return Ok(BeforeCommit::Waiting {
+                restore_id: stage.meta.restore_id,
+            });
+        }
+        Ok(if current.as_slice() == seed {
+            BeforeCommit::StageCanGo
+        } else {
+            BeforeCommit::StageMustStay
+        })
+    }
+
     async fn prepare(&self, _secrets: &RestoredSecrets<'_>) -> Result<PreparedCommit, AppError> {
         if !self.seed_store.set_persists_across_restart() {
             return Err(AppError::Validation(
@@ -143,9 +220,40 @@ impl RestoreCommitter for SeedStoreCommitter<'_> {
         secrets: &RestoredSecrets<'_>,
         _prepared: PreparedCommit,
     ) -> Result<(), AppError> {
+        let in_place = |current: &Option<Zeroizing<Vec<u8>>>| {
+            current
+                .as_ref()
+                .is_some_and(|c| c.as_slice() == secrets.seed)
+        };
+        // Nothing to write, and so no write that could fail or land late.
+        if in_place(&self.current().await?) {
+            return Ok(());
+        }
+        let Err(e) = self.seed_store.set(secrets.seed).await else {
+            return Ok(());
+        };
+        // The error does not say whether the new seed is in place; the store does.
+        if self.current().await.is_ok_and(|now| in_place(&now)) {
+            tracing::warn!(
+                error = %e,
+                "the seed store reported an error, but holds the restored seed: the restore \
+                 is committed"
+            );
+            return Ok(());
+        }
+        Err(AppError::Internal(format!(
+            "seed store: {e}. It could not be confirmed that the restored seed is in place; \
+             if it is after all, the next start applies this restore"
+        )))
+    }
+}
+
+impl SeedStoreCommitter<'_> {
+    async fn current(&self) -> Result<Option<Zeroizing<Vec<u8>>>, AppError> {
         self.seed_store
-            .set(secrets.seed)
+            .get()
             .await
+            .map(|seed| seed.map(Zeroizing::new))
             .map_err(|e| AppError::Internal(format!("seed store: {e}")))
     }
 }

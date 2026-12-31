@@ -78,10 +78,39 @@ struct AskedAgain<'a> {
     inner: crate::restore::ServiceCommitter<'a>,
     state: &'a AppState,
     auth: &'a AuthClaims,
+    /// No stage was there when this import began, so the one there at its
+    /// commit is its own.
+    stage_is_ours: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> AskedAgain<'a> {
+    fn new(
+        inner: crate::restore::ServiceCommitter<'a>,
+        state: &'a AppState,
+        auth: &'a AuthClaims,
+    ) -> Self {
+        Self {
+            inner,
+            state,
+            auth,
+            stage_is_ours: false.into(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl vta_backup::RestoreCommitter for AskedAgain<'_> {
+    async fn before_commit(
+        &self,
+        bootstrap: &vti_common::store::KeyspaceHandle,
+        seed: &[u8],
+    ) -> Result<vta_backup::BeforeCommit, AppError> {
+        let staged = vta_support::restore_stage::read_stage_header(bootstrap).await?;
+        self.stage_is_ours
+            .store(staged.is_none(), std::sync::atomic::Ordering::SeqCst);
+        self.inner.before_commit(bootstrap, seed).await
+    }
+
     async fn prepare(
         &self,
         secrets: &vta_backup::RestoredSecrets<'_>,
@@ -96,9 +125,13 @@ impl vta_backup::RestoreCommitter for AskedAgain<'_> {
     ) -> Result<(), AppError> {
         if let Err(e) = require_whole_vta(self.state, self.auth, FINALIZE_IMPORT_SLUG).await {
             // The stage is written already, and the running seed opens it where
-            // the backup is of this VTA: nothing is left for the next boot.
-            let bootstrap = self.state.backup_access().target().bootstrap()?;
-            vta_support::restore_stage::clear_stage(&bootstrap).await?;
+            // the backup is of this VTA: nothing is left for the next boot. One
+            // that replaced an earlier import's stays, as that import's seed may
+            // be in place.
+            if self.stage_is_ours.load(std::sync::atomic::Ordering::SeqCst) {
+                let bootstrap = self.state.backup_access().target().bootstrap()?;
+                vta_support::restore_stage::clear_stage(&bootstrap).await?;
+            }
             return Err(e);
         }
         self.inner.commit(secrets, prepared).await
@@ -398,11 +431,7 @@ async fn finalize_import_apply(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let committer = AskedAgain {
-        inner: state.backup_access().committer().await,
-        state,
-        auth,
-    };
+    let committer = AskedAgain::new(state.backup_access().committer().await, state, auth);
     let deps = crate::operations::descriptor_deps_from_app_state(state, &committer);
     match descriptors::finalize_import(&deps, auth, req).await {
         Ok(body) => {
@@ -1074,11 +1103,7 @@ mod tests {
             }
             store_acl_entry(&state.acl_ks, &entry).await.unwrap();
 
-            let committer = AskedAgain {
-                inner: access.committer().await,
-                state: &state,
-                auth: &auth,
-            };
+            let committer = AskedAgain::new(access.committer().await, &state, &auth);
             let request = ops::StageRequest {
                 target: &target,
                 config: &state.config,
@@ -1101,6 +1126,62 @@ mod tests {
             .unwrap();
             assert_eq!(applied.is_none(), narrowed);
         }
+    }
+
+    /// An import asks how this VTA stands first: while a committed restore waits
+    /// for its boot, another is refused, and a later refusal of the caller takes
+    /// no earlier import's stage away.
+    #[tokio::test]
+    async fn an_import_leaves_the_stage_of_an_earlier_one() {
+        use vta_backup::{BeforeCommit, RestoreCommitter, RestoredSecrets, ops};
+        use vta_support::restore_stage::read_stage_header;
+        use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let auth = crate::test_support::super_admin_claims();
+        let access = state.backup_access();
+        let target = access.target();
+        let bootstrap = target.bootstrap().unwrap();
+        let seeds = state.key_engine.instance_seed_store();
+        let config = state.config.read().await.clone();
+        let copy = ops::export_backup(&target, &**seeds, &config, &auth, "a long password", false)
+            .await
+            .unwrap();
+        let import = async || {
+            let committer = AskedAgain::new(access.committer().await, &state, &auth);
+            let request = ops::StageRequest {
+                target: &target,
+                config: &state.config,
+                committer: &committer,
+                auth: &auth,
+                replace_identity: false,
+                move_identity: false,
+            };
+            let payload = ops::decrypt_backup(&copy, "a long password").unwrap();
+            ops::stage_import(payload, request).await
+        };
+        import().await.unwrap();
+        let first = read_stage_header(&bootstrap).await.unwrap().unwrap();
+        let again = import().await;
+        assert!(matches!(again, Err(AppError::Conflict(_))), "{again:?}");
+
+        let other = [0x33; 32];
+        let committer = AskedAgain::new(access.committer().await, &state, &auth);
+        let stands = committer.before_commit(&bootstrap, &other).await.unwrap();
+        assert!(matches!(stands, BeforeCommit::Waiting { .. }), "{stands:?}");
+        let mut entry = AclEntry::new(auth.did.clone(), Role::Admin, "test");
+        entry.capabilities = vec![Capability::KeyMint, Capability::Sign];
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let secrets = RestoredSecrets {
+            seed: &other,
+            jwt_key: None,
+            vta_did: None,
+        };
+        committer
+            .commit(&secrets, Default::default())
+            .await
+            .expect_err("the caller is narrowed now");
+        let left = read_stage_header(&bootstrap).await.unwrap().unwrap();
+        assert_eq!(left.restore_id, first.restore_id);
     }
 
     /// A copy is released, and a restored seed put in place, for the caller as
@@ -1147,11 +1228,7 @@ mod tests {
                 jwt_key: None,
                 vta_did: None,
             };
-            let committer = AskedAgain {
-                inner: state.backup_access().committer().await,
-                state: &state,
-                auth: &auth,
-            };
+            let committer = AskedAgain::new(state.backup_access().committer().await, &state, &auth);
             let put = committer.commit(&secrets, PreparedCommit::default()).await;
             assert_eq!(put.is_err(), narrowed, "{put:?}");
             assert_eq!(seeds.get().await.unwrap() == before, narrowed);
