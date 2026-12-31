@@ -1389,6 +1389,7 @@ async fn a_wallets_credential_counts_only_for_its_subject() {
                 "id": "employee",
                 "format": "ldp_vc",
                 "meta": { "type_values": [CREDENTIAL] },
+                "claims": [{ "path": ["credentialSubject", "givenName"] }],
                 "require_cryptographic_holder_binding": binding,
             }],
             "credential_sets": [{ "options": [["residence"], ["employee"]] }]
@@ -1436,4 +1437,84 @@ async fn a_wallets_credential_counts_only_for_its_subject() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A basic bbs-2023 proof shows possession and no holder key, so it answers no
+/// wallet session (`wallet-session/start/0.1` consumer rule 9), whether or not
+/// the query asks for holder binding, as it counts for nothing on
+/// `credential-exchange/present`.
+#[cfg(feature = "bbs")]
+#[tokio::test]
+async fn a_basic_bbs_proof_answers_no_wallet_session() {
+    use affinidi_data_integrity::bbs_2023_transform::{create_derived_proof, sign_base_document};
+    let sk = affinidi_bbs::keygen(b"vtc-bbs-verify-key-material-32by", b"").unwrap();
+    let pk = affinidi_bbs::sk_to_pk(&sk);
+    let issuer = affinidi_crypto::bls12381::g2_pub_to_did_key(&pk.to_bytes());
+    let base = sign_base_document(
+        &json!({
+            "@context": [
+                "https://www.w3.org/ns/credentials/v2",
+                "https://www.w3.org/ns/credentials/examples/v2"
+            ],
+            "type": ["VerifiableCredential", "MembershipCredential"],
+            "issuer": issuer,
+            "validFrom": "2020-01-01T00:00:00Z",
+            "validUntil": "2100-01-01T00:00:00Z",
+            "credentialSubject": { "id": "did:key:zSubject", "memberLevel": "gold" }
+        }),
+        &["/@context", "/type", "/issuer", "/credentialSubject/id"],
+        &format!("{issuer}#{}", issuer.trim_start_matches("did:key:")),
+        "2020-01-01T00:00:00Z",
+        &sk,
+        &pk,
+        b"vtc-bbs-test-hmac-key-32-bytes!!",
+    )
+    .unwrap();
+    for binding in [true, false] {
+        let f = admitting_fixture().await;
+        let mut criterion = AcceptsCriterion::new("bbs", Admission::Automatic, "did:key:zAdmin");
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "residence",
+                "format": "dc+sd-jwt",
+                "meta": { "vct_values": [VCT] },
+            }, {
+                "id": "membership",
+                "format": "ldp_vc",
+                "meta": { "type_values": ["MembershipCredential"] },
+                "require_cryptographic_holder_binding": binding,
+            }],
+            "credential_sets": [{ "options": [["residence"], ["membership"]] }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        let stored =
+            vtc_service::schemas::accepts::store_accepts(&f.vtc.state.schemas_ks, &criterion)
+                .await
+                .unwrap();
+        let digest = vtc_service::join::ops::manifest::manifest_criterion(stored)
+            .unwrap()
+            .digest;
+        let (code, body) = start_session(&f, &APPLICANT_SEED, json!({ "criterion": digest })).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+        let (_, _, bytes) = get_request_object(&f, &session_id).await;
+        let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+        let derived = create_derived_proof(
+            &base,
+            &["/credentialSubject/memberLevel"],
+            request["nonce"].as_str().unwrap().as_bytes(),
+            &pk,
+        )
+        .unwrap();
+        let form = encrypted_response(
+            &request,
+            &json!({ "vp_token": { "membership": [derived] }, "state": request["state"] }),
+        );
+        let (_, _) = post_response(&f, &session_id, form).await;
+        let (_, body) = session_status(&f, &APPLICANT_SEED, &session_id).await;
+        assert_eq!(
+            body["payload"]["state"], "refused",
+            "binding asked {binding}: {body}"
+        );
+    }
 }

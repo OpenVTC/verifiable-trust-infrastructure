@@ -883,6 +883,18 @@ async fn verify_one_credential(
     }
 }
 
+/// A subject's claims, also readable under `credentialSubject`, where a W3C
+/// claim path starts. Claims that have that member already are left as they are.
+pub(crate) fn with_subject_path(claims: &JsonValue) -> JsonValue {
+    let mut out = claims.clone();
+    if let Some(map) = out.as_object_mut()
+        && !map.contains_key("credentialSubject")
+    {
+        map.insert("credentialSubject".into(), claims.clone());
+    }
+    out
+}
+
 /// The credentials a cryptographically verified `vp_token` carried, as a
 /// criterion's query reads them: those bound to the holder and valid now.
 ///
@@ -916,16 +928,7 @@ pub fn presented_from_verified(
         .map(|(n, c)| PresentedCredential {
             formats: vec![SD_JWT_VC_FORMAT, LDP_VC_FORMAT],
             types: vec![c.credential_type.clone()],
-            claims: match c.claims.get("credentialSubject") {
-                Some(_) => c.claims.clone(),
-                None => {
-                    let mut flat = c.claims.clone();
-                    if let Some(map) = flat.as_object_mut() {
-                        map.insert("credentialSubject".into(), json!(c.claims));
-                    }
-                    flat
-                }
-            },
+            claims: with_subject_path(&c.claims),
             issuer: c.issuer.clone(),
             issuer_authority_key_ids: verified
                 .get(n)
@@ -965,7 +968,11 @@ pub fn presented_from_wallet(
             Some(PresentedCredential {
                 formats: vec![format],
                 types: c.vct.iter().cloned().collect(),
-                claims: c.claims.clone(),
+                claims: if format == LDP_VC_FORMAT {
+                    with_subject_path(&c.claims)
+                } else {
+                    c.claims.clone()
+                },
                 issuer: c.issuer.clone(),
                 issuer_authority_key_ids: c.issuer_authority_key_ids.clone(),
                 only_for: Some(requirements_digest.to_string()),

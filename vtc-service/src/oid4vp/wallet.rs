@@ -694,7 +694,11 @@ async fn verify_answer(
             .push(CandidateCredential {
                 id: n.to_string(),
                 format: (*format).to_string(),
-                claims: p.claims.clone(),
+                claims: if *format == LDP_VC_FORMAT {
+                    crate::join::criteria::with_subject_path(&p.claims)
+                } else {
+                    p.claims.clone()
+                },
                 vct: p.vct.clone(),
                 doctype: None,
                 supports_holder_binding: p.holder_bound,
