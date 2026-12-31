@@ -2907,8 +2907,7 @@ async fn an_unfinished_change_to_one_of_several_keys_answers_unavailable() {
     let h = H::new().await;
     let sa = Caller::super_admin();
     let did = h.with_didcomm(&sa).await;
-    h.set(&sa, json!({ "did": did, "cryptoPosture": "hybrid" }))
-        .await;
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
     let document = h.document(&did).await;
     let agreement = listed(&document, "keyAgreement");
     assert_eq!(agreement.len(), 2, "{document}");
