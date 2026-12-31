@@ -398,6 +398,8 @@ pub async fn finalize_import(
         record.state = BundleState::ImportCommitted;
         record.blob_path = None;
         let recorded = backup_bundle_store::store_bundle(deps.bundles_ks, &record).await;
+        #[cfg(test)]
+        let recorded = recorded.and_then(|()| crate::fault::at(crate::fault::At::BundleRecord));
 
         info!(bundle_id = %bundle_id, "finalize-import: committed");
         Ok(committed_body(&bundle_id, result, recorded))

@@ -13,11 +13,12 @@ use tracing::info;
 
 use vta_backup::restore::{PendingRestore, RestoreProvenance};
 use vta_backup::{
-    BackupTarget, PreparedCommit, RestoreCommitter, RestoredSecrets, SeedStoreCommitter,
+    BackupTarget, BeforeCommit, PreparedCommit, RestoreCommitter, RestoredSecrets,
+    SeedStoreCommitter,
 };
 use vta_sdk::protocols::backup_management::types::BackupEnvironment;
 use vti_common::error::AppError;
-use vti_common::store::Store;
+use vti_common::store::{KeyspaceHandle, Store};
 
 use crate::config::AppConfig;
 use crate::server::AppState;
@@ -257,6 +258,17 @@ pub enum ServiceCommitter<'a> {
 
 #[async_trait::async_trait]
 impl RestoreCommitter for ServiceCommitter<'_> {
+    async fn before_commit(
+        &self,
+        bootstrap: &KeyspaceHandle,
+        seed: &[u8],
+    ) -> Result<BeforeCommit, AppError> {
+        match self {
+            Self::SeedStore(c) => c.before_commit(bootstrap, seed).await,
+            #[cfg(feature = "tee")]
+            Self::Enclave(c) => c.before_commit(bootstrap, seed).await,
+        }
+    }
     async fn prepare(&self, secrets: &RestoredSecrets<'_>) -> Result<PreparedCommit, AppError> {
         match self {
             Self::SeedStore(c) => c.prepare(secrets).await,
@@ -340,6 +352,24 @@ impl EnclaveCommitter {
 #[cfg(feature = "tee")]
 #[async_trait::async_trait]
 impl RestoreCommitter for EnclaveCommitter {
+    /// The committed row and its stage take effect only together: a boot that
+    /// finds one without the other starts as the enclave was.
+    async fn before_commit(
+        &self,
+        bootstrap: &KeyspaceHandle,
+        _seed: &[u8],
+    ) -> Result<BeforeCommit, AppError> {
+        use vta_support::restore_stage::{TEE_RESTORED_SECRETS_KEY, read_stage_header};
+        if let Some(stage) = read_stage_header(bootstrap).await?
+            && bootstrap.get_raw(TEE_RESTORED_SECRETS_KEY).await?.is_some()
+        {
+            return Ok(BeforeCommit::Waiting {
+                restore_id: stage.restore_id,
+            });
+        }
+        Ok(BeforeCommit::StageCanGo)
+    }
+
     async fn prepare(&self, secrets: &RestoredSecrets<'_>) -> Result<PreparedCommit, AppError> {
         let jwt = secrets.jwt_key.or(self.running_jwt).ok_or_else(|| {
             AppError::Internal(
@@ -477,6 +507,55 @@ mod tests {
             vta_backup::restore::TEE_CARVEOUT_CLOSED_KEY,
             crate::tee::admin_bootstrap::BOOTSTRAP_CARVEOUT_CLOSED_KEY
         );
+    }
+
+    /// An enclave's failed import takes its stage with it, whatever seed it
+    /// carried: the committed row counts only beside one. Both together are a
+    /// restore that waits for its boot.
+    #[cfg(feature = "tee")]
+    #[tokio::test]
+    async fn an_enclave_s_commit_counts_only_beside_its_stage() {
+        use vta_support::restore_stage::{STAGE_HEADER_KEY, StageHeader};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap();
+        let bootstrap = store.keyspace(crate::keyspaces::BOOTSTRAP).unwrap();
+        let committer = EnclaveCommitter {
+            kms: serde_json::from_value(serde_json::json!({ "region": "r", "key_arn": "k" }))
+                .unwrap(),
+            store: store.clone(),
+            running_did: None,
+            running_jwt: None,
+        };
+        let seed = [1; 32];
+        let stands = async || committer.before_commit(&bootstrap, &seed).await.unwrap();
+        assert_eq!(stands().await, BeforeCommit::StageCanGo);
+
+        let secrets = RestoredSecrets {
+            seed: &seed,
+            jwt_key: None,
+            vta_did: None,
+        };
+        let prepared = PreparedCommit {
+            tee_secrets_row: Some(b"sealed".to_vec()),
+            anchor: None,
+        };
+        committer.commit(&secrets, prepared).await.unwrap();
+        assert_eq!(stands().await, BeforeCommit::StageCanGo);
+
+        let header = StageHeader {
+            restore_id: "r-1".into(),
+            chunks: 1,
+            nonce: String::new(),
+        };
+        bootstrap
+            .insert_raw(STAGE_HEADER_KEY, serde_json::to_vec(&header).unwrap())
+            .await
+            .unwrap();
+        let restore_id = "r-1".into();
+        assert_eq!(stands().await, BeforeCommit::Waiting { restore_id });
     }
 
     /// The boot glue end to end: a plain VTA's backup restored into a hardened
