@@ -328,6 +328,11 @@ fn to_tool(e: HcpError) -> ToolError {
             .with_details(json!({ "handle": handle, "retryAfterSeconds": seconds }))
         }
         HcpError::UnexpectedReply(message) => ToolError::new("hcpUnexpectedReply", message),
+        e @ HcpError::NotChecked { .. } => ToolError::new("hcpUnavailable", e.to_string())
+            .with_next(
+                "the VTA may have done it. Try the same call again shortly; if it keeps failing, \
+                 call vta_status.",
+            ),
         HcpError::NoAnswer(message) => ToolError::new(
             "hcpUnavailable",
             format!("the VTA did not answer: {message}"),
@@ -443,6 +448,12 @@ mod tests {
             (put_off(Operation::Renew), "hcpTryLater"),
             (HcpError::UnexpectedReply("x".into()), "hcpUnexpectedReply"),
             (HcpError::NoAnswer("x".into()), "hcpUnavailable"),
+            (
+                HcpError::NotChecked {
+                    thread_id: "urn:uuid:t".into(),
+                },
+                "hcpUnavailable",
+            ),
             (
                 HcpError::Connect(VtaError::DidcommTransport("down".into())),
                 "hcpUnavailable",

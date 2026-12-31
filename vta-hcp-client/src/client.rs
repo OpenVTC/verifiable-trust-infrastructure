@@ -552,18 +552,24 @@ impl HcpClient {
         Ok(wire.clone())
     }
 
-    async fn resolver(&self) -> &TrustTaskVmResolver {
+    /// The resolver the VTA's proofs are checked with. One that cannot be built
+    /// is tried again by the next call; until then only a DID that carries its
+    /// own keys is checked.
+    async fn resolver(&self) -> TrustTaskVmResolver {
         self.resolver
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
                 // The host's resolver when it gave one, as for the VTA's own
                 // document; the environment's otherwise.
-                let resolver = match &self.config.resolver {
-                    Some(r) => Some(r.clone()),
-                    None => vta_sdk::resolver::shared_did_resolver_from_env().await.ok(),
-                };
-                TrustTaskVmResolver::from_optional(resolver)
+                match &self.config.resolver {
+                    Some(r) => Ok(TrustTaskVmResolver::new(r.clone())),
+                    None => vta_sdk::resolver::shared_did_resolver_from_env()
+                        .await
+                        .map(TrustTaskVmResolver::new),
+                }
             })
             .await
+            .cloned()
+            .unwrap_or_else(|_| TrustTaskVmResolver::did_key_only())
     }
 
     /// A signed `type_uri` document from this client to the VTA.
@@ -657,21 +663,21 @@ impl HcpClient {
             // A transport error can quote what was sent; never let it carry the token.
             .map_err(|e| HcpError::NoAnswer(scrub_text(&e.to_string(), token)))?;
         let read = self.read_reply(&reply, type_uri, &expected_thread)?;
-        if let Reply::Refused(refused) = &read {
-            self.require_signed(&reply, refused, token).await?;
-        }
+        self.require_signed(&reply, &read, &expected_thread, token)
+            .await?;
         Ok(read)
     }
 
-    /// A refusal counts only when the VTA signed it for this client: only then
-    /// may it end a request, a renewal or a grant. Any other leaves the request
-    /// unanswered; what it said is in the error returned. One proof that
-    /// verifies is enough. The client's other replies are still accepted on the
-    /// transport's proof of the sender, without checking a signature.
+    /// A reply counts only when the VTA signed it for this client: only then
+    /// may it grant, hold or end anything. Any other leaves the request
+    /// unanswered; what a refusal said is in the error returned. One proof that
+    /// verifies is enough. When the VTA's key could not be looked up, the reply
+    /// was not checked, and the error is [`HcpError::NotChecked`].
     async fn require_signed(
         &self,
         reply: &Value,
-        refused: &Refusal,
+        read: &Reply,
+        thread: &str,
         token: Option<&str>,
     ) -> Result<(), HcpError> {
         let why = match reply.get("recipient") {
@@ -680,24 +686,38 @@ impl HcpClient {
             }
             _ => match vta_sdk::trust_task_proof::verify_trust_task_issuer(
                 reply,
-                self.resolver().await,
+                &self.resolver().await,
             )
             .await
             {
                 Ok(signer) if signer == self.vta_did => return Ok(()),
                 Ok(signer) => format!("it is signed by {signer}"),
+                Err(vta_sdk::trust_task_proof::DiProofError::ResolverFailed(e)) => {
+                    tracing::warn!(
+                        error = %e,
+                        "hcp client: the VTA's key could not be looked up, so its reply was not checked"
+                    );
+                    return Err(HcpError::NotChecked {
+                        thread_id: thread.to_string(),
+                    });
+                }
                 Err(e) => e.to_string(),
             },
         };
         tracing::warn!(
             error = %why,
-            "hcp client: a refusal the VTA did not sign for this client changes nothing"
+            "hcp client: a reply the VTA did not sign for this client changes nothing"
         );
+        let what = match read {
+            Reply::Refused(refused) => {
+                format!("a refusal ({}: {})", refused.code, refused.message)
+            }
+            Reply::Held { .. } | Reply::Response(_) => "a reply".to_string(),
+        };
         Err(HcpError::UnexpectedReply(scrub_text(
             &format!(
-                "a refusal came without the VTA's own proof for this client, so the request \
-                 counts as unanswered ({}): {}",
-                refused.code, refused.message
+                "{what} came without the VTA's own proof for this client, so the request counts \
+                 as unanswered"
             ),
             token,
         )))
@@ -1951,7 +1971,8 @@ impl HcpClient {
             self.emit(HcpEvent::NoticeIgnored { reason: "issuer" });
             return;
         }
-        match vta_sdk::trust_task_proof::verify_trust_task_issuer(&doc, self.resolver().await).await
+        match vta_sdk::trust_task_proof::verify_trust_task_issuer(&doc, &self.resolver().await)
+            .await
         {
             Ok(signer) if signer == self.vta_did => {}
             Ok(signer) | Err(vta_sdk::trust_task_proof::DiProofError::NotIssuer { signer }) => {

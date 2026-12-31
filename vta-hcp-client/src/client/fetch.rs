@@ -227,7 +227,7 @@ impl HcpClient {
     /// an offer already handed over is waited on, and a fetch is not answered.
     pub(super) async fn on_fetch(self: &Arc<Self>, doc: Value, now: SystemTime) {
         let read =
-            one_scan::read_leg_b(&doc, &self.did, &self.vta_did, now, self.resolver().await).await;
+            one_scan::read_leg_b(&doc, &self.did, &self.vta_did, now, &self.resolver().await).await;
         let id = match read {
             LegB::Ignore(why) => {
                 tracing::info!(why, "hcp client: a fetch was ignored");
@@ -349,7 +349,7 @@ impl HcpClient {
     pub(super) async fn on_issued(self: &Arc<Self>, mut doc: Value, now: SystemTime) {
         let resolver = self.resolver().await;
         let response =
-            match one_scan::read_push(&mut doc, &self.did, &self.vta_did, now, resolver).await {
+            match one_scan::read_push(&mut doc, &self.did, &self.vta_did, now, &resolver).await {
                 Push::Ignore(why) => {
                     tracing::info!(why, "hcp client: a grant push was ignored");
                     zero_carried(&mut doc);

@@ -30,8 +30,8 @@ struct FakeVta {
     acks: StdMutex<Vec<Value>>,
     /// One-way sends fail while this is set (a lost acknowledgement).
     failing_sends: std::sync::atomic::AtomicBool,
-    /// Errors go out without a proof while this is set.
-    unsigned_errors: std::sync::atomic::AtomicBool,
+    /// Answers go out without a proof while this is set.
+    unsigned_replies: std::sync::atomic::AtomicBool,
 }
 
 impl FakeVta {
@@ -44,7 +44,7 @@ impl FakeVta {
             sent: StdMutex::default(),
             acks: StdMutex::default(),
             failing_sends: std::sync::atomic::AtomicBool::new(false),
-            unsigned_errors: std::sync::atomic::AtomicBool::new(false),
+            unsigned_replies: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -83,10 +83,9 @@ impl HcpWire for FakeVta {
             reply["threadId"] = thread;
         }
         if let Ok(reply) = answer.as_mut()
-            && reply["type"].as_str().is_some_and(|t| t.starts_with(ERROR))
             && reply.get("proof").is_none()
             && !self
-                .unsigned_errors
+                .unsigned_replies
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
             *reply = signed_as(&self.key, reply.clone()).await;
@@ -1199,6 +1198,150 @@ async fn an_ended_thread_is_not_used_again() {
     assert_eq!(vta.sent().len(), 1, "the second request never left");
 }
 
+/// An answer the VTA did not sign gives nothing: no hold, no grant, no entry.
+/// Neither does one signed by another party or for another client.
+#[tokio::test]
+async fn an_answer_the_vta_did_not_sign_gives_nothing() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    let c = client(&vta);
+    let unsigned = |on: bool| {
+        vta.unsigned_replies
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    };
+    let counts_for_nothing = |err: HcpError| {
+        assert!(matches!(err, HcpError::UnexpectedReply(_)), "{err:?}");
+        assert!(!err.to_string().contains(TOKEN), "{err}");
+    };
+    let thread = "urn:uuid:shown";
+
+    unsigned(true);
+    for answer in [held(&v, 1), granted(&v)] {
+        vta.script([answer]);
+        counts_for_nothing(c.request_access_on(request(), thread).await.unwrap_err());
+    }
+    unsigned(false);
+    let stranger = did_key();
+    let mut anothers = granted(&v);
+    anothers["issuer"] = json!(stranger.0);
+    let mut anothers = signed_as(&stranger, anothers).await;
+    anothers["issuer"] = json!(v);
+    let mut elsewhere = granted(&v);
+    elsewhere["recipient"] = json!(stranger.0);
+    for answer in [anothers, elsewhere] {
+        vta.script([answer]);
+        counts_for_nothing(c.request_access_on(request(), thread).await.unwrap_err());
+    }
+
+    // The signed one is the grant.
+    vta.script([granted(&v)]);
+    let status = c.request_access_on(request(), thread).await.unwrap();
+    assert!(matches!(status, GrantStatus::Granted(_)));
+    let handle = status.handle().to_string();
+    unsigned(true);
+    vta.script([query_answer(&v)]);
+    counts_for_nothing(c.query(&handle, query_args()).await.unwrap_err());
+    unsigned(false);
+    vta.script([query_answer(&v)]);
+    c.query(&handle, query_args()).await.unwrap();
+}
+
+/// While the VTA's key cannot be looked up its reply is not checked, and the
+/// error says so. The same request asked again takes the grant already made: on
+/// the thread the error names, or, once held, under its handle.
+#[tokio::test]
+async fn a_reply_whose_key_cannot_be_looked_up_can_be_asked_for_again() {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+
+    let (key_did, seed) = did_key();
+    // A loopback host: refused by the resolver before anything is sent.
+    let web = "did:web:127.0.0.1".to_string();
+    let key = HolderKey::new(&format!("{web}#key-1"), &seed).unwrap();
+    let signed_by_web = |thread: String, doc: Value| {
+        let key = key.clone();
+        async move {
+            let mut doc = doc;
+            doc["id"] = json!(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+            doc["issuedAt"] = json!("2026-12-01T00:00:00Z");
+            doc["threadId"] = json!(thread);
+            let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(doc).unwrap();
+            vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &key)
+                .await
+                .unwrap();
+            serde_json::to_value(&doc).unwrap()
+        }
+    };
+    let document = json!({
+        "id": web,
+        "verificationMethod": [{
+            "id": format!("{web}#key-1"),
+            "type": "Multikey",
+            "controller": web,
+            "publicKeyMultibase": key_did.strip_prefix("did:key:").unwrap(),
+        }],
+        "authentication": [format!("{web}#key-1")],
+    });
+
+    for held_first in [false, true] {
+        let vta = FakeVta::new();
+        let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let known = serde_json::from_value(document.clone()).unwrap();
+        let me = did_key();
+        let config = HcpConfig::new(ClientSecrets::did_key(me.0, me.1), web.clone());
+        let c =
+            HcpClient::with_open_wire(config, vta.clone(), TrustTaskVmResolver::new(cache.clone()))
+                .unwrap();
+        let thread = "urn:uuid:shown".to_string();
+        let grant = || signed_by_web(thread.clone(), granted(&web));
+
+        let status = if held_first {
+            cache.add_did_document(&web, known).await;
+            vta.script([signed_by_web(thread.clone(), held(&web, 1)).await]);
+            let handle = c
+                .request_access_on(request(), thread.clone())
+                .await
+                .unwrap()
+                .handle()
+                .to_string();
+            let known = cache.remove(&web).await.expect("the document is held");
+            c.ready_now(&handle).await;
+            vta.script([grant().await]);
+            let err = c.access_status(&handle).await.unwrap_err();
+            assert!(matches!(err, HcpError::NotChecked { .. }), "{err:?}");
+            cache.add_did_document(&web, known).await;
+            vta.script([grant().await]);
+            c.access_status(&handle).await.unwrap()
+        } else {
+            vta.script([grant().await]);
+            let err = c
+                .request_access_on(request(), thread.clone())
+                .await
+                .unwrap_err();
+            let HcpError::NotChecked { thread_id } = err else {
+                panic!("{err:?}")
+            };
+            assert_eq!(thread_id, thread);
+            cache.add_did_document(&web, known).await;
+            vta.script([grant().await]);
+            c.request_access_on(request(), thread_id).await.unwrap()
+        };
+        let GrantStatus::Granted(info) = &status else {
+            panic!("{status:?}")
+        };
+        assert!(format!("{info:?}").contains(GRANT_ID), "{info:?}");
+
+        let sent = vta.sent();
+        let [.., first, again] = sent.as_slice() else {
+            panic!("two requests")
+        };
+        assert_eq!(first["threadId"], again["threadId"]);
+        assert_eq!(first["payload"], again["payload"]);
+        assert_ne!(first["id"], again["id"]);
+    }
+}
+
 /// A refusal the VTA did not sign ends nothing: neither a request the person
 /// is deciding, nor a renewal, nor a grant whose token it calls invalid. The
 /// call fails and says so, without the token, and the VTA's next answer counts.
@@ -1208,7 +1351,7 @@ async fn a_refusal_the_vta_did_not_sign_ends_nothing() {
     let v = vta.did.clone();
     let c = client(&vta);
     let unsigned = |on: bool| {
-        vta.unsigned_errors
+        vta.unsigned_replies
             .store(on, std::sync::atomic::Ordering::SeqCst);
     };
     let counts_for_nothing = |err: HcpError| {
@@ -1223,6 +1366,7 @@ async fn a_refusal_the_vta_did_not_sign_ends_nothing() {
     unsigned(true);
     vta.script([refused(&v, "permissionDenied", "declined")]);
     counts_for_nothing(c.access_status(&handle).await.unwrap_err());
+    unsigned(false);
     vta.script([granted_persistent(&v, "2000-01-01T00:00:00Z")]);
     assert!(matches!(
         c.access_status(&handle).await.unwrap(),
@@ -1230,21 +1374,24 @@ async fn a_refusal_the_vta_did_not_sign_ends_nothing() {
     ));
 
     // The renewal its use needs.
+    unsigned(true);
     vta.script([refused(&v, "hcp/grants/renew:grantRevoked", "revoked")]);
     counts_for_nothing(c.query(&handle, query_args()).await.unwrap_err());
+    unsigned(false);
+    // Its token, called invalid. The renewal before it is signed.
+    let mut invalid = refused(&v, "hcp:invalidToken", &format!("bad {TOKEN}"));
+    invalid["proof"] = Value::Null;
     vta.script([
         reply(
             &v,
             &format!("{RENEW}#response"),
             json!({ "accessToken": TOKEN, "tokenExpiresAt": "2099-01-01T00:00:00Z" }),
         ),
-        refused(&v, "hcp:invalidToken", &format!("bad {TOKEN}")),
+        invalid,
     ]);
-    // Its token, called invalid.
     counts_for_nothing(c.query(&handle, query_args()).await.unwrap_err());
 
     // Nor does one signed by someone else, or for another client.
-    unsigned(false);
     let stranger = did_key();
     let mut anothers = refused(&v, "hcp:invalidToken", "no");
     anothers["issuer"] = json!(stranger.0);
