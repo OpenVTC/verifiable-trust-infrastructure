@@ -1397,6 +1397,12 @@ async fn a_wallets_credential_counts_only_for_its_subject() {
             false,
         ),
         (json!({ "givenName": "Alice" }), true, false),
+        // The query's path is the subject's own claim, not one inside it.
+        (
+            json!({ "id": holder.did, "credentialSubject": { "givenName": "Alice" } }),
+            true,
+            false,
+        ),
     ] {
         let f = admitting_fixture().await;
         let mut criterion =
@@ -1680,6 +1686,30 @@ async fn recorded_statements_are_read_by_the_predicates_registered_now() {
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_ne!(body["payload"]["verdict"]["effect"], "allow", "{body}");
 
+    // The request keeps the evidence, and each new decision reads it again.
+    let request: Uuid = body["payload"]["requestId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(recorded_wallet_items(&f, request).await, 1);
+    for (registered, status) in [(false, JoinStatus::Deferred), (true, JoinStatus::Approved)] {
+        if registered {
+            register_predicate(&f, OWN_PREDICATE).await;
+        }
+        vtc_service::join::supplement_inner(
+            &f.vtc.state,
+            &applicant_did(&LATER_SEED),
+            Some(request),
+            json!({ "type": "VerifiablePresentation" }),
+            json!({}),
+            vtc_service::join::JoinTransport::Rest,
+        )
+        .await
+        .expect("a deferred request accepts a supplement");
+        assert_eq!(request_status(&f, request).await, status);
+    }
+
     let after = vtc_service::members::get_member(&f.vtc.state.members_ks, &member)
         .await
         .unwrap()
@@ -1688,4 +1718,172 @@ async fn recorded_statements_are_read_by_the_predicates_registered_now() {
         serde_json::to_value(&after).unwrap(),
         serde_json::to_value(&before).unwrap()
     );
+}
+
+/// Evidence held for the next submission is read by the rules a session is
+/// answered under now, also when it was recorded under others.
+#[tokio::test]
+async fn held_evidence_is_read_by_the_rules_of_today() {
+    use crate::common::signed::data_integrity_vp;
+    use vti_rooms_dtg::test_support::Party;
+    const CREDENTIAL: &str = "MembershipCredential";
+    let (issuer, holder) = (Party::new(), Party::new());
+    let subject = json!({ "id": holder.did, "givenName": "Alice" });
+    let mut wrong = Vec::new();
+    for (recorded, counts) in [
+        (subject.clone(), true),
+        (
+            json!({ "id": "did:key:zOther", "givenName": "Alice" }),
+            false,
+        ),
+        (
+            json!({
+                "id": holder.did,
+                "givenName": "Alice",
+                "predicate": dtg_credentials::WITNESSED_V1
+            }),
+            false,
+        ),
+    ] {
+        let f = admitting_fixture().await;
+        let mut criterion =
+            AcceptsCriterion::new("employee", Admission::Automatic, "did:key:zAdmin");
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "residence",
+                "format": "dc+sd-jwt",
+                "meta": { "vct_values": [VCT] },
+            }, {
+                "id": "employee",
+                "format": "ldp_vc",
+                "meta": { "type_values": [CREDENTIAL] },
+                "claims": [{ "path": ["credentialSubject", "givenName"] }],
+                            }],
+            "credential_sets": [{ "options": [["residence"], ["employee"]] }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        let stored =
+            vtc_service::schemas::accepts::store_accepts(&f.vtc.state.schemas_ks, &criterion)
+                .await
+                .unwrap();
+        let digest = vtc_service::join::ops::manifest::manifest_criterion(stored)
+            .unwrap()
+            .digest;
+
+        let (code, body) = start_session(&f, &APPLICANT_SEED, json!({ "criterion": digest })).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+        let (_, _, bytes) = get_request_object(&f, &session_id).await;
+        let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+
+        let vp = data_integrity_vp(
+            &issuer,
+            &holder,
+            CREDENTIAL,
+            &subject,
+            request["nonce"].as_str().unwrap(),
+            request["client_id"].as_str().unwrap(),
+        )
+        .await;
+        let form = encrypted_response(
+            &request,
+            &json!({ "vp_token": { "employee": [vp] }, "state": request["state"] }),
+        );
+        let (_, _) = post_response(&f, &session_id, form).await;
+        let (_, body) = session_status(&f, &APPLICANT_SEED, &session_id).await;
+        assert_eq!(body["payload"]["state"], "presented", "{body}");
+
+        let ks = &f.vtc.state.oid4vp_sessions_ks;
+        let mut session = vtc_service::oid4vp::session::get(ks, &session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        session.evidence.as_mut().unwrap().credentials[0].claims = recorded.clone();
+        vtc_service::oid4vp::session::insert(ks, &session)
+            .await
+            .unwrap();
+
+        let (code, body) = submit(&f, &APPLICANT_SEED, &digest).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let admitted = body["payload"]["verdict"]["effect"] == "allow";
+        if admitted != counts {
+            wrong.push(format!(
+                "{recorded}: admitted {admitted}, expected {counts}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Evidence recorded before a W3C credential had to be bound to the key that
+/// presented it may be a basic bbs-2023 proof, so none of it counts.
+#[cfg(feature = "bbs")]
+#[tokio::test]
+async fn w3c_evidence_recorded_before_it_had_to_be_bound_does_not_count() {
+    use crate::common::signed::data_integrity_vp;
+    use vti_rooms_dtg::test_support::Party;
+    const CREDENTIAL: &str = "MembershipCredential";
+    let (issuer, holder) = (Party::new(), Party::new());
+    let subject = json!({ "id": holder.did, "givenName": "Alice" });
+    for (offset, counts) in [(-3600i64, true), (3600, false)] {
+        let f = admitting_fixture().await;
+        let mut criterion =
+            AcceptsCriterion::new("employee", Admission::Automatic, "did:key:zAdmin");
+        criterion.query = Some(json!({
+            "credentials": [{
+                "id": "residence",
+                "format": "dc+sd-jwt",
+                "meta": { "vct_values": [VCT] },
+            }, {
+                "id": "employee",
+                "format": "ldp_vc",
+                "meta": { "type_values": [CREDENTIAL] },
+                "claims": [{ "path": ["credentialSubject", "givenName"] }],
+                            }],
+            "credential_sets": [{ "options": [["residence"], ["employee"]] }]
+        }));
+        criterion.credential_issuers = Some(CredentialIssuers::Any);
+        let stored =
+            vtc_service::schemas::accepts::store_accepts(&f.vtc.state.schemas_ks, &criterion)
+                .await
+                .unwrap();
+        let digest = vtc_service::join::ops::manifest::manifest_criterion(stored)
+            .unwrap()
+            .digest;
+
+        let (code, body) = start_session(&f, &APPLICANT_SEED, json!({ "criterion": digest })).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+        let (_, _, bytes) = get_request_object(&f, &session_id).await;
+        let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+
+        let vp = data_integrity_vp(
+            &issuer,
+            &holder,
+            CREDENTIAL,
+            &subject,
+            request["nonce"].as_str().unwrap(),
+            request["client_id"].as_str().unwrap(),
+        )
+        .await;
+        let form = encrypted_response(
+            &request,
+            &json!({ "vp_token": { "employee": [vp] }, "state": request["state"] }),
+        );
+        let (_, _) = post_response(&f, &session_id, form).await;
+        let (_, body) = session_status(&f, &APPLICANT_SEED, &session_id).await;
+        assert_eq!(body["payload"]["state"], "presented", "{body}");
+
+        let since = vti_common::auth::session::now_epoch() as i64 + offset;
+        f.vtc
+            .state
+            .oid4vp_sessions_ks
+            .insert("meta:evidence-bound-since", &since)
+            .await
+            .unwrap();
+        let (code, body) = submit(&f, &APPLICANT_SEED, &digest).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let admitted = body["payload"]["verdict"]["effect"] == "allow";
+        assert_eq!(admitted, counts, "{offset}: {body}");
+    }
 }

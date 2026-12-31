@@ -1954,3 +1954,32 @@ async fn vti_key_222_a_presented_credential_stripped_from_a_hybrid_set_is_refuse
         );
     }
 }
+
+/// VTI-KEY-160, VTI-KEY-164: what names the subject, and what does not.
+#[test]
+fn a_subject_is_known_by_its_did_whatever_form_refers_to_it() {
+    let bare = "did:scid:vh:1:QmScid";
+    let sourced = "did:scid:vh:1:QmScid?src=example.com/people";
+    for (subject, holder, same) in [
+        (bare, sourced, true),
+        (sourced, bare, true),
+        (
+            "did:scid:vh:1:QmScid?src=example.com/people#key-1",
+            bare,
+            true,
+        ),
+        ("did:scid:vh:1:QmOther", sourced, false),
+        ("did:webvh:QmScid:example.com:people", bare, false),
+        ("did:webvh:QmScid:example.com:people", sourced, false),
+        ("did:key:zA#zA", "did:key:zA", true),
+        ("did:key:zA?versionId=1", "did:key:zA", false),
+        ("did:key:zB", "did:key:zA", false),
+        ("", "did:key:zA", false),
+    ] {
+        assert_eq!(
+            super::subject_is(&json!({ "id": subject }), holder),
+            same,
+            "{subject} / {holder}"
+        );
+    }
+}

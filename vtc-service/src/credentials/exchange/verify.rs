@@ -799,14 +799,21 @@ pub(super) async fn verify_di_vp_with(
     Ok(out)
 }
 
-/// Whether a W3C `credentialSubject` is `did`, its `id` read without a
-/// fragment. A subject without an `id`, and a list of subjects, is nobody in
-/// particular.
+/// Whether a W3C `credentialSubject` is `did` ([`same_did`]). A subject without
+/// an `id`, and a list of subjects, is nobody in particular.
 pub(crate) fn subject_is(subject: &Value, did: &str) -> bool {
     subject
         .get("id")
         .and_then(Value::as_str)
-        .is_some_and(|id| id.split('#').next() == Some(did))
+        .is_some_and(|id| same_did(id, did))
+}
+
+/// Whether two references name the same DID: neither a fragment nor the `src` of
+/// a `did:scid` makes another one (VTI-KEY-160). A `did:webvh` and a `did:scid`
+/// are never the same, even for one log (VTI-KEY-164).
+pub(crate) fn same_did(a: &str, b: &str) -> bool {
+    use vta_sdk::did_scid::identity;
+    identity(a) == identity(b)
 }
 
 /// True iff `entry` is a `bbs-2023` derived-proof presentation — a JSON VC whose

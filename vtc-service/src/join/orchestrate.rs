@@ -1364,7 +1364,9 @@ pub async fn supplement_inner(
 }
 
 /// The recorded wallet evidence a decision reads. A statement counts by the rule
-/// a session answered today is held to, whatever it was recorded under.
+/// a session answered today is held to, whatever it was recorded under. In a
+/// build that reads bbs-2023 proofs, a W3C credential recorded before those had
+/// to be bound does not count, since the record does not say whether it was.
 async fn presented_wallet_evidence(
     state: &AppState,
     mut evidence: super::storage::StoredWalletEvidence,
@@ -1374,6 +1376,16 @@ async fn presented_wallet_evidence(
     }
     let statements = crate::credentials::statement_rule::StatementRule::load(state).await?;
     for item in &mut evidence.items {
+        #[cfg(feature = "bbs")]
+        if crate::oid4vp::session::recorded_before_bound(
+            &state.oid4vp_sessions_ks,
+            item.presented_at,
+        )
+        .await?
+        {
+            item.credentials
+                .retain(|c| c.format != criteria::LDP_VC_FORMAT);
+        }
         let session = &item.session_id;
         item.credentials.retain(|c| {
             let refusal = statements.refusal(c.vct.as_deref(), &[], &c.claims);
