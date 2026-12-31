@@ -1074,6 +1074,10 @@ jobs:
       - name: Python scripts compile
         run: python3 -m py_compile scripts/*.py
 
+      # The text of a point release's PR.
+      - name: Point release PR text self-test
+        run: python3 scripts/prepare-release-branch.py --self-test
+
       # deploy-common.sh's own regression tests ("exit 0 = all passed"), which
       # nothing ran.
       - name: deploy/nitro/deploy-common.test.sh
