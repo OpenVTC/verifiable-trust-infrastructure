@@ -79,7 +79,7 @@ const POSTURE_TT_TIMEOUT: u64 = OWN_KEY_CHANGE_TT_TIMEOUT;
 /// Round-trip timeout (seconds) for a change that may replace the VTA's own
 /// keys: the mediator's default DID cache lifetime (300 s) and a minute for
 /// the VTA's reconnect.
-const OWN_KEY_CHANGE_TT_TIMEOUT: u64 = 360;
+pub(super) const OWN_KEY_CHANGE_TT_TIMEOUT: u64 = 360;
 
 /// What [`VtaClient::set_did_posture`] asks for
 /// (`vta/dids/posture/set/1.1`, or 1.0 of a VTA without it; CONVENTIONS §21).
