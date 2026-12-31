@@ -418,8 +418,17 @@ async fn handle_create(
             CreateError::App(e) => app_error_to_reject(&doc, &e),
         }
     };
+    // Held until the election stands: no backup is restored between the checks and the creation.
+    let acting = match state.elections.acting() {
+        Ok(a) => a,
+        Err(e) => {
+            // An approved election is created once the restore is over, not lost to it.
+            crate::admin_actions::note_ballot_box_unanswered();
+            return app_error_to_reject(&doc, &e);
+        }
+    };
     // Items 2 – 6.
-    let checked = match ops::check_create(state, &manifest, now).await {
+    let checked = match ops::check_create(state, &acting, &manifest, now).await {
         Ok(c) => c,
         Err(e) => return refuse(e),
     };
@@ -457,6 +466,7 @@ async fn handle_create(
     // Items 8 – 9.
     let rec = match ops::create(
         state,
+        &acting,
         &actor.did,
         &manifest,
         checked,
@@ -971,7 +981,10 @@ async fn handle_close(
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
     let reason = doc.payload["reason"].as_str();
-    let out = ops::close(state, election_id, reason, SystemTime::now()).await;
+    let out = match state.elections.acting() {
+        Ok(acting) => ops::close(state, &acting, election_id, reason, SystemTime::now()).await,
+        Err(e) => Err(e.into()),
+    };
     let answer = match &out {
         Ok(_) => "success".to_string(),
         Err(EndError::BallotBoxRefused { code, .. }) => code.clone(),
@@ -1020,7 +1033,10 @@ async fn handle_cancel(
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
     let reason = doc.payload["reason"].as_str().unwrap_or_default();
-    let out = ops::cancel(state, election_id, reason, SystemTime::now()).await;
+    let out = match state.elections.acting() {
+        Ok(acting) => ops::cancel(state, &acting, election_id, reason, SystemTime::now()).await,
+        Err(e) => Err(e.into()),
+    };
     let answer = match &out {
         Ok(_) => "success".to_string(),
         Err(EndError::BallotBoxRefused { code, .. }) => code.clone(),

@@ -2559,6 +2559,12 @@ type_uri = "https://trusttasks.org/spec/voting/trustees/status/0.2"
 digest = "sha256:5c7ecc53229fd602fe47ad1cee2a0e7808d74ccd795962fcacae3389aad1010d"
 
 [[task]]
+slug = "webvh/witness/sign"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/webvh/witness/sign/0.1"
+digest = "sha256:186cca1bc9720b3d39d2110b5aab0accceaa1638916c451e62e107c919b74515"
+
+[[task]]
 slug = "witness/session"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/witness/session/0.2"
