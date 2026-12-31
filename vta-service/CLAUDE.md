@@ -992,7 +992,7 @@ When adding a flow, add it here and a line to the root index.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.
-- **Attestation artefacts** (`vta/dids/attest/0.1`, VTI-VTA-009, Appendix C.2):
+- **Attestation artefacts** (`vta/dids/attest`, VTI-VTA-009, Appendix C.2):
   an `attestation` key signs only through `operations::did_attest` — resolve
   among the identities the caller reaches, authorize by `sign-attestation`,
   parse in the spec's order, sign with **every** active attestation key

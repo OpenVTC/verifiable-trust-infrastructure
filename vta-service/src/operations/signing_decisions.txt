@@ -721,6 +721,7 @@ vta/did-templates/update/3.2
 vta/did-templates/update/3.3
 vta/did-templates/update/3.4
 vta/dids/attest/0.1
+vta/dids/attest/0.2 = a request to the VTA, which signs the attestation itself under its own gates; against 0.1 only the length limits of the DID members differ
 vta/dids/changes/abort/0.1 = an administrator asks the VTA to stop a key change; the VTA checks the caller's authority, never the signature as an approval
 vta/dids/changes/advance/0.1 = an administrator says a service did its part; the VTA counts it only after its own bound step-up, never on the signature
 vta/dids/changes/list/0.1 = asks which key changes are open and how far each has come; it changes nothing
