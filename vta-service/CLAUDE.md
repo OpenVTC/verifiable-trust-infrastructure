@@ -2300,7 +2300,14 @@ When adding a flow, add it here and a line to the root index.
   `disclosures/summary/0.2` (per-grant `notice`; 0.1 is 0.2 with it
   stripped, `summary_0_1`). Per #1505 the Management Client is a list of keys
   (`hcp::enrolled`): any listed key governs, fetches and answers the HCP
-  consent; the request goes to the primary (`hcp::management_client`). The push engine's `attempt_settled` reaches
+  consent; the request goes to the primary (`hcp::management_client`). A listed
+  key its holder rotates (`acl/swap-key`, `rotate_claim_onto`; VTI-CLT-025) is
+  **followed, never dropped**: `after_rotation` at the swap, and
+  `operations::hcp::ListWrite::candidates` before every write of the list, since
+  the ACL and the list share no transaction. Read the candidates for a write
+  only through it, and hold the `ListWrite` until the list is written. Only a
+  `moved-to` row marked `rotation` counts (`acl_move::rotated_to`), so a new way
+  to move an entry must say whether it is one. The push engine's `attempt_settled` reaches
   `hcp::notice_settled`. `get`'s `reachable` reads `state.tsp_reach`.
 - **Invariants to preserve**: the agent client holds **no ACL entry** and is
   admitted only through `hcp::is_context_client_task` (grants/request,
@@ -2445,7 +2452,7 @@ When adding a flow, add it here and a line to the root index.
   #1506: logged on failure, never ending the sweep), holding every pending removal while `[hcp] management_client` names
   the Management Client and giving each a fresh removal delay once it no
   longer does (#1511). Each removal event (`set`, the sweep, `enrolled`'s
-  `drop_stale_with_events`) is told to the person's keys and the target by
+  `drop_stale_with_events`, a rotation that carries one) is told to the person's keys and the target by
   `operations::hcp::notify_removal_events` (`hcp/management-client/removal-notice`,
   pushed until answered, best effort: logged and audited
   `management_client.notice`, never undoing the change; the push sweep

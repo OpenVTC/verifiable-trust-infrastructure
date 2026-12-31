@@ -63,7 +63,7 @@ use crate::server::AppState;
 use super::super::helpers::{TrustTaskOutcome, parse_payload, silence, success_response};
 use super::{
     bare, consent_status, ctx, live_policy, management_candidates, origin_of, payload_digest,
-    raise_consent, refuse, refuse_unbound, resolve_management_client, to_wire,
+    raise_consent, refuse, refuse_unbound, settled_management_client, to_wire,
 };
 
 /// The provider's bound on leg B: how long the Management Client's ask waits
@@ -137,8 +137,7 @@ async fn fetch_authority(
     if !auth.is_super_admin() {
         return Err(denied());
     }
-    let resolution = resolve_management_client(state).await?;
-    vta_hcp::management_client::drop_stale(&state.hcp.stores, &resolution).await;
+    let resolution = settled_management_client(state).await?;
     match resolution.enrolled() {
         // Any key on the list may ask (the suite's
         // `hcp/management-client/set`, Definitions).

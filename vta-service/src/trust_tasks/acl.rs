@@ -1158,6 +1158,9 @@ pub(super) async fn handle_swap_key(
             // And its key namespace (keys/_shared/0.2 CONVENTIONS §6.2 item 3).
             operations::keys::owners::carry_owner_namespace(&state.keys_ks, &auth.did, &result.did)
                 .await;
+            // And its place on the person's HCP Management Client list.
+            #[cfg(feature = "hcp")]
+            operations::hcp::after_rotation(state, &auth.did, &result.did).await;
             // Canonical `acl/swap-key/0.1` responds with the realized entry
             // plus the swapped-out `previousSubject` (#857).
             success_response(
