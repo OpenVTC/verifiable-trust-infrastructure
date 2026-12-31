@@ -163,7 +163,8 @@ The VTC pairs an entry with the VWC whose `taskContext` is the entry's session
    witness and every VTA serves only 0.2;
 4. the response's proof verifies under the session's `recipient`, and that
    recipient is the VWC's issuer;
-5. the session was opened by, and the response addressed to, the VWC's subject;
+5. the session was opened by, and the response addressed to, the VWC's subject
+   — which must be the DID the member asserts with;
 6. the response's `vwcDigestMultibase` is the digest of the VWC it delivers,
    proof included, and that VWC is the one presented.
 

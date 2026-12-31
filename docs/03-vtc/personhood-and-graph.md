@@ -51,7 +51,8 @@ sequenceDiagram
     VTC->>VTC: 1) Load Member row (404 if missing)
     VTC->>VTC: 2) Consume challenge<br/>(400 on missing/expired/wrong-DID)
     VTC->>VTC: 3) Verify VP.holder == path-DID
-    VTC->>VTC: 4) Evaluate personhood.rego<br/>(default: a digest-bound witnessed/1 statement, or this<br/>community's own vetted/1 statement)
+    VTC->>VTC: 4) Verify each credential,<br/>leave out what does not verify
+    VTC->>VTC: 5) Evaluate personhood.rego<br/>(default: a digest-bound witnessed/1 statement, or this<br/>community's own vetted/1 statement)
     alt policy allows
         VTC->>VTC: Set personhood=true<br/>Set asserted_at=now
         VTC->>VTC: Re-mint VMC with new flag
@@ -68,6 +69,26 @@ it — no `personhood_evidence` JSON field, no separate signed-blob
 shape. The verify-then-discard semantics keep PII out of the
 request log.
 
+### What the policy reads
+
+`input.vp_claims.credentials` holds only credentials the VTC has verified, by
+the check a credential in a join request gets:
+
+- its issuer's proof verifies under the issuer's own published key;
+- it is inside its validity window;
+- its `credentialStatus`, where it has one, was read and is clear — a revoked
+  credential does not count, nor does one whose status list cannot be read;
+- its `credentialSubject.id` is the member who asserts.
+
+A credential that fails is left out and logged with the reason; it does not
+spoil the others. If nothing is left that the policy accepts, the assertion is
+refused. So the `issuer` a policy compares is the DID whose key signed, in the
+default policy and in one you upload, and a pseudonym is read only from a
+credential the accepted provider signed. A statement under a predicate the
+community has not registered still refuses the whole assertion.
+
+A credential that arrives as a string (a JWT or an SD-JWT) is not read here.
+
 ### Witness credentials
 
 A Verifiable Witness Credential (VWC) is a DTG Verifiable Statement
@@ -79,7 +100,10 @@ multihash over the witnessed relationship credential's JCS canonical form with
 its top-level `proof` removed (DTG Credentials §Digest Encoding), and its
 `credentialSubject.id` must be the **issuer** of that credential (the profile's
 subject–object rule). Before policy runs, the VTC refuses any statement under a
-predicate the community does not accept (the fail-closed accept list). Then,
+predicate the community does not accept (the fail-closed accept list), and
+leaves out any credential that does not verify ([above](#what-the-policy-reads)).
+A VWC is no exception: its subject must be the DID the member asserts with, so
+one about a relationship DID of theirs does not count, as at a join. Then,
 for each `witnessed/1` entry, in this order, it checks that the issuer is a
 witness this community [trusts](trusted-witnesses.md), that the outcome
 evidence of the witnessing session travelled with the presentation and pairs
@@ -236,12 +260,13 @@ hint) when the assertion succeeds. A verifier acts on that decision, not on
 the statement.
 
 The member then runs the normal challenge + assert flow, presenting that
-statement. Four bindings have to hold, and each is enforced by the default
-policy:
+statement. The VTC verifies it first ([what the policy
+reads](#what-the-policy-reads)): signed by the community, in force, not revoked.
+Then four bindings have to hold, and each is enforced by the default policy:
 
 | Binding | Why it is there |
 |---|---|
-| `issuer` == this community's DID | Anyone can sign a statement under a public predicate — a member vetter included, whose statement is admission evidence, not this community's check. Without this, any issuer anywhere could unlock personhood here. |
+| `issuer` == this community's DID, by its verified signature | Anyone can sign a statement under a public predicate — a member vetter included, whose statement is admission evidence, not this community's check. Without this, any issuer anywhere could unlock personhood here. |
 | `credentialSubject.id` == the asserting member | The route's holder-match binds the *presenter*; this binds the *statement*, so a member cannot present a check made of someone else. |
 | `object.value.community` == this community's DID | `vetted/1` counts for the one community it names. |
 | `credentialSubject.predicate` is `vetted/1` | A role VAC, a VMC and an `endorses/1` statement are also community-issued and also name the member. Without the predicate check, every member holding one would satisfy the policy — which is every member. |

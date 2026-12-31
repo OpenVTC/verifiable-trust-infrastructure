@@ -854,8 +854,10 @@ async fn type_aliases(state: &AppState) -> Result<HashMap<String, Vec<String>>, 
     Ok(aliases)
 }
 
-/// Verify one embedded credential. Returns its issuer and concrete type.
-async fn verify_one_credential(
+/// Verify one embedded credential: its issuer's proof set, its validity window,
+/// its revocation status, and that `applicant_did` is its subject. Returns its
+/// issuer and concrete type. Shared by a join and a personhood assertion.
+pub(crate) async fn verify_one_credential(
     vc: &JsonValue,
     applicant_did: &str,
     resolver: &dyn vti_common::auth::PurposeVmResolver,
