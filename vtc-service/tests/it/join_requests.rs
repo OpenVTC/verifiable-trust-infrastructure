@@ -1708,6 +1708,94 @@ async fn a_presented_statement_is_read_by_every_predicate_it_states() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A community's own policy is shown only the credentials that are about the
+/// one who presents them: the policy builder's questions about a credential
+/// don't ask whom it is about.
+#[tokio::test]
+async fn a_policy_sees_only_credentials_about_their_presenter() {
+    use crate::common::signed::data_integrity_vp;
+    use vtc_service::join::JoinTransport;
+    use vtc_service::join::ops::present::present_and_decide_join;
+    use vti_rooms_dtg::test_support::Party;
+    // As `admin-ui/src/lib/rule-ir.ts` writes them.
+    const HELPERS: &str = "cred_held(t) if {\n\tsome c in input.evidence.presentation.credentials\n\tc.type == t\n\tc.status == \"valid\"\n}\n\
+        cred_trusted(t) if {\n\tsome c in input.evidence.presentation.credentials\n\tc.type == t\n\tc.issuer_trusted\n\tc.status == \"valid\"\n}\n\
+        statement_trusted(p) if {\n\tsome c in input.evidence.presentation.credentials\n\tc.type == \"StatementCredential\"\n\tc.predicate == p\n\tc.issuer_trusted\n\tc.status == \"valid\"\n}\n\
+        cred_any_trusted if {\n\tsome c in input.evidence.presentation.credentials\n\tc.issuer_trusted\n\tc.status == \"valid\"\n}\n";
+
+    let (issuer, holder, other) = (Party::new(), Party::new(), Party::new());
+    let endorses = dtg_credentials::ENDORSES_V1;
+    let mut wrong = Vec::new();
+    for (question, credential, stated) in [
+        (
+            "cred_held(\"MembershipCredential\")".to_string(),
+            "MembershipCredential",
+            json!({}),
+        ),
+        (
+            "cred_trusted(\"MembershipCredential\")".to_string(),
+            "MembershipCredential",
+            json!({}),
+        ),
+        (
+            "cred_any_trusted".to_string(),
+            "MembershipCredential",
+            json!({}),
+        ),
+        (
+            format!("statement_trusted(\"{endorses}\")"),
+            "StatementCredential",
+            json!({ "predicate": endorses }),
+        ),
+    ] {
+        for (id, admitted) in [
+            (Some(&holder.did), true),
+            (Some(&other.did), false),
+            (None, false),
+        ] {
+            let fix = build_fixture().await;
+            vtc_service::endorsement_types::seed_defaults(&fix.state.endorsement_types_ks)
+                .await
+                .unwrap();
+            // The community's own credentials are trusted without a registry.
+            fix.state.config.write().await.vtc_did = Some(issuer.did.clone());
+            activate_join_policy(
+                &fix,
+                &format!(
+                    "package vtc.join\nimport rego.v1\n\n\
+                     default decision := {{\"effect\": \"deny\", \"with\": {{\"code\": \"closed\"}}}}\n\
+                     decision := {{\"effect\": \"allow\", \"with\": {{\"role\": \"member\"}}}} if {question}\n\
+                     {HELPERS}"
+                ),
+            )
+            .await;
+            admit_automatically(&fix).await;
+            let mut subject = stated.clone();
+            subject["givenName"] = json!("Alice");
+            if let Some(id) = id {
+                subject["id"] = json!(id);
+            }
+            let vp = data_integrity_vp(&issuer, &holder, credential, &subject, "n", VTC_AUD).await;
+            let outcome = present_and_decide_join(
+                &fix.state,
+                &json!({ "any": vp }),
+                VTC_AUD,
+                "n",
+                "query-thread",
+                None,
+                JoinTransport::DIDComm,
+                vti_rooms::clock::now(),
+            )
+            .await
+            .expect("present and decide");
+            if outcome.admit.is_some() != admitted {
+                wrong.push(format!("{question} {id:?}: expected {admitted}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A witness statement embedded in a submission counts only on the host's
 /// verdict, whatever type it names and wherever it states its predicate.
 #[tokio::test]
