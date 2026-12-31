@@ -395,8 +395,8 @@ describe("the Actions page", () => {
       },
     ]);
     render(undefined, "/actions?tab=requestedByMe");
-    const says = await screen.findByText(/The ballot box did not answer/);
-    expect(says.textContent).toContain("the election is not created yet");
+    const says = await screen.findByText(/its ballot box did not answer/);
+    expect(says.textContent).toContain("The election is not created yet");
     expect(says.textContent).toContain(formatDateTime(nextAttemptAt));
     expect(screen.queryByText("Who can approve")).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel request" })).toBeTruthy();

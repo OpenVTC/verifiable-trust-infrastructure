@@ -99,6 +99,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         ASKS,
+        "operations/did_webvh/witnesses/mod.rs",
+        1,
+        "`add_witness`, after the witness service answered, before the list is written",
+    ),
+    (
+        ASKS,
         "operations/keys/sign.rs",
         1,
         "the signer's DID was looked up; the document is signed",

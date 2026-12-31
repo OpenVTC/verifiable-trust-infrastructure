@@ -1210,6 +1210,29 @@ When adding a flow, add it here and a line to the root index.
   `vta-webvh/src/webvh_store.rs` (`mark_secrets_exported`),
   `vta-service/src/trust_tasks/dids_held_key_guard_tests.rs`.
 
+### did:webvh log witnesses (`vta witnesses`)
+- **What**: The witnesses the VTA may use for its logs, and what it checks of
+  their proofs. In progress: naming witnesses in an update is still refused
+  (`update/orchestrator.rs`), so no log gets any yet.
+- **Not `vti-witness`**: the service is `webvh-witness` (affinidi-webvh-service,
+  also inside `did-hosting-daemon`), asked with `webvh/witness/sign/0.1`.
+- **The list**: rows `witness:{name}` in the `webvh` keyspace. A log names a
+  witness by its `did:key` alone; the list says which service holds it. Changed
+  offline only (`vta witnesses add|remove`), as a super-administrator, audited.
+  `add` first sends the service something that is not a log: `invalidLog` means
+  the VTA may ask, because the service checks access and the key before it reads
+  the log. A service that signs it is refused.
+- **Proofs**: kept in `witness-proofs:{did}`, apart from the log, as did:webvh
+  publishes them. A proof is checked before it is stored: over exactly this
+  entry's versionId, by a witness in force *before* the entry, with the key it
+  names (`EntryWitnessing`). One witness counts once. A late proof for an older
+  entry never replaces a newer one. Deleting the DID deletes them.
+- **Reading a stored log with its proofs**: `stored_state` (`update/state.rs`). No
+  operation calls it until updates of witnessed logs are supported.
+- **Code**: `vta-service/src/operations/did_webvh/witnesses/`,
+  `vta-service/src/witnesses_cli.rs`, `vta-webvh/src/witness_store.rs`,
+  `vta-service/src/webvh_host.rs` (`witness_sign`).
+
 ### Approvals + task consent (DTTE)
 - **What**: The single answer to "does this operation need an additional
   human decision?" One rule list keyed on **Trust Task type URI**, carried
