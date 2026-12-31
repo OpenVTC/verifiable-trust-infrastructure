@@ -1,5 +1,5 @@
 use crate::render::shown;
-use crate::render::{OwnText, own_text, print_own};
+use crate::render::{OwnText, eprint_own, own_text, print_own};
 use ratatui::{
     layout::Constraint,
     style::{Color, Modifier, Style},
@@ -759,7 +759,7 @@ pub async fn cmd_acl_reestablish(
         )
         .into());
     };
-    crate::tell_err!("{}", describe_suspended(&entry).trim_end());
+    eprint_own(&describe_suspended(&entry));
     let what = format!("re-establish the entry for {did}, with you as the one who vouches for it");
     if !crate::confirm::confirm_grant(&what, yes)? {
         eprintln!("Cancelled. Nothing was changed.");
@@ -777,7 +777,7 @@ pub async fn cmd_acl_reestablish(
 /// What is suspended, on whose departure, why, until when it can be lifted, and
 /// everything it confers once it is: every member the VTA states, one this
 /// command has no name for included.
-fn describe_suspended(e: &SuspendedAclEntry) -> String {
+fn describe_suspended(e: &SuspendedAclEntry) -> OwnText {
     /// Members with a line of their own, in this order.
     const NAMED: &[(&str, &str, &str)] = &[
         ("capabilities", "Capabilities", "(not stated)"),
@@ -813,10 +813,10 @@ fn describe_suspended(e: &SuspendedAclEntry) -> String {
         format!("{}, unless re-established before", s.withdraw_after),
     ));
     // One line for each value, whatever characters it contains.
-    let mut out = format!("Suspended ACL entry {}\n", sanitize_display(&e.subject));
+    let mut out = own_text!("Suspended ACL entry {}\n", sanitize_display(&e.subject));
     for (name, value) in lines {
         let name = format!("{}:", sanitize_display(name));
-        out.push_str(&format!("  {name:<14}{}\n", sanitize_display(&value)));
+        out.add(&own_text!("  {name:<14}{}\n", sanitize_display(&value)));
     }
     out
 }
@@ -1219,12 +1219,14 @@ pub async fn cmd_acl_delete(
                 .unwrap_or_default()
         ),
         Err(absent) => match client.suspended_acl_entry(did).await {
-            Ok(Some(entry)) => crate::tell_err!(
-                "{}Deleting revokes this DID here: it cannot be granted again in this scope. To \
-                 give it its access back, use {}.",
-                describe_suspended(&entry),
-                reestablish_command(crate::render::bin_name(), did)
-            ),
+            Ok(Some(entry)) => {
+                eprint_own(&describe_suspended(&entry));
+                crate::tell_err!(
+                    "Deleting revokes this DID here: it cannot be granted again in this scope. \
+                     To give it its access back, use {}.",
+                    reestablish_command(crate::render::bin_name(), &shown(did))
+                );
+            }
             _ => return Err(absent.into()),
         },
     }

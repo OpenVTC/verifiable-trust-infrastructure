@@ -278,7 +278,7 @@ pub async fn run_unseal_challenge(
     eprintln!("  Authenticated as: {}", admin_line(admin_entry));
     eprintln!();
     eprintln!("  WARNING: Offline CLI commands are now re-enabled.");
-    eprintln!("{RESEAL_HINT}");
+    vti_common::terminal::eprint_own(&reseal_hint());
     eprintln!();
 
     Ok(())
@@ -286,10 +286,14 @@ pub async fn run_unseal_challenge(
 
 /// How to seal the VTA again. `vta bootstrap-admin` refuses a DID that has an
 /// entry, a present administrator's included, and then leaves the VTA unsealed.
-const RESEAL_HINT: &str = "  To seal it again when done:
+fn reseal_hint() -> vti_common::terminal::OwnText {
+    vti_common::own_text!(
+        "  To seal it again when done:
     vta bootstrap-admin --did <a did:key you hold that has no ACL entry here>
   That DID becomes one more super administrator. If you do not want it, start
-  the VTA and run `pnm acl delete <that DID>`: the VTA stays sealed.";
+  the VTA and run `pnm acl delete <that DID>`: the VTA stays sealed."
+    )
+}
 
 /// Verify an Ed25519 signature over a challenge using the public key
 /// extracted from a did:key DID.
