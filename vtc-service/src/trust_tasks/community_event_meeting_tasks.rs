@@ -665,6 +665,7 @@ mod registrar {
     use vtc_audit::{AuditEvent, ElectionChangedData};
 
     use super::Refusal;
+    use crate::elections::gate::Acting;
     use crate::elections::ops::{self as eops, CheckedManifest, CreateError};
     use crate::server::AppState;
 
@@ -711,22 +712,24 @@ mod registrar {
     /// Every check the registrar makes (VTI-EVT-262), before the motion is recorded.
     pub(super) async fn check(
         state: &AppState,
+        acting: &Acting<'_>,
         manifest: &Value,
         now: SystemTime,
     ) -> Result<CheckedManifest, Refusal> {
-        Ok(eops::check_create(state, manifest, now).await?)
+        Ok(eops::check_create(state, acting, manifest, now).await?)
     }
 
     /// Create the checked election, as `vtc/elections/create` would — never parked, since it is
     /// never binding — and write its own audit row (VTI-VOT-100).
     pub(super) async fn create(
         state: &AppState,
+        acting: &Acting<'_>,
         requester: &str,
         manifest: &Value,
         checked: CheckedManifest,
         now: SystemTime,
     ) -> Result<(), Refusal> {
-        let rec = eops::create(state, requester, manifest, checked, None, now).await?;
+        let rec = eops::create(state, acting, requester, manifest, checked, None, now).await?;
         if let Some(writer) = state.audit_writer.as_ref() {
             let event = AuditEvent::ElectionChanged(ElectionChangedData {
                 election_id: rec.election_id.clone(),
@@ -765,6 +768,7 @@ mod registrar {
     use std::time::SystemTime;
 
     use super::Refusal;
+    use crate::elections::gate::Acting;
     use crate::server::AppState;
 
     pub(super) struct CheckedManifest;
@@ -775,6 +779,7 @@ mod registrar {
 
     pub(super) async fn check(
         _state: &AppState,
+        _acting: &Acting<'_>,
         _manifest: &Value,
         _now: SystemTime,
     ) -> Result<CheckedManifest, Refusal> {
@@ -785,6 +790,7 @@ mod registrar {
 
     pub(super) async fn create(
         _state: &AppState,
+        _acting: &Acting<'_>,
         _requester: &str,
         _manifest: &Value,
         _checked: CheckedManifest,
@@ -913,7 +919,9 @@ async fn handle_motion(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             json!({ "reason": "votingClosesAt is outside the meeting" }),
         );
     }
-    // Item 4: the manifest, as the registrar takes it.
+    // Item 4: the manifest, as the registrar takes it. Before the roll is read: no backup is
+    // restored until the motion's election stands.
+    let acting = tri!(&doc, state.elections.acting());
     let motion_id = mtg::new_motion_id();
     let election_id = mtg::election_id_for(&ev.event_id, &motion_id);
     let roll = tri!(&doc, mtg::present_members(state, &ev, now).await);
@@ -932,7 +940,7 @@ async fn handle_motion(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         // A motion is the meeting's decision, never the community's (VTI-VOT-081).
         obj.insert("binding".into(), json!(false));
     }
-    let checked = match registrar::check(state, &manifest, now).await {
+    let checked = match registrar::check(state, &acting, &manifest, now).await {
         Ok(c) => c,
         Err(e) => return motion_refusal(&doc, e),
     };
@@ -950,7 +958,7 @@ async fn handle_motion(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     m.motions.push(motion.clone());
     tri!(&doc, mtg::put(ks, &m).await);
     drop(guard);
-    if let Err(e) = registrar::create(state, &who.did, &manifest, checked, now).await {
+    if let Err(e) = registrar::create(state, &acting, &who.did, &manifest, checked, now).await {
         // Nothing was created: the motion goes with it.
         let _guard = ce::WRITE_LOCK.lock().await;
         if let Ok(mut m) = mtg::get(ks, &ev.event_id).await {

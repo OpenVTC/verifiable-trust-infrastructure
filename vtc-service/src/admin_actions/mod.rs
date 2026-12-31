@@ -93,11 +93,12 @@
 //!
 //! ## Waiting for a ballot box
 //!
-//! One refusal at execution does not close the action: an election whose ballot
-//! box did not answer. Nothing was created, so the action returns to `open`
-//! with its approvals and the sweeper, the one retry owner, executes it again
-//! ([`retry_ballot_box`]) until the box answers, the action expires or its
-//! requester cancels it. Every other refusal closes it `failed`.
+//! Two refusals at execution do not close the action: an election whose ballot
+//! box did not answer, and one that a restore from a backup keeps from being
+//! created. Nothing was created, so the action returns to `open` with its
+//! approvals and the sweeper, the one retry owner, executes it again
+//! ([`retry_ballot_box`]) until the election can be created, the action expires
+//! or its requester cancels it. Every other refusal closes it `failed`.
 //!
 //! ## Lock order
 //!
@@ -433,8 +434,9 @@ pub struct ActionRecord {
     /// a reduction that never waited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_now: Option<LandedNow>,
-    /// An approved election whose ballot box did not answer: nothing was
-    /// created, and the community asks again by itself ([`retry_ballot_box`]).
+    /// An approved election whose ballot box did not answer, or that a restore
+    /// kept from being created: nothing was created, and the community tries
+    /// again by itself ([`retry_ballot_box`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ballot_box_wait: Option<BallotBoxWait>,
 }
@@ -1328,8 +1330,9 @@ pub(crate) fn note_gate_spent(action_id: &str) {
 }
 
 /// Record that the executing election was not created because its ballot box
-/// could not be asked: the action keeps its approvals and is tried again. No
-/// other refusal is recorded here, and each closes the action.
+/// could not be asked, or a restore keeps elections waiting: the action keeps
+/// its approvals and is tried again. No other refusal is recorded here, and each
+/// closes the action.
 #[cfg_attr(not(feature = "voting"), allow(dead_code))]
 pub(crate) fn note_ballot_box_unanswered() {
     let _ = EXECUTING.try_with(|e| e.ballot_box_unanswered.store(true, Ordering::SeqCst));
@@ -2377,6 +2380,10 @@ const BALLOT_BOX_PASS: Duration = Duration::from_secs(20);
 /// work does not wait for ballot boxes that stay silent. An action not reached
 /// keeps its state, and so is among the first of the next pass.
 async fn ask_ballot_boxes(state: &AppState, now: u64, limit: Duration) -> Result<(), AppError> {
+    // Each attempt would only be refused and wait again.
+    if state.elections.restore_pending() {
+        return Ok(());
+    }
     let mut due: Vec<(u64, String)> = all(state)
         .await?
         .into_iter()
@@ -2467,8 +2474,9 @@ pub(crate) enum Decided {
         completed: bool,
         message: Option<String>,
     },
-    /// The threshold was met, and the election's ballot box did not answer:
-    /// nothing was created, and the community asks it again by itself.
+    /// The threshold was met, and the election could not be created yet: its
+    /// ballot box did not answer, or a restore keeps it waiting. The community
+    /// tries again by itself.
     WaitingForBallotBox {
         action_id: String,
         payload_digest: String,
@@ -2802,8 +2810,8 @@ fn begin_execution(rec: &mut ActionRecord, now: u64) {
     rec.execution_id = Some(execution_id);
 }
 
-/// Return `rec`, whose ballot box did not answer, to `open` with its approvals
-/// and the time of its next attempt.
+/// Return `rec`, whose election could not be created yet, to `open` with its
+/// approvals and the time of its next attempt.
 fn wait_for_ballot_box(rec: &mut ActionRecord, now: u64) -> u64 {
     let wait = BallotBoxWait::after(rec.ballot_box_wait.as_ref(), now);
     let next_at = wait.next_at;
@@ -2821,7 +2829,7 @@ enum Ran {
         completed: bool,
         message: Option<String>,
     },
-    /// Still open: its ballot box did not answer, and is asked again then.
+    /// Still open: the election could not be created yet, and is tried again then.
     WaitingForBallotBox { next_attempt_at: u64 },
 }
 
@@ -3036,7 +3044,7 @@ async fn retry_ballot_box(state: &AppState, id: &str) -> Result<(), AppError> {
     };
     let approvers = rec.approvals.iter().map(|a| a.did.clone()).collect();
     if let Ran::Closed { completed, .. } = run_and_close(state, rec, None, approvers).await? {
-        info!(action = %id, completed, "an election's ballot box answered and its creation ran");
+        info!(action = %id, completed, "an approved election that had to wait was tried again");
     }
     Ok(())
 }

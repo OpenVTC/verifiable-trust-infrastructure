@@ -308,6 +308,10 @@ pub(crate) async fn rotate_inner(
     //    extends to did:webvh via a resolver walk.
     let method = method_of(&new_did)?;
 
+    // 2a. Refused while a backup is restored, before the challenge is spent, and held to the end so
+    //     that it is not refused after.
+    let acting = state.elections.acting()?;
+
     // 3. Consume the challenge row. Single-use: `take_challenge`
     //    removes it before we run any further checks.
     let challenge = take_challenge(state, rotation_id).await?.ok_or_else(|| {
@@ -383,7 +387,7 @@ pub(crate) async fn rotate_inner(
     }
 
     // 6a. No election ticket is issued until the rotation is done (VTI-VOT-022).
-    let issuance = state.elections.hold_issuance().await;
+    let issuance = state.elections.hold_issuance_in(acting).await;
 
     // 7. Move the ACL row. `KeyspaceHandle::swap` commits the
     // insert-new + remove-old pair as one write batch — one journal
