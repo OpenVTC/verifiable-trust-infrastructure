@@ -105,7 +105,6 @@ impl Community {
              vta_did = {vta:?}\n\
              context = {CONTEXT:?}\n\
              setup_key_file = {key:?}\n\
-             provision_transport = \"rest\"\n\
              key_assurance_level = 2\n\
              [secrets]\n\
              backend = \"plaintext\"\n\
