@@ -93,11 +93,12 @@
 //!
 //! ## Waiting for a ballot box
 //!
-//! One refusal at execution does not close the action: an election whose ballot
-//! box did not answer. Nothing was created, so the action returns to `open`
-//! with its approvals and the sweeper, the one retry owner, executes it again
-//! ([`retry_ballot_box`]) until the box answers, the action expires or its
-//! requester cancels it. Every other refusal closes it `failed`.
+//! Two refusals at execution do not close the action: an election whose ballot
+//! box did not answer, and one that a restore from a backup keeps from being
+//! created. Nothing was created, so the action returns to `open` with its
+//! approvals and the sweeper, the one retry owner, executes it again
+//! ([`retry_ballot_box`]) until the election can be created, the action expires
+//! or its requester cancels it. Every other refusal closes it `failed`.
 //!
 //! ## Lock order
 //!
@@ -433,8 +434,9 @@ pub struct ActionRecord {
     /// a reduction that never waited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_now: Option<LandedNow>,
-    /// An approved election whose ballot box did not answer: nothing was
-    /// created, and the community asks again by itself ([`retry_ballot_box`]).
+    /// An approved election whose ballot box did not answer, or that a restore
+    /// kept from being created: nothing was created, and the community tries
+    /// again by itself ([`retry_ballot_box`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ballot_box_wait: Option<BallotBoxWait>,
 }
@@ -1328,8 +1330,9 @@ pub(crate) fn note_gate_spent(action_id: &str) {
 }
 
 /// Record that the executing election was not created because its ballot box
-/// could not be asked: the action keeps its approvals and is tried again. No
-/// other refusal is recorded here, and each closes the action.
+/// could not be asked, or a restore keeps elections waiting: the action keeps
+/// its approvals and is tried again. No other refusal is recorded here, and each
+/// closes the action.
 #[cfg_attr(not(feature = "voting"), allow(dead_code))]
 pub(crate) fn note_ballot_box_unanswered() {
     let _ = EXECUTING.try_with(|e| e.ballot_box_unanswered.store(true, Ordering::SeqCst));
@@ -2377,7 +2380,7 @@ const BALLOT_BOX_PASS: Duration = Duration::from_secs(20);
 /// work does not wait for ballot boxes that stay silent. An action not reached
 /// keeps its state, and so is among the first of the next pass.
 async fn ask_ballot_boxes(state: &AppState, now: u64, limit: Duration) -> Result<(), AppError> {
-    // An attempt would be refused, which ends the action: it waits for the restore instead.
+    // Each attempt would only be refused and wait again.
     if state.elections.restore_pending() {
         return Ok(());
     }

@@ -272,10 +272,11 @@ action stays open with its approvals, and the community asks the ballot box agai
 after 30 seconds, then at growing intervals up to an hour (the sweeper looks once a minute). The
 action says what it waits for and when the next attempt is. Every attempt repeats every check of
 the first one: the approvals must still count and suffice, the ballot box must still be trusted,
-and the election's times must still hold. None is made while a backup is restored. If an approval no longer counts, the action waits for
-another approver instead. The election keeps its identifier throughout, so it is created at most
-once. The requester can cancel the action, and it ends at its normal expiry. Any other refusal,
-the ballot box's own among them, ends it `failed`.
+and the election's times must still hold. If an approval no longer counts, the action waits for
+another approver instead. An election approved while a backup is restored, or before the restart
+that a restore asks for, waits in the same way. The election keeps its identifier throughout, so it
+is created at most once. The requester can cancel the action, and it ends at its normal expiry. Any
+other refusal, the ballot box's own among them, ends it `failed`.
 
 ### When written answers are released
 
