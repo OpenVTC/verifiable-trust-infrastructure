@@ -636,6 +636,47 @@ async fn vti_cal_030_a_reply_is_verified_and_kept_as_received_once() {
     assert_eq!(listed["items"][0]["document"], sent, "exactly as received");
 }
 
+/// A reply is kept only for a caller whose access is as it was once its issuer is looked up.
+#[tokio::test]
+async fn a_reply_is_kept_only_for_a_caller_who_still_stands() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use vti_common::acl::{AclEntry, Role, delete_acl_entry, store_acl_entry};
+    for ends in [false, true] {
+        let (state, _dir, member) = state().await;
+        let caller = did_for_seed(78).0;
+        let entry = AclEntry::new(&caller, Role::Admin, "test").with_contexts(vec![CTX.into()]);
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let auth =
+            crate::messaging::auth::auth_from_did(&caller, &state.acl_ks, &state.sessions_ks)
+                .await
+                .unwrap();
+        let received = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": uris::TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1,
+            "payload": { "contextId": CTX, "document": reply(&member, REGISTER_RESPONSE) },
+        });
+        let doc: TrustTask<Value> = serde_json::from_value(received.clone()).unwrap();
+        let ask = super::super::received::scope(std::sync::Arc::new(received), async {
+            if ends {
+                delete_acl_entry(&state.acl_ks, &caller).await.unwrap();
+            }
+            handle_receipts_deposit(&state, &auth, doc).await
+        });
+        let out = with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), ask).await;
+        assert_eq!(code(&out) == "permissionDenied", ends, "{}", body(&out));
+        let kept = ok(&handle_receipts_list(
+            &state,
+            &admin_claims_for_context(CTX),
+            task(
+                uris::TASK_VTA_CALENDAR_RECEIPTS_LIST_0_1,
+                json!({ "contextId": CTX }),
+            ),
+        )
+        .await);
+        assert_eq!(kept["items"].as_array().unwrap().is_empty(), ends);
+    }
+}
+
 /// VTI-CAL-030: what is not a reply about a registration, what is addressed elsewhere, and what
 /// the issuer did not sign are refused.
 #[tokio::test]

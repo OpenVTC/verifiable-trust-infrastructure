@@ -123,8 +123,8 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS,
         "operations/witness.rs",
-        1,
-        "the witness was looked up; the session is signed",
+        4,
+        "the witness was looked up; a step is signed, or its credential stored",
     ),
     (
         ASKS,
@@ -171,8 +171,8 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS,
         "trust_tasks/room_group.rs",
-        1,
-        "an invitation's issuers were looked up; the room is joined",
+        2,
+        "an invitation's issuers were looked up, or the host answered; the room is joined, or the answer used",
     ),
     (
         ASKS,
@@ -215,6 +215,24 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "trust_tasks/room_owner_revoke.rs",
         1,
         "the room's list was read; the next is signed",
+    ),
+    (
+        ASKS,
+        "trust_tasks/room_profile.rs",
+        1,
+        "the host answered; the profile is handed back",
+    ),
+    (
+        ASKS,
+        "operations/calendar.rs",
+        1,
+        "the issuer was looked up; the receipt is kept",
+    ),
+    (
+        ASKS,
+        "operations/invited_events.rs",
+        1,
+        "the host answered; its answer is kept or handed back",
     ),
     // The seam that asks only when told for whom.
     (
@@ -355,9 +373,16 @@ const WAITS: &[&str] = &[
     // Who signed a document that asks for more than its caller's word.
     "verify_trust_task_proof(",
     "verify_approval_proof(",
+    "verify_proof_set(",
+    "verify_trust_task_issuer(",
+    "verify_trust_task_proof_value(",
     // Who a secret is sealed to.
     "authcrypt_to_holder(",
+    // Another party's answer to a request sent as an identifier.
+    "send_as_and_wait(",
     // A room's host.
+    "send_room_task_typed(",
+    "send_signed_room_task_typed(",
     "carry_before_advance(",
     ".fetch_list(",
     ".tier(",
@@ -919,6 +944,132 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
         "served_log",
         Nothing,
         "a read; the update asks before it commits",
+    ),
+    (
+        "operations/pcs_voter.rs",
+        "proven_issuer",
+        Nothing,
+        "evidence about a cast that is made already",
+    ),
+    (
+        "operations/pcs_trustee.rs",
+        "authorized",
+        CallerAsks,
+        "the community's document",
+    ),
+    (
+        "operations/room_host.rs",
+        "send_room_task",
+        Nothing,
+        "asks before it sends; no caller in this crate",
+    ),
+    (
+        "operations/room_host.rs",
+        "send_room_task_typed",
+        Nothing,
+        "asks before it sends; each of its callers is listed",
+    ),
+    (
+        "operations/room_profile.rs",
+        "check_statement",
+        Nothing,
+        "part of a profile's reading, which asks before it answers",
+    ),
+    (
+        "operations/witness.rs",
+        "verify_answer",
+        CallerAsks,
+        "the witness's document",
+    ),
+    (
+        "operations/witness.rs",
+        "verify_outcome",
+        CallerAsks,
+        "the document of who issued the credential",
+    ),
+    (
+        "trust_tasks/mod.rs",
+        "verified_issuer",
+        Nothing,
+        "who sent the request; its claims are read after it",
+    ),
+    (
+        "trust_tasks/room_key_watch.rs",
+        "send_watch",
+        Nothing,
+        "a watch the host has armed; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner.rs",
+        "register_at",
+        Nothing,
+        "a room the host has made; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "send",
+        Nothing,
+        "the owner's act, done at the host; what follows records it",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "send",
+        Nothing,
+        "a reading asks before it answers; a writing is done at the host",
+    ),
+    (
+        "operations/pcs_trustee.rs",
+        "crowd_reached",
+        CallerAsks,
+        "the ballot box's document",
+    ),
+    (
+        "operations/calendar.rs",
+        "read_hosts",
+        Nothing,
+        "the hosts' answers, kept for the node's own calendar",
+    ),
+    (
+        "trust_tasks/auth.rs",
+        "dispatch_authenticate",
+        Nothing,
+        "a sign-in reads the entry after it",
+    ),
+    (
+        "trust_tasks/hcp_fetch.rs",
+        "proven_by",
+        CallerAsks,
+        "the site's document",
+    ),
+    (
+        "trust_tasks/received.rs",
+        "pq_protected",
+        Nothing,
+        "how the request itself is signed; the change it gates asks",
+    ),
+    (
+        "trust_tasks/room_group.rs",
+        "verify_floor_authority",
+        Nothing,
+        "the room's floor, applied by the room's word",
+    ),
+    (
+        "operations/witness.rs",
+        "accepted_again",
+        CallerAsks,
+        "the witness's document",
+    ),
+    (
+        "trust_tasks/hcp_fetch.rs",
+        "verify_answer",
+        CallerAsks,
+        "the site's document",
+    ),
+    (
+        "trust_tasks/hcp_fetch.rs",
+        "verify_fetched",
+        CallerAsks,
+        "the site's document",
     ),
 ];
 

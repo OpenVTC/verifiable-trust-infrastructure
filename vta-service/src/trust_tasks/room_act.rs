@@ -3827,6 +3827,14 @@ mod tests {
     /// `sealed`) for the requested key at version 1, and `rooms/records/list` with its
     /// `listed` rows.
     async fn recording_host_serving(content: Value) -> (Party, Value, Arc<Mutex<Vec<Value>>>) {
+        recording_host_during(content, None).await
+    }
+
+    /// [`recording_host_serving`], and the entry of `ends` is removed before it answers.
+    async fn recording_host_during(
+        content: Value,
+        ends: Option<(vti_common::store::KeyspaceHandle, String)>,
+    ) -> (Party, Value, Arc<Mutex<Vec<Value>>>) {
         let party = Party::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3841,8 +3849,14 @@ mod tests {
                 let secret = secret.clone();
                 let log = log.clone();
                 let content = content.clone();
+                let ends = ends.clone();
                 async move {
                     log.lock().unwrap().push(req.clone());
+                    if let Some((acl_ks, did)) = ends {
+                        vti_common::acl::delete_acl_entry(&acl_ks, &did)
+                            .await
+                            .unwrap();
+                    }
                     let task = req["type"].as_str().unwrap_or_default().to_string();
                     let room_id = req["payload"]["roomId"].clone();
                     let payload = if task == vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE {
@@ -3904,6 +3918,78 @@ mod tests {
             }],
         });
         (party, doc, seen)
+    }
+
+    /// What a room's host answers is opened, kept and handed back only for a caller whose
+    /// access is as it was when the host has answered.
+    #[tokio::test]
+    async fn a_hosts_answer_is_used_only_for_a_caller_who_still_stands() {
+        use super::super::room_group as rooms;
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        for ends in [false, true] {
+            for task in ["read", "browse", "backfill"] {
+                let mut f = fixture(&["read", "write"]).await;
+                found_group(&f, &f.alice.did).await;
+                let caller = Party::new().did;
+                let entry =
+                    vti_common::acl::AclEntry::new(&caller, vti_common::acl::Role::Admin, "test")
+                        .with_contexts(vec!["alice".into()]);
+                let acl_ks = f.state.acl_ks.clone();
+                vti_common::acl::store_acl_entry(&acl_ks, &entry)
+                    .await
+                    .unwrap();
+                let (host, host_doc, seen) = recording_host_during(
+                    json!({ "status": "retracted" }),
+                    ends.then(|| (acl_ks.clone(), caller.clone())),
+                )
+                .await;
+                let mut resolver = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+                    affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default()
+                        .build(),
+                )
+                .await
+                .unwrap();
+                resolver
+                    .add_did_document(&host.did, serde_json::from_value(host_doc).unwrap())
+                    .await;
+                f.state.did_resolver = Some(resolver);
+                let auth =
+                    crate::messaging::auth::auth_from_did(&caller, &acl_ks, &f.state.sessions_ks)
+                        .await
+                        .unwrap();
+                let about = json!({ "roomId": f.room.did, "host": host.did });
+                let mut about_key = about.clone();
+                about_key["key"] = json!(KEY);
+                let ask = async {
+                    use vta_sdk::trust_tasks as uris;
+                    match task {
+                        "read" => {
+                            let doc = request(uris::TASK_ROOMS_KEYS_READ_0_1, about_key);
+                            rooms::handle_read(&f.state, &auth, doc).await
+                        }
+                        "browse" => {
+                            let doc = request(uris::TASK_ROOMS_KEYS_BROWSE_0_3, about);
+                            rooms::handle_browse_v0_3(&f.state, &auth, doc).await
+                        }
+                        _ => {
+                            let doc = request(uris::TASK_ROOMS_KEYS_BACKFILL_0_2, about);
+                            rooms::handle_backfill_v0_2(&f.state, &auth, doc).await
+                        }
+                    }
+                };
+                let sender = ClaimsSource::Sender;
+                let out = with_dispatch(&f.state, sender, &auth, Vec::new(), ask).await;
+                let out = body(out);
+                assert_eq!(seen.lock().unwrap().len(), 1, "{task}: the host was asked");
+                assert_eq!(code(&out) == "permissionDenied", ends, "{task}: {out}");
+                if !ends {
+                    assert!(
+                        out["type"].as_str().unwrap().ends_with("#response"),
+                        "{out}"
+                    );
+                }
+            }
+        }
     }
 
     /// **The defect, found live**: a context-scoped caller's `read` / `browse` / `backfill`
