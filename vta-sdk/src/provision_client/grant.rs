@@ -99,10 +99,14 @@ pub fn is_attestation_refusal(err: &VtaError) -> bool {
     matches!(err, VtaError::Forbidden(detail) if detail.contains("sign-attestation"))
 }
 
+/// Stands for the DID of the setup key the next run makes.
+const NEW_SETUP_DID: &str = "<new setup DID>";
+
 /// What an operator runs after [`is_attestation_refusal`]: `setup_did`
-/// already holds a grant (the scoped one the VTA refused), and `pnm acl
-/// create` refuses a DID that has an entry, so the entry is replaced. Plain
-/// text, the commands verbatim, one per line.
+/// already holds a grant (the scoped one the VTA refused). `pnm acl create`
+/// refuses a DID that has an entry, and one whose entry was deleted
+/// (VTI-ACL-086), so the wider grant goes to a new setup DID. Plain text, the
+/// commands verbatim, one per line.
 ///
 /// The delete drops the whole entry, so the fix is stated for a setup DID
 /// scoped to one context (the runners' ephemeral key), as the VTA's own
@@ -111,10 +115,11 @@ pub fn is_attestation_refusal(err: &VtaError) -> bool {
 #[must_use]
 pub fn attestation_refusal_fix(setup_did: &str, rolls_over: bool, holder: bool) -> String {
     format!(
-        "Why: {SUPER_ADMIN_GRANT_WHY}. Fix, for a setup DID scoped to one context: replace \
-         {setup_did}'s grant with the super-admin form, then re-run:\n  pnm acl delete \
-         {setup_did}\n  {}\n{SUPER_ADMIN_GRANT_RISK}\n{LEVEL_ONE_ALTERNATIVE}",
-        super_admin_grant_command(setup_did, rolls_over, holder)
+        "Why: {SUPER_ADMIN_GRANT_WHY}. Fix, for a setup DID scoped to one context: remove \
+         {setup_did}'s grant, start the setup again with a new setup key (a DID whose grant was \
+         removed cannot be granted again), and give the new DID the super-admin form:\n  \
+         pnm acl delete {setup_did}\n  {}\n{SUPER_ADMIN_GRANT_RISK}\n{LEVEL_ONE_ALTERNATIVE}",
+        super_admin_grant_command(NEW_SETUP_DID, rolls_over, holder)
     )
 }
 
@@ -196,7 +201,7 @@ mod tests {
         assert!(fix.contains("VTI-VTA-009"), "{fix}");
         assert!(
             fix.contains(
-                "\n  pnm acl delete did:key:zSetup\n  pnm acl create --did did:key:zSetup \
+                "\n  pnm acl delete did:key:zSetup\n  pnm acl create --did <new setup DID> \
                  --role admin --claim-by 1h\n"
             ),
             "{fix}"

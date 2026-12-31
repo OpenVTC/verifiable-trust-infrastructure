@@ -50,7 +50,15 @@ pub struct WebvhDidRecord {
     /// lifetime of the DID; never decremented. Defaults to `1` for
     /// legacy records — the next rotate-keys call performs a one-shot
     /// scan of the existing document and persists the correct value.
-    #[serde(default = "default_next_fragment_id", alias = "next_fragment_id")]
+    ///
+    /// At least `1`: a stored `0`, which earlier versions wrote for a key-role
+    /// identity, is read as `1`. Such an identity names its keys after the keys
+    /// themselves, never by this number.
+    #[serde(
+        default = "default_next_fragment_id",
+        deserialize_with = "at_least_one",
+        alias = "next_fragment_id"
+    )]
     pub next_fragment_id: u32,
     #[serde(alias = "created_at")]
     #[serde(with = "affinidi_time::serde_rfc3339")]
@@ -64,6 +72,10 @@ pub struct WebvhDidRecord {
 
 fn default_next_fragment_id() -> u32 {
     1
+}
+
+fn at_least_one<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(d)?.max(1))
 }
 
 #[cfg(test)]
@@ -151,6 +163,14 @@ mod tests {
         let r: WebvhDidRecord = serde_json::from_str(json).unwrap();
         assert_eq!(r.pre_rotation_count, 0);
         assert_eq!(r.next_fragment_id, 1);
+
+        // Written as `0` for a key-role identity; any other value stands.
+        for (stored, read) in [(0, 1), (1, 1), (7, 7)] {
+            let mut row: serde_json::Value = serde_json::from_str(json).unwrap();
+            row["next_fragment_id"] = stored.into();
+            let r: WebvhDidRecord = serde_json::from_value(row).unwrap();
+            assert_eq!(r.next_fragment_id, read);
+        }
     }
 
     #[test]

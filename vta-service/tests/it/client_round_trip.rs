@@ -848,6 +848,47 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
     );
 }
 
+/// A key-role identity that an earlier version stored with `nextFragmentId: 0`
+/// is answered with the least the specification allows, 1: its record and its
+/// log can be read.
+#[tokio::test]
+async fn a_did_stored_with_no_next_fragment_is_answered_with_the_first() {
+    let mock = MockVta::start().await;
+    let client = mock.signing_client(0x33, "admin", vec![]).await;
+    let did = "did:webvh:example.com:stored-before";
+    let record = vta_sdk::webvh::WebvhDidRecord {
+        did: did.to_string(),
+        server_id: "serverless".into(),
+        mnemonic: String::new(),
+        scid: "scid-stored-before".into(),
+        context_id: "ctx1".into(),
+        portable: false,
+        log_entry_count: 1,
+        pre_rotation_count: 1,
+        next_fragment_id: 0,
+        created_at: affinidi_time::now(),
+        updated_at: affinidi_time::now(),
+    };
+    let webvh = &mock.ctx.webvh_ks;
+    vta_service::webvh_store::store_did(webvh, &record)
+        .await
+        .expect("the record");
+    vta_service::webvh_store::store_did_log(webvh, did, "{\"state\":{}}")
+        .await
+        .expect("the log");
+    let row = webvh.get_raw(format!("did:{did}")).await.unwrap().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&row).unwrap();
+    assert_eq!(row["nextFragmentId"], 0, "stored as before: {row}");
+
+    let got = client.get_did_webvh(did).await.expect("the record is read");
+    assert_eq!(got.next_fragment_id, 1);
+    let log = client
+        .get_did_webvh_log(did)
+        .await
+        .expect("the log is read");
+    assert_eq!(log.log.as_deref(), Some("{\"state\":{}}"));
+}
+
 // ── WebVH server registration ───────────────────────────────────────
 
 /// The merged `servers/register` behaves correctly on every path the
@@ -1087,4 +1128,136 @@ async fn app_state_list_of_an_unwritten_namespace_is_a_valid_reply() {
         .await
         .expect("pull after a write");
     assert_eq!(feed["highWatermark"], serde_json::json!(1));
+}
+
+/// An entry suspended because its writer is gone is said to be so, also after
+/// it is granted again, until an administrator re-establishes it; one in force
+/// is not (`acl/show/0.6`, `acl/suspended/re-establish/0.1`).
+#[tokio::test]
+async fn a_suspended_entry_is_told_apart_and_lifted_through_the_real_client() {
+    use vta_sdk::protocols::acl_management::revoke::RevokeDisposition;
+
+    let mock = MockVta::start().await;
+    let admin = admin_client(&mock).await;
+    let writer = mock.signing_client(0x31, "admin", vec![]).await;
+    let writer_did = writer.signer_did().expect("signs as itself").to_string();
+    let subject = "did:key:z6MkRoundTripDependant";
+    let grant = || CreateAclRequest::new(subject, "admin").contexts(vec!["ctx1".into()]);
+
+    writer.create_acl(grant()).await.expect("grant");
+    assert_eq!(admin.suspended_acl_entry(subject).await.unwrap(), None);
+    let suspend = RevokeDisposition::Suspend;
+    admin
+        .revoke_acl_entry(&writer_did, Some(&suspend), false, None)
+        .await
+        .expect("the writer is removed");
+    let before = admin.suspended_acl_entry(subject).await.unwrap();
+    let before = before.expect("suspended");
+    admin.create_acl(grant()).await.expect("granted again");
+
+    let suspended = admin.suspended_acl_entry(subject).await.unwrap();
+    let suspended = suspended.expect("still suspended");
+    assert_eq!(suspended.suspension.departed, writer_did);
+    assert_eq!(suspended.suspension.cause, "revoked");
+    assert_eq!(suspended.act["contexts"], serde_json::json!(["ctx1"]));
+
+    // Only what the administrator looked at is lifted.
+    assert!(admin.reestablish_acl_entry(&before, None).await.is_err());
+    admin
+        .reestablish_acl_entry(&suspended, Some("still in use"))
+        .await
+        .expect("re-established");
+    assert_eq!(admin.suspended_acl_entry(subject).await.unwrap(), None);
+    let entry = admin.get_acl(subject).await.expect("in force again");
+    assert_eq!(entry.allowed_contexts, vec!["ctx1".to_string()]);
+    // A second time there is nothing to lift, nor for a DID without an entry.
+    assert!(admin.reestablish_acl_entry(&suspended, None).await.is_err());
+    let nobody = admin.suspended_acl_entry("did:key:z6MkNobody").await;
+    assert_eq!(nobody.unwrap(), None);
+}
+
+/// A setup key without a claim window, asking for a new administrator and for
+/// its context to be created, is refused with nothing left behind; the same
+/// request from one that has the window creates both.
+#[tokio::test]
+async fn a_setup_key_without_a_claim_window_leaves_no_context_behind() {
+    use vta_sdk::provision_integration::http::{AdminScope, ProvisionIntegrationRequest};
+    use vta_sdk::provision_integration::{
+        AdminRotationAsk, BootstrapAsk, BootstrapRequest, DidTemplateRef,
+    };
+    const SEED: u8 = 0x32;
+
+    let mock = MockVta::start_provisionable().await;
+    let admin = admin_client(&mock).await;
+    for (context, window) in [("without", false), ("with", true)] {
+        let setup = mock.signing_client(SEED, "admin", vec![]).await;
+        let did = setup.signer_did().expect("signs as itself").to_string();
+        if window {
+            mock.authorize_setup_key(&did, Vec::new()).await;
+        }
+        let ask = BootstrapAsk::AdminRotation(AdminRotationAsk {
+            context_hint: Some(context.into()),
+            admin_template: DidTemplateRef {
+                name: "vta-admin".into(),
+                vars: Default::default(),
+            },
+            note: None,
+        });
+        let ttl = std::time::Duration::from_secs(600);
+        let request = BootstrapRequest::sign(&[SEED; 32], &did, [1; 16], ttl, None, ask)
+            .await
+            .expect("sign");
+        let answer = setup
+            .provision_integration(ProvisionIntegrationRequest {
+                request: request.to_signed_wire_value().unwrap(),
+                context: Some(context.into()),
+                assertion: None,
+                vc_validity_seconds: None,
+                create_context: true,
+                admin_scope: AdminScope::default(),
+            })
+            .await;
+        match &answer {
+            Ok(_) => assert!(window),
+            Err(e) => assert!(!window && e.to_string().contains("--claim-by 1h"), "{e}"),
+        }
+        let created = admin.get_context(context).await;
+        assert_eq!(created.is_ok(), window, "{created:?}");
+    }
+}
+
+/// `pnm acl delete` of a suspended entry removes it, as of any other, and says
+/// first what that means for the DID; of a DID without an entry it is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_entry_is_deleted_by_the_command() {
+    use vta_cli_common::commands::acl::cmd_acl_delete;
+    use vta_sdk::protocols::acl_management::revoke::RevokeDisposition;
+
+    let mock = MockVta::start().await;
+    let admin = admin_client(&mock).await;
+    let writer = mock.signing_client(0x31, "admin", vec![]).await;
+    let writer_did = writer.signer_did().expect("signs as itself").to_string();
+    let subject = "did:key:z6MkRoundTripDependant";
+    let grant = CreateAclRequest::new(subject, "admin").contexts(vec!["ctx1".into()]);
+    writer.create_acl(grant).await.expect("grant");
+    let suspend = RevokeDisposition::Suspend;
+    admin
+        .revoke_acl_entry(&writer_did, Some(&suspend), false, None)
+        .await
+        .expect("the writer is removed");
+    assert!(admin.suspended_acl_entry(subject).await.unwrap().is_some());
+
+    let told = tokio::task::block_in_place(|| {
+        vta_cli_common::render::overheard(|| {
+            tokio::runtime::Handle::current()
+                .block_on(cmd_acl_delete(&admin, subject, None, None, true))
+                .expect("deleted")
+        })
+    });
+    assert!(told.contains("Suspended ACL entry"), "{told}");
+    assert!(told.contains("cannot be granted again"), "{told}");
+    assert!(told.contains("re-establish"), "{told}");
+    assert_eq!(admin.suspended_acl_entry(subject).await.unwrap(), None);
+    let again = cmd_acl_delete(&admin, subject, None, None, true).await;
+    assert!(again.is_err());
 }

@@ -12727,6 +12727,7 @@ dependencies = [
  "vti-specs",
  "vti-voting",
  "vti-voting-service",
+ "zeroize",
 ]
 
 [[package]]

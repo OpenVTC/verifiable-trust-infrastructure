@@ -242,6 +242,21 @@ pub fn project(manifest: &Value) -> Result<Value, RuleError> {
     Ok(projection)
 }
 
+/// Whether `manifest` carries a digest in place of a text, as its projection does: any member
+/// whose name ends in `Digest`, wherever it is. The projection has the whole manifest's digest
+/// (VTI-VOT-011), so the digest does not tell the two apart, and only the whole one says what a
+/// voter is asked.
+#[must_use]
+pub fn withholds_text(manifest: &Value) -> bool {
+    match manifest {
+        Value::Object(o) => o
+            .iter()
+            .any(|(name, v)| name.ends_with("Digest") || withholds_text(v)),
+        Value::Array(a) => a.iter().any(withholds_text),
+        _ => false,
+    }
+}
+
 /// The manifest of an election run under `rules`, in the typed form this crate's checks and the
 /// tally read. Under 0.5 that form carries neither texts nor `smallGroup`: a ballot box may hold
 /// only the projection, and [`CrowdRules::small_group`] says the other.

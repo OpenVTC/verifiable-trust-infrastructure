@@ -808,7 +808,7 @@ const EMBEDDED_DOCUMENT_TYPES: &[&str] = &[
     // `typeUri` for an operator's offline write, whose `payload` is the record
     // (VTI-VTC-023, trust-tasks-tf #719). The console only reads it, to pin
     // the summary template; a document of this type answers `unsupportedType`.
-    "https://trusttasks.org/spec/vtc/operator/offline-write/0.2",
+    "https://trusttasks.org/spec/vtc/operator/offline-write/0.3",
     // A streamed document the console receives on its live channel and never
     // sends: hints the VTC writes after the subscribe's `#response`
     // (`crate::admin_events`). A document of this type answers

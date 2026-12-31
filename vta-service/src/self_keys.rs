@@ -772,10 +772,15 @@ fn declares_pq(document: &serde_json::Value) -> bool {
     }
 }
 
-/// The ids of the methods `document` lists under `relationship` whose
-/// Multikey is a `key_type` key: a reference is read from
-/// `verificationMethod` (a relative one, `#x`, matches an id ending in it),
-/// an embedded method from the relationship itself.
+/// The ids of the methods `document` lists under `relationship` whose key,
+/// published as a Multikey or a JWK
+/// ([`vta_sdk::trust_task_proof::method_key`]), is a `key_type` key: a reference
+/// is read from `verificationMethod` (a relative one, `#x`, matches an id
+/// ending in it), an embedded method from the relationship itself.
+///
+/// `document` is this VTA's own, so a method that cannot be read is left out
+/// with a warning rather than failing the call: every reply this VTA signs is
+/// decided here, and it can only sign with a key it can name.
 fn method_ids_of_type(
     document: &serde_json::Value,
     relationship: &str,
@@ -787,12 +792,17 @@ fn method_ids_of_type(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let is_type = |method: &Value| {
-        method
-            .get("publicKeyMultibase")
-            .and_then(Value::as_str)
-            .and_then(vta_sdk::keys::KeyType::from_public_multibase)
-            .is_some_and(|t| t == key_type)
+    let is_type = |method: &Value| match vta_sdk::trust_task_proof::method_key_type_of_json(method)
+    {
+        Ok(key) => key.is(&key_type),
+        Err(unreadable) => {
+            tracing::warn!(
+                method = ?method.get("id"), relationship, %unreadable,
+                "a verification method of this VTA's own document cannot be read; it is not \
+                 used"
+            );
+            false
+        }
     };
     document
         .get(relationship)
@@ -995,6 +1005,61 @@ pub(crate) mod tests {
                 "{t:?}"
             );
         }
+
+        // Published as a JWK, the same key is read the same way, for replies
+        // and for TSP. A method that cannot be read is not used, and leaves
+        // the others as they are.
+        let with_jwk = |edit: fn(&mut serde_json::Value)| {
+            use affinidi_crypto::ml_dsa::{ParameterSet, public_jwk};
+            let public = ParameterSet::MlDsa65
+                .generate(Some(&[0x5a; 32]))
+                .public_bytes
+                .clone();
+            let mut jwk =
+                serde_json::to_value(public_jwk(ParameterSet::MlDsa65, &public).unwrap()).unwrap();
+            edit(&mut jwk);
+            let mut d = doc(std::slice::from_ref(&ed));
+            d["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": format!("{did}#pq"), "type": "JsonWebKey", "controller": did,
+                    "publicKeyJwk": jwk,
+                }));
+            d["authentication"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!("#pq"));
+            d
+        };
+        let d = with_jwk(|_| {});
+        assert_eq!(
+            reply_pq_key_of(did, &d),
+            ReplyPqKey::MlDsa65(format!("{did}#pq"))
+        );
+        let tsp: Vec<String> = pq_tsp_keys_of(did, did, &d)
+            .into_iter()
+            .map(|k| k.vm_id)
+            .collect();
+        assert_eq!(tsp, [format!("{did}#pq")]);
+
+        let mut d = with_jwk(|jwk| drop(jwk.as_object_mut().unwrap().remove("pub")));
+        assert_eq!(reply_pq_key_of(did, &d), ReplyPqKey::None);
+        d["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": format!("{did}#pq2"), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": key(KeyType::MlDsa65, 1952),
+            }));
+        d["authentication"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("#pq2"));
+        assert_eq!(
+            reply_pq_key_of(did, &d),
+            ReplyPqKey::MlDsa65(format!("{did}#pq2"))
+        );
     }
 
     /// A did:webs key-role identity (affinidi-did-webs `key_roles`): its keys

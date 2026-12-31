@@ -432,8 +432,9 @@ async fn reprovisioning_to_an_enrolled_request_key_says_how_to_fix_it() {
         .await
         .expect_err("second enrolment refused");
     let msg = err.to_string();
-    assert!(msg.contains("acl delete"), "{msg}");
-    assert!(msg.contains("bootstrap request"), "{msg}");
+    // A deleted entry's DID cannot be granted again, so that is no way out.
+    assert!(!msg.contains("acl delete"), "{msg}");
+    assert!(msg.contains("fresh bootstrap request"), "{msg}");
 }
 
 /// Earlier reprovisions' entries for an admin acting in exactly this context

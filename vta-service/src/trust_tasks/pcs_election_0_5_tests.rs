@@ -837,6 +837,36 @@ async fn a_small_group_vote_needs_the_members_confirmation() {
     assert_eq!(choices(&v.result().unwrap()), json!({ "yes": 1, "no": 0 }));
 }
 
+/// What the member was shown is kept with the ticket, for checking the vote against it.
+#[tokio::test]
+async fn the_election_a_ticket_was_taken_for_is_kept_with_its_floor() {
+    let vta = Vta::new().await;
+    let mut v = Vote::new(open(), Some(10));
+    let register = uris::TASK_VTA_PCS_VOTER_REGISTER_0_6;
+    let with = |floor: u64| {
+        v.register(json!({ "ext": { "org.openvtc.elections": { "crowdFloor": floor } } }))
+    };
+    // A floor the manifest cannot have is not kept.
+    let out = vta.send(register, with(2)).await;
+    assert!(String::from_utf8_lossy(&out.body).contains("crowdFloor"));
+    // One said later is kept while the ticket is not; another than the one kept is refused.
+    ok(&vta.send(register, v.register(json!({}))).await);
+    let registered = ok(&vta.send(register, with(25)).await);
+    assert_eq!(
+        code(&vta.send(register, with(10)).await),
+        "vta/pcs/voter/register:electionChanged"
+    );
+    v.ticket(&vta, &registered).await;
+    let list = v.ask(json!({ "electionId": ID }));
+    let kept = ok(&vta
+        .send(uris::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1, list)
+        .await);
+    assert_eq!(
+        kept["ext"]["org.openvtc.elections"],
+        json!({ "manifestDigest": digest_multibase(&v.digest), "crowdFloor": 25 })
+    );
+}
+
 /// The rules come from the manifest at registration and from nowhere else (voter/register/0.6
 /// item 4): a digest of neither form is refused, and a vote is held to the one recorded.
 #[tokio::test]
@@ -870,15 +900,22 @@ async fn the_rules_recorded_at_registration_are_the_ones_a_vote_is_held_to() {
         .await;
     assert_eq!(code(&list), "vta/pcs/voter/receipts/list:notFound");
     v.ticket(&vta, &registered).await;
-    // The whole manifest and its projection are the same election; another title is too, and
-    // another question is not.
+    // Another question is another election. The projection has the manifest's digest and says
+    // nothing of what is asked, so it is refused.
     let with = |m: Value| {
         let mut p = v.vote("yes");
         p["manifest"] = m;
         p
     };
     let projection = rule_set::project(&v.manifest).unwrap();
-    ok(&vta.send(vote, with(projection)).await);
+    let out = vta.send(vote, with(projection.clone())).await;
+    let out = String::from_utf8_lossy(&out.body);
+    assert!(out.contains("in place of a text"), "{out}");
+    let mut asked = v.register(json!({ "manifestDigest": digest_multibase(&v.digest) }));
+    asked["manifest"] = projection;
+    let out = vta.send(register, asked).await;
+    let out = String::from_utf8_lossy(&out.body);
+    assert!(out.contains("in place of a text"), "{out}");
     let mut other = v.manifest.clone();
     other["questions"][0]["options"][1]["key"] = json!("never");
     assert_eq!(
@@ -1076,13 +1113,14 @@ async fn a_cast_from_before_tags_were_kept_is_never_called_included_unchecked() 
     assert_eq!(ok(&out)["status"], "revealed");
 }
 
-/// voter/read/0.8 and 0.7 sign the `show` their own version names.
+/// voter/read/0.9, 0.8 and 0.7 sign the `show` their own version names.
 #[tokio::test]
 async fn each_read_version_signs_its_own_documents() {
     let vta = Vta::new().await;
     let member = vta.persona("member-key").await;
     let community = key_of(43).0;
     for (uri, show) in [
+        (uris::TASK_VTA_PCS_VOTER_READ_0_9, "vtc/elections/show/0.9"),
         (uris::TASK_VTA_PCS_VOTER_READ_0_8, "vtc/elections/show/0.8"),
         (uris::TASK_VTA_PCS_VOTER_READ_0_7, "vtc/elections/show/0.6"),
         (uris::TASK_VTA_PCS_VOTER_READ_0_6, "vtc/elections/show/0.6"),
@@ -1345,6 +1383,16 @@ async fn trustees_decrypt_a_sealed_election_once_the_count_reaches_the_floor() {
     other["manifest"]["questions"][0]["options"][1]["key"] = json!("never");
     let out = t.vta.send(sealed_vote, other).await;
     assert_eq!(code(&out), "vta/pcs/vote-encrypted:manifestMismatch");
+    // Voting parameters that do not decode, and those of another key than the ticket's.
+    let mut undecodable = vote(&t.v, "yes");
+    undecodable["parameters"]["votingKey"] = json!("z3ZeMb8yW1fRq2Rr5b6tHn7Kx9Lp2Vd");
+    let mut another = vote(&t.v, "yes");
+    let other_key = Registrar::generate(&t.v.community.0, &mut t.v.rng).unwrap();
+    another["parameters"]["votingKey"] = json!(other_key.public_text(&t.v.election()).unwrap());
+    for request in [undecodable, another] {
+        let out = t.vta.send(sealed_vote, request).await;
+        assert_eq!(code(&out), "vta/pcs/vote-encrypted:parametersInvalid");
+    }
     let mut receipts = Vec::new();
     for choice in ["no", "yes"] {
         let voted = ok(&t.vta.send(sealed_vote, vote(&t.v, choice)).await);
