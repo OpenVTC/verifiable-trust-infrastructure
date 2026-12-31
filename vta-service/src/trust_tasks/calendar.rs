@@ -19,8 +19,8 @@ use crate::operations::calendar::{self as cal, Alert, BusyShare, QuietHours};
 use crate::server::AppState;
 
 use super::helpers::{
-    TRANSPORT_TRUST_TASK, TrustTaskOutcome, app_error_to_reject, parse_payload, reject_declared,
-    reject_with, success_response,
+    TRANSPORT_TRUST_TASK, TrustTaskOutcome, app_error_to_reject, leave_out_where_refused,
+    parse_payload, reject_declared, reject_with, success_response,
 };
 
 type Doc = TrustTask<Value>;
@@ -73,6 +73,19 @@ fn respond<R: serde::de::DeserializeOwned + serde::Serialize>(
             },
         ),
     }
+}
+
+/// A context's settings, without `updatedBy` where the version asked for cannot
+/// carry the DID that last changed them.
+fn respond_settings<R: serde::de::DeserializeOwned + serde::Serialize>(
+    doc: &Doc,
+    settings: &cal::Settings,
+) -> TrustTaskOutcome {
+    let answer = json!({ "settings": settings.to_wire() });
+    respond::<R>(
+        doc,
+        leave_out_where_refused::<R>(answer, "settings", &["updatedBy"]),
+    )
 }
 
 /// VTI-CAL-071: feed creation and revocation, sharing choices and settings changes are
@@ -319,7 +332,7 @@ pub(super) async fn handle_settings_show(
         Err(r) => return r,
     };
     match cal::settings(&state.calendar_ks, &ctx).await {
-        Ok(s) => respond::<t::Response>(&doc, json!({ "settings": s.to_wire() })),
+        Ok(s) => respond_settings::<t::Response>(&doc, &s),
         Err(e) => app_error_to_reject(&doc, e),
     }
 }
@@ -374,7 +387,7 @@ pub(super) async fn handle_settings_update(
         &format!("sync {}", s.sync),
     )
     .await;
-    respond::<t::Response>(&doc, json!({ "settings": s.to_wire() }))
+    respond_settings::<t::Response>(&doc, &s)
 }
 
 // ─── alerts ──────────────────────────────────────────────────────────────

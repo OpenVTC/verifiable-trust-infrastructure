@@ -199,6 +199,41 @@ async fn vti_cal_002_a_listing_answers_only_for_contexts_with_standing() {
     assert_eq!(code(&out), "permissionDenied");
 }
 
+/// VTI-CAL-070: settings last changed by a client whose DID the version asked
+/// for cannot carry are answered without `updatedBy`, for the change itself and
+/// for every later read.
+#[tokio::test]
+async fn vti_cal_070_settings_a_long_did_changed_are_answered_without_its_name() {
+    let (state, _dir, _) = state().await;
+    let mut long = admin_claims_for_context(CTX);
+    long.did = crate::test_support::long_client_did();
+    let update = |sync: bool| {
+        task(
+            uris::TASK_VTA_CALENDAR_SETTINGS_UPDATE_0_1,
+            json!({ "contextId": CTX, "sync": sync }),
+        )
+    };
+    let show = || {
+        task(
+            uris::TASK_VTA_CALENDAR_SETTINGS_SHOW_0_1,
+            json!({ "contextId": CTX }),
+        )
+    };
+    let alice = admin_claims_for_context(CTX);
+    let changed = ok(&handle_settings_update(&state, &long, update(true)).await);
+    let read = ok(&handle_settings_show(&state, &alice, show()).await);
+    for answer in [&changed, &read] {
+        assert_eq!(answer["settings"]["sync"], true, "{answer}");
+        assert!(answer["settings"]["updatedAt"].is_string(), "{answer}");
+        assert!(answer["settings"].get("updatedBy").is_none(), "{answer}");
+    }
+
+    // The next change names its own caller again.
+    ok(&handle_settings_update(&state, &alice, update(false)).await);
+    let read = ok(&handle_settings_show(&state, &alice, show()).await);
+    assert_eq!(read["settings"]["updatedBy"], alice.did.as_str());
+}
+
 /// VTI-CAL-023: overlapping entries the caller may see are marked as overlapping.
 #[tokio::test]
 async fn vti_cal_023_overlaps_are_marked() {
