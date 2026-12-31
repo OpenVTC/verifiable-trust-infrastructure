@@ -505,9 +505,6 @@ pub async fn run(
     boot(config, store, secret_store, None).await.map(|_| ())
 }
 
-/// Who the audit log names for an import run on the host, where nobody signs.
-const OFFLINE_IMPORT_ACTOR: &str = "system:offline-backup-import";
-
 /// `vtc admin import-backup`: bring the service up over `store` as [`run`] does, import `envelope`
 /// with what the running service's own import checks, marks and audits, and return without
 /// serving anything. The way out of an interrupted import, over which [`run`] refuses to start.
@@ -1321,7 +1318,7 @@ async fn boot(
     if let Some((envelope, password)) = import {
         let imported = crate::backup::ops::import_inner(
             &state,
-            OFFLINE_IMPORT_ACTOR,
+            crate::backup::ImportedBy::Operator,
             envelope,
             password,
             true,
@@ -3292,7 +3289,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 command: "vtc admin emergency-bootstrap".into(),
                 action: "emergencyBootstrap".into(),
                 // The recovery DID it installed, then the administrators it
-                // wiped (`vtc/operator/offline-write/0.2` `dids`).
+                // wiped (`vtc/operator/offline-write/0.3` `dids`).
                 dids: pending.dids.clone(),
                 operator_host: pending.operator_hostname.clone(),
                 invoked_at: pending.invoked_at,
@@ -3349,7 +3346,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
     };
     for (key, w) in writes {
         // A released binding changes nobody's access, so it is no
-        // `offline-write/0.2` and there is nothing to acknowledge: its audit
+        // `offline-write/0.3` and there is nothing to acknowledge: its audit
         // row is the record, and the marker is kept until that is written.
         if w.action == crate::members::pseudonym::RELEASE_ACTION {
             if audit_offline_change(state, &w).await

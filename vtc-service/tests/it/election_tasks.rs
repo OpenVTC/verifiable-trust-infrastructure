@@ -3943,4 +3943,21 @@ async fn the_printed_recovery_of_an_interrupted_import_restores_the_election() {
             "{event}"
         );
     }
+
+    // VTI-VTC-023: the import that completed, and no refused one, is raised once for the
+    // restored administrators. It names the community and none of its members.
+    let raised: Vec<Value> = store
+        .keyspace(keyspaces::ADMIN_ACTIONS)
+        .unwrap()
+        .prefix_iter_raw(Vec::<u8>::new())
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|(_, v)| serde_json::from_slice(v).ok())
+        .filter(|r: &Value| r["payload"]["command"] == "importBackup")
+        .collect();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0]["category"], "acknowledge");
+    assert_eq!(raised[0]["payload"]["dids"], json!([did]));
+    assert!(!raised[0].to_string().contains(&chair.did));
 }

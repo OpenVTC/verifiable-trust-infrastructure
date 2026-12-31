@@ -470,7 +470,7 @@ describe("the Actions page", () => {
 const OP_GRANT = (vectors as unknown as Vector[]).find(
   (v) =>
     v.kind === "operator.offlineWrite" &&
-    v.typeUri === "https://trusttasks.org/spec/vtc/operator/offline-write/0.2" &&
+    v.typeUri === "https://trusttasks.org/spec/vtc/operator/offline-write/0.3" &&
     (v.payload as { command?: string }).command === "aclAdd",
 )!;
 

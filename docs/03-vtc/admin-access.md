@@ -888,20 +888,25 @@ or `EmergencyBootstrapInvoked`) and also raises it in the action list as an
 **acknowledge** item (VTI-VTC-023):
 
 - Its `typeUri` is the record type
-  `https://trusttasks.org/spec/vtc/operator/offline-write/0.2`, and its payload
+  `https://trusttasks.org/spec/vtc/operator/offline-write/0.3`, and its payload
   is that record: `command` (`aclAdd`, `aclRemove`, `adminInvite`,
-  `createDidKeyAdmin`, `enrolApprover` or `emergencyBootstrap`), the `dids`
-  whose access changed, the operator's `host` and the time `at`. The record is
-  never sent on its own; a document of that type answers `unsupportedType`.
+  `createDidKeyAdmin`, `enrolApprover`, `emergencyBootstrap` or
+  `importBackup`), the `dids` whose access changed, the operator's `host` and
+  the time `writtenAt`. The record is never sent on its own; a document of that
+  type answers `unsupportedType`.
   (The boot ACL migration's item is no offline command and keeps
   `urn:openvtc:vtc:operator:acl-migration`: no record type is specified for
   it.)
   The summary names the same four things. It has no Approve or Decline, no
   expiry and no threshold.
+- `vtc admin import-backup` runs over the whole community, so it audits itself
+  (`BackupImported`) and raises its item before it completes. That item's
+  `dids` holds the community's own DID alone, since the whole access list was
+  replaced: check the list as it now stands before you acknowledge.
 - It is for the administrators who held an administrative role (of any kind)
   when the write was made, less anyone who has since lost every admin role. If
   none of them remain — and always after an emergency bootstrap, which removed
-  them — it is for every administrator there is now.
+  them, or an import, which replaced them — it is for every administrator there is now.
 - Until you acknowledge it, the console shows a `Critical` banner that cannot
   be dismissed, linking to **Actions**. **Acknowledge** signs
   `vtc/admin/actions/acknowledge/0.3`; acknowledging is audited. When everyone
@@ -1151,7 +1156,7 @@ requester is never the approver of their own request.
   `urn:openvtc:vtc:join:review`, `urn:openvtc:vtc:vetting:withdrawal-review`,
   `urn:openvtc:vtc:vetting:vetter-review`)
   name their payload with a placeholder `urn:openvtc:` URI; no record type is
-  specified for them yet, as `vtc/operator/offline-write/0.2` is for offline
+  specified for them yet, as `vtc/operator/offline-write/0.3` is for offline
   writes.
 - **A join review with more than one decider.** Every queue item (§3.2a) is
   decided by one holder of the capability; a community asking for N > 1
