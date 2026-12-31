@@ -991,6 +991,7 @@ async fn vti_ctx_043_context_did_create_outside_a_service_creates_nothing() {
     let (status, b) = h.send_as(&auth, payload()).await;
     assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{b}");
     assert!(b.to_string().contains("item 1"), "{b}");
+    assert_eq!(refusals(&h).await, 1);
     assert_eq!(primary_did(&h).await, None);
 }
 
@@ -1214,19 +1215,16 @@ async fn r2_1_the_reconciler_sets_the_primary_did_of_a_service_create() {
     assert_eq!(primary_did(&h).await, Some(did));
 }
 
-/// VTI-CTX-043: a service owner and its sub-service race for one context: one
-/// creation becomes its primary DID, and the other waits for a step-up, creating
-/// nothing.
-#[tokio::test]
-async fn vti_ctx_043_of_two_racing_creations_one_is_created() {
-    const CHILD: &str = "vtc-example/agent";
-    let h = H::new(126).await;
-    let owner = service(&h, opener()).await;
+/// A context within `h`'s service, and the applies of its owner and of a
+/// sub-service there, each previewed while the context has no primary DID.
+async fn two_openers(h: &H, name: &str) -> (String, [(AuthClaims, Value); 2]) {
+    let child = format!("{CONTEXT}/{name}");
+    let owner = service(h, opener()).await;
     crate::operations::contexts::create_context(
         &h.state.contexts_ks,
         &h.state.acl_ks,
         &owner,
-        "agent",
+        name,
         "Agent".into(),
         None,
         Some(CONTEXT.into()),
@@ -1240,11 +1238,11 @@ async fn vti_ctx_043_of_two_racing_creations_one_is_created() {
         .unwrap();
     let sub = AuthClaims {
         did: "did:key:zSubService".into(),
-        allowed_contexts: vec![CHILD.into()],
+        allowed_contexts: vec![child.clone()],
         ..owner.clone()
     };
     let mut entry = crate::acl::AclEntry::new(&sub.did, crate::acl::Role::Initiator, &h.caller)
-        .with_contexts(vec![CHILD.into()])
+        .with_contexts(vec![child.clone()])
         .with_capabilities(vec![vti_common::acl::Capability::ContextDidCreate])
         .written_by(&writer);
     entry.sub_service = true;
@@ -1252,28 +1250,133 @@ async fn vti_ctx_043_of_two_racing_creations_one_is_created() {
         .await
         .unwrap();
 
-    let mut request = payload();
-    request["contextId"] = json!(CHILD);
-    let preview = |auth: AuthClaims| {
-        let (h, mut p) = (&h, request.clone());
-        async move {
-            let (status, b) = h.send_as(&auth, p.clone()).await;
-            assert_eq!(status, axum::http::StatusCode::OK, "{b}");
-            p["previewId"] = b["payload"]["preview"]["previewId"].clone();
-            (auth, p)
-        }
-    };
-    let (one, two) = (preview(owner).await, preview(sub).await);
+    let mut applies = Vec::new();
+    for auth in [owner, sub] {
+        let mut request = payload();
+        request["contextId"] = json!(child);
+        let (status, b) = h.send_as(&auth, request.clone()).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+        request["previewId"] = b["payload"]["preview"]["previewId"].clone();
+        applies.push((auth, request));
+    }
+    (child, applies.try_into().unwrap())
+}
+
+async fn did_of(h: &H, context: &str) -> Option<String> {
+    crate::contexts::get_context(&h.state.contexts_ks, context)
+        .await
+        .unwrap()
+        .unwrap()
+        .did
+}
+
+/// How many creations were refused, and alerted on, under `context-did-create`.
+async fn refusals(h: &H) -> usize {
+    let rows = h.state.audit_ks.prefix_iter_raw("log:").await.unwrap();
+    rows.iter()
+        .filter(|(_, row)| {
+            String::from_utf8_lossy(row)
+                .contains(crate::operations::dids::primary::CONTEXT_DID_CREATE_DENIED_ACTION)
+        })
+        .count()
+}
+
+/// VTI-CTX-043: a service owner and its sub-service race for one context: one
+/// creation becomes its primary DID, and the other waits for a step-up, creating
+/// nothing. The tests after this one force each order.
+#[tokio::test]
+async fn vti_ctx_043_of_two_racing_creations_one_is_created() {
+    let h = H::new(126).await;
+    let (child, [one, two]) = two_openers(&h, "agent").await;
     let (a, b) = tokio::join!(h.send_as(&one.0, one.1), h.send_as(&two.0, two.1));
     let mut statuses = [a.0.as_u16(), b.0.as_u16()];
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 202], "{} {}", a.1, b.1);
     let created = if a.0.as_u16() == 200 { a.1 } else { b.1 };
-    let child = crate::contexts::get_context(&h.state.contexts_ks, CHILD)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(child.did.as_deref(), created["payload"]["did"].as_str());
+    assert_eq!(
+        did_of(&h, &child).await.as_deref(),
+        created["payload"]["did"].as_str()
+    );
+    assert_eq!(refusals(&h).await, 0);
+}
+
+/// VTI-CTX-043, VTI-KEY-180: the context got its primary DID before the second
+/// creation is judged. That one names nothing, so it waits for a step-up.
+#[tokio::test]
+async fn vti_ctx_043_a_creation_after_another_waits_for_a_step_up() {
+    let h = H::new(132).await;
+    let (child, [one, two]) = two_openers(&h, "after").await;
+    let (status, b) = h.send_as(&one.0, one.1).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let first = did_of(&h, &child).await;
+    assert!(first.is_some());
+    let (status, b) = h.send_as(&two.0, two.1).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    assert_eq!(did_of(&h, &child).await, first);
+    assert_eq!(refusals(&h).await, 0);
+}
+
+/// The same where the context gets it after the second creation was judged and
+/// before it begins: it is judged again, and waits for a step-up.
+#[tokio::test]
+async fn vti_ctx_043_a_creation_overtaken_before_it_begins_waits_for_a_step_up() {
+    use crate::operations::did_webvh::concurrency::DID_UPDATE_LOCKS;
+    let h = H::new(130).await;
+    let (child, [_, two]) = two_openers(&h, "overtaken").await;
+    let lock = format!("context-primary:{child}");
+    let applying = DID_UPDATE_LOCKS.acquire(&lock).await;
+    let overtake = async {
+        // Judged, it waits for the one that is applying.
+        while DID_UPDATE_LOCKS.users(&lock) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut ctx = crate::contexts::get_context(&h.state.contexts_ks, &child)
+            .await
+            .unwrap()
+            .unwrap();
+        ctx.did = Some("did:key:zFirst".into());
+        crate::contexts::store_context(&h.state.contexts_ks, &ctx)
+            .await
+            .unwrap();
+        drop(applying);
+    };
+    let ((status, b), ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(h.send_as(&two.0, two.1), overtake)
+    })
+    .await
+    .expect("the creation is judged and waits");
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    assert_eq!(did_of(&h, &child).await.as_deref(), Some("did:key:zFirst"));
+    assert_eq!(refusals(&h).await, 0);
+}
+
+/// The same where the context gets it while the second creation is being judged,
+/// after the context was read: nothing is refused or alerted on.
+#[tokio::test]
+async fn vti_ctx_043_a_primary_did_set_while_judging_refuses_nothing() {
+    use crate::operations::did_webvh::key_roles::{AFTER_CONTEXT_READ, AfterContextRead};
+    let h = H::new(131).await;
+    let (child, [_, two]) = two_openers(&h, "judging").await;
+    let (contexts, id) = (h.state.contexts_ks.clone(), child.clone());
+    let set: AfterContextRead = std::sync::Arc::new(move || {
+        let (contexts, id) = (contexts.clone(), id.clone());
+        Box::pin(async move {
+            let mut ctx = crate::contexts::get_context(&contexts, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            ctx.did = Some("did:key:zFirst".into());
+            crate::contexts::store_context(&contexts, &ctx)
+                .await
+                .unwrap();
+        })
+    });
+    let (status, b) = AFTER_CONTEXT_READ
+        .scope(set, h.send_as(&two.0, two.1))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    assert_eq!(did_of(&h, &child).await.as_deref(), Some("did:key:zFirst"));
+    assert_eq!(refusals(&h).await, 0);
 }
 
 /// A dry run changes nothing, so it is not judged, or alerted on, as a use of

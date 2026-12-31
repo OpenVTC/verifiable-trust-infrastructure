@@ -6,7 +6,7 @@
 //! - `lifecycle` — read ops on stored DID records (`get`, `list`, log)
 //! - `servers` — webvh hosting-server CRUD + DID validation
 
-mod concurrency;
+pub(crate) mod concurrency;
 pub(crate) mod document;
 pub mod holder_guard;
 pub(crate) mod host;
