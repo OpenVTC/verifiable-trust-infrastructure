@@ -1,12 +1,14 @@
 //! `pnm elections …` — a member reading their community's elections and voting in them, with
 //! every key in their VTA ([`vta_cli_common::commands::elections`]).
 
-use vta_cli_common::commands::elections::{self, VoteTarget};
+use vta_cli_common::commands::elections::{self, SmallGroupConfirmation, VoteTarget};
 use vta_cli_common::commands::elections_confirm::VoteConfirmation;
-use vta_cli_common::commands::elections_trustee::{self as trustee, TrusteeTarget};
+use vta_cli_common::commands::elections_trustee::{self as trustee, CommunityDoor, TrusteeTarget};
 use vta_sdk::client::VtaClient;
 
-use crate::cli::{ElectionCommands, ElectionTarget, MembershipPresenting, TrusteeCommands};
+use crate::cli::{
+    ConfirmSmallGroup, ElectionCommands, ElectionTarget, MembershipPresenting, TrusteeCommands,
+};
 
 fn target(t: &ElectionTarget) -> VoteTarget<'_> {
     VoteTarget {
@@ -30,7 +32,15 @@ fn trustee_target(t: &crate::cli::TrusteeTarget) -> TrusteeTarget<'_> {
         ballot_box: &t.ballot_box,
         trustee: &t.trustee,
         context: &t.context,
+        community_door: t.vtc.as_deref().map(|vtc_url| CommunityDoor {
+            vtc_url,
+            member: t.member.as_deref().unwrap_or(&t.trustee),
+        }),
     }
+}
+
+fn confirmation(c: &ConfirmSmallGroup) -> SmallGroupConfirmation<'_> {
+    SmallGroupConfirmation::from_flag(c.confirm_small_group_vote.as_deref())
 }
 
 pub(crate) async fn run(
@@ -48,8 +58,16 @@ pub(crate) async fn run(
             election_id,
             target: t,
             presenting: p,
+            small_group,
         } => {
-            elections::cmd_ticket_presenting(client, target(&t), &election_id, presenting(&p)).await
+            elections::cmd_ticket_confirming(
+                client,
+                target(&t),
+                &election_id,
+                presenting(&p),
+                confirmation(&small_group),
+            )
+            .await
         }
         ElectionCommands::Vote {
             election_id,
@@ -60,6 +78,7 @@ pub(crate) async fn run(
             yes,
             manifest_digest,
             target: t,
+            small_group,
         } => {
             elections::cmd_vote_confirming(
                 client,
@@ -69,14 +88,16 @@ pub(crate) async fn run(
                 ballot.as_ref(),
                 now,
                 no_delay,
+                confirmation(&small_group),
                 VoteConfirmation::from_flags(yes, manifest_digest.as_deref()),
             )
             .await
         }
         ElectionCommands::Verify {
             election_id,
+            no_delay,
             target: t,
-        } => elections::cmd_verify(client, target(&t), &election_id).await,
+        } => elections::cmd_verify(client, target(&t), &election_id, no_delay).await,
         ElectionCommands::Trustee(TrusteeCommands::Status {
             election_id,
             target: t,
