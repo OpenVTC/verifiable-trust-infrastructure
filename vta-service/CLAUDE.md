@@ -1191,8 +1191,9 @@ When adding a flow, add it here and a line to the root index.
   `vta-cli-common::render` prints the fix for both. The SDK sends §22's
   versions and falls back to the earlier one, carrying an acknowledgement as
   the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` is
-  emitted while another party owns the DID's key changes; `capabilityStranded`,
-  also declared, is not emitted yet (baselined in `error_code_census`). The
+  emitted while another party owns the DID's key changes; `capabilityStranded`
+  by `upgrade` for a `layout` that leaves a service without a key (the code at
+  1.5, a conflict that starts with it before). The
   webvh guard runs only for a
   caller with standing over the DID, so a refusal never tells a stranger
   what holds it. The offline revoke/apply command the refusals name does not
