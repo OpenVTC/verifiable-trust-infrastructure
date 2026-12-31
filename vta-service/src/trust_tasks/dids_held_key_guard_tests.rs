@@ -102,7 +102,7 @@ async fn holder_breaks(h: &H) -> Vec<String> {
 async fn holder_break_rows(h: &H) -> Vec<AuditLogEntry> {
     let rows = h.state.audit_ks.prefix_iter_raw("").await.unwrap();
     rows.iter()
-        .filter_map(|(_, raw)| serde_json::from_slice::<AuditLogEntry>(raw).ok())
+        .filter_map(|(_, raw)| crate::operations::audit::read_row(raw))
         .filter(|row| row.action == holder_guard::HOLDER_BREAK_ACTION)
         .collect()
 }
