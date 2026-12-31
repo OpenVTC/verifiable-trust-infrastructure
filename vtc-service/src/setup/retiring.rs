@@ -16,6 +16,7 @@ use affinidi_secrets_resolver::{SecretsResolver as _, secrets::Secret};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{error, info, warn};
+use vta_sdk::secret_string::SecretString;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -31,7 +32,7 @@ const ROW: &str = "retiring_messaging_keys";
 struct RetiringKey {
     key_id: String,
     public_key_multibase: String,
-    private_key_multibase: String,
+    private_key_multibase: SecretString,
 }
 
 async fn read(community: &KeyspaceHandle) -> Result<Vec<RetiringKey>, AppError> {
@@ -54,7 +55,7 @@ pub(crate) async fn keep(
     keys.push(RetiringKey {
         key_id: bundle.x25519_key_id.clone(),
         public_key_multibase: bundle.x25519_public_multibase.clone(),
-        private_key_multibase: bundle.x25519_private_multibase.clone(),
+        private_key_multibase: SecretString::new(bundle.x25519_private_multibase.clone()),
     });
     community.insert(ROW, &keys).await
 }
@@ -132,7 +133,7 @@ pub(crate) async fn usable(
     listed
         .iter()
         .map(|k| {
-            Secret::from_multibase(&k.private_key_multibase, Some(&k.key_id)).map_err(|e| {
+            Secret::from_multibase(k.private_key_multibase.expose(), Some(&k.key_id)).map_err(|e| {
                 AppError::Internal(format!(
                     "the messaging key {} does not decode: {e}",
                     k.key_id
