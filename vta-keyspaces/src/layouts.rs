@@ -768,6 +768,19 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"imported:",
             segments: &[Segment::hidden_rest()],
         },
+        // `witness:<name>`: a did:webvh witness service this VTA may use.
+        Family {
+            name: "witness",
+            head: b"witness:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `witness-proofs:<log DID>`: the witnesses' proofs for the DID's log,
+        // as its did-witness.json. Goes with the DID's record.
+        Family {
+            name: "witness_proofs",
+            head: b"witness-proofs:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `ties:<identity>:<digest>`: what a DID stated that its log no longer says
         // (`vta_support::ties`). Written once and never removed; scanned whole.
         Family {
