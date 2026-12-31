@@ -4228,8 +4228,10 @@ mod tests {
                     assert!(deps.keys_ks.get_raw(key.clone()).await.unwrap().is_some());
                     deps.keys_ks.remove(key).await.unwrap();
                 }
-                let entry =
-                    AclEntry::new(&holder, Role::Admin, "test").with_contexts(vec![CONTEXT.into()]);
+                // With a claim window, or it is refused for that before the seal.
+                let entry = AclEntry::new(&holder, Role::Admin, "test")
+                    .with_contexts(vec![CONTEXT.into()])
+                    .with_claim_by(Some(vti_common::auth::session::now_epoch() + 3600));
                 store_acl_entry(&state.acl_ks, &entry).await.unwrap();
                 let entries = state.acl_ks.prefix_keys("acl:").await.unwrap();
                 let keys = deps.keys_ks.prefix_keys("").await.unwrap();
@@ -4260,6 +4262,7 @@ mod tests {
                     .await
                     .map(|given| given.summary.admin_did)
                     .expect_err("no bundle can be sealed");
+                assert!(!matches!(refused, AppError::Forbidden(_)), "{refused:?}");
                 if lacks == Lacks::Suite {
                     assert!(matches!(refused, AppError::Validation(_)), "{refused:?}");
                     let left = deps.keys_ks.prefix_keys("").await.unwrap();
