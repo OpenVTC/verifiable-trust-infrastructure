@@ -18,7 +18,7 @@ use vti_rooms_dtg::test_support::Party;
 use vtc_service::acl::VtcRole;
 use vtc_service::test_support::TestVtc;
 
-use crate::common::signed::{error_code, party_with_role, payload, post, signed_to};
+use crate::common::signed::{error_code, party_with_role, payload, post, seed_role, signed_to};
 
 const RP_ORIGIN: &str = "https://vtc.example.com";
 const INVITE: &str = "https://trusttasks.org/spec/auth/step-up/approver/invite/0.2";
@@ -54,8 +54,14 @@ async fn vtc_did(vtc: &TestVtc) -> String {
 /// for them — the shape of an assistant over `vtc-mcp`.
 async fn delegated_admin(vtc: &TestVtc) -> (Party, Party, Party) {
     let admin = party_with_role(vtc, VtcRole::Admin, &[]).await;
+    let (approver, delegated) = delegate_for(vtc, &admin.did).await;
+    (admin, approver, delegated)
+}
+
+/// `admin_did`'s step-up approver, and a console key delegated to act for them.
+async fn delegate_for(vtc: &TestVtc, admin_did: &str) -> (Party, Party) {
     let approver = Party::new();
-    vtc_service::acl::approver::bind_for_test(&vtc.state, &admin.did, &approver.did)
+    vtc_service::acl::approver::bind_for_test(&vtc.state, admin_did, &approver.did)
         .await
         .unwrap();
     let delegated = Party::new();
@@ -64,7 +70,7 @@ async fn delegated_admin(vtc: &TestVtc) -> (Party, Party, Party) {
         &vtc.state.console_keys_ks,
         &vtc_service::acl::console_key::ConsoleKeyDelegation {
             console_did: delegated.did.clone(),
-            admin_did: admin.did.clone(),
+            admin_did: admin_did.into(),
             scope: vtc_service::acl::console_key::DelegationScope::Console,
             label: Some("assistant".into()),
             created_at: now,
@@ -76,7 +82,7 @@ async fn delegated_admin(vtc: &TestVtc) -> (Party, Party, Party) {
     )
     .await
     .unwrap();
-    (admin, approver, delegated)
+    (approver, delegated)
 }
 
 /// `reader`'s `requests/show/0.2` for `handle`, carrying the handle as
@@ -355,6 +361,74 @@ async fn vti_lnk_126_the_subjects_proof_must_be_made_for_authentication() {
     // Unspent: the subject's reading for `authentication` still gets it.
     let shown = show(&vtc, &admin, &handle).await;
     assert!(error_code(&shown).is_none(), "{shown}");
+}
+
+/// A subject with an Ed25519 and an ML-DSA key signs the reading with both. It
+/// is answered when every proof is made for `authentication` and verifies, and
+/// any other set spends nothing.
+#[tokio::test]
+async fn vti_lnk_126_a_subject_that_signs_with_two_keys_reads_its_hand_off() {
+    let vtc = vtc().await;
+    let community = vtc_did(&vtc).await;
+    let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+    let key = vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap();
+    seed_role(&vtc, &bundle.did, VtcRole::Admin, &[]).await;
+    let (_approver, delegated) = delegate_for(&vtc, &bundle.did).await;
+    let (handle, inline) = refused_with_handoff(&vtc, &delegated).await;
+
+    let unsigned = || {
+        let mut doc = vta_sdk::trust_task_sign::build_unsigned(
+            SHOW,
+            json!({ "handle": handle }),
+            &bundle.did,
+            &community,
+        )
+        .unwrap();
+        doc.parent_thread_id = Some(handle.clone());
+        doc
+    };
+    let signed = || async {
+        let mut doc = unsigned();
+        vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &key)
+            .await
+            .unwrap();
+        serde_json::to_value(doc).unwrap()
+    };
+
+    // Both proofs made as an assertion.
+    let mut assertion = serde_json::to_value(unsigned()).unwrap();
+    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut assertion, &key)
+        .await
+        .unwrap();
+    let (_, refused) = post(&vtc, &assertion).await;
+    assert_eq!(error_code(&refused), Some(NOT_FOUND), "{refused}");
+
+    for i in 0..2 {
+        // The same key's proof over another document.
+        let mut broken = signed().await;
+        broken["proof"][i] = signed().await["proof"][i].clone();
+        let mut unknown = signed().await;
+        unknown["proof"][i]["cryptosuite"] = json!("made-up-2099");
+        // One proof made as an assertion, over the same document.
+        let mut mixed = signed().await;
+        let mut other = mixed.clone();
+        other.as_object_mut().unwrap().remove("proof");
+        vta_sdk::trust_task_sign::sign_object_for_assertion(&mut other, &key)
+            .await
+            .unwrap();
+        mixed["proof"][i] = other["proof"][i].clone();
+        for bad in [broken, unknown, mixed] {
+            let (_, refused) = post(&vtc, &bad).await;
+            assert!(error_code(&refused).is_some(), "proof {i}: {refused}");
+        }
+    }
+
+    // None of them spent it.
+    let doc = signed().await;
+    assert_eq!(doc["proof"].as_array().map(Vec::len), Some(2));
+    let (_, shown) = post(&vtc, &doc).await;
+    assert!(error_code(&shown).is_none(), "{shown}");
+    assert_eq!(payload(&shown)["request"]["payload"], inline);
 }
 
 #[tokio::test]
