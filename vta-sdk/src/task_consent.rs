@@ -206,13 +206,23 @@ impl ConsentRequest {
                 _ => TaskConsentError::ProofInvalid,
             })?;
         // The purpose is part of the signed proof configuration, so once the
-        // proof verifies it is the node's own declaration.
-        let purpose = self
-            .raw
-            .pointer("/proof/proofPurpose")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if purpose != REQUEST_PROOF_PURPOSE {
+        // proof verifies it is the node's own declaration: one proof's, or that
+        // of every member of a proof set (framework SPEC §4.7.4), as a node
+        // with a second key signs.
+        let proofs = match self.raw.get("proof") {
+            Some(Value::Array(set)) => set.as_slice(),
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        let wrong = proofs
+            .iter()
+            .map(|p| {
+                p.get("proofPurpose")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            })
+            .find(|purpose| *purpose != REQUEST_PROOF_PURPOSE);
+        if let Some(purpose) = wrong {
             return Err(TaskConsentError::WrongProofPurpose(purpose.to_string()));
         }
         let issuer = doc.issuer.clone().unwrap_or_default();
@@ -418,6 +428,119 @@ mod tests {
         assert!(
             matches!(&refused, Err(TaskConsentError::WrongProofPurpose(p)) if p == "assertionMethod"),
             "{refused:?}"
+        );
+    }
+
+    /// A party with an Ed25519 and an ML-DSA key, which signs with a proof set
+    /// of both.
+    #[cfg(all(feature = "client", feature = "session"))]
+    fn two_keys() -> (String, crate::trust_task_sign::HolderKey) {
+        let bundle = crate::did_peer::mint_pq_client_peer(None).unwrap();
+        let key = crate::did_peer::pq_client_holder_key(&bundle).unwrap();
+        (bundle.did, key)
+    }
+
+    /// The payload of a request, valid for an hour.
+    #[cfg(all(feature = "client", feature = "session"))]
+    fn asked() -> Value {
+        let ends = affinidi_time::now() + std::time::Duration::from_secs(3600);
+        serde_json::json!({
+            "taskType": "https://trusttasks.org/spec/policy/upsert/0.3",
+            "requester": "did:key:z6MkA",
+            "challenge": "c".repeat(64),
+            "payloadDigest": digest_of([0xab; 32]),
+            "sideEffects": "mutating",
+            "exposure": { "actsAsSubject": false, "discloses": "none" },
+            "effects": [{ "kind": "k", "summary": "E" }],
+            "approverSet": "admins", "minApprovals": 1, "excludeRequester": true,
+            "expiresAt": affinidi_time::format_rfc3339_secs(ends).unwrap(),
+        })
+    }
+
+    /// `payload` as a document of `type_uri` from `key`'s holder to `to`, signed.
+    #[cfg(all(feature = "client", feature = "session"))]
+    async fn signed(
+        type_uri: &str,
+        payload: Value,
+        key: &crate::trust_task_sign::HolderKey,
+        to: &str,
+    ) -> Value {
+        let mut doc =
+            crate::trust_task_sign::build_unsigned(type_uri, payload, key.holder_did(), to)
+                .unwrap();
+        crate::trust_task_sign::sign_in_place_with(&mut doc, key)
+            .await
+            .unwrap();
+        serde_json::to_value(&doc).unwrap()
+    }
+
+    /// A node with two keys signs its request with both. The approver reads it,
+    /// and an approver with two keys answers with both: the node's check of an
+    /// approval takes that set too.
+    #[cfg(all(feature = "client", feature = "session"))]
+    #[tokio::test]
+    async fn a_request_and_its_decision_may_each_carry_a_proof_set() {
+        use crate::trust_task_proof::{TrustTaskVmResolver, verify_approval_proof_value};
+
+        let resolver = TrustTaskVmResolver::did_key_only();
+        let (node, node_key) = two_keys();
+        let (approver, approver_key) = two_keys();
+        let read = async |raw: Value| {
+            ConsentRequest::new(raw)
+                .verify(&node, &approver, &resolver, affinidi_time::now())
+                .await
+        };
+
+        let good = signed(REQUEST_TYPE, asked(), &node_key, &approver).await;
+        assert_eq!(good["proof"].as_array().map(Vec::len), Some(2), "{good}");
+        let verified = read(good.clone()).await.unwrap();
+        assert_eq!(verified.issuer(), node);
+
+        // A proof of the same key over another document: well formed, and wrong.
+        let elsewhere = signed(REQUEST_TYPE, asked(), &node_key, &approver).await;
+        for i in 0..2 {
+            let mut broken = good.clone();
+            broken["proof"][i] = elsewhere["proof"][i].clone();
+            let mut unknown = good.clone();
+            unknown["proof"][i]["cryptosuite"] = serde_json::json!("made-up-2099");
+            let mut purpose = good.clone();
+            purpose["proof"][i]["proofPurpose"] = serde_json::json!("assertionMethod");
+            for (why, bad) in [
+                ("broken", broken),
+                ("unknown suite", unknown),
+                ("another purpose", purpose),
+            ] {
+                let refused = read(bad).await;
+                assert!(
+                    matches!(refused, Err(TaskConsentError::ProofInvalid)),
+                    "{why}, member {i}: {refused:?}"
+                );
+            }
+        }
+        let mut empty = good.clone();
+        empty["proof"] = serde_json::json!([]);
+        assert!(read(empty).await.is_err());
+
+        // A good set, made as an assertion.
+        let mut asserted = good;
+        crate::trust_task_sign::sign_object_for_assertion(&mut asserted, &node_key)
+            .await
+            .unwrap();
+        assert_eq!(asserted["proof"].as_array().map(Vec::len), Some(2));
+        let refused = read(asserted).await;
+        assert!(
+            matches!(&refused, Err(TaskConsentError::WrongProofPurpose(p)) if p == "assertionMethod"),
+            "{refused:?}"
+        );
+
+        let decision = serde_json::to_value(verified.decision(true, None).unwrap()).unwrap();
+        let answer = signed(DECISION_TYPE, decision, &approver_key, &node).await;
+        assert_eq!(answer["proof"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            verify_approval_proof_value(&answer, &resolver)
+                .await
+                .unwrap(),
+            approver
         );
     }
 }
