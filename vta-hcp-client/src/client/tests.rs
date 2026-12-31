@@ -37,8 +37,13 @@ struct FakeVta {
 impl FakeVta {
     fn new() -> Arc<Self> {
         let key = did_key();
+        Self::named(key.0.clone(), key)
+    }
+
+    /// A VTA at `did`.
+    fn named(did: String, key: (String, String)) -> Arc<Self> {
         Arc::new(Self {
-            did: key.0.clone(),
+            did,
             key,
             replies: StdMutex::default(),
             sent: StdMutex::default(),
@@ -2025,6 +2030,90 @@ async fn a_fetch_hands_the_request_over_and_the_pushed_grant_is_acknowledged_and
     site.relinquish(&offer.handle).await.unwrap();
     let shown = format!("{status:?}{:?}{:?}", site.grants().await, events.events());
     assert!(!shown.contains(TOKEN), "{shown}");
+}
+
+/// `doc`, signed by `key` in place of whoever signed it.
+async fn signed_again(mut doc: Value, key: &HolderKey) -> Value {
+    doc.as_object_mut().unwrap().remove("proof");
+    let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(doc).unwrap();
+    vta_sdk::trust_task_sign::sign_in_place_with(&mut typed, key)
+        .await
+        .unwrap();
+    serde_json::to_value(&typed).unwrap()
+}
+
+/// A VTA with an Ed25519 and an ML-DSA key signs the grant it pushes with both.
+/// It sends the fetch and the push with both or with the first alone, as the
+/// site needs. Either way the grant is used; with one proof of the grant's set
+/// broken, or under an unknown suite, it is not.
+#[tokio::test]
+async fn a_grant_pushed_by_a_vta_with_two_keys_is_used() {
+    for push_with_both in [false, true] {
+        let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+        let both = vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap();
+        let first = &bundle.secrets[0];
+        assert_eq!(first.key_id, both.verification_method());
+        let one = HolderKey::new(&first.key_id, &first.private_key_multibase).unwrap();
+        let sender = if push_with_both { &both } else { &one };
+
+        let vta = FakeVta::named(bundle.did.clone(), did_key());
+        let (site, _) = site(&vta);
+        let offer = site
+            .offer_by_code(request(), "Test site", Duration::from_secs(600))
+            .await
+            .unwrap();
+        let ask = fetch(&vta, &site, &offer.code.request_id).await;
+        site.handle_inbound(signed_again(ask, sender).await).await;
+        let Some(GrantStatus::Offered {
+            thread_id,
+            fetched: true,
+            ..
+        }) = site.status(&offer.handle).await
+        else {
+            panic!("handed over: {:?}", site.status(&offer.handle).await)
+        };
+
+        let response = async || {
+            let doc = grant_response(&site, &thread_id, &vta.did, &vta.key, &now_text()).await;
+            signed_again(doc, &both).await
+        };
+        let pushed = async |response: Value| {
+            let doc = push(&site, &vta.did, &vta.key, json!({ "response": response })).await;
+            site.handle_inbound(signed_again(doc, sender).await).await;
+        };
+        let good = response().await;
+        assert_eq!(good["proof"].as_array().map(Vec::len), Some(2));
+
+        // A proof of the same key over another document: well formed, and wrong.
+        let elsewhere = response().await;
+        for i in 0..2 {
+            let mut broken = good.clone();
+            broken["proof"][i] = elsewhere["proof"][i].clone();
+            let mut unknown = good.clone();
+            unknown["proof"][i]["cryptosuite"] = json!("made-up-2099");
+            for bad in [broken, unknown] {
+                pushed(bad).await;
+                let answer = acks(&vta).pop().unwrap();
+                assert_eq!(
+                    answer["payload"]["code"],
+                    "hcp/grants/issued:unknownRequest"
+                );
+                assert!(matches!(
+                    site.status(&offer.handle).await,
+                    Some(GrantStatus::Offered { fetched: true, .. })
+                ));
+            }
+        }
+
+        pushed(good).await;
+        let answer = acks(&vta).pop().unwrap();
+        assert_eq!(answer["type"], format!("{ISSUED}#response"));
+        assert_eq!(answer["payload"], json!({ "grantId": GRANT_ID }));
+        assert!(matches!(
+            site.status(&offer.handle).await,
+            Some(GrantStatus::Granted(_))
+        ));
+    }
 }
 
 /// From `a_push_for_no_request_of_ours_is_refused_and_not_used`: a push
