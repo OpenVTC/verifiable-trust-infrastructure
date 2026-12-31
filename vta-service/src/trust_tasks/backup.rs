@@ -71,9 +71,9 @@ async fn require_whole_vta(
     .await
 }
 
-/// The committer of an import by `auth`, asked about again as the restored seed
-/// takes the running one's place: opening the backup and preparing the target
-/// take their time.
+/// The committer of an import by `auth`, asked about again before the restore is
+/// staged and as the restored seed takes the running one's place: opening the
+/// backup and preparing the target take their time.
 struct AskedAgain<'a> {
     inner: crate::restore::ServiceCommitter<'a>,
     state: &'a AppState,
@@ -115,7 +115,13 @@ impl vta_backup::RestoreCommitter for AskedAgain<'_> {
         &self,
         secrets: &vta_backup::RestoredSecrets<'_>,
     ) -> Result<vta_backup::PreparedCommit, AppError> {
-        self.inner.prepare(secrets).await
+        let prepared = self.inner.prepare(secrets).await?;
+        // Here as well: the stage written next replaces one this seed opens.
+        if let Err(e) = require_whole_vta(self.state, self.auth, FINALIZE_IMPORT_SLUG).await {
+            self.inner.abort().await;
+            return Err(e);
+        }
+        Ok(prepared)
     }
 
     async fn commit(
@@ -1173,6 +1179,60 @@ mod tests {
             .commit(&secrets, Default::default())
             .await
             .expect_err("the caller is narrowed now");
+        let left = read_stage_header(&bootstrap).await.unwrap().unwrap();
+        assert_eq!(left.restore_id, first.restore_id);
+    }
+
+    /// An import refused to its caller leaves the stage of an earlier one as it
+    /// is, also where both are of the same backup.
+    #[tokio::test]
+    async fn a_refused_import_replaces_no_stage() {
+        use vta_backup::{PreparedCommit, RestoreCommitter, RestoredSecrets, ops};
+        use vta_support::restore_stage::read_stage_header;
+        use vti_common::acl::{AclEntry, Capability, Role, store_acl_entry};
+        struct Fails;
+        #[async_trait::async_trait]
+        impl RestoreCommitter for Fails {
+            async fn prepare(&self, _: &RestoredSecrets<'_>) -> Result<PreparedCommit, AppError> {
+                Ok(Default::default())
+            }
+            async fn commit(
+                &self,
+                _: &RestoredSecrets<'_>,
+                _: PreparedCommit,
+            ) -> Result<(), AppError> {
+                Err(AppError::Internal("timed out".into()))
+            }
+        }
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let auth = crate::test_support::super_admin_claims();
+        let access = state.backup_access();
+        let target = access.target();
+        let bootstrap = target.bootstrap().unwrap();
+        let seeds = &state.seed_store;
+        let config = state.config.read().await.clone();
+        let copy = ops::export_backup(&target, &**seeds, &config, &auth, "a long password", false)
+            .await
+            .unwrap();
+        let import = async |committer: &dyn RestoreCommitter| {
+            let mut payload = ops::decrypt_backup(&copy, "a long password").unwrap();
+            payload.active_seed_hex = hex::encode([0x33u8; 32]);
+            let request = ops::StageRequest {
+                target: &target,
+                config: &state.config,
+                committer,
+                auth: &auth,
+                replace_identity: false,
+            };
+            ops::stage_import(payload, request).await
+        };
+        import(&Fails).await.expect_err("the seed is not taken");
+        let first = read_stage_header(&bootstrap).await.unwrap().unwrap();
+        let mut entry = AclEntry::new(auth.did.clone(), Role::Admin, "test");
+        entry.capabilities = vec![Capability::KeyMint, Capability::Sign];
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let again = import(&AskedAgain::new(access.committer().await, &state, &auth)).await;
+        assert!(matches!(again, Err(AppError::Forbidden(_))), "{again:?}");
         let left = read_stage_header(&bootstrap).await.unwrap().unwrap();
         assert_eq!(left.restore_id, first.restore_id);
     }
