@@ -1423,3 +1423,57 @@ async fn the_stream_follows_standing_while_a_hint_waits_its_interval() {
         "a shrunk standing ends the stream"
     );
 }
+
+// ─── resuming before a hint that was not sent ───────────────────────────
+
+/// The topics hinted on a stream resumed from `token`, until `topic` is.
+async fn resumed_until(vtc: &TestVtc, admin: &Party, token: String, topic: &str) -> bool {
+    let (_, mut sse, _, first) = open_stream_at(
+        vtc,
+        SUBSCRIBE,
+        admin,
+        json!({ "topics": ["config", "directory"], "resumeToken": token }),
+    )
+    .await;
+    assert_eq!(first["payload"]["resumed"], true);
+    next_hint_of(&mut sse, topic, Duration::from_secs(4))
+        .await
+        .is_some()
+}
+
+/// A hint waiting for its topic's interval is not lost with the stream: the
+/// tokens of the hints sent meanwhile stay before it.
+#[tokio::test]
+async fn a_waiting_hint_is_sent_after_a_resume() {
+    let vtc = vtc().await;
+    let admin = community_admin(&vtc).await;
+    let (_, mut sse, _, _) = open_stream_at(
+        &vtc,
+        SUBSCRIBE,
+        &admin,
+        json!({ "topics": ["config", "directory"] }),
+    )
+    .await;
+    let write_card = async || {
+        vtc_service::directory::cards::ensure(
+            vtc.state.directory.ks(),
+            &Party::new().did,
+            &vtc.state.directory.settings(),
+            None,
+        )
+        .await
+        .unwrap();
+    };
+    write_card().await;
+    next_hint_of(&mut sse, "directory", Duration::from_secs(15))
+        .await
+        .expect("a card written is a directory hint");
+    // This one waits ten seconds; the next topic's hint does not.
+    write_card().await;
+    vtc_service::admin_events::notify(vtc_service::admin_events::Topic::Config);
+    let (token, _) = next_hint_of(&mut sse, "config", Duration::from_secs(4))
+        .await
+        .expect("a config hint");
+    drop(sse);
+    assert!(resumed_until(&vtc, &admin, token.unwrap(), "directory").await);
+}
