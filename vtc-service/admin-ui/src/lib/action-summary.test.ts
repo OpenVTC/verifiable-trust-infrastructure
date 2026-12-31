@@ -20,6 +20,7 @@ import {
   humanizeFieldName,
   matchCode,
   payloadDigestOf,
+  payloadText,
   readableValue,
   resolvePointer,
   verifySummary,
@@ -141,7 +142,7 @@ describe("refusal", () => {
     const summary = clone(base.summary);
     summary.fields.role!.pointer = "/reason";
     const out = await verifySummary({ ...base, summary });
-    expect((out as SummaryRefusal).reason).toBe("fieldMismatch");
+    expect((out as SummaryRefusal).reason).toBe("templateMismatch");
   });
 
   it("refuses a templateDigest that is not pinned for (kind, typeUri)", async () => {
@@ -168,7 +169,33 @@ describe("refusal", () => {
   it("refuses a title naming a field it has not got", async () => {
     const summary = { ...clone(base.summary), title: "Make {nobody} an admin" };
     expect(((await verifySummary({ ...base, summary })) as SummaryRefusal).reason).toBe(
-      "unknownPlaceholder",
+      "templateMismatch",
+    );
+  });
+
+  it("refuses other words, or a field left out or renamed, under the pinned digest", async () => {
+    const changes: ((s: ActionSummaryWire) => void)[] = [
+      (s) => (s.title = "Rename {subject}"),
+      (s) => (s.effect = "Nothing changes."),
+      (s) => delete s.effect,
+      (s) => delete s.fields.role,
+      (s) => {
+        s.fields.formerRole = s.fields.role!;
+        delete s.fields.role;
+      },
+      (s) => (s.fields.role!.format = "did"),
+    ];
+    for (const change of changes) {
+      const summary = clone(base.summary);
+      change(summary);
+      const out = await verifySummary({ ...base, summary });
+      expect((out as SummaryRefusal).reason).toBe("templateMismatch");
+    }
+  });
+
+  it("writes a payload so that nothing in it is hidden", () => {
+    expect(payloadText({ a: "x\u202ey\u200bz\n\u{e0041}", b: ["ü"] })).toBe(
+      '{\n  "a": "x\\u202ey\\u200bz\\n\\udb40\\udc41",\n  "b": [\n    "ü"\n  ]\n}',
     );
   });
 
