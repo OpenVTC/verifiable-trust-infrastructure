@@ -361,6 +361,10 @@ pub(super) async fn handle_deposit(
         Ok(d) => d,
         Err(e) => return invalid(e.to_string()),
     };
+    // Its composer was looked up; it is kept for the caller who handed it over.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
     let now = chrono::Utc::now();
     let first_seen = match super::admit_carried_document(state, &inner, now).await {
         Ok(claim) => claim,

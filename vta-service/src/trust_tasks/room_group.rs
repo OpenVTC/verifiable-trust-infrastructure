@@ -778,7 +778,8 @@ pub(super) async fn send_as_member(
 
 /// Why [`send_as_member_typed`] got no answer: something here, or the host.
 pub(super) enum MemberSendError {
-    /// Building or signing the request failed before anything was sent.
+    /// This agent's: the request was not built or signed, and nothing was sent; or the
+    /// caller no longer stands, which is asked again once the host has answered.
     Local(vti_common::error::AppError),
     /// The host refused, could not be reached, or answered unusably.
     Host(crate::operations::room_host::RoomTaskError),
@@ -1599,6 +1600,10 @@ async fn browse_at(
         verification["head"] = h;
     }
 
+    // The room was looked up last: before the listing is recorded as read.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
     record(state, "rooms.keys.browse", auth, &req.room_id).await;
     let mut body = serde_json::json!({
         "roomId": req.room_id,

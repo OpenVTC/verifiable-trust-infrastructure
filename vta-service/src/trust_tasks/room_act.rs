@@ -3266,7 +3266,7 @@ mod tests {
                             "updatedAt": "2026-01-01T00:00:00Z",
                         });
                         for (k, v) in content.as_object().unwrap() {
-                            if k == "listed" {
+                            if ["listed", "head"].contains(&k.as_str()) {
                                 continue;
                             }
                             record[k] = v.clone();
@@ -3282,6 +3282,12 @@ mod tests {
                     } else {
                         json!({ "roomId": room_id, "links": [] })
                     };
+                    let mut payload = payload;
+                    if let Some(head) = content.get("head").and_then(Value::as_object)
+                        && task.contains("rooms/records/")
+                    {
+                        payload.as_object_mut().unwrap().extend(head.clone());
+                    }
                     let mut doc: TrustTask<Value> = serde_json::from_value(json!({
                         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
                         "type": format!("{task}#response"),
@@ -3321,14 +3327,54 @@ mod tests {
         (party, doc, seen)
     }
 
+    /// Removes an entry as `room` is looked up, once its host was asked.
+    struct AtTheAnchor {
+        room: String,
+        asked: Arc<Mutex<Vec<Value>>>,
+        ends: (vti_common::store::KeyspaceHandle, String),
+    }
+
+    impl affinidi_did_resolver_cache_sdk::AsyncResolver for AtTheAnchor {
+        fn name(&self) -> &str {
+            "test-at-the-anchor"
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            did: &'a affinidi_tdk::did_common::DID,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = affinidi_did_resolver_cache_sdk::Resolution>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if did.to_string() == self.room && !self.asked.lock().unwrap().is_empty() {
+                    let (acl_ks, did) = &self.ends;
+                    vti_common::acl::delete_acl_entry(acl_ks, did)
+                        .await
+                        .unwrap();
+                }
+                None
+            })
+        }
+    }
+
     /// What a room's host answers is opened, kept and handed back only for a caller whose
     /// access is as it was when the host has answered.
     #[tokio::test]
     async fn a_hosts_answer_is_used_only_for_a_caller_who_still_stands() {
         use super::super::room_group as rooms;
         use crate::auth::standing::{ClaimsSource, with_dispatch};
-        for ends in [false, true] {
+        // `anchor`: once the host has answered, as the room's own log is looked up to
+        // compare the answer with.
+        for ends_at in ["", "host", "anchor"] {
             for task in ["read", "browse", "backfill"] {
+                let ends = !ends_at.is_empty();
+                if ends_at == "anchor" && task == "backfill" {
+                    continue;
+                }
                 let mut f = fixture(&["read", "write"]).await;
                 found_group(&f, &f.alice.did).await;
                 let caller = Party::new().did;
@@ -3340,8 +3386,9 @@ mod tests {
                     .await
                     .unwrap();
                 let (host, host_doc, seen) = recording_host_during(
-                    json!({ "status": "retracted" }),
-                    ends.then(|| (acl_ks.clone(), caller.clone())),
+                    json!({ "status": "retracted", "head": {
+                        "dataCommitment": "AAAA", "recordCount": 1, "headVersion": 1 } }),
+                    (ends_at == "host").then(|| (acl_ks.clone(), caller.clone())),
                 )
                 .await;
                 let mut resolver = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
@@ -3350,6 +3397,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                if ends_at == "anchor" {
+                    let looked_up = AtTheAnchor {
+                        room: f.room.did.clone(),
+                        asked: seen.clone(),
+                        ends: (acl_ks.clone(), caller.clone()),
+                    };
+                    resolver
+                        .prepend_resolver(
+                            affinidi_did_resolver_cache_sdk::MethodName::Key,
+                            Box::new(looked_up),
+                        )
+                        .unwrap();
+                }
                 resolver
                     .add_did_document(&host.did, serde_json::from_value(host_doc).unwrap())
                     .await;
