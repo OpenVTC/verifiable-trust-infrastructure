@@ -363,7 +363,7 @@ async fn presentation_from_verified_set(
     // hide a revocation. Built once for the whole set.
     let status_fetcher = credential_status_fetcher(state);
 
-    // Statements are accepted fail-closed, by predicate: one under a predicate
+    // Predicates are accepted fail-closed: a credential of any type under one
     // this community has not registered is refused rather than processed as a
     // generic statement (vtc/endorsement-types/register/0.1).
     let statements = StatementRule::load(state).await?;
@@ -386,7 +386,7 @@ async fn presentation_from_verified_set(
         let predicates = crate::credentials::ingress::stated_predicates(&p.claims);
         if let Some(refusal) = statements.refusal(p.vct.as_deref(), &p.types, &p.claims) {
             return Err(AppError::Validation(format!(
-                "presented statement from {} {refusal}",
+                "presented credential from {} {refusal}",
                 p.issuer_did
             )));
         }

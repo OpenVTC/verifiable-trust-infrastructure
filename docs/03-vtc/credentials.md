@@ -209,10 +209,10 @@ kept from before) are the **predicates it accepts**:
   (`endorsement_types::seed_defaults`, guarded by a marker so a default an
   operator deletes stays deleted).
 - **Verification fails closed.** A presented statement — a Vetting Statement
-  at join, a witness at personhood assert, any statement in a `present`
-  vp_token — under a predicate the community has not registered is refused,
-  never processed as a generic statement (`endorsement_types::accept_list`, a
-  `dtg_credentials::PredicateAcceptList`).
+  at join, a witness at personhood assert, a credential of any type in a
+  `present` vp_token, a join request or a wallet's answer — under a predicate
+  the community has not registered is refused, never processed as a generic
+  statement (`credentials::statement_rule`, over `endorsement_types::accept_list`).
 - **Issuance** (`vtc/endorsements/issue/0.1`) mints a VSC under a registered
   predicate: issuer the community, `issuerScope` `public`, `object.value` the
   claim, validated against the predicate's `claimSchema`, with a revocation
