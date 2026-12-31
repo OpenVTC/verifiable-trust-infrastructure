@@ -4499,11 +4499,20 @@ pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_5: &str = spec_uri!(
 
 /// `vta/pcs/vote-encrypted/0.6` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_5`] over the voting/_shared/0.5
 /// manifest or its projection.
-#[allow(deprecated)] // superseded by vta/pcs/vote-encrypted/0.7, which this VTA does not serve yet
+#[allow(deprecated)] // superseded by vta/pcs/vote-encrypted/0.7, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_6: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::vote_encrypted::v0_6::Payload,
     "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.6"
+);
+
+/// `vta/pcs/vote-encrypted/0.7` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_6`] with the whole manifest
+/// only, so that one whose texts were left out is never taken for it (VTI-VOT-014). The task's own
+/// DIDs may have 8,192 characters; those in the manifest still 2,048.
+pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_7: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote_encrypted::v0_7::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.7"
 );
 
 /// `vta/pcs/trustee/enrol/0.2` — the trustee's transport key and its enrolment, signed as it.
@@ -6349,6 +6358,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_4,
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_5,
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_6,
+    TASK_VTA_PCS_VOTE_ENCRYPTED_0_7,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_2,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_3,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_4,

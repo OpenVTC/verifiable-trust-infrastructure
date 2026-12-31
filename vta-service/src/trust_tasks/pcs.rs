@@ -1348,21 +1348,29 @@ pub(super) async fn handle_voter_receipt(
     }
 }
 
-/// `vta/pcs/vote-encrypted/0.6`, whose manifest's digest is taken by the rule recorded for the
-/// election; and 0.5, 0.4 and 0.3 (a manifest without the credential roll; under 0.3 a threshold of
-/// at least 10), read and answered as 0.5's types. The key is formed here, from the trustees'
-/// signed steps.
+/// `vta/pcs/vote-encrypted/0.7` and 0.6, whose manifest's digest is taken by the rule recorded for
+/// the election; and 0.5, 0.4 and 0.3 (a manifest without the credential roll; under 0.3 a
+/// threshold of at least 10), read and answered as 0.5's types. 0.7's manifest is the whole one
+/// only: a digest in place of a text is no member of its type (VTI-VOT-014). The key is formed
+/// here, from the trustees' signed steps.
 #[allow(deprecated)] // vta/pcs/vote-encrypted/0.3 – 0.6: still served
 pub(super) async fn handle_vote_encrypted(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::vote_encrypted::{v0_5, v0_6 as t};
-    let version = version_of::<t::Payload>(&doc);
+    use spec::vote_encrypted::{v0_5, v0_6, v0_7 as t};
+    let latest = names::<t::Payload>(&doc);
+    // 0.7 follows the rules of `voting/_shared/0.5`, as 0.6 does.
+    let version = if latest {
+        TaskVersion::V0_5
+    } else {
+        version_of::<v0_6::Payload>(&doc)
+    };
     let preamble = match version {
         TaskVersion::Earlier => voter_preamble::<v0_5::Payload>(state, auth, &doc).await,
-        TaskVersion::V0_5 => voter_preamble::<t::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 if latest => voter_preamble::<t::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => voter_preamble::<v0_6::Payload>(state, auth, &doc).await,
     };
     let (context, community) = match preamble {
         Ok(v) => v,
@@ -1400,7 +1408,8 @@ pub(super) async fn handle_vote_encrypted(
             .await;
             match version {
                 TaskVersion::Earlier => respond::<v0_5::Response>(&doc, answer),
-                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+                TaskVersion::V0_5 if latest => respond::<t::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<v0_6::Response>(&doc, answer),
             }
         }
         Err(e) => refuse(&doc, e, |e| match e {

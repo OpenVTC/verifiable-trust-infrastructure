@@ -1335,16 +1335,49 @@ async fn trustees_decrypt_a_sealed_election_once_the_count_reaches_the_floor() {
         p["ceremony"] = steps.clone();
         p
     };
-    // 0.5 and before cannot read this election's digest; 0.6 names the wrong manifest by its own
+    // 0.5 and before cannot read this election's digest; from 0.6 the wrong manifest has its own
     // code.
-    let sealed_vote = uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_6;
+    let sealed_vote = uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_7;
+    let sealed_vote_0_6 = uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_6;
     let old = uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_5;
     let out = t.vta.send(old, vote(&t.v, "yes")).await;
     assert_eq!(code(&out), "vta/pcs/vote-encrypted:ballotInvalid");
     let mut other = vote(&t.v, "yes");
     other["manifest"]["questions"][0]["options"][1]["key"] = json!("never");
-    let out = t.vta.send(sealed_vote, other).await;
-    assert_eq!(code(&out), "vta/pcs/vote-encrypted:manifestMismatch");
+    for uri in [sealed_vote, sealed_vote_0_6] {
+        let out = t.vta.send(uri, other.clone()).await;
+        assert_eq!(code(&out), "vta/pcs/vote-encrypted:manifestMismatch");
+    }
+    // At 0.7 a manifest with a digest in place of any of its texts, or beside one, is refused before
+    // its own digest is asked, which the texts are no part of (VTI-VOT-014).
+    let mut whole = t.v.manifest.clone();
+    whole["description"] = json!("Held online");
+    let projection = rule_set::project(&whole).unwrap();
+    let at = |p: &str| projection.pointer(p).unwrap().clone();
+    let question = "/questions/0";
+    let option = "/questions/0/options/0";
+    let without = |parent: &str, text: &str, digest: &str| {
+        let mut m = whole.clone();
+        let o = m.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        o.remove(text).unwrap();
+        o.insert(digest.into(), at(&format!("{parent}/{digest}")));
+        m
+    };
+    let mut beside = whole.clone();
+    beside["titleDigest"] = at("/titleDigest");
+    for m in [
+        projection.clone(),
+        without("", "title", "titleDigest"),
+        without("", "description", "descriptionDigest"),
+        without(question, "text", "textDigest"),
+        without(option, "label", "labelDigest"),
+        beside,
+    ] {
+        let mut p = vote(&t.v, "yes");
+        p["manifest"] = m;
+        let out = t.vta.send(sealed_vote, p.clone()).await;
+        assert_eq!(code(&out), "malformedRequest", "{}", p["manifest"]);
+    }
     // Voting parameters that do not decode, and those of another key than the ticket's.
     let mut undecodable = vote(&t.v, "yes");
     undecodable["parameters"]["votingKey"] = json!("z3ZeMb8yW1fRq2Rr5b6tHn7Kx9Lp2Vd");
@@ -1356,8 +1389,9 @@ async fn trustees_decrypt_a_sealed_election_once_the_count_reaches_the_floor() {
         assert_eq!(code(&out), "vta/pcs/vote-encrypted:parametersInvalid");
     }
     let mut receipts = Vec::new();
-    for choice in ["no", "yes"] {
-        let voted = ok(&t.vta.send(sealed_vote, vote(&t.v, choice)).await);
+    // A ticket serves both versions: the first cast is made at 0.6, its replacement at 0.7.
+    for (uri, choice) in [(sealed_vote_0_6, "no"), (sealed_vote, "yes")] {
+        let voted = ok(&t.vta.send(uri, vote(&t.v, choice)).await);
         assert_eq!(
             voted["castDocument"]["type"],
             "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1"
