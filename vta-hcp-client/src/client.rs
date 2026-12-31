@@ -882,7 +882,12 @@ impl HcpClient {
                 return Err(e);
             }
         };
-        self.settle(&handle, thread, payload, reply).await
+        let settled = self.settle(&handle, thread.clone(), payload, reply).await;
+        if matches!(settled, Err(HcpError::UnexpectedReply(_))) {
+            // An answer that could not be used settled nothing either.
+            self.state.lock().await.threads.remove(&thread);
+        }
+        settled
     }
 
     /// Where a request stands. A held one is resubmitted once `retryAfter`
@@ -1733,17 +1738,23 @@ impl HcpClient {
 
     /// Report, under a grant, that the agent told an organization what
     /// entries said (`hcp/shares/report/0.1`).
+    ///
+    /// The report goes under an idempotency key made from `request` itself, so
+    /// the VTA records one share however often the same report is sent. A
+    /// caller that got no answer asks again with the same request, `sharedAt`
+    /// included; another share is another request.
     pub async fn report_share(
         self: &Arc<Self>,
         handle: &str,
         request: Value,
     ) -> Result<Answer, HcpError> {
+        let key = share_key(&request)?;
         self.under_grant::<vta_sdk::specs::hcp::shares::report::v0_1::Payload>(
             handle,
             SHARES_REPORT,
             Operation::ReportShare,
             request,
-            None,
+            Some(&key),
         )
         .await
     }
@@ -2229,6 +2240,20 @@ fn code_name(code: &str) -> &str {
 /// unknown) and `grantRevoked` for a revoked grant. Either ends the grant here.
 fn refuses_the_token(code: &str) -> bool {
     code.ends_with("invalidToken") || code.ends_with("grantRevoked")
+}
+
+/// The idempotency key of one share report: a digest of the report, whatever
+/// the order of its members. The access token is no part of it, so a report
+/// sent again under a renewed token is known as the same one.
+fn share_key(request: &Value) -> Result<String, HcpError> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let canonical = serde_json_canonicalizer::to_vec(request)
+        .map_err(|e| HcpError::InvalidArguments(format!("the report cannot be encoded: {e}")))?;
+    Ok(format!(
+        "share:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(canonical))
+    ))
 }
 
 /// The thread every attempt under idempotency `key` rides: the key, encoded so

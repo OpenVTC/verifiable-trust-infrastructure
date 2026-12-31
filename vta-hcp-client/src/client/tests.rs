@@ -1342,6 +1342,55 @@ async fn a_reply_whose_key_cannot_be_looked_up_can_be_asked_for_again() {
     }
 }
 
+/// A share reported again goes under the same idempotency key on the same
+/// thread, whatever the order of its members, so the VTA records it once. A
+/// share at another time is another report.
+#[tokio::test]
+async fn a_share_reported_again_goes_under_the_same_key() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    let done = || reply(&v, &format!("{SHARES_REPORT}#response"), json!({}));
+    vta.script([granted(&v)]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    vta.replies
+        .lock()
+        .unwrap()
+        .push_back(Err(VtaError::DidcommTransport("no answer".into())));
+    vta.script([done(), done()]);
+
+    let report = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    let first = report(
+        r#"{"purpose":"PURPOSE","refs":["r1"],"sharedAt":"2026-12-05T00:00:00Z",
+            "recipient":{"domain":"airline.example","name":"Airline"}}"#,
+    );
+    let reordered = report(
+        r#"{"recipient":{"name":"Airline","domain":"airline.example"},
+            "sharedAt":"2026-12-05T00:00:00Z","refs":["r1"],"purpose":"PURPOSE"}"#,
+    );
+    let mut later = first.clone();
+    later["sharedAt"] = json!("2026-12-06T00:00:00Z");
+    let named = |mut r: Value| {
+        r["purpose"] = json!(PURPOSE);
+        r
+    };
+
+    let e = c.report_share(&handle, named(first)).await.unwrap_err();
+    assert!(matches!(e, HcpError::NoAnswer(_)), "{e:?}");
+    c.report_share(&handle, named(reordered)).await.unwrap();
+    c.report_share(&handle, named(later)).await.unwrap();
+
+    let sent = vta.sent();
+    let [_, first, again, later] = sent.as_slice() else {
+        panic!("a request and three reports")
+    };
+    assert!(first["idempotencyKey"].is_string(), "{first}");
+    assert_eq!(first["idempotencyKey"], again["idempotencyKey"]);
+    assert_eq!(first["threadId"], again["threadId"]);
+    assert_ne!(first["idempotencyKey"], later["idempotencyKey"]);
+    assert!(!first["idempotencyKey"].to_string().contains(TOKEN));
+}
+
 /// A refusal the VTA did not sign ends nothing: neither a request the person
 /// is deciding, nor a renewal, nor a grant whose token it calls invalid. The
 /// call fails and says so, without the token, and the VTA's next answer counts.

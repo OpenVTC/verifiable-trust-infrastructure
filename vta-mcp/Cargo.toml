@@ -35,7 +35,6 @@ hcp-e2e = [
   "dep:x25519-dalek",
   "dep:multibase",
   "dep:trust-tasks-rs",
-  "dep:uuid",
   "dep:affinidi-did-resolver-cache-sdk",
   "vta-hcp-client/test-support",
 ]
@@ -68,10 +67,11 @@ clap = { workspace = true, features = ["env"] }
 # token never leaves this process (HCP 10.5). Shared with hosts outside the
 # workspace, so it lives in its own crate.
 vta-hcp-client = { path = "../vta-hcp-client", version = "0.18" }
+# The thread of a request for access.
+uuid = { workspace = true }
 # Feature `hcp-e2e` only: the end-to-end test builds and signs the person's
 # side of the exchange itself.
 trust-tasks-rs = { workspace = true, optional = true }
-uuid = { workspace = true, optional = true }
 affinidi-did-resolver-cache-sdk = { workspace = true, optional = true }
 # Feature `hcp-e2e` only (see above).
 vta-test-support = { path = "../vta-test-support", version = "0.35", optional = true }
@@ -81,6 +81,10 @@ affinidi-tdk = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
 multibase = { workspace = true, optional = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+vta-hcp-client = { path = "../vta-hcp-client", features = ["test-support"] }
 
 [lints]
 workspace = true
