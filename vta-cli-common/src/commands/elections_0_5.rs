@@ -638,6 +638,9 @@ pub(super) fn receipt_fault(
 enum Found {
     /// The ballot box has not published the board it is on yet.
     Pending,
+    /// The head a deleted election's record keeps is too small to hold it, and is not known to be
+    /// from after voting closed.
+    OlderHead,
     Included,
     Revealed,
     NotIncluded,
@@ -648,12 +651,16 @@ enum Found {
 
 impl Found {
     fn is_fault(self) -> bool {
-        !matches!(self, Self::Pending | Self::Included | Self::Revealed)
+        !matches!(
+            self,
+            Self::Pending | Self::OlderHead | Self::Included | Self::Revealed
+        )
     }
 
     fn word(self) -> &'static str {
         match self {
             Self::Pending => "notYetPublished",
+            Self::OlderHead => "keptBoardTooOld",
             Self::Included => "included",
             Self::Revealed => "revealed",
             Self::NotIncluded => "notIncluded",
@@ -670,6 +677,10 @@ impl Found {
                 "{YELLOW}not published yet{RESET} {at}: the ballot box publishes at most once an \
                  hour, and has not published the board your vote is on. Check again after the \
                  next full hour"
+            ),
+            Self::OlderHead => format!(
+                "{YELLOW}not known{RESET} {at}: the record of the deleted election ends before \
+                 your vote"
             ),
             Self::Included => format!("{GREEN}included{RESET} {at}: your vote is on the board"),
             Self::Revealed => format!(
@@ -772,6 +783,8 @@ pub(super) struct Report {
     /// Voting closed on an open election with a private board: its reveal is not the voter's to
     /// check.
     reveal_unread: bool,
+    /// When the ballot box signed the head checked against.
+    issued: String,
     /// Voting has closed, and the head checked against is not known to be from after it.
     before_close: bool,
     /// The board commits to each cast, and this voter could check its reveal.
@@ -880,10 +893,9 @@ async fn examine(
     }
     // A head from before the close may still grow, and a missing cast is then only not there yet.
     // The ballot box closes by its own clock, which may be behind the community's.
-    let last = closed
-        && (shown.deleted
-            || kept_after_close(now, manifest)
-            || board.as_ref().is_some_and(|b| b.closed));
+    // Nor does the record of a deleted election say when voting closed.
+    let last =
+        closed && (kept_after_close(now, manifest) || board.as_ref().is_some_and(|b| b.closed));
     let outcome = match (floor, &board) {
         (Some(floor), Some(b)) => {
             let issued = match &b.count {
@@ -907,7 +919,11 @@ async fn examine(
         let signed = &p["head"];
         let signed_size = signed["treeSize"].as_u64().unwrap_or_default();
         if !last && size < signed_size.max(leaf + 1) {
-            found.push((leaf, Found::Pending));
+            let why = match shown.deleted {
+                true => Found::OlderHead,
+                false => Found::Pending,
+            };
+            found.push((leaf, why));
             continue;
         }
         if public && !door.extends(signed, now).await? {
@@ -938,7 +954,8 @@ async fn examine(
         outcome,
         found,
         reveal_unread: closed && open && !public,
-        before_close: closed && !last,
+        issued: now["issuedAt"].as_str().unwrap_or_default().to_string(),
+        before_close: closed && !last && !shown.deleted,
         commits: open && public,
     })
 }
@@ -1043,7 +1060,15 @@ impl Report {
     fn fault(&self, door: &Door<'_>, community: &str) -> Option<String> {
         let faults = self.found.iter().filter(|(_, f)| f.is_fault()).count();
         if faults == 0 && !self.changed {
-            return None;
+            return self.found.iter().any(|(_, f)| *f == Found::OlderHead).then(|| {
+                format!(
+                    "The newest head in the record of the deleted election, of {}, is from before \
+                     one of your casts. This does not show that the ballot box left it out. Ask \
+                     the community {} for the head from the close.",
+                    plain(&self.issued),
+                    plain(community)
+                )
+            });
         }
         Some(format!(
             "the ballot box {} did not keep its word: {}. Your VTA keeps the receipts as \

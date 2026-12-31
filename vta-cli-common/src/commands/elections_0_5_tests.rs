@@ -1866,6 +1866,22 @@ async fn a_deleted_election_is_never_said_to_have_checked() {
     assert!(said["boardConsistent"].is_null());
 }
 
+/// The record of a deleted election does not say when voting closed: a head from before a cast does
+/// not show that the ballot box left it out.
+#[tokio::test]
+async fn an_old_head_of_a_deleted_election_makes_no_vote_missing() {
+    let b = closed(Some(10), None).await;
+    {
+        let mut w = b.world.lock().unwrap();
+        w.deleted = true;
+        w.published = 1;
+    }
+    let e = b.verify().await.unwrap_err();
+    assert!(e.contains("does not show that the ballot box left"), "{e}");
+    assert!(e.contains("2026-01-03T00:00:00Z"), "{e}");
+    assert!(!e.contains("did not keep its word"), "{e}");
+}
+
 /// Voting is over once `votingClosesAt` has passed or the board says so, whatever the community
 /// still says: a wrong reveal is found.
 #[tokio::test]

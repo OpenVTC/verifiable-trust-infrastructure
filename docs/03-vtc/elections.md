@@ -242,7 +242,8 @@ two differ. A private board is closed to a voter: there the floor is the communi
   the manifest's `votingClosesAt` has passed or the board says so, whatever the community answers.
 - **An election the community has deleted** has no manifest left to check by. `verify` checks that
   the cast is on the last head the community kept, says `only partly checked`, and lists what was
-  `NOT CHECKED`: the reveal, and that the board only grew since the cast.
+  `NOT CHECKED`: the reveal, and that the board only grew since the cast. A head from before the
+  cast does not make the vote missing: `verify` then says to ask for the head from the close.
 - **`included` says that a vote of theirs is on the board, not which.** Until it is revealed, a
   commitment does not show what it holds. A ballot box that drops a later vote and answers it with
   an earlier one's place is found out at the reveal, as `REVEAL MISMATCH`, or as `NOT INCLUDED`
