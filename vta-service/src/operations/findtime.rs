@@ -1054,6 +1054,13 @@ pub async fn answer(
         return view_of(reply, INVITEE_ANSWER_TYPE);
     }
     let h = held_one(state, ctx, host, id).await?;
+    // The host is looked up before anything is recorded, so that a request refused because its
+    // caller's access changed meanwhile leaves the agent answering. One that does not resolve
+    // is reported by the send.
+    if let Some(resolver) = &state.did_resolver {
+        let _ = resolver.resolve(&h.host).await;
+    }
+    crate::auth::standing::recheck(auth).await?;
     let signed = match prior {
         Some(o) => o.document,
         None => {

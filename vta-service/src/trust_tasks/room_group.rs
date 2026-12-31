@@ -652,10 +652,16 @@ async fn chain_at(
     // (`rooms/keys/chain/0.3`: a recipient implementing 0.3 MUST NOT raise its floor on a 0.2
     // `epochFloor`). With no group, `store_links` refuses as before: never keep a floor for a
     // room this key holder holds nothing for.
-    if v0_3
-        && let Some(floor) =
-            verified_floor(state, &member, doc.payload.get("epochFloorAuthority")).await
-    {
+    let floor = if v0_3 {
+        verified_floor(state, &member, doc.payload.get("epochFloorAuthority")).await
+    } else {
+        None
+    };
+    // Whoever signed the floor was looked up: before anything is kept.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
+    if let Some(floor) = floor {
         let held = match room_groups::load(&state.room_groups_ks, &member).await {
             Ok(held) => held,
             Err(e) => return app_error_to_reject(&doc, e),
@@ -820,7 +826,11 @@ async fn backfill_at(
     // Item 2: the floor the host served, applied before anything is stored or answered — and
     // only on the room's authority for it, verified. The host is the caller's choice, so its
     // bare `epochFloor` is no evidence of the room's decision.
-    if let Some(floor) = verified_floor(state, &member, reply.get("epochFloorAuthority")).await
+    let floor = verified_floor(state, &member, reply.get("epochFloorAuthority")).await;
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
+    if let Some(floor) = floor
         && let Err(e) =
             room_groups::apply_epoch_floor(&state.room_groups_ks, &member, floor, now()).await
     {
@@ -935,7 +945,8 @@ pub(super) async fn send_as_member(
 
 /// Why [`send_as_member_typed`] got no answer: something here, or the host.
 pub(super) enum MemberSendError {
-    /// Building or signing the request failed before anything was sent.
+    /// This agent's: the request was not built or signed, and nothing was sent; or the
+    /// caller no longer stands, which is asked again once the host has answered.
     Local(vti_common::error::AppError),
     /// The host refused, could not be reached, or answered unusably.
     Host(crate::operations::room_host::RoomTaskError),
@@ -1805,6 +1816,10 @@ async fn browse_at(
         verification["head"] = h;
     }
 
+    // The room was looked up last: before the listing is recorded as read.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
     record(state, "rooms.keys.browse", auth, &req.room_id).await;
     let mut body = serde_json::json!({
         "roomId": req.room_id,

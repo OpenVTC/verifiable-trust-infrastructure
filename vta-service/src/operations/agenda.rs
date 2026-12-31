@@ -275,6 +275,20 @@ pub async fn ask(
     ty: &str,
     payload: Value,
 ) -> Asked {
+    ask_for(state, auth, auth, m, ty, payload).await
+}
+
+/// [`ask`], signed on `auth` for a request of `caller`, who is asked about again once the
+/// community is looked up ([`crate::auth::standing::recheck`]): for a task that changes
+/// something there.
+pub(crate) async fn ask_for(
+    state: &AppState,
+    auth: &AuthClaims,
+    caller: &AuthClaims,
+    m: &Membership,
+    ty: &str,
+    payload: Value,
+) -> Asked {
     #[cfg(test)]
     if let Some(asked) = test_seam::answer_as(&m.community, &m.identifier, ty, &payload) {
         return asked;
@@ -282,7 +296,7 @@ pub async fn ask(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Asked::Unreachable("this VTA has no DID resolver".into());
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, caller);
     let doc =
         crate::operations::room_host::build_room_task(ty, &m.community, &m.identifier, payload);
     let signed = match crate::operations::room_act::sign_as(state, auth, &m.identifier, doc).await {
