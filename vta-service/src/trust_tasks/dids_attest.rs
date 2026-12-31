@@ -27,12 +27,18 @@ pub(super) async fn handle_attest(
     let parsed = if is_0_1 {
         parse_payload::<v0_1::Payload>(&doc).map(|p| (p.did.to_string(), p.kind))
     } else {
-        parse_payload::<spec::Payload>(&doc).map(|p| {
-            let kind = match p.kind {
-                spec::ArtefactKind::Credential => v0_1::ArtefactKind::Credential,
-                spec::ArtefactKind::StatusList => v0_1::ArtefactKind::StatusList,
-            };
-            (p.did.to_string(), kind)
+        // Both versions name the same kinds. One this build does not know is
+        // refused, never signed as another.
+        parse_payload::<spec::Payload>(&doc).and_then(|p| {
+            match p.kind.to_string().parse::<v0_1::ArtefactKind>() {
+                Ok(kind) => Ok((p.did.to_string(), kind)),
+                Err(e) => Err(reject_with(
+                    &doc,
+                    RejectReason::MalformedRequest {
+                        reason: format!("kind: {e}"),
+                    },
+                )),
+            }
         })
     };
     let (did, kind) = match parsed {
