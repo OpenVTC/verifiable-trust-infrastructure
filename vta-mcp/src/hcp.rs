@@ -50,6 +50,8 @@ const NEXT_UNAVAILABLE: &str = "only the operator can configure the bridge's HCP
 pub struct HcpClient {
     inner: Arc<vta_hcp_client::HcpClient>,
     unanswered: Mutex<Unanswered>,
+    /// Requests the person may still be deciding on, with their handles.
+    held: Mutex<Vec<(Value, String)>>,
 }
 
 /// How long a request for access that got no usable answer keeps its thread:
@@ -127,6 +129,7 @@ impl HcpClient {
         Arc::new(Self {
             inner,
             unanswered: Mutex::default(),
+            held: Mutex::default(),
         })
     }
 
@@ -156,18 +159,42 @@ impl HcpClient {
 
     /// Ask the person, through their VTA, for access (`hcp/grants/request`).
     /// The same request made again after no usable answer goes on its first
-    /// thread ([`Unanswered`]).
+    /// thread ([`Unanswered`]). Made again while the person decides, it gives
+    /// the pending handle, and they are not asked anew.
     pub async fn request_access(&self, payload: Value) -> Result<Value, ToolError> {
+        if let Some(status) = self.held(&payload).await {
+            return Ok(describe(&status));
+        }
         let thread = self
             .unanswered
             .lock()
             .await
             .thread_for(&payload, Instant::now());
-        let result = self.inner.request_access_on(payload, thread.clone()).await;
+        let result = self
+            .inner
+            .request_access_on(payload.clone(), thread.clone())
+            .await;
+        if let Ok(GrantStatus::Pending { handle, .. }) = &result {
+            self.held.lock().await.push((payload, handle.clone()));
+        }
         if !still_unanswered(&result) {
             self.unanswered.lock().await.answered(&thread);
         }
         Ok(describe(&result.map_err(to_tool)?))
+    }
+
+    /// The state of an equal request that is still pending. Forgets those that
+    /// no longer are.
+    async fn held(&self, payload: &Value) -> Option<GrantStatus> {
+        let mut held = self.held.lock().await;
+        if held.is_empty() {
+            return None;
+        }
+        let mut pending = self.inner.grants().await;
+        pending.retain(|g| matches!(g, GrantStatus::Pending { .. }));
+        held.retain(|(_, handle)| pending.iter().any(|g| g.handle() == handle));
+        let (_, handle) = held.iter().find(|(p, _)| p == payload)?;
+        pending.into_iter().find(|g| g.handle() == handle)
     }
 
     /// Where a request stands (`hcp_access_status`). A held one is resubmitted
@@ -483,6 +510,7 @@ mod tests {
     use super::*;
     use vta_hcp_client::EndReason;
     use vta_sdk::error::VtaError;
+    use vta_sdk::trust_task_sign::HolderKey;
 
     const TOKEN: &str = "hcp_at_9f8e7d6c5b4a39281706f5e4d3c2b1a0";
 
@@ -562,6 +590,101 @@ mod tests {
         assert_eq!(first["threadId"], again["threadId"]);
         assert_eq!(first["payload"], again["payload"]);
         assert_ne!(first["threadId"], other["threadId"]);
+    }
+
+    /// A VTA that holds the request on a thread, and answers the next one on
+    /// that thread with a refusal.
+    struct Deciding {
+        key: (String, String),
+        sent: std::sync::Mutex<Vec<Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl vta_hcp_client::HcpWire for Deciding {
+        async fn exchange(&self, document: Value) -> Result<Value, VtaError> {
+            let thread = document["threadId"].clone();
+            let asked = {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(document);
+                sent.iter().filter(|d| d["threadId"] == thread).count()
+            };
+            let (typ, payload) = if asked == 1 {
+                (
+                    "https://trusttasks.org/spec/trust-task-next-step/0.1",
+                    json!({
+                        "continuation": "resubmit",
+                        "expects": [{
+                            "typeUri": format!("{REQUEST}#request"),
+                            "hint": { "retryAfter": 60 },
+                        }],
+                    }),
+                )
+            } else {
+                (
+                    "https://trusttasks.org/spec/trust-task-error/0.1",
+                    json!({ "code": "permissionDenied", "message": "declined" }),
+                )
+            };
+            let mut reply = serde_json::from_value(json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": typ,
+                "issuer": self.key.0,
+                "issuedAt": "2026-12-01T00:00:00Z",
+                "threadId": thread,
+                "payload": payload,
+            }))
+            .unwrap();
+            let (did, key) = &self.key;
+            let key = HolderKey::from_did_key(did, key.clone()).unwrap();
+            vta_sdk::trust_task_sign::sign_in_place_with(&mut reply, &key)
+                .await
+                .unwrap();
+            Ok(serde_json::to_value(&reply).unwrap())
+        }
+        async fn send(&self, _: Value) -> Result<(), VtaError> {
+            Ok(())
+        }
+        async fn next_inbound(&self, _: u64) -> Result<Option<Value>, VtaError> {
+            Ok(None)
+        }
+    }
+
+    /// While the person decides, the same request gives the handle it has and
+    /// sends nothing. Once they have decided it is a new request.
+    #[tokio::test]
+    async fn the_same_request_made_again_while_held_gives_the_same_handle() {
+        let did_key = || {
+            let (did, key, _) = vta_sdk::did_key::generate_did_key().unwrap();
+            (did, key)
+        };
+        let vta = Arc::new(Deciding {
+            key: did_key(),
+            sent: Default::default(),
+        });
+        let (did, key) = did_key();
+        let config = HcpConfig::new(ClientSecrets::did_key(did, key), &vta.key.0);
+        let hcp =
+            HcpClient::over(vta_hcp_client::HcpClient::with_wire(config, vta.clone()).unwrap());
+        let sent = || vta.sent.lock().unwrap().len();
+
+        let first = hcp.request_access(access("preferences")).await.unwrap();
+        assert_eq!(first["status"], "pending", "{first}");
+        let again = hcp.request_access(access("preferences")).await.unwrap();
+        assert_eq!(again["status"], "pending", "{again}");
+        assert_eq!(again["handle"], first["handle"]);
+        assert_eq!(sent(), 1);
+        let other = hcp.request_access(access("health")).await.unwrap();
+        assert_ne!(other["handle"], first["handle"]);
+        assert_eq!(sent(), 2);
+
+        let handle = first["handle"].as_str().unwrap();
+        hcp.inner.ready_now(handle).await;
+        let declined = hcp.access_status(handle).await.unwrap_err();
+        assert_eq!(declined.kind, "hcpRefused", "{}", declined.message);
+        let anew = hcp.request_access(access("preferences")).await.unwrap();
+        assert_eq!(anew["status"], "pending", "{anew}");
+        assert_ne!(anew["handle"], first["handle"]);
+        assert_eq!(sent(), 4);
     }
 
     /// A thread is kept until its request is answered or an hour has passed,
