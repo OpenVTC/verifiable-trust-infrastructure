@@ -1904,6 +1904,20 @@ impl MockVta {
             .await;
     }
 
+    /// Authorize `did` as a setup key: an administrator of `contexts` (empty:
+    /// every context) with one hour to hand over to a VTA-minted administrator,
+    /// as `pnm acl create --claim-by 1h` grants it. A provisioning that names
+    /// an admin template is refused to a holder without that window.
+    pub async fn authorize_setup_key(&self, did: &str, contexts: Vec<String>) {
+        use vta_service::acl::{AclEntry, Role, store_acl_entry};
+        let entry = AclEntry::new(did, Role::Admin, "test")
+            .with_contexts(contexts)
+            .with_claim_by(Some(vti_common::auth::session::now_epoch() + 3600));
+        store_acl_entry(&self.ctx.acl_ks, &entry)
+            .await
+            .expect("store the setup key's entry");
+    }
+
     /// Stop the server and wait for it to wind down gracefully.
     ///
     /// For a `start_with_transports` mock this

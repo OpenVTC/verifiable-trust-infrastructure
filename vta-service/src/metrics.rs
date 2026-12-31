@@ -4,13 +4,8 @@
 //! `GET /metrics` in Prometheus text format. Requires authentication
 //! (any role including Monitor).
 
-use std::time::Instant;
-
-use axum::body::Body;
-use axum::extract::Request;
-use axum::middleware::Next;
-use axum::response::Response;
-use metrics::{counter, histogram};
+#[cfg(feature = "rest")]
+use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 pub use metrics_exporter_prometheus::PrometheusHandle;
 
 /// Install the Prometheus metrics recorder (call once at startup).
@@ -37,18 +32,19 @@ pub fn install() -> PrometheusHandle {
 /// Metrics emitted:
 /// - `http_requests_total` (counter) — labels: method, path, status
 /// - `http_request_duration_seconds` (histogram) — labels: method, path
+#[cfg(feature = "rest")]
 pub async fn track_metrics(req: Request<Body>, next: Next) -> Response {
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
 
-    let start = Instant::now();
+    let start = std::time::Instant::now();
     let response = next.run(req).await;
     let duration = start.elapsed().as_secs_f64();
 
     let status = response.status().as_u16().to_string();
 
-    let _ = counter!("http_requests_total", "method" => method.clone(), "path" => path.clone(), "status" => status);
-    histogram!("http_request_duration_seconds", "method" => method, "path" => path)
+    let _ = metrics::counter!("http_requests_total", "method" => method.clone(), "path" => path.clone(), "status" => status);
+    metrics::histogram!("http_request_duration_seconds", "method" => method, "path" => path)
         .record(duration);
 
     response

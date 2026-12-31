@@ -216,6 +216,25 @@ mod tests {
     }
 
     #[test]
+    fn a_name_in_the_question_is_plain() {
+        let mut asked = String::new();
+        crate::render::overheard_at(80, || asked = question("", "delete `a\n b`"));
+        assert_eq!(asked, "Delete `a\\n b`? [y/N] ");
+    }
+
+    #[test]
+    fn a_long_question_goes_on_in_marked_rows() {
+        let what = format!("delete `{}`", ["word"; 40].join(" "));
+        let mut asked = String::new();
+        crate::render::overheard_at(80, || asked = question("", &what));
+        assert!(asked.lines().count() > 1, "{asked}");
+        for (n, row) in asked.lines().enumerate() {
+            assert!(row.chars().count() <= 80, "{asked}");
+            assert!(n == 0 || row.starts_with("    | "), "{asked}");
+        }
+    }
+
+    #[test]
     fn yes_proceeds_a_terminal_asks_and_nothing_refuses() {
         assert_eq!(decide(true, false), Guard::Proceed);
         assert_eq!(decide(true, true), Guard::Proceed);

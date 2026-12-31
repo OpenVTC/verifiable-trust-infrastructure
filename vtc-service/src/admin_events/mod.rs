@@ -77,7 +77,9 @@
 //!   passes a change its stream has not hinted yet: while a `directory` change
 //!   waits its interval, the tokens of other topics' hints stay before it, so a
 //!   stream resumed from one is told of it (and may be told again of a topic it
-//!   was already hinted about).
+//!   was already hinted about). A resumed stream always hints `rooms` and
+//!   `communityRooms`, whose state moves with the clock and leaves no history,
+//!   and hints whatever changed while it was being opened.
 //! - **Caps** ([`MAX_STREAMS_PER_SUBJECT`], [`MAX_STREAMS_TOTAL`]). Counted per
 //!   *subject* — the administrator a console key acts for — so several tabs or
 //!   devices fit and a runaway client does not hold the process's sockets.
@@ -1317,13 +1319,25 @@ pub(crate) async fn open(
         .await
         .map_err(Refusal::Internal)?;
     let mut baseline = observation.topics;
+    let now = SystemTime::now();
+    if resumed {
+        // A topic that moves with the clock may have moved while the console was
+        // away with nothing written, so no history says so: always hinted.
+        for topic in topics.iter().filter(|t| t.wakes()) {
+            if !backlog.iter().any(|(t, _)| t == topic) {
+                backlog.push((*topic, now));
+            }
+        }
+        // Changed since the position was read: the baseline may already hold the
+        // change, which would then never be hinted when it arrives on `rx`.
+        forget_changed(&mut baseline, position);
+    }
     // A resumed topic changed while the console was away: its hint goes
     // whatever the stream observes now, so it has no baseline to match.
     for (topic, _) in &backlog {
         baseline.remove(topic);
     }
 
-    let now = SystemTime::now();
     let lifetime = STREAM_LIFETIME;
     let deadline = [Some(now + lifetime), document_expires, standing.expires_at]
         .into_iter()
@@ -1361,6 +1375,18 @@ pub(crate) async fn open(
             since,
         },
     })
+}
+
+/// Drop the baseline of every topic changed after `since`, so that its next
+/// hint is sent whatever it shows — every topic, where the history no longer
+/// says which changed.
+fn forget_changed(baseline: &mut HashMap<Topic, Observed>, since: u64) {
+    match changed_since(since) {
+        Some(changed) => changed.iter().for_each(|(topic, _)| {
+            baseline.remove(topic);
+        }),
+        None => baseline.clear(),
+    }
 }
 
 /// The generated `subscribe/0.6#response` payload, serialised.
@@ -2004,6 +2030,63 @@ mod tests {
     /// No token of a resumed stream passes a change still to be hinted: not the
     /// first, and not one sent while another topic waits. The bus is shared with
     /// other tests, so the stream is fed here, not from it.
+    #[tokio::test]
+    async fn a_resumed_stream_hints_the_rooms_whether_or_not_they_were_written() {
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        let signer = "did:key:zRooms";
+        let topics: BTreeSet<Topic> = [Topic::Config, Topic::Rooms, Topic::CommunityRooms].into();
+        let standing = Standing {
+            principal: signer.into(),
+            topics: topics.clone(),
+            unrestricted: true,
+            expires_at: None,
+        };
+        let token = mint_token(signer, position(), 0);
+        for (since, hinted) in [(None, false), (Some(token.as_str()), true)] {
+            let Ok(opened) = open(
+                &vtc.state,
+                signer,
+                &standing,
+                &topics,
+                since,
+                "urn:uuid:request".into(),
+                None,
+            )
+            .await
+            else {
+                panic!("the stream opens");
+            };
+            assert_eq!(opened.response["resumed"], hinted);
+            for topic in [Topic::Rooms, Topic::CommunityRooms] {
+                assert_eq!(
+                    opened.grant.backlog.iter().any(|(t, _)| *t == topic),
+                    hinted,
+                    "{topic:?}"
+                );
+                assert_eq!(
+                    opened.grant.baseline.contains_key(&topic),
+                    !hinted,
+                    "{topic:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_topic_changed_while_the_stream_opens_keeps_no_baseline() {
+        let observed = Observed {
+            count: 1,
+            digest: digest(&"seen"),
+        };
+        let mut baseline = HashMap::from([(Topic::Actions, observed), (Topic::Groups, observed)]);
+        let since = position();
+        notify(Topic::Actions);
+        forget_changed(&mut baseline, since);
+        assert!(!baseline.contains_key(&Topic::Actions));
+        forget_changed(&mut baseline, u64::MAX);
+        assert!(baseline.is_empty(), "no history to say what changed");
+    }
+
     #[tokio::test]
     async fn a_token_stays_before_what_is_still_to_be_hinted() {
         let vtc = crate::test_support::TestVtc::builder().build().await;

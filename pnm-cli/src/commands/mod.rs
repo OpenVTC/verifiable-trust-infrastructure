@@ -40,6 +40,7 @@ pub(crate) mod mnemonic;
 pub(crate) mod notifications;
 pub(crate) mod persona;
 pub(crate) mod policy;
+pub(crate) mod role_keys;
 pub(crate) mod rooms;
 pub(crate) mod services;
 pub(crate) mod setup;

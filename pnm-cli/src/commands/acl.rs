@@ -190,5 +190,8 @@ pub(crate) async fn run(
             };
             acl::cmd_acl_delete(client, &did, reason.as_deref(), disposition, yes).await
         }
+        AclCommands::Reestablish { did, reason, yes } => {
+            acl::cmd_acl_reestablish(client, &did, reason.as_deref(), yes).await
+        }
     }
 }

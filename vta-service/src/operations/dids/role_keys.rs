@@ -117,6 +117,148 @@ fn hold_key(key_id: &str) -> String {
     format!("{HOLD_PREFIX}{key_id}")
 }
 
+/// The prefix of the keys a published revocation for compromise revoked, and
+/// that a service may hold, in the `keys` keyspace: `role_revoked:<previewId>`
+/// ([`OwedRevocation`]). Written by the activation, in the batch that revokes
+/// the records, so no revocation is committed without it; removed once the
+/// holders' notice is on record
+/// (`operations::did_webvh::revocation_notices`).
+pub const REVOKED_PREFIX: &str = "role_revoked:";
+
+/// Whether a holder outside this VTA can hold a key of `role`: never an
+/// `attestation` or `update` key, which never leave the VTA (CONVENTIONS
+/// §5.5, `ExportPolicy::never_exportable`), so a change to one strands
+/// nobody.
+pub fn holder_may_hold(role: IdentityKeyRole) -> bool {
+    !ExportPolicy::of(role, KeyAssuranceLevel::RoleSeparated).never_exportable
+}
+
+/// Keys revoked for compromise whose holders have still to be told
+/// (VTI-VTA-063). Names keys by id; no key material.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwedRevocation {
+    /// The plan that revoked them.
+    pub preview_id: String,
+    /// The identity (its log DID).
+    pub did: String,
+    /// Who asked for the revocation.
+    pub revoked_by: String,
+    /// When it was committed here, epoch seconds.
+    pub at: i64,
+    pub revoked: Vec<OwedKey>,
+    /// The keys the same entry published, for the roles a service may hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<OwedKey>,
+    /// Whether it is on record that something holds the notice up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delay_audited: bool,
+    /// Attempts that failed after the time a holder has to answer was over.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub late_failures: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// One key of an [`OwedRevocation`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwedKey {
+    pub key_id: String,
+    /// Whether it is a `messaging` key; else `operational`.
+    pub messaging: bool,
+}
+
+/// What the holders of `did`'s keys are owed for `plan`; `None` where it
+/// revokes no key a service may hold.
+fn owed_revocation(plan: &Plan, did: &str, now: i64) -> Option<OwedRevocation> {
+    let keys = |op: &str| {
+        let mut out: Vec<OwedKey> = Vec::new();
+        for c in plan.preview["changes"].as_array().into_iter().flatten() {
+            let role = serde_json::from_value::<IdentityKeyRole>(c["role"].clone());
+            let (Ok(role), Some(id)) = (role, c["verificationMethod"].as_str()) else {
+                continue;
+            };
+            if c["op"] == op && holder_may_hold(role) && !out.iter().any(|k| k.key_id == id) {
+                out.push(OwedKey {
+                    key_id: id.to_string(),
+                    messaging: role == IdentityKeyRole::Messaging,
+                });
+            }
+        }
+        out
+    };
+    let revoked = keys("revokeKey");
+    (!revoked.is_empty()).then(|| OwedRevocation {
+        preview_id: plan.preview_id.clone(),
+        did: did.to_string(),
+        revoked_by: plan.caller.clone(),
+        at: now,
+        revoked,
+        added: keys("addKey"),
+        delay_audited: false,
+        late_failures: 0,
+    })
+}
+
+/// The [`OwedRevocation`]s kept.
+#[derive(Debug, Default)]
+pub struct Owed {
+    /// Oldest first, each with its row as read for [`settle_revocation`].
+    pub rows: Vec<(OwedRevocation, Vec<u8>)>,
+    /// The rows that cannot be read, by key, and why. They are left.
+    pub unread: Vec<(String, String)>,
+}
+
+/// Every [`OwedRevocation`].
+pub async fn owed_revocations(keys_ks: &KeyspaceHandle) -> Result<Owed, AppError> {
+    let mut out = Owed::default();
+    for (key, raw) in keys_ks.prefix_iter_raw(REVOKED_PREFIX).await? {
+        match serde_json::from_slice(&raw) {
+            Ok(owed) => out.rows.push((owed, raw.to_vec())),
+            Err(e) => out
+                .unread
+                .push((String::from_utf8_lossy(&key).into_owned(), e.to_string())),
+        }
+    }
+    out.rows
+        .sort_by(|(a, _), (b, _)| (a.at, &a.preview_id).cmp(&(b.at, &b.preview_id)));
+    Ok(out)
+}
+
+/// Keep `owed` in place of the row `raw`, as a failed attempt left it.
+pub async fn note_owed_revocation(
+    keys_ks: &KeyspaceHandle,
+    owed: &OwedRevocation,
+    raw: Vec<u8>,
+) -> Result<(), AppError> {
+    let key = format!("{REVOKED_PREFIX}{}", owed.preview_id);
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), raw);
+    batch.insert(key, owed)?;
+    // Not applied: the row is gone, or was written again.
+    let _ = keys_ks.apply_batch(batch).await?;
+    Ok(())
+}
+
+/// The holders are to be told, or there is nobody to tell: remove the row
+/// `raw`.
+pub async fn settle_revocation(
+    keys_ks: &KeyspaceHandle,
+    preview_id: &str,
+    raw: Vec<u8>,
+) -> Result<(), AppError> {
+    let key = format!("{REVOKED_PREFIX}{preview_id}");
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), raw);
+    batch.remove(key);
+    // Not applied: another pass removed it, or the activation wrote it again.
+    let _ = keys_ks.apply_batch(batch).await?;
+    Ok(())
+}
+
 /// A removed `messaging` key's decryption hold (see [`HOLD_PREFIX`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1323,19 +1465,15 @@ pub async fn plan_has_bound_keys(
     Ok(false)
 }
 
-/// The keys bound by the plan `preview_id` that were only ever staged for a
+/// Whether every key bound by the plan `preview_id` was only ever staged for a
 /// holder ([`stage_for_holder`]): published by no version, or destroyed since.
-/// `None` where one of its keys is anything else, or cannot be read: the plan
+/// `false` where one of its keys is anything else, or cannot be read: the plan
 /// was applied. The keys are not the plan's to destroy; the pass over the
 /// delivered rotations does (`did_webvh::key_roles_held`).
-pub async fn only_staged_by(
-    keys_ks: &KeyspaceHandle,
-    preview_id: &str,
-) -> Result<Option<Vec<String>>, AppError> {
-    let mut staged = Vec::new();
+pub async fn only_staged_by(keys_ks: &KeyspaceHandle, preview_id: &str) -> Result<bool, AppError> {
     for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
         let Ok(b) = serde_json::from_slice::<RoleBinding>(&raw) else {
-            return Ok(None);
+            return Ok(false);
         };
         if b.preview_id != preview_id {
             continue;
@@ -1348,11 +1486,10 @@ pub async fn only_staged_by(
                 .is_some_and(|r| r.status == KeyStatus::Revoked),
         };
         if !unpublished {
-            return Ok(None);
+            return Ok(false);
         }
-        staged.push(b.key_id);
     }
-    Ok(Some(staged))
+    Ok(true)
 }
 
 /// What [`activate_and_complete`] could not do.
@@ -1681,6 +1818,11 @@ async fn activation_batch(
     // attempt). Another plan's claim on the same row stays.
     for (raw_key, raw, mark) in marks_of(keys_ks, &plan.preview_id).await? {
         release_in(&mut batch, raw_key, raw, &mark, &plan.preview_id)?;
+    }
+    // The services that hold a key revoked for compromise are told next: owed
+    // from the moment the revocation is committed (VTI-VTA-063).
+    if let Some(owed) = owed_revocation(&plan, did, crate::clock::unix_secs(now)) {
+        batch.insert(format!("{REVOKED_PREFIX}{}", owed.preview_id), &owed)?;
     }
     Ok((batch, key_ids, revoked_foreign))
 }
