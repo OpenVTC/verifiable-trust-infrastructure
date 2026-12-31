@@ -3865,7 +3865,7 @@ mod tests {
                             "updatedAt": "2026-01-01T00:00:00Z",
                         });
                         for (k, v) in content.as_object().unwrap() {
-                            if ["listed", "head"].contains(&k.as_str()) {
+                            if ["listed", "head", "chain"].contains(&k.as_str()) {
                                 continue;
                             }
                             record[k] = v.clone();
@@ -3879,7 +3879,11 @@ mod tests {
                     {
                         json!({ "records": content.get("listed").cloned().unwrap_or(json!([])) })
                     } else {
-                        json!({ "roomId": room_id, "links": [] })
+                        let mut chain = json!({ "roomId": room_id, "links": [] });
+                        if let Some(more) = content.get("chain").and_then(Value::as_object) {
+                            chain.as_object_mut().unwrap().extend(more.clone());
+                        }
+                        chain
                     };
                     let mut payload = payload;
                     if let Some(head) = content.get("head").and_then(Value::as_object)
@@ -3926,6 +3930,23 @@ mod tests {
         (party, doc, seen)
     }
 
+    /// Who signed the epoch floor of [`a_signed_floor`]; nothing answers for it.
+    const PRUNER: &str = "did:web:127.0.0.1%3A9";
+
+    /// An epoch floor's authority for `room`, whose signer has to be looked up.
+    fn a_signed_floor(room: &str) -> Value {
+        let mut doc = request(
+            vti_rooms::wire::ROOMS_EPOCH_PRUNE_V2_TYPE,
+            json!({ "roomId": room, "beforeEpoch": 2,
+                    "presentation": { "membership": "none", "authority": ["none"] } }),
+        );
+        doc.issuer = Some(PRUNER.into());
+        doc.issued_at = Some(trust_tasks_rs::issued_at_now());
+        let vm = format!("{PRUNER}#k");
+        crate::test_support::sign_with_vm(9, &vm, "assertionMethod", &mut doc);
+        json!({ "epochFloor": 1, "epochFloorAuthority": doc })
+    }
+
     /// Removes an entry as `room` is looked up, once its host was asked.
     struct AtTheAnchor {
         room: String,
@@ -3967,13 +3988,15 @@ mod tests {
         use super::super::room_group as rooms;
         use crate::auth::standing::{ClaimsSource, with_dispatch};
         // `anchor`: once the host has answered, as the room's own log is looked up to
-        // compare the answer with.
+        // compare the answer with, or whoever signed the epoch floor it carries. `chain` is
+        // handed such a floor by its caller, and asks no host.
         for ends_at in ["", "host", "anchor"] {
-            for task in ["read", "browse", "backfill"] {
+            for task in ["read", "browse", "backfill", "chain"] {
                 let ends = !ends_at.is_empty();
-                if ends_at == "anchor" && task == "backfill" {
+                if ends_at == "host" && task == "chain" {
                     continue;
                 }
+                let floored = ["backfill", "chain"].contains(&task);
                 let mut f = fixture(&["read", "write"]).await;
                 found_group(&f, &f.alice.did).await;
                 let caller = Party::new().did;
@@ -3985,7 +4008,7 @@ mod tests {
                     .await
                     .unwrap();
                 let (host, host_doc, seen) = recording_host_during(
-                    json!({ "status": "retracted", "head": {
+                    json!({ "status": "retracted", "chain": a_signed_floor(&f.room.did), "head": {
                         "dataCommitment": "AAAA", "recordCount": 1, "headVersion": 1 } }),
                     (ends_at == "host").then(|| (acl_ks.clone(), caller.clone())),
                 )
@@ -3997,16 +4020,24 @@ mod tests {
                 .await
                 .unwrap();
                 if ends_at == "anchor" {
+                    use affinidi_did_resolver_cache_sdk::MethodName;
+                    let (room, method) = if floored {
+                        (PRUNER.to_string(), MethodName::Web)
+                    } else {
+                        (f.room.did.clone(), MethodName::Key)
+                    };
+                    let asked = if task == "chain" {
+                        Arc::new(Mutex::new(vec![Value::Null]))
+                    } else {
+                        seen.clone()
+                    };
                     let looked_up = AtTheAnchor {
-                        room: f.room.did.clone(),
-                        asked: seen.clone(),
+                        room,
+                        asked,
                         ends: (acl_ks.clone(), caller.clone()),
                     };
                     resolver
-                        .prepend_resolver(
-                            affinidi_did_resolver_cache_sdk::MethodName::Key,
-                            Box::new(looked_up),
-                        )
+                        .prepend_resolver(method, Box::new(looked_up))
                         .unwrap();
                 }
                 resolver
@@ -4031,6 +4062,12 @@ mod tests {
                             let doc = request(uris::TASK_ROOMS_KEYS_BROWSE_0_3, about);
                             rooms::handle_browse_v0_3(&f.state, &auth, doc).await
                         }
+                        "chain" => {
+                            let mut floor = a_signed_floor(&f.room.did);
+                            floor["roomId"] = json!(f.room.did);
+                            let doc = request(uris::TASK_ROOMS_KEYS_CHAIN_0_3, floor);
+                            rooms::handle_chain_v0_3(&f.state, &auth, doc).await
+                        }
                         _ => {
                             let doc = request(uris::TASK_ROOMS_KEYS_BACKFILL_0_2, about);
                             rooms::handle_backfill_v0_2(&f.state, &auth, doc).await
@@ -4040,7 +4077,12 @@ mod tests {
                 let sender = ClaimsSource::Sender;
                 let out = with_dispatch(&f.state, sender, &auth, Vec::new(), ask).await;
                 let out = body(out);
-                assert_eq!(seen.lock().unwrap().len(), 1, "{task}: the host was asked");
+                let asked = usize::from(task != "chain");
+                assert_eq!(
+                    seen.lock().unwrap().len(),
+                    asked,
+                    "{task}: the host was asked"
+                );
                 assert_eq!(code(&out) == "permissionDenied", ends, "{task}: {out}");
                 if !ends {
                     assert!(

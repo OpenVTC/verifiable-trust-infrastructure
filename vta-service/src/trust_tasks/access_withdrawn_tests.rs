@@ -326,6 +326,35 @@ async fn a_step_that_waited_for_another_party_needs_access_afterwards() {
     }
 }
 
+/// A host registered under an id while another was being looked up for that id stays.
+#[cfg(feature = "webvh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_registered_meanwhile_is_kept() {
+    let hold = ResolutionHold::new(HOSTED);
+    let ctx = Arc::new(world(hold.clone()).await);
+    let caller = did_for_seed(0x76).0;
+    store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+        .await
+        .unwrap();
+    let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &ctx.state.sessions_ks)
+        .await
+        .unwrap();
+    let request = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            let step = take(Step::Register, &ctx.state, &auth);
+            with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), step).await
+        }
+    });
+    hold.reached().await;
+    crate::test_support::seed_webvh_server(&ctx.state.webvh_ks, "host", ELSEWHERE).await;
+    hold.release();
+    let done = request.await.unwrap();
+    assert!(matches!(done, Err(AppError::Conflict(_))), "{done:?}");
+    let held = crate::webvh_store::get_server(&ctx.state.webvh_ks, "host").await;
+    assert_eq!(held.unwrap().unwrap().did, ELSEWHERE);
+}
+
 /// A DID is created only while its caller is known to stand: on a task that was
 /// not given its handler's dispatch, nothing is recorded.
 #[cfg(feature = "webvh")]
@@ -906,7 +935,14 @@ async fn a_task_stopped_by_changed_access_says_so_and_keeps_its_report() {
 #[cfg(feature = "webvh")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_context_whose_dids_changed_meanwhile_is_not_deleted() {
-    for changes in ["", "did", "sub-context"] {
+    let cases = [
+        "",
+        "did",
+        "sub-context",
+        #[cfg(feature = "webs")]
+        "did:webs",
+    ];
+    for changes in cases {
         let hold = ResolutionHold::new(HOSTED);
         let ctx = Arc::new(world(hold.clone()).await);
         let state = &ctx.state;
@@ -933,6 +969,14 @@ async fn a_context_whose_dids_changed_meanwhile_is_not_deleted() {
                 let mut record = held.unwrap().unwrap();
                 record.did = format!("{did}:another");
                 crate::webvh_store::store_did(&state.webvh_ks, &record)
+                    .await
+                    .unwrap();
+            }
+            #[cfg(feature = "webs")]
+            "did:webs" => {
+                let (_, mut record) = crate::self_keys::tests::key_role_webs_record();
+                record.context_id = "made".into();
+                crate::webs_store::put(&state.webs_ks, &record)
                     .await
                     .unwrap();
             }
@@ -965,6 +1009,156 @@ async fn a_context_whose_dids_changed_meanwhile_is_not_deleted() {
             left.unwrap().is_some(),
             !changes.is_empty(),
             "{changes}: {text}"
+        );
+    }
+}
+
+/// The context `made`, and a persona in it.
+async fn context_with_a_persona(state: &AppState) -> String {
+    crate::contexts::create_context(&state.contexts_ks, "made", "made")
+        .await
+        .unwrap();
+    crate::operations::persona::test_fixture::did_key_persona(
+        &state.keys_ks,
+        &state.internal_ks,
+        &state.contexts_ks,
+        &state.acl_ks,
+        &state.key_engine,
+        &state.audit_sink,
+        "made",
+        "the-persona",
+    )
+    .await
+    .did
+}
+
+/// A principal's answer to a request for free times is recorded, and stops the agent, only
+/// for a caller whose access is as it was once the request's host is looked up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_with_free_times_is_kept_only_for_a_caller_who_still_stands() {
+    use crate::operations::findtime as ftop;
+    use crate::operations::notifications::{HeldRecord, HeldState};
+    const REQUEST: &str = "ftr_AskedMeanwhile0000001";
+    for change in all_changes() {
+        let hold = ResolutionHold::new(HOSTED);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let state = &ctx.state;
+        let persona = context_with_a_persona(state).await;
+        let caller = did_for_seed(0x76).0;
+        store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+            .await
+            .unwrap();
+        let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &state.sessions_ks)
+            .await
+            .unwrap();
+        let held = HeldRecord {
+            record_id: "rec_asked".into(),
+            context_id: "made".into(),
+            addressee: persona,
+            originator: HOSTED.into(),
+            relayed_by: Vec::new(),
+            delivered_by: HOSTED.into(),
+            notification: json!({ "subject": { "heldBy": HOSTED, "id": REQUEST } }),
+            revision: 1,
+            kind: "findTime".into(),
+            held_by: HOSTED.into(),
+            withdrawn: false,
+            valid_until: None,
+            state: HeldState::Active,
+            received_at: crate::clock::now(),
+            dismissed_at: None,
+            lapsed_at: None,
+            document: json!({}),
+        };
+        state
+            .notifications_ks
+            .insert("held:made\0rec_asked", &held)
+            .await
+            .unwrap();
+        let recorded = async || {
+            let kept = ["ftrun:made\0", "ftout:made\0"];
+            let mut n = 0;
+            for prefix in kept {
+                n += state
+                    .calendar_ks
+                    .prefix_iter_raw(prefix)
+                    .await
+                    .unwrap()
+                    .len();
+            }
+            n
+        };
+        let request = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let answers = json!([{ "slotId": "sat-am", "choice": "yes" }]);
+                let answer = ftop::answer(
+                    &ctx.state, &auth, "made", HOSTED, REQUEST, &answers, None, "key",
+                );
+                with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), answer)
+                    .await
+                    .map_err(|e| format!("{e:?}"))
+            }
+        });
+        hold.reached().await;
+        assert_eq!(recorded().await, 0);
+        apply_to(&ctx, &caller, change).await;
+        hold.release();
+        // With its access as it was, the host is asked, and cannot be reached.
+        let refused = request.await.unwrap().unwrap_err();
+        let stands = change == Change::Nothing;
+        assert_eq!(
+            refused.contains("Forbidden"),
+            !stands,
+            "{change:?}: {refused}"
+        );
+        assert_eq!(recorded().await == 0, !stands, "{change:?}: {refused}");
+        let by = &ftop::held(state, "made").await.unwrap()[0].answered_by;
+        assert_eq!(by, if stands { "invitee" } else { "none" }, "{change:?}");
+    }
+}
+
+/// What a caller asks of a community is signed by the agent, and sent only while the caller
+/// itself has the access it had, once the community is looked up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_community_is_asked_only_for_a_caller_who_still_stands() {
+    use crate::operations::agenda::{Asked, SEAT_RESERVE_TYPE, acting_as, ask_for};
+    for change in all_changes() {
+        let hold = ResolutionHold::new(HOSTED);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let identifier = context_with_a_persona(&ctx.state).await;
+        let caller = did_for_seed(0x76).0;
+        store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+            .await
+            .unwrap();
+        let auth =
+            crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &ctx.state.sessions_ks)
+                .await
+                .unwrap();
+        let request = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let member = crate::operations::calendar::Membership {
+                    community: HOSTED.into(),
+                    identifier,
+                };
+                let own = acting_as("made");
+                let seat = json!({ "sessionId": "ses_AskedMeanwhile0000001" });
+                let ask = ask_for(&ctx.state, &own, &auth, &member, SEAT_RESERVE_TYPE, seat);
+                with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), ask).await
+            }
+        });
+        hold.reached().await;
+        apply_to(&ctx, &caller, change).await;
+        hold.release();
+        // With its access as it was, a transport is chosen, and this community offers none.
+        let Asked::Unreachable(why) = request.await.unwrap() else {
+            panic!("{change:?}: nobody answers");
+        };
+        assert_eq!(
+            why.starts_with("forbidden"),
+            change != Change::Nothing,
+            "{change:?}: {why}"
         );
     }
 }
