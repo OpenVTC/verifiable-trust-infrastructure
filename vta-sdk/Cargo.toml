@@ -198,6 +198,8 @@ sealed-transfer = [
 # everything the flow needs (HPKE, did:key helpers, ed25519↔x25519) is
 # available to a single feature.
 provision-integration = [
+  # `template_verify` replays the did:webvh log of the VTA that made a bundle.
+  "dep:didwebvh-rs",
   "sealed-transfer",
   "dep:affinidi-vc",
   "dep:affinidi-data-integrity",
@@ -343,6 +345,7 @@ hpke = { workspace = true, optional = true }
 # `jose` carries the ECDSA verifiers (`verify_p256`, `verify_secp256k1`) the
 # `jws` module uses; the TDK keeps the curve code in one place.
 affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
+didwebvh-rs = { workspace = true, optional = true }
 affinidi-vc = { workspace = true, optional = true }
 affinidi-data-integrity = { workspace = true, optional = true }
 affinidi-secrets-resolver = { workspace = true, optional = true }

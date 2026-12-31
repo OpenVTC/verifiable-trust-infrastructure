@@ -228,7 +228,7 @@ pub async fn run_acl_get(
 
     let Some(entry) = get_acl_entry(&acl_ks, &did).await? else {
         let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
-        return Err(format!("no ACL entry found for {named}").into());
+        return Err(no_entry(&named).into());
     };
 
     print_entry_details(&entry);
@@ -289,7 +289,7 @@ pub async fn run_acl_update(
 
     let Some(mut entry) = get_acl_entry(&acl_ks, &did).await? else {
         let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
-        return Err(format!("no ACL entry found for {named}").into());
+        return Err(no_entry(&named).into());
     };
     let before = entry.clone();
 
@@ -355,7 +355,7 @@ pub async fn run_acl_delete(
 
     let Some(entry) = get_acl_entry(&acl_ks, &did).await? else {
         let named = crate::operations::acl_move::named_offline(&acl_ks, &did).await?;
-        return Err(format!("no ACL entry found for {named}").into());
+        return Err(no_entry(&named).into());
     };
 
     eprintln!("About to delete:\n");
@@ -382,11 +382,32 @@ pub async fn run_acl_delete(
     Ok(())
 }
 
-/// A stored value on one line, with what a terminal acts on escaped.
+/// A stored value on one line: line breaks, control and format characters are escaped. The other
+/// characters that show nothing are removed when `tell!` prints the line.
 pub(crate) fn shown(value: &str) -> String {
     vta_sdk::untrusted_text::sanitize_display_bounded(value, 8192)
 }
 
+/// The refusal of a DID without an entry. It may name the entry that took its place.
+fn no_entry(named: &str) -> String {
+    format!("no ACL entry found for {}", shown(named))
+}
+
+/// What `vta bootstrap-admin` shows before it goes on.
+#[deny(clippy::print_stdout, clippy::print_stderr)]
+pub(crate) fn show_super_admins(admins: &[&AclEntry]) {
+    tell_err!("WARNING: {} existing super admin(s) found:", admins.len());
+    for admin in admins {
+        tell_err!(
+            "  - {} ({})",
+            shown(&admin.did),
+            shown(admin.label.as_deref().unwrap_or("no label"))
+        );
+    }
+    tell_err!("");
+}
+
+#[deny(clippy::print_stdout, clippy::print_stderr)]
 fn print_entry_details(entry: &AclEntry) {
     tell_err!("  DID:        {}", shown(&entry.did));
     tell_err!("  Role:       {}", format_role(entry));
@@ -445,6 +466,28 @@ mod tests {
                 .with_label(Some(is("label")))
                 .with_contexts(vec![is("context")]);
             print_entry_details(&entry);
+        });
+    }
+
+    #[test]
+    fn a_did_without_an_entry_stays_in_its_place() {
+        let answer = serde_json::json!({ "named": "did:key:z6MkA" });
+        stays_in_its_place(&answer, |v| {
+            tell_err!("{}", no_entry(v["named"].as_str().unwrap()));
+        });
+        assert_eq!(
+            no_entry("a\u{1b}[2J\nb"),
+            "no ACL entry found for a\\u{1b}[2J\\nb"
+        );
+    }
+
+    #[test]
+    fn the_super_admins_stay_in_their_place() {
+        let answer = serde_json::json!({ "did": "did:key:z6MkA", "label": "laptop" });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let admin = AclEntry::new(is("did"), Role::Admin, "cli").with_label(Some(is("label")));
+            show_super_admins(&[&admin]);
         });
     }
 

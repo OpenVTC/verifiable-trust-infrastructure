@@ -3043,18 +3043,7 @@ async fn run_bootstrap_admin(
     let existing_super_admins: Vec<_> = entries.iter().filter(|e| e.is_super_admin()).collect();
 
     if !existing_super_admins.is_empty() {
-        eprintln!(
-            "WARNING: {} existing super admin(s) found:",
-            existing_super_admins.len()
-        );
-        for admin in &existing_super_admins {
-            eprintln!(
-                "  - {} ({})",
-                admin.did,
-                admin.label.as_deref().unwrap_or("no label")
-            );
-        }
-        eprintln!();
+        acl_cli::show_super_admins(&existing_super_admins);
         eprintln!("Proceeding will add another super admin and seal the VTA.");
         eprintln!("Press Ctrl+C to cancel, or Enter to continue...");
         let mut buf = String::new();

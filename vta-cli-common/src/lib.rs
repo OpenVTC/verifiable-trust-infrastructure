@@ -25,6 +25,8 @@ pub mod sealed_producer;
 pub mod secret_input;
 pub mod secure_file;
 #[cfg(any(test, feature = "test-support"))]
+pub mod test_bundles;
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 // The start-up block both CLIs share: format, colour, banner (#2587).
 pub mod startup;

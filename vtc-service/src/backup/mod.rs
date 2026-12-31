@@ -702,10 +702,10 @@ fn regrant_note(
         crate::acl::migrate::Migrated,
     )],
 ) -> String {
-    let dids: Vec<&str> = rows
+    let dids: Vec<String> = rows
         .iter()
         .filter(|(_, _, how)| matches!(how, crate::acl::migrate::Migrated::NeedsRegrant { .. }))
-        .map(|(_, e, _)| e.did.as_str())
+        .map(|(_, e, _)| crate::one_word::one_word(&e.did))
         .collect();
     if dids.is_empty() {
         String::new()
@@ -1354,6 +1354,23 @@ mod tests {
         let mut bad = good;
         bad.kdf.salt = BASE64.encode([0u8; 8]); // wrong length
         assert!(decrypt_backup(&bad, "twelve-char-pw!!").is_err());
+    }
+
+    #[test]
+    fn an_entry_to_grant_again_is_named_in_one_word() {
+        use crate::acl::{AdminAuthority, VtcAclEntry, VtcRole, migrate::Migrated};
+        let entry = VtcAclEntry::new(
+            "did:key:z6MkA\u{1b}[2J, did:key:z6MkB",
+            VtcRole::Member,
+            AdminAuthority::none(),
+            "test",
+        );
+        let how = Migrated::NeedsRegrant { contexts: vec![] };
+        let said = regrant_note(&[(vec![], entry, how)]);
+        assert!(
+            said.ends_with("acl/update: did:key:z6MkA\\u{1b}[2J,\\u{20}did:key:z6MkB"),
+            "{said}"
+        );
     }
 
     #[test]

@@ -344,6 +344,17 @@ pub fn clean(text: &str) -> String {
 /// What the second and later rows of one line begin with.
 const GOES_ON: &str = "    | ";
 
+/// The columns `text` takes at most: some terminals draw a ligature or an emoji with a modifier as
+/// one character, others each character by itself.
+fn wide(text: &str) -> usize {
+    let width = |s: &str| ratatui::text::Span::raw(s).width();
+    let apart = text
+        .chars()
+        .map(|c| width(c.encode_utf8(&mut [0; 4])))
+        .sum();
+    width(text).max(apart)
+}
+
 /// Each line of `text`, already [`clean`], in rows of at most `width` columns.
 fn in_rows(text: &str, width: usize) -> String {
     let width = width.max(GOES_ON.len() + 10);
@@ -358,7 +369,7 @@ fn in_rows(text: &str, width: usize) -> String {
                 let bare = CODES
                     .iter()
                     .fold(s.to_string(), |s, a| s.replace(a.code(), ""));
-                ratatui::text::Span::raw(bare).width()
+                wide(&bare)
             };
             let next = |rows: &mut String, row: &mut String, used: &mut usize| {
                 rows.push_str(row.trim_end_matches(' '));
@@ -1433,6 +1444,23 @@ mod tell_tests {
             assert_eq!(bare, line);
         }
         assert_eq!(in_rows("one\ntwo", 40), "one\ntwo");
+    }
+
+    #[test]
+    fn a_row_fits_a_terminal_that_draws_each_character_by_itself() {
+        let one = |c: char| ratatui::text::Span::raw(c.to_string()).width();
+        for (pair, times) in [("\u{644}\u{627}", 33), ("\u{1f44d}\u{1f3fd}", 20)] {
+            for pad in 0..80 {
+                let line = format!("{}{}OURS?", pair.repeat(times), " ".repeat(pad));
+                for (n, row) in in_rows(&line, 80).split('\n').enumerate() {
+                    assert!(row.chars().map(one).sum::<usize>() <= 80, "{pad}: {row}");
+                    assert!(
+                        n == 0 || row.starts_with(GOES_ON.trim_end()),
+                        "{pad}: {row}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

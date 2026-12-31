@@ -15,7 +15,7 @@ repository.workspace = true
 # Forwarded to `vta-sdk`; off by default because a lookup costs network.
 agent-names = ["vta-sdk/agent-names"]
 # Test helpers shared with the CLIs: what an answer from another party shows as.
-test-support = []
+test-support = ["dep:affinidi-secrets-resolver", "dep:didwebvh-rs"]
 
 [dependencies]
 # The generated Trust Task payloads, for commands that build one from flags
@@ -75,7 +75,13 @@ thiserror = { workspace = true }
 # `image` feature would pull the whole `image` crate in for nothing.
 qrcode = { workspace = true }
 
+# Only for `test_bundles` (feature `test-support`).
+affinidi-secrets-resolver = { workspace = true, optional = true }
+didwebvh-rs = { workspace = true, optional = true }
+
 [dev-dependencies]
+affinidi-secrets-resolver = { workspace = true }
+didwebvh-rs = { workspace = true }
 # `VtaClient::loopback`: a VTA answered in-process, for the tests of a room client.
 vta-sdk = { path = "../vta-sdk", features = ["test-loopback"] }
 # `test-util` for `#[tokio::test(start_paused = true)]`: the consent loop sleeps

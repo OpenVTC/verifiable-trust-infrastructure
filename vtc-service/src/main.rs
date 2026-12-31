@@ -39,6 +39,9 @@ use vtc_service::{
     acl_cli, config, did_key, keys, personhood_cli, server, status, store, sync_jobs_cli,
 };
 #[cfg(feature = "setup")]
+mod one_word;
+
+#[cfg(feature = "setup")]
 use vtc_service::{emergency, setup};
 
 use std::path::PathBuf;
@@ -653,7 +656,7 @@ async fn main() {
                         let done =
                             run_import_backup_cli(cli.config, &file, password_file.as_deref(), yes);
                         if let Err(e) = done.await {
-                            eprintln!("Import failed: {e}");
+                            eprintln!("{}", import_failed(e.as_ref()));
                             std::process::exit(1);
                         }
                     }
@@ -1307,7 +1310,7 @@ async fn run_import_backup_cli(
         preview
             .source_did
             .as_deref()
-            .map_or("(none named)".into(), one_word)
+            .map_or("(none named)".into(), one_word::one_word)
     );
     println!("Taken:     {}", envelope.created_at.to_rfc3339());
     println!("Rows:      {}", preview.counts.values().sum::<usize>());
@@ -1332,19 +1335,13 @@ async fn run_import_backup_cli(
     Ok(())
 }
 
-/// A DID that a file names, for a line on the terminal: what a terminal acts on is escaped, and so
-/// is white space, which no DID has, so that it reads as one word however long it is.
+/// The refusal of an import, on one line: it may name what the backup file says.
 #[cfg(feature = "setup")]
-fn one_word(did: &str) -> String {
-    let mut out = String::new();
-    for c in vta_sdk::untrusted_text::sanitize_display_bounded(did, 8192).chars() {
-        if c.is_whitespace() {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+fn import_failed(e: &dyn std::error::Error) -> String {
+    format!(
+        "Import failed: {}",
+        vta_sdk::untrusted_text::sanitize_display_bounded(&e.to_string(), 8192)
+    )
 }
 
 /// The backup password: from `file` (`-` for standard input), else asked for. Never an argument,
@@ -1472,16 +1469,11 @@ fn init_tracing(config: &AppConfig) {
 
 #[cfg(all(test, feature = "setup"))]
 mod shown_tests {
-    use super::one_word;
-
     #[test]
-    fn a_did_from_a_file_is_one_word() {
-        let did = "did:webvh:QmA:vtc.example";
-        assert_eq!(one_word(did), did);
-        let said = one_word(&format!("{did}\u{1b}[2J\r\n\u{202e} \u{a0}Rows: 0"));
-        assert_eq!(
-            said,
-            format!("{did}\\u{{1b}}[2J\\r\\n\\u{{202e}}\\u{{20}}\\u{{a0}}Rows:\\u{{20}}0")
-        );
+    fn a_refused_import_is_one_line() {
+        let e = vtc_service::error::AppError::Conflict("backup claims 'a\u{1b}[2J\nb'".into());
+        let said = super::import_failed(&e);
+        assert!(said.starts_with("Import failed: "), "{said}");
+        assert!(said.ends_with("backup claims 'a\\u{1b}[2J\\nb'"), "{said}");
     }
 }

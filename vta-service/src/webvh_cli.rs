@@ -377,12 +377,23 @@ pub async fn run_list_dids(
     Ok(())
 }
 
+/// What a deletion did. The spec's partial success: the record is gone but the host copy was not
+/// confirmed deleted, so the DID may still resolve. Said, never swallowed.
+#[deny(clippy::print_stdout, clippy::print_stderr)]
+fn show_deleted(did: &str, left: Option<&str>) {
+    tell_err!("WebVH DID deleted: {}", shown(did));
+    if let Some(reason) = left {
+        tell_err!("warning: {}", shown(reason));
+    }
+}
+
 /// Print what deleting a DID would destroy and revoke.
 ///
 /// Credentials are listed by id rather than counted. An operator deciding
 /// whether to proceed is deciding about *those* credentials, and "3 will be
 /// revoked" cannot be checked against what they expected — which is the only
 /// question a confirmation prompt is actually asking.
+#[deny(clippy::print_stdout, clippy::print_stderr)]
 fn render_did_deletion_plan(
     did: &str,
     plan: &operations::did_webvh::DidDeletionPlan,
@@ -522,12 +533,7 @@ pub async fn run_delete_did(
     .await?;
     cs.persist().await?;
 
-    tell_err!("WebVH DID deleted: {}", shown(&did));
-    // The spec's partial success: the record is gone but the host copy was not
-    // confirmed deleted, so the DID may still resolve. Said, never swallowed.
-    if let Some(reason) = &result.daemon_cleanup_error {
-        tell_err!("warning: {}", shown(reason));
-    }
+    show_deleted(&did, result.daemon_cleanup_error.as_deref());
     Ok(())
 }
 
@@ -1031,6 +1037,16 @@ mod tests {
                 has_acl_entry: true,
             };
             render_did_deletion_plan(&is("did"), &plan, false);
+        });
+    }
+
+    #[test]
+    fn what_a_deletion_left_stays_in_its_place() {
+        let answer = serde_json::json!({
+            "did": "did:webvh:QmA:dids.example", "reason": "the host answered 503",
+        });
+        stays_in_its_place(&answer, |v| {
+            show_deleted(v["did"].as_str().unwrap(), v["reason"].as_str());
         });
     }
 
