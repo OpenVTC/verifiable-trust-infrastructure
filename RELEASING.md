@@ -227,6 +227,15 @@ guard had to overrule. Two things keep the guard's own run short:
   versions, and the coverage assertion expects only the rest. A Release PR
   that raises every changed crate (the usual case after a workspace-wide
   dependency move) finishes in minutes.
+- **A crate whose proposed version is already on crates.io is not checked.**
+  No release publishes it (a version cannot be published twice), so the output
+  lists it as `NOT CHECKED — the proposed version is already on crates.io`.
+  On a Release PR those are the crates release-plz left alone; their check is
+  deferred to the next version they propose, which is compared against their
+  newest published baseline. On any other PR the guard runs on (one the release
+  identity opened) that is normally every crate, so a PR that moves no version
+  passes in about a minute. A crate at a version not yet on crates.io (moved by
+  the PR, or left unpublished by a halted publish) is checked as before.
 - **The crates.io baselines' rustdoc is cached** on the Release PR's ref, so a
   re-run after release-plz rewrites the PR builds each crate once, not twice.
 
@@ -419,6 +428,7 @@ environments.
 Leave the repository variable `RELEASE_BOT_LOGINS` **empty** while the token is
 a person's PAT. The Release PR is then opened as that person, and naming them
 there would run the `release bump is large enough` guard on every PR they open
+(cheaply: a PR that moves no version checks nothing and passes in a minute)
 and skip builds on any `release-plz-*` PR of theirs. Empty, the Release PR is
 built like any other PR, as today.
 
