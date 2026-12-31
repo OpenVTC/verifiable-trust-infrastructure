@@ -246,6 +246,23 @@ fn next_after_refusal(operation: Operation) -> &'static str {
     }
 }
 
+/// What the model is told while the VTA cannot answer for now: nothing ended,
+/// so the person is not asked again.
+fn next_while_put_off(operation: Operation, seconds: u64) -> String {
+    match operation {
+        Operation::Request => format!(
+            "the request is still open and the person may be deciding on it. Do not ask them \
+             again and do not make a new request. Wait {seconds} seconds, then call \
+             hcp_access_status with this handle."
+        ),
+        _ => format!(
+            "the person's approval still stands. Do not ask them again and do not request access \
+             again. Nothing was done; wait {seconds} seconds, then make the same call again with \
+             this handle."
+        ),
+    }
+}
+
 /// The library's failure as the tool error the model reads.
 fn to_tool(e: HcpError) -> ToolError {
     match e {
@@ -295,6 +312,22 @@ fn to_tool(e: HcpError) -> ToolError {
             format!("the VTA refused it ({code}): {message}"),
         )
         .with_next(next_after_refusal(operation)),
+        HcpError::PutOff {
+            handle,
+            operation,
+            code,
+            message,
+            retry_after,
+        } => {
+            // Rounded up: a call within the wait fails the same way.
+            let seconds = (retry_after.as_secs_f64().ceil() as u64).max(1);
+            ToolError::new(
+                "hcpTryLater",
+                format!("the VTA could not do it for now ({code}): {message}"),
+            )
+            .with_next(next_while_put_off(operation, seconds))
+            .with_details(json!({ "handle": handle, "retryAfterSeconds": seconds }))
+        }
         HcpError::UnexpectedReply(message) => ToolError::new("hcpUnexpectedReply", message),
         HcpError::NoAnswer(message) => ToolError::new(
             "hcpUnavailable",
@@ -345,6 +378,38 @@ mod tests {
 
     const TOKEN: &str = "hcp_at_9f8e7d6c5b4a39281706f5e4d3c2b1a0";
 
+    fn put_off(operation: Operation) -> HcpError {
+        HcpError::PutOff {
+            handle: "hcp-1".into(),
+            operation,
+            code: "unavailable".into(),
+            message: "busy".into(),
+            retry_after: Duration::from_millis(29_200),
+        }
+    }
+
+    /// A refusal only for now never sends the model back to the person: it
+    /// names the wait and the handle that is still good.
+    #[test]
+    fn a_failure_only_for_now_does_not_ask_the_person_again() {
+        for (operation, says) in [
+            (Operation::Renew, "approval still stands"),
+            (Operation::ReadGrant, "approval still stands"),
+            (Operation::Request, "still open"),
+        ] {
+            let body = to_tool(put_off(operation)).to_json();
+            assert_eq!(body["error"], "hcpTryLater");
+            assert_eq!(
+                body["details"],
+                json!({ "handle": "hcp-1", "retryAfterSeconds": 30 })
+            );
+            let next = body["next"].as_str().unwrap();
+            assert!(next.contains(says), "{next}");
+            assert!(next.contains("Do not ask them again"), "{next}");
+            assert!(next.contains("30 seconds"), "{next}");
+        }
+    }
+
     /// Each library failure keeps the kind the model has always read, so a
     /// model's handling of a shipped kind does not change under it.
     #[test]
@@ -377,6 +442,7 @@ mod tests {
                 },
                 "hcpRefused",
             ),
+            (put_off(Operation::Renew), "hcpTryLater"),
             (HcpError::UnexpectedReply("x".into()), "hcpUnexpectedReply"),
             (HcpError::NoAnswer("x".into()), "hcpUnavailable"),
             (

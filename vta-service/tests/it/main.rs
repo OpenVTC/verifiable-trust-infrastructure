@@ -64,6 +64,7 @@ mod purpose_vm_resolver_census;
 mod push_new_attempt_freshness;
 mod refresh_trust_task;
 mod revoke_session_trust_task;
+mod room_floors_cli;
 mod room_record_members_gate;
 mod security;
 mod session_jti_pin;

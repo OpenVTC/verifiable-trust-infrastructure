@@ -60,8 +60,11 @@
 //! A persistent grant's token is short-lived (HCP 13.4): when it is about to
 //! run out, the next request under the grant renews it first with
 //! `hcp/grants/renew`, signed by the client's key and presenting no token
-//! (HCP 13.6). A refused renewal ends the handle; every renewal refusal is
-//! final.
+//! (HCP 13.6). A refusal that says the grant is gone (revoked, expired, past
+//! its renewal horizon, or no grant of this client) ends the handle. Any other
+//! is [`HcpError::PutOff`]: the handle and its kept record stay, nothing is
+//! served, and a later call asks the VTA again once the wait is over. The check
+//! of a grant kept across a restart follows the same rule.
 //!
 //! A host asks for one with [`HcpClient::request_access_persistent`] (or
 //! [`asking_persistence`] on any request payload): `grantType: persistent`.

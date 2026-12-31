@@ -1591,6 +1591,88 @@ async fn an_unavailable_relinquish_keeps_the_grant() {
     ));
 }
 
+/// A held request asked again while the VTA cannot answer stays held: the
+/// person's decision is not lost, and the request is not sent before the wait
+/// is over.
+#[tokio::test]
+async fn a_held_request_refused_for_now_stays_held() {
+    for (code, retryable) in [
+        ("unavailable", None),
+        ("unavailable", Some(false)),
+        ("internalError", None),
+        ("indeterminate", None),
+        ("taskFailed", Some(true)),
+        ("hcp/grants/request:somethingNew", Some(true)),
+    ] {
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        let mut answer = refused(&v, code, "not now");
+        if let Some(retryable) = retryable {
+            answer["payload"]["retryable"] = json!(retryable);
+        }
+        vta.script([held(&v, 1), answer]);
+        let (c, events) = observed(&vta);
+        let handle = granted_handle(&c).await;
+        c.ready_now(&handle).await;
+        let err = c.access_status(&handle).await.unwrap_err();
+        assert!(
+            matches!(&err, HcpError::PutOff { operation: Operation::Request, code: c, .. } if c == code),
+            "{code}: {err:?}"
+        );
+        let status = c.access_status(&handle).await.unwrap();
+        assert!(matches!(status, GrantStatus::Pending { .. }), "{status:?}");
+        assert_eq!(vta.sent().len(), 2, "not before the wait is over");
+        assert!(
+            !events
+                .events()
+                .iter()
+                .any(|e| matches!(e, HcpEvent::Ended { .. }))
+        );
+
+        c.ready_now(&handle).await;
+        vta.script([granted(&v)]);
+        let status = c.access_status(&handle).await.unwrap();
+        assert!(matches!(status, GrantStatus::Granted(_)), "{status:?}");
+        let sent = vta.sent();
+        assert_eq!(sent[2]["threadId"], sent[0]["threadId"]);
+    }
+}
+
+/// Any other refusal of a held request ends it: the person declined or was
+/// asked too long ago (`permissionDenied`), or the request can never succeed.
+#[tokio::test]
+async fn a_held_request_refused_for_good_ends() {
+    for code in [
+        "permissionDenied",
+        "malformedRequest",
+        "hcp/grants/request:managementClientNotConfigured",
+        "unsupportedVersion",
+        "taskFailed",
+        "hcp/grants/request:somethingNew",
+    ] {
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        let mut answer = refused(&v, code, "no");
+        answer["payload"]["retryable"] = json!(false);
+        vta.script([held(&v, 1), answer]);
+        let c = client(&vta);
+        let handle = granted_handle(&c).await;
+        c.ready_now(&handle).await;
+        let err = c.access_status(&handle).await.unwrap_err();
+        assert!(
+            matches!(&err, HcpError::Refused { operation: Operation::Request, code: c, .. } if c == code),
+            "{code}: {err:?}"
+        );
+        assert!(
+            matches!(
+                c.status(&handle).await,
+                Some(GrantStatus::Ended { reason: EndReason::Refused { code: c }, .. }) if c == code
+            ),
+            "{code}"
+        );
+    }
+}
+
 // ─── One-scan: the offer, the fetch, the push ─────────────────────────────
 //
 // Ported from the one-scan cases Brendan A. Miller and Alberto Leon wrote

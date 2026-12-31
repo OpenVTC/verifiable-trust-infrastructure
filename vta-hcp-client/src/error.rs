@@ -69,8 +69,9 @@ pub enum EndReason {
         /// The refusal's code.
         code: String,
     },
-    /// The VTA refused to renew a persistent grant's token: revoked, expired
-    /// or past its renewal horizon. Never retryable.
+    /// The VTA refused to renew a persistent grant's token, for good: revoked,
+    /// expired, past its renewal horizon, or no grant of this client. A refusal
+    /// that is only for now is [`HcpError::PutOff`] and ends nothing.
     RenewalRefused {
         /// The refusal's code.
         code: String,
@@ -84,7 +85,8 @@ pub enum EndReason {
     /// presented under it; ask again for a fresh grant.
     Expired,
     /// The VTA no longer honours the token (`hcp:invalidToken` or
-    /// `grantRevoked` on a request under it), so the grant is forgotten at once.
+    /// `grantRevoked` on a request under it), or refused the check of a grant
+    /// kept across a restart for good, so the grant is forgotten at once.
     TokenRefused {
         /// The refusal's code.
         code: String,
@@ -121,10 +123,11 @@ impl fmt::Display for EndReason {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RefusalDetail {
-    /// The error's `retryAfter`: the earliest instant (RFC 3339, as sent) to
-    /// try again. HCP's "rate limited" is `unavailable` with this set. Absent
-    /// when the VTA sent none, or something that is not an instant.
-    pub retry_after: Option<String>,
+    /// How long to wait before trying again, from an `unavailable`'s
+    /// `retryAfter`, counted from when the refusal was read. HCP's "rate
+    /// limited" is `unavailable` with this set. Absent on any other code, and
+    /// when the VTA sent no instant that is still ahead.
+    pub retry_after: Option<std::time::Duration>,
     /// The error's `details.reason`, where the task's specification gives one
     /// (`denied`, say). Absent unless it is a short identifier.
     pub reason: Option<String>,
@@ -186,6 +189,28 @@ pub enum HcpError {
         message: String,
         /// When to retry and why, where the VTA said.
         detail: RefusalDetail,
+    },
+    /// The VTA refused, but only for now: a renewal, the check of a grant kept
+    /// across a restart, or a held request asked again. Nothing was served and
+    /// the handle stays. The client does not ask again by itself: a call after
+    /// `retry_after` does, and one before it fails the same way without asking.
+    #[error(
+        "the VTA refused {operation} for now ({code}): {message}. {handle} is kept; \
+         try again in {} s",
+        retry_after.as_secs_f64().ceil()
+    )]
+    PutOff {
+        /// The handle, which has not ended.
+        handle: String,
+        /// What it refused.
+        operation: Operation,
+        /// The refusal's code; `unavailable` for a renewal answered with a next
+        /// step.
+        code: String,
+        /// Its message, scrubbed of the token.
+        message: String,
+        /// How long to wait before the next call.
+        retry_after: std::time::Duration,
     },
     /// The VTA answered with something this client cannot use: a reply from
     /// another party, a next step it cannot follow, a grant with no token.

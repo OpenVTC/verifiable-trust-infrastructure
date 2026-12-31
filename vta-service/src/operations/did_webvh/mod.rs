@@ -2550,7 +2550,7 @@ pub async fn create_did_webvh(
         crate::operations::dids::primary::set_primary_if_unset(
             contexts_ks,
             audit,
-            auth,
+            &auth.did,
             entry_id,
             &params.context_id,
             &identity.context_did(),
