@@ -55,6 +55,13 @@ pub async fn run_storage(vsock_port: u32, data_dir: PathBuf) {
             }
         };
 
+    // Without this, a poisoned database refuses every write until someone
+    // restarts the proxy by hand.
+    if let Err(e) = crate::poison::exit_when_poisoned(db.clone(), Default::default()) {
+        error!("[storage] failed to start the poisoned-database watch: {e}");
+        return;
+    }
+
     // On startup, check if a DID log was previously stored and write it to disk.
     // This ensures the file is always available even after proxy restarts.
     //
