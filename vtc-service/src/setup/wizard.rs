@@ -927,7 +927,7 @@ fn prompt_provision_transport(
     use dialoguer::Select;
 
     let advertised = resolved
-        .map(ProvisionTransport::advertised)
+        .map(|r| leg_order(r, None, None))
         .unwrap_or_default();
     if advertised.len() < 2 {
         return Ok(None);
@@ -2365,8 +2365,8 @@ pub(crate) fn messaging_leg(
 }
 
 /// Which transports to reach the VTA over during setup, in order: the
-/// operator's provisioning choice alone when there is one the VTA advertises;
-/// otherwise `first`
+/// operator's provisioning choice alone when there is one, and nothing where the
+/// VTA does not advertise it ([`require_chosen_transport`]); otherwise `first`
 /// (the leg the community's link will use, so a probe tests the road it will
 /// travel), then the rest of what the VTA advertises, TSP > DIDComm > REST.
 /// TSP only in a build with the `tsp` feature.
@@ -2380,16 +2380,52 @@ pub(crate) fn leg_order(
         .into_iter()
         .filter(usable)
         .collect();
-    // A pinned transport the VTA does not advertise is ignored, as the
-    // provisioning runner ignores it.
-    if let Some(only) = only.filter(|o| advertised.contains(o)) {
-        return vec![only];
+    if let Some(only) = only {
+        return advertised.into_iter().filter(|t| *t == only).collect();
     }
     let first = first.filter(|f| advertised.contains(f));
     first
         .into_iter()
         .chain(advertised.into_iter().filter(|t| Some(*t) != first))
         .collect()
+}
+
+/// Refuse a provisioning transport the operator chose and setup cannot use,
+/// before anything is sent: a chosen transport is the only one tried. A DID that
+/// did not resolve says nothing about it, and the provisioning reports that.
+pub(crate) fn require_chosen_transport(
+    resolved: Option<&ResolvedVta>,
+    chosen: Option<ProvisionTransport>,
+) -> Result<(), AppError> {
+    let (Some(resolved), Some(chosen)) = (resolved, chosen) else {
+        return Ok(());
+    };
+    if !leg_order(resolved, Some(chosen), None).is_empty() {
+        return Ok(());
+    }
+    let label = chosen.label();
+    let advertised = ProvisionTransport::advertised(resolved);
+    let (why, or) = if advertised.contains(&chosen) {
+        (format!("this build of vtc has no {label}"), "")
+    } else {
+        let others: Vec<&str> = advertised.iter().map(|t| t.label()).collect();
+        let others = if others.is_empty() {
+            "none".into()
+        } else {
+            others.join(", ")
+        };
+        (
+            format!(
+                "the VTA's DID document advertises no {label} endpoint (it advertises: {others})"
+            ),
+            ", or publish the endpoint at the VTA",
+        )
+    };
+    Err(AppError::Validation(format!(
+        "provision_transport asks for {label}, and {why}. Drop provision_transport to let setup \
+         choose{or}. Nothing was sent, and the setup key's grant \
+         is unspent"
+    )))
 }
 
 /// What setup said it would ask for and what the VTA delivered, when they
@@ -3164,6 +3200,9 @@ fn provision_failed(msg: &str) -> AppError {
          whole VTA. (The \
          community's own key assurance level is separate: level 2 by default, \
          `--key-assurance 1` to opt out.)"
+    } else if lower.contains("no other transport was tried") {
+        // The SDK's refusal of a chosen transport: the grant is not in question.
+        "Drop `provision_transport` to let setup choose, or publish the endpoint at the VTA."
     } else if TRANSPORT_MARKERS.iter().any(|m| lower.contains(m)) {
         "The VTA accepted the request but could not complete it — this is a transport failure \
          between the VTA and one of its peers (its DID-hosting server or mediator), not an \
@@ -3234,6 +3273,21 @@ mod provision_failed_tests {
             !rendered.contains("does not support"),
             "level 2 is supported now: {rendered}"
         );
+    }
+
+    /// A chosen transport the VTA does not advertise is no matter of grants.
+    #[test]
+    fn a_chosen_transport_that_is_not_advertised_names_the_option() {
+        let rendered = provision_failed(
+            "REST was asked for, and the VTA's DID document advertises no REST endpoint \
+             (DIDComm: yes). No other transport was tried.",
+        )
+        .to_string();
+        assert!(
+            rendered.contains("Drop `provision_transport`"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("pnm"), "{rendered}");
     }
 
     /// A genuine permission failure keeps the ACL hint too — "forbidden" is
@@ -4958,16 +5012,34 @@ mod key_assurance_tests {
             leg_order(&all, None, Some(ProvisionTransport::Didcomm))[0],
             ProvisionTransport::Didcomm
         );
-        // A pinned transport the VTA does not advertise is ignored, as the
-        // provisioning runner ignores it: the full order applies.
-        assert_eq!(
+        // A chosen transport is the only one: where the VTA does not advertise
+        // it there is no other.
+        assert!(
             leg_order(
                 &resolved(false, true, false),
                 Some(ProvisionTransport::Rest),
-                None
-            ),
-            vec![ProvisionTransport::Didcomm]
+                Some(ProvisionTransport::Didcomm)
+            )
+            .is_empty()
         );
+    }
+
+    #[test]
+    fn a_chosen_transport_the_vta_does_not_advertise_is_refused() {
+        let vta = resolved(false, true, false);
+        let refused = require_chosen_transport(Some(&vta), Some(ProvisionTransport::Rest))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("asks for REST"), "{refused}");
+        assert!(refused.contains("(it advertises: DIDComm)"), "{refused}");
+        assert!(refused.contains("Nothing was sent"), "{refused}");
+        for (vta, chosen) in [
+            (Some(&vta), Some(ProvisionTransport::Didcomm)),
+            (Some(&vta), None),
+            (None, Some(ProvisionTransport::Rest)),
+        ] {
+            require_chosen_transport(vta, chosen).unwrap();
+        }
     }
 
     /// Review S3: the note on a written grant names its writer and what to do
