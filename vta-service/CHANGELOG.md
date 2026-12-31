@@ -2,6 +2,99 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.117.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.116.0...vta-service-v0.117.0) — 2026-12-31
+
+
+### Added
+
+- **keys**: Warn when an SSHSIG signature rests on the general sign right alone ([#3622](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3622))
+- **vta-service**: Let a service create its context's level-2 did:webvh ([#3558](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3558))
+- **vta-service**: Let a service create a context DID that signs with ML-DSA-87 ([#3605](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3605))
+
+A service holding `context-did-create` (VTI-CTX-043) could give its context
+  an Ed25519 did:webvh only: every template was refused, and a template is how
+  the VTA is asked for another key algorithm.
+
+  - New built-in template `context-signer-ml-dsa-87`: one ML-DSA-87 key under
+    `authentication` and `assertionMethod`. The Ed25519 update key stays in the
+    log only.
+  - Such a service may name this template only, without variables. A stored
+    template of the same name is refused, and the template checked is the one
+    rendered. The VTA still derives every key.
+  - The `vta/webvh/dids/create/1.2` reply no longer carries `additionalKeyIds`,
+    which its schema forbids.
+
+
+
+### Build & CI
+
+- **deps**: Bump rust-toolchain from 1.100.1 to 1.101.0 ([#3539](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3539))
+
+* build(deps): bump rust-toolchain from 1.100.1 to 1.101.0
+
+  Bumps [rust-toolchain](https://github.com/rust-lang/rust) from 1.100.1 to 1.101.0.
+  - [Release notes](https://github.com/rust-lang/rust/releases)
+  - [Changelog](https://github.com/rust-lang/rust/blob/main/RELEASES.md)
+  - [Commits](https://github.com/rust-lang/rust/compare/1.100.1...1.101.0)
+
+  ---
+  updated-dependencies:
+  - dependency-name: rust-toolchain
+    dependency-version: 1.101.0
+    dependency-type: direct:production
+    update-type: version-update:semver-minor
+  ...
+
+
+
+### Fixed
+
+- Check what joins and personhood rest on, ask again after waits, and print others' text plainly ([#3626](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3626))
+
+* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+
+  A `witnessed/1` statement counts on the host's full verdict: a trusted
+  witness, a completed session, an edge held here. On every path it is known by
+  its predicate, and so is it for the cap on witness statements in one
+  presentation. A wallet session carries no outcome evidence, so such a
+  credential answers no query there and counts toward no criterion, evidence
+  recorded earlier included.
+
+  Other statements count as before.
+
+- Reprovision a DID with more than one version, and two fixes of the client ([#3621](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3621))
+- **vta**: Finish a change its host serves, and answer unavailable until then ([#3620](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3620))
+- **vta**: Repair a room epoch floor that keeps a member from reading ([#3619](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3619))
+- **vta-service**: See an ML-DSA signer key published as a JWK ([#3570](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3570))
+
+* fix(vta-service): see an ML-DSA signer key published as a JWK
+
+  `vta/contexts/secrets/2.0` and `credentials/issue/0.5` require an ML-DSA proof
+  from a signer whose DID document lists ML-DSA keys under `authentication`. The
+  check read only `publicKeyMultibase`, so a key published as a `publicKeyJwk`
+  (RFC 9964) was missed, and a request signed with Ed25519 alone was accepted.
+
+  The key is now read as the proof verifier reads it: the multibase form, or
+  without one the JWK.
+
+- **vta-service**: Accept a post-quantum request signed as a proof set ([#3568](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3568))
+
+When the signer's DID document lists ML-DSA keys under `authentication`,
+  `vta/contexts/secrets/2.0` and `credentials/issue/0.5` require one of them to
+  have made "the proof itself, or one proof of a proof set". The VTA accepted
+  only a single proof, so a client signing with Ed25519 and ML-DSA together, as
+  `vta-sdk` does, was refused `permissionDenied`.
+
+  Any proof of the set may now be the ML-DSA one. Every proof in the set is
+  still verified first, and must be the same signer's.
+
+
+
+### Chore
+
+- **deps**: Move to affinidi-messaging-sdk 0.62, affinidi-tdk 0.64 and trust-tasks-rs 0.49 ([#3624](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3624))
+
+
 ## [0.116.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.115.0...vta-service-v0.116.0) — 2026-12-30
 
 

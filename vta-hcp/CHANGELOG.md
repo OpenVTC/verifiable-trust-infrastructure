@@ -2,6 +2,26 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.28.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.27.0...vta-hcp-v0.28.0) — 2026-12-31
+
+
+### Fixed
+
+- Check what joins and personhood rest on, ask again after waits, and print others' text plainly ([#3626](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3626))
+
+* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+
+  A `witnessed/1` statement counts on the host's full verdict: a trusted
+  witness, a completed session, an edge held here. On every path it is known by
+  its predicate, and so is it for the cap on witness statements in one
+  presentation. A wallet session carries no outcome evidence, so such a
+  credential answers no query there and counts toward no criterion, evidence
+  recorded earlier included.
+
+  Other statements count as before.
+
+
+
 ## [0.27.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.26.0...vta-hcp-v0.27.0) — 2026-12-30
 
 

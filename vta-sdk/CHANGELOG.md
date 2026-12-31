@@ -2,6 +2,124 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.124.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.123.0...vta-sdk-v0.124.0) — 2026-12-31
+
+
+### Added
+
+- **keys**: Warn when an SSHSIG signature rests on the general sign right alone ([#3622](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3622))
+- **vta-service**: Let a service create a context DID that signs with ML-DSA-87 ([#3605](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3605))
+
+A service holding `context-did-create` (VTI-CTX-043) could give its context
+  an Ed25519 did:webvh only: every template was refused, and a template is how
+  the VTA is asked for another key algorithm.
+
+  - New built-in template `context-signer-ml-dsa-87`: one ML-DSA-87 key under
+    `authentication` and `assertionMethod`. The Ed25519 update key stays in the
+    log only.
+  - Such a service may name this template only, without variables. A stored
+    template of the same name is refused, and the template checked is the one
+    rendered. The VTA still derives every key.
+  - The `vta/webvh/dids/create/1.2` reply no longer carries `additionalKeyIds`,
+    which its schema forbids.
+
+- **vta-sdk**: Sign detached Trust Tasks with an ML-DSA-87 key ([#3569](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3569))
+
+* feat(vta-sdk): sign detached Trust Tasks with an ML-DSA-87 key
+
+  `DetachedTrustTasks` signed only as a `ClientIdentity`, which holds ML-DSA-65
+  at most. `DetachedTrustTasks::from_holder_key` takes any `HolderKey`, such as
+  the ML-DSA-87 key of a level-5 `did:peer` (`did_peer::pq_client_holder_key`).
+  Additive: existing constructors sign as before.
+
+
+
+### Fixed
+
+- Check what joins and personhood rest on, ask again after waits, and print others' text plainly ([#3626](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3626))
+
+* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+
+  A `witnessed/1` statement counts on the host's full verdict: a trusted
+  witness, a completed session, an edge held here. On every path it is known by
+  its predicate, and so is it for the cap on witness statements in one
+  presentation. A wallet session carries no outcome evidence, so such a
+  credential answers no query there and counts toward no criterion, evidence
+  recorded earlier included.
+
+  Other statements count as before.
+
+- Reprovision a DID with more than one version, and two fixes of the client ([#3621](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3621))
+
+
+### Security
+
+- **vtc-client**: Require the operational key on replies and choose the signing key by authentication ([#3493](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3493))
+
+* security(vtc-client): verify the proof on every HTTPS reply
+
+  HTTPS replies were not verified before this change. VtcClient posted a
+  signed Trust Task document to {base}/trust-tasks and believed whatever
+  came back: a body that carried no proof, a proof by another DID, or an
+  answer to a different request was parsed and used. Anyone who could
+  answer on the wire (a TLS-terminating proxy, a hostile or misdirected
+  endpoint, a replayed reply) could therefore forge a community's answer,
+  including the refusals the client takes as "not found" or "not
+  supported". The session transports (DIDComm, TSP) were not affected:
+  VtaClient already verifies the reply proof there.
+
+  Every document posted over HTTPS now has its reply checked before it is
+  read (VTI-KEY-022, VTI-KEY-106):
+
+  - a proof must be present (absent, null or an empty set is refused);
+  - every member's cryptosuite must be eddsa-jcs-2022 or mldsa44-jcs-2024,
+    and its proofPurpose authentication, and its verification method must
+    belong to the community DID the client was built with. These are
+    checked before any DID is resolved, so a server cannot make the client
+    resolve a DID of its choosing;
+  - the reply's threadId must be the id of the document that was sent, so
+    a genuine answer to another request is not accepted as this one;
+  - the proof, or every member of a proof set, must verify against the key
+    the verification method resolves to, through
+    vta_sdk::trust_task_proof::verify_trust_task_proof_value (no new
+    cryptography; the SDK's rules for proof sets, key purpose and
+    post-quantum posture apply), and the proven signer must be the
+    community's DID.
+
+  Eddsa-jcs-2022 alone and the hybrid set (eddsa-jcs-2022 with
+  mldsa44-jcs-2024, all members verifying) are accepted. Anything else
+  fails closed with the new VtcError::UnverifiedReply { vtc_did, status,
+  reason }, where reason is a ReplyRefusal (Unsigned, Malformed,
+  UnsupportedSuite, WrongPurpose, WrongSigner, BadProof, KeyUnavailable,
+  NotThisRequest, NotADocument). A failing status is held to the same rule
+  when its body is a Trust Task document, so a forged refusal cannot steer
+  a fallback; a failing status with a body that is not a document (a proxy
+  502 or 429) stays a plain VtcError::Http.
+
+  The check is in every HTTPS call site: post_document, the git-ns
+  posts (which had a one-off signer comparison on one path only, now
+  replaced by this), community elections, the wallet sign-in
+  out-of-band posts and the room posts. VtcClient::with_reply_resolver
+  supplies another DID resolver; the default is the SDK's shared one.
+
+  Not covered here: the role the signing key holds (VTI-KEY-087 and
+  VTI-KEY-088), which the SDK exposes only for approvals, is left to a
+  later change; and replies that are not Trust Task documents (the
+  sign-in config read) and the challenge-response in connect().
+
+  Behaviour change for callers: a community that answers HTTPS without a
+  proof is now refused. room-host's mirror pull needs the primary's DID
+  (primary_did) and a primary that signs its answers; a mirror told of no
+  primary DID now refuses the pull with a message naming the setting
+  rather than checking against a placeholder.
+
+
+
+### Chore
+
+- **deps**: Move to affinidi-messaging-sdk 0.62, affinidi-tdk 0.64 and trust-tasks-rs 0.49 ([#3624](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3624))
+
+
 ## [0.123.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.122.0...vta-sdk-v0.123.0) — 2026-12-30
 
 

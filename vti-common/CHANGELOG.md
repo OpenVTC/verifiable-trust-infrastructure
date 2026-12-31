@@ -2,6 +2,36 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.100.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.99.0...vti-common-v0.100.0) — 2026-12-31
+
+
+### Added
+
+- **keys**: Warn when an SSHSIG signature rests on the general sign right alone ([#3622](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3622))
+
+
+### Fixed
+
+- Check what joins and personhood rest on, ask again after waits, and print others' text plainly ([#3626](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3626))
+
+* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+
+  A `witnessed/1` statement counts on the host's full verdict: a trusted
+  witness, a completed session, an edge held here. On every path it is known by
+  its predicate, and so is it for the cap on witness statements in one
+  presentation. A wallet session carries no outcome evidence, so such a
+  credential answers no query there and counts toward no criterion, evidence
+  recorded earlier included.
+
+  Other statements count as before.
+
+
+
+### Chore
+
+- **deps**: Move to affinidi-messaging-sdk 0.62, affinidi-tdk 0.64 and trust-tasks-rs 0.49 ([#3624](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3624))
+
+
 ## [0.99.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.98.0...vti-common-v0.99.0) — 2026-12-30
 
 

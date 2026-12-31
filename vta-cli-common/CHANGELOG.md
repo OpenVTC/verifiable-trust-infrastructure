@@ -2,6 +2,32 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.97.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.96.0...vta-cli-common-v0.97.0) — 2026-12-31
+
+
+### Added
+
+- **vta-service**: Let a service create its context's level-2 did:webvh ([#3558](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3558))
+
+
+### Fixed
+
+- Check what joins and personhood rest on, ask again after waits, and print others' text plainly ([#3626](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3626))
+
+* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+
+  A `witnessed/1` statement counts on the host's full verdict: a trusted
+  witness, a completed session, an edge held here. On every path it is known by
+  its predicate, and so is it for the cap on witness statements in one
+  presentation. A wallet session carries no outcome evidence, so such a
+  credential answers no query there and counts toward no criterion, evidence
+  recorded earlier included.
+
+  Other statements count as before.
+
+- Reprovision a DID with more than one version, and two fixes of the client ([#3621](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3621))
+
+
 ## [0.96.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.95.0...vta-cli-common-v0.96.0) — 2026-12-30
 
 

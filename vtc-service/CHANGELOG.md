@@ -2,6 +2,32 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.63.0...vtc-service-v0.64.0) — 2026-12-31
+
+
+### Fixed
+
+- Check what joins and personhood rest on, ask again after waits, and print others' text plainly ([#3626](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3626))
+
+* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+
+  A `witnessed/1` statement counts on the host's full verdict: a trusted
+  witness, a completed session, an edge held here. On every path it is known by
+  its predicate, and so is it for the cap on witness statements in one
+  presentation. A wallet session carries no outcome evidence, so such a
+  credential answers no query there and counts toward no criterion, evidence
+  recorded earlier included.
+
+  Other statements count as before.
+
+- **vta**: Repair a room epoch floor that keeps a member from reading ([#3619](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3619))
+
+
+### Chore
+
+- **deps**: Move to affinidi-messaging-sdk 0.62, affinidi-tdk 0.64 and trust-tasks-rs 0.49 ([#3624](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3624))
+
+
 ## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.62.0...vtc-service-v0.63.0) — 2026-12-30
 
 
