@@ -351,8 +351,22 @@ as it was.
 | `VTC_AUTH_JWT_SIGNING_KEY` | `[auth] jwt_signing_key` |
 | `VTC_SECRETS_SECRET` | `[secrets] secret` (backend `config`) |
 
-`vtc keys refresh` refuses to run while `VTC_SECRETS_SECRET` is set, because it
-could not keep the new keys.
+`VTC_SECRETS_SECRET` counts only where `secret` would: with the backend
+`config`, or where no backend is named and none is implied by a setting of its
+own. There `vtc setup` and `vtc keys refresh` refuse to run while it is set,
+because the service would not use the new keys.
+
+### A key bundle that is not read
+
+At every start the VTC also warns when the file holds a `[secrets] secret` and
+another backend is in use. Earlier versions could write keys there in a
+restore, in `vtc keys refresh` or in setup. The line may then hold the keys
+that the backend lacks. If the VTC does not start, or signs with a key that its
+DID document no longer lists, repeat the restore or the refresh first. Once it
+works with the right keys, delete the line. If anyone else could read the file
+or a copy of it, replace the keys as described for the key bundle below.
+
+### A value held in both places
 
 At every start the VTC warns when a variable is set and the file holds a value
 for the same setting, without printing either. The value can be the one setup

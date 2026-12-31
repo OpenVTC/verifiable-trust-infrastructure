@@ -23,8 +23,10 @@ use vta_sdk::sealed_transfer::{
     generate_ed25519_keypair, open_bundle,
 };
 
-use crate::config::{AppConfig, SecretVar};
-use crate::keys::seed_store::create_secret_store;
+use crate::config::{AppConfig, SecretVar, SecretsConfig};
+use crate::keys::seed_store::{
+    SecretStore, create_secret_store, secret_is_in_config, variable_supplies_keys,
+};
 use crate::setup::VtcKeyBundle;
 use crate::setup::refresh::{Refresh, successor_bundle};
 
@@ -93,18 +95,8 @@ pub async fn run_refresh(
     bundle_path: PathBuf,
     digest: String,
 ) -> CliResult {
-    // The new bundle could not be kept: the variable is not this command's to
-    // change, and it overrides whatever the file is given.
-    if SecretVar::KeyBundle.value().is_some() {
-        return Err(format!(
-            "{name} supplies this VTC's key bundle, which this command cannot replace. Move the \
-             bundle into a secret-store backend, unset {name}, and run this again; the pending \
-             request still works.",
-            name = SecretVar::KeyBundle.name()
-        )
-        .into());
-    }
     let mut config = AppConfig::load(config_path)?;
+    check_keys_last(&config.secrets, SecretVar::KeyBundle.value().as_deref())?;
     let did = config
         .vtc_did
         .clone()
@@ -138,18 +130,7 @@ pub async fn run_refresh(
         Refresh::Successor(next) => next,
     };
 
-    // As setup and restore write it: the config-secret backend keeps the bundle
-    // inline in config.toml; every other backend takes a `set`.
-    let bytes = next.to_secret_store_bytes()?;
-    if config.secrets.secret.is_some() {
-        config.secrets.secret = Some(hex::encode(&bytes));
-        config.save()?;
-    } else {
-        secret_store
-            .set(&bytes)
-            .await
-            .map_err(|e| format!("failed to store the new key bundle: {e}"))?;
-    }
+    store_bundle(&mut config, secret_store.as_ref(), &next).await?;
     // The request is spent: its key opened exactly this bundle.
     let _ = std::fs::remove_file(&key_path);
 
@@ -161,6 +142,43 @@ pub async fn run_refresh(
     println!("  key agreement  {}", next.x25519_key_id);
     println!("The at-rest storage, install-token and audit keys are unchanged.");
     println!("Start the VTC to load them.");
+    Ok(())
+}
+
+/// Refuse where the new bundle could not be kept: the variable that supplies the
+/// current one is not this command's to change, and overrides the file. Beside
+/// another backend the variable is not read, and does not matter.
+fn check_keys_last(secrets: &SecretsConfig, variable: Option<&str>) -> CliResult {
+    if !variable_supplies_keys(secrets, variable) {
+        return Ok(());
+    }
+    Err(format!(
+        "this VTC takes its keys from {name}, which this command cannot change. Move the \
+         variable's value to `secret` under [secrets] in the config file, unset {name}, and run \
+         this again; the pending request still works.",
+        name = SecretVar::KeyBundle.name()
+    )
+    .into())
+}
+
+/// Keep `bundle` where the service reads it at its next start: `secret_store`,
+/// built from `config`, or the config file itself for the config-secret backend,
+/// whose store takes no `set`. As setup and restore write it.
+async fn store_bundle(
+    config: &mut AppConfig,
+    secret_store: &dyn SecretStore,
+    bundle: &VtcKeyBundle,
+) -> CliResult {
+    let bytes = bundle.to_secret_store_bytes()?;
+    if secret_is_in_config(&config.secrets) {
+        config.secrets.secret = Some(hex::encode(&bytes));
+        config.save()?;
+    } else {
+        secret_store
+            .set(&bytes)
+            .await
+            .map_err(|e| format!("failed to store the new key bundle: {e}"))?;
+    }
     Ok(())
 }
 
@@ -283,6 +301,82 @@ mod tests {
         let (key, bundle, digest) = sealed(dir.path(), secrets()).await;
         let opened = open_secrets(&key, &bundle, &digest).unwrap();
         assert_eq!(opened.did, DID);
+    }
+
+    /// The variable stands in the way only where the service reads it.
+    #[test]
+    fn a_variable_refuses_a_refresh_only_where_it_supplies_the_keys() {
+        use crate::config::SecretBackend;
+        let named = |backend| SecretsConfig {
+            backend,
+            ..SecretsConfig::default()
+        };
+        let cloud = SecretsConfig {
+            aws_secret_name: Some("vtc".into()),
+            ..SecretsConfig::default()
+        };
+        for read in [named(None), named(Some(SecretBackend::Config))] {
+            let said = check_keys_last(&read, Some("aabb"))
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("VTC_SECRETS_SECRET"), "{said}");
+            assert!(!said.contains("aabb"), "{said}");
+            assert!(check_keys_last(&read, None).is_ok());
+        }
+        for unread in [
+            named(Some(SecretBackend::Keyring)),
+            named(Some(SecretBackend::EncryptedFile)),
+            cloud,
+        ] {
+            assert!(check_keys_last(&unread, Some("aabb")).is_ok());
+        }
+    }
+
+    /// The keys taken over are what the next start reads: in the backend that is
+    /// named, whatever `[secrets] secret` still holds, and in the config file
+    /// only where that is the backend.
+    #[tokio::test]
+    async fn refreshed_keys_go_to_the_backend_in_use() {
+        use crate::config::SecretBackend;
+        let did = "did:web:vtc.example";
+        let old = crate::setup::bundle::bundle_from_raw(did, &[1; 32], &[2; 32]);
+        let new = crate::setup::bundle::bundle_from_raw(did, &[3; 32], &[2; 32]);
+        let left = hex::encode(old.to_secret_store_bytes().unwrap());
+        let mut backends = vec![Some(SecretBackend::Plaintext)];
+        if cfg!(feature = "config-secret") {
+            backends.extend([Some(SecretBackend::Config), None]);
+        }
+        for backend in backends {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[store]\ndata_dir = {:?}\n[secrets]\nsecret = \"{left}\"\n",
+                    dir.path()
+                ),
+            )
+            .unwrap();
+            let mut config = AppConfig::load(Some(path.clone())).unwrap();
+            config.secrets.backend = backend;
+            config.save().unwrap();
+
+            let store = create_secret_store(&config).unwrap();
+            store_bundle(&mut config, store.as_ref(), &new)
+                .await
+                .unwrap();
+
+            let reread = AppConfig::load(Some(path)).unwrap();
+            let next_start = create_secret_store(&reread).unwrap().get().await.unwrap();
+            assert_eq!(
+                next_start.as_deref(),
+                Some(new.to_secret_store_bytes().unwrap().as_slice()),
+                "{backend:?}"
+            );
+            let untouched = backend == Some(SecretBackend::Plaintext);
+            let in_file = reread.secrets.secret.as_deref() == Some(left.as_str());
+            assert_eq!(in_file, untouched, "{backend:?}");
+        }
     }
 
     #[tokio::test]

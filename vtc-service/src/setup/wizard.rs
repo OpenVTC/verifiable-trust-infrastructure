@@ -63,7 +63,7 @@ use crate::install::{
     INSTALL_TOKEN_DEFAULT_TTL_SECS, InstallTokenSigner, InstallTokenStore,
     mint_passkey_install_token,
 };
-use crate::keys::seed_store::create_secret_store;
+use crate::keys::seed_store::{create_secret_store, secret_is_in_config, variable_supplies_keys};
 use crate::setup::VtcKeyBundle;
 
 /// Entry point bound to `Commands::Setup` in `main.rs`.
@@ -269,6 +269,12 @@ pub(crate) async fn apply(plan: WizardPlan) -> Result<SetupOutcome, AppError> {
         setup_key,
     } = plan;
 
+    // Before the VTA is asked: its answer spends the setup key.
+    check_keys_last(
+        &secrets,
+        crate::config::SecretVar::KeyBundle.value().as_deref(),
+    )?;
+
     // Drive the provision-integration round-trip. Capture and discard
     // event traffic so the setup UX stays terse — long-form progress UX
     // is for `pnm`, not the daemon setup flow.
@@ -365,6 +371,20 @@ where
         outcome.attestation_grant = Some(write(target).await);
     }
     Ok(outcome)
+}
+
+/// Refuse where the service would not start with the keys setup is about to
+/// get: `variable`, the value of [`crate::config::SecretVar::KeyBundle`], would
+/// supply others.
+fn check_keys_last(secrets: &SecretsConfig, variable: Option<&str>) -> Result<(), AppError> {
+    if !variable_supplies_keys(secrets, variable) {
+        return Ok(());
+    }
+    Err(AppError::Config(format!(
+        "{name} is set, and this VTC would take its keys from it and not use those that setup \
+         creates. Nothing was changed. Unset {name} and run setup again",
+        name = crate::config::SecretVar::KeyBundle.name()
+    )))
 }
 
 /// Everything [`apply`] does once the VTA has answered: the VTC's DID log (a
@@ -472,20 +492,14 @@ pub(crate) async fn persist_provisioned(
     //    `ConfigSecretStore::set` deliberately errors. For that backend we
     //    hex-encode the bundle into the config and let the config write
     //    carry it to disk instead of calling `.set()`.
+    //    Which one it is, `secret_is_in_config` says as the factory does:
     //    `secrets_choice_to_config` seeds `secret = Some("")` when the
-    //    interactive operator picks the inline backend, so an `is_some()`
-    //    secret is one signal we took that path; an explicit
-    //    `backend = "config"` (the non-interactive selector, where the
-    //    operator leaves `secret` empty because the bundle is minted here)
-    //    is the other. Mirrors the VTA wizard's config-seed handling in
-    //    `vta-service/src/setup/interactive.rs`.
+    //    interactive operator picks the inline backend, and a setup file names
+    //    `backend = "config"` and leaves `secret` empty. A `secret` beside
+    //    another backend is not read, and gets no keys. Mirrors the VTA
+    //    wizard's config-seed handling in `vta-service/src/setup/interactive.rs`.
     let bundle_bytes = bundle.to_secret_store_bytes()?;
-    let inline_config_backend = app_config.secrets.secret.is_some()
-        || matches!(
-            app_config.secrets.backend,
-            Some(crate::config::SecretBackend::Config)
-        );
-    if inline_config_backend {
+    if secret_is_in_config(&app_config.secrets) {
         app_config.secrets.secret = Some(hex::encode(&bundle_bytes));
         write_config_toml(&config_path, &app_config)?;
     } else {
@@ -4163,6 +4177,53 @@ mod tests {
         crate::server::offline_storage_key(&config)
             .await
             .expect("the at-rest storage key derives as at boot");
+    }
+
+    /// Setup stops where a variable would supply other keys: with the config
+    /// backend, and where no backend is named.
+    #[test]
+    fn setup_stops_where_a_variable_supplies_the_keys() {
+        let keyring = secrets_choice_to_config(SecretsBackendChoice::Keyring {
+            service: "vtc".into(),
+        });
+        for read in [inline_secrets(), keyring] {
+            let said = check_keys_last(&read, Some("aabb"))
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("VTC_SECRETS_SECRET"), "{said}");
+            assert!(!said.contains("aabb"), "{said}");
+            assert!(check_keys_last(&read, None).is_ok());
+        }
+        let mut unread = inline_secrets();
+        unread.backend = Some(crate::config::SecretBackend::EncryptedFile);
+        assert!(check_keys_last(&unread, Some("aabb")).is_ok());
+    }
+
+    /// The minted keys go to the backend that is named, not into the file because
+    /// it also holds a `secret`.
+    #[tokio::test]
+    async fn setup_keeps_the_keys_in_the_backend_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let (provision, document) = webs_provision_result();
+        let did = document["id"].as_str().unwrap().to_string();
+        let mut secrets: SecretsConfig = toml::from_str("").unwrap();
+        secrets.backend = Some(crate::config::SecretBackend::Plaintext);
+        secrets.secret = Some("aa".into());
+        persist_provisioned(
+            config_path.clone(),
+            webs_inputs(IdentityMethod::Webs),
+            secrets,
+            Some(mediator()),
+            provision,
+        )
+        .await
+        .expect("setup completes");
+        let config = AppConfig::load(Some(config_path)).unwrap();
+        assert_eq!(config.secrets.secret.as_deref(), Some("aa"));
+        let store = create_secret_store(&config).unwrap();
+        let stored = store.get().await.unwrap().expect("the bundle was written");
+        crate::setup::bundle::own_key_material(&did, &stored).expect("it is this VTC's bundle");
     }
 
     /// A VTA that ignores `DID_METHOD=webs` and mints a did:webvh is refused,
