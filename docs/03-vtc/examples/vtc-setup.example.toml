@@ -110,7 +110,8 @@ context = "default"   # the VTA context this community provisions under
 # connect. A reply lost after the VTA acted on the request is final — the setup
 # DID's one-time hand-off is spent, and the VTA keeps an admin entry nobody
 # holds the key to — so force a transport here to avoid a mediator known to
-# drop replies. One the VTA does not advertise is ignored. Not persisted.
+# drop replies. With one the VTA does not advertise, setup fails before anything
+# is sent. Not persisted.
 # provision_transport = "rest"
 
 # ── DID hosting (optional) ──────────────────────────────────────────────

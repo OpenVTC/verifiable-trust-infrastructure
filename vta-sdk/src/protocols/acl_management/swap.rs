@@ -95,31 +95,6 @@ pub fn peek_presentation_holder(jws: &str) -> Result<String, String> {
         .ok_or_else(|| "presentation has no `iss`".to_string())
 }
 
-#[cfg(test)]
-mod peek_tests {
-    /// The producer's own presentation must be readable by the producer: this
-    /// is where `newSubject` comes from, and a request that names the wrong one
-    /// is refused by the maintainer.
-    #[cfg(feature = "client")]
-    #[test]
-    fn reads_the_holder_the_builder_signed_for() {
-        use ed25519_dalek::SigningKey;
-        let sk = SigningKey::from_bytes(&[3u8; 32]);
-        let mb = crate::did_key::ed25519_multibase_pubkey(&sk.verifying_key().to_bytes());
-        let did = format!("did:key:{mb}");
-        let jws = super::build_swap_presentation(&sk, &did, "did:web:vta", 1_000, 300, None);
-        assert_eq!(super::peek_presentation_holder(&jws).unwrap(), did);
-    }
-
-    /// Garbage in is an error, never a silent empty subject — an empty
-    /// `newSubject` would be a request to move the entry nowhere.
-    #[test]
-    fn refuses_what_is_not_a_compact_jws() {
-        assert!(super::peek_presentation_holder("not-a-jws").is_err());
-        assert!(super::peek_presentation_holder("aaa.bbb.ccc").is_err());
-    }
-}
-
 /// Build the compact Ed25519 VP-JWT (`presentation` / `link_proof`) that
 /// proves control of `holder_did` for an `acl/swap-key` request.
 ///
@@ -610,5 +585,30 @@ mod verify_impl {
                 .unwrap_err();
             assert!(matches!(err, AclSwapError::Signature(_)));
         }
+    }
+}
+
+#[cfg(test)]
+mod peek_tests {
+    /// The producer's own presentation must be readable by the producer: this
+    /// is where `newSubject` comes from, and a request that names the wrong one
+    /// is refused by the maintainer.
+    #[cfg(feature = "client")]
+    #[test]
+    fn reads_the_holder_the_builder_signed_for() {
+        use ed25519_dalek::SigningKey;
+        let sk = SigningKey::from_bytes(&[3u8; 32]);
+        let mb = crate::did_key::ed25519_multibase_pubkey(&sk.verifying_key().to_bytes());
+        let did = format!("did:key:{mb}");
+        let jws = super::build_swap_presentation(&sk, &did, "did:web:vta", 1_000, 300, None);
+        assert_eq!(super::peek_presentation_holder(&jws).unwrap(), did);
+    }
+
+    /// Garbage in is an error, never a silent empty subject — an empty
+    /// `newSubject` would be a request to move the entry nowhere.
+    #[test]
+    fn refuses_what_is_not_a_compact_jws() {
+        assert!(super::peek_presentation_holder("not-a-jws").is_err());
+        assert!(super::peek_presentation_holder("aaa.bbb.ccc").is_err());
     }
 }

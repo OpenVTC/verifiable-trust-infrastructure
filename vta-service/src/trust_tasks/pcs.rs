@@ -66,8 +66,8 @@ fn refuse(
             Some(c) => reject_declared(doc, c, other.to_string()),
             // The community's parameters are the caller's to pass, so a task
             // that declares no code for bad ones still refuses the request:
-            // `vta/pcs/vote-encrypted` is one, where `vta/pcs/vote` has
-            // `parametersInvalid`.
+            // `vta/pcs/vote-encrypted` before 0.6 is one, where 0.6 and
+            // `vta/pcs/vote` have `parametersInvalid`.
             None if matches!(
                 other,
                 PcsError::ParametersInvalid(_)
@@ -1367,7 +1367,7 @@ pub(super) async fn handle_voter_receipt(
 /// election; and 0.5, 0.4 and 0.3 (a manifest without the credential roll; under 0.3 a threshold of
 /// at least 10), read and answered as 0.5's types. The key is formed here, from the trustees'
 /// signed steps.
-#[allow(deprecated)] // vta/pcs/vote-encrypted/0.3 – 0.5: still served
+#[allow(deprecated)] // vta/pcs/vote-encrypted/0.3 – 0.6: still served
 pub(super) async fn handle_vote_encrypted(
     state: &AppState,
     auth: &AuthClaims,
@@ -1422,9 +1422,12 @@ pub(super) async fn handle_vote_encrypted(
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),
             PcsError::WrongLevel => Some(t::error_codes::WRONG_LEVEL),
             PcsError::ElectionKeyInvalid(_) => Some(t::error_codes::ELECTION_KEY_INVALID),
-            // 0.5 and before have no code of their own for it.
+            // 0.5 and before have no code of their own for these two.
             PcsError::ManifestMismatch if version == TaskVersion::V0_5 => {
                 Some(t::error_codes::MANIFEST_MISMATCH)
+            }
+            PcsError::ParametersInvalid(_) if version == TaskVersion::V0_5 => {
+                Some(t::error_codes::PARAMETERS_INVALID)
             }
             PcsError::BallotInvalid(_) | PcsError::ManifestMismatch => {
                 Some(t::error_codes::BALLOT_INVALID)

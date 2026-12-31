@@ -227,6 +227,15 @@ impl AcceptsCriterion {
         out
     }
 
+    /// Why nobody can meet the number of vetting statements this criterion asks
+    /// for, where it is more than one submission may carry.
+    ///
+    /// Registering such a criterion is refused; one stored before is kept, and
+    /// `vtc status` names it.
+    pub fn unmeetable_statements(&self) -> Option<String> {
+        excess_statements(self.vetting.as_ref()?, self.hidden_vetting.is_some())
+    }
+
     /// The DCQL query, parsed. `None` when the criterion requires no
     /// credential.
     ///
@@ -379,6 +388,33 @@ fn check_trusted_authorities(
         }
     }
     Ok(())
+}
+
+/// Why nobody can meet `vetting.minStatements`, where it is more than one
+/// submission may carry: a credential each, or with `hidden` vetting on, an
+/// attestation each in one proof.
+pub(crate) fn excess_statements(vetting: &VettingRequirements, hidden: bool) -> Option<String> {
+    let (most, carries) = if hidden {
+        (most_hidden_statements()?, "hidden-vetting proof carries")
+    } else {
+        (
+            crate::join::MAX_CREDENTIALS_PER_PRESENTATION,
+            "application carries",
+        )
+    };
+    let wanted = vetting.min_statements;
+    (u64::from(wanted) > most as u64).then(|| {
+        format!("it asks for {wanted} vetting statements, and one {carries} at most {most}")
+    })
+}
+
+/// The most statements one hidden-vetting proof may carry. `None` in a build
+/// that does not verify such proofs.
+pub(crate) fn most_hidden_statements() -> Option<usize> {
+    #[cfg(feature = "vetting-pcs")]
+    return Some(vti_vetting_pcs::verifier::MAX_ATTESTATIONS);
+    #[cfg(not(feature = "vetting-pcs"))]
+    None
 }
 
 /// The rules the criterion's own shape states, which a JSON Schema
@@ -536,6 +572,24 @@ pub async fn list_accepts(schemas_ks: &KeyspaceHandle) -> Result<Vec<AcceptsCrit
                 .map_err(|e| AppError::Internal(format!("AcceptsCriterion decode: {e}")))
         })
         .collect()
+}
+
+/// Every stored criterion that can be read, and the ids of those that cannot.
+pub(crate) async fn readable_accepts(
+    schemas_ks: &KeyspaceHandle,
+) -> Result<(Vec<AcceptsCriterion>, Vec<String>), AppError> {
+    let mut readable = Vec::new();
+    let mut unreadable = Vec::new();
+    for (key, value) in schemas_ks.prefix_iter_raw(ACCEPTS_PREFIX.to_vec()).await? {
+        match serde_json::from_slice(&value) {
+            Ok(criterion) => readable.push(criterion),
+            Err(_) => {
+                let id = key.strip_prefix(ACCEPTS_PREFIX).unwrap_or(&key);
+                unreadable.push(String::from_utf8_lossy(id).into_owned());
+            }
+        }
+    }
+    Ok((readable, unreadable))
 }
 
 /// Every stored criterion, in the order the community decides by — the order
@@ -855,6 +909,46 @@ mod tests {
             "requirementsGrace": "P14D"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_criterion_asking_for_more_statements_than_one_submission_carries_is_named() {
+        let mut c = criterion("kernel", MEMBERSHIP_VCT);
+        assert_eq!(c.unmeetable_statements(), None);
+        c.vetting = Some(vetting(32, json!({})));
+        assert_eq!(c.unmeetable_statements(), None);
+        c.vetting = Some(vetting(33, json!({})));
+        let why = c.unmeetable_statements().expect("33 are too many");
+        assert!(why.contains("asks for 33"), "{why}");
+        assert!(why.contains("at most 32"), "{why}");
+        // A hidden-vetting proof has a limit of its own.
+        c.hidden_vetting = Some(json!({}));
+        assert_eq!(c.unmeetable_statements(), None);
+        if let Some(most) = most_hidden_statements() {
+            let most = u32::try_from(most).unwrap();
+            c.vetting = Some(vetting(most, json!({})));
+            assert_eq!(c.unmeetable_statements(), None);
+            c.vetting = Some(vetting(most + 1, json!({})));
+            let why = c.unmeetable_statements().expect("one too many");
+            assert!(why.contains("hidden-vetting proof"), "{why}");
+        }
+    }
+
+    /// The console's copies of the two limits (`admin-ui/src/lib/vetting.ts`).
+    #[test]
+    fn the_console_has_the_same_limits_of_statements() {
+        let console = include_str!("../../admin-ui/src/lib/vetting.ts");
+        let has = |name: &str, most: usize| {
+            let line = format!("const {name} = {most};");
+            assert!(console.contains(&line), "{line}");
+        };
+        has(
+            "MAX_STATEMENTS",
+            crate::join::MAX_CREDENTIALS_PER_PRESENTATION,
+        );
+        if let Some(most) = most_hidden_statements() {
+            has("MAX_HIDDEN_STATEMENTS", most);
+        }
     }
 
     #[tokio::test]

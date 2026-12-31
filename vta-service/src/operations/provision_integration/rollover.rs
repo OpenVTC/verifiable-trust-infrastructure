@@ -5,7 +5,7 @@
 //! VTA-minted admin: by rotating the holder's bootstrap entry (one with
 //! `claimBy`, VTI-CLT-014) onto it and clearing `claimBy`
 //! ([`rotate_claim_onto`], VTI-CLT-029), which moves the entry in one step,
-//! or, for a holder entry without a claim window, by retiring the holder
+//! or, where an operator asked on the holder's behalf, by retiring the holder
 //! after the successor was granted. Either way the holder stops
 //! authenticating, so a key-role provisioning does it only **after** its
 //! sealed answer is recorded: until then a lost response, or a process dying
