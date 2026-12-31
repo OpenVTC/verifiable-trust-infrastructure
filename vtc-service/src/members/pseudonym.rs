@@ -409,7 +409,8 @@ pub async fn release_for_member(
 /// mint a credential carrying whatever pseudonym they liked — including one
 /// they knew to be unclaimed — and uniqueness would mean nothing. `vp_claims`
 /// is the projection `extract_vp_claims` produces, so `issuer` may be a string
-/// or an object with an `id`.
+/// or an object with an `id`. It must be a projection of verified credentials
+/// only: this compares the issuer's name and checks no signature.
 pub fn extract(vp_claims: &JsonValue, accepted_idvps: &[String]) -> Vec<String> {
     let Some(credentials) = vp_claims.get("credentials").and_then(|c| c.as_array()) else {
         return Vec::new();
