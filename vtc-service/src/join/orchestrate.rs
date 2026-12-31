@@ -273,6 +273,9 @@ pub async fn submit_inner(
     if let Err(reason) = check_presentation_holder(&applicant_did, &vp) {
         return Err(SubmitRefusal::PresentationInvalid(reason));
     }
+    //     Nor may it carry more credentials than are looked at, counted before
+    //     anything one of them names is fetched.
+    super::refuse_excess_credentials([&vp]).map_err(SubmitRefusal::PresentationInvalid)?;
 
     // One submission per applicant at a time, held from here until the request
     // is stored. The open-request check below and the store at the end are
@@ -1359,6 +1362,9 @@ pub async fn supplement_inner(
             });
         }
     }
+
+    // As on submit; the request stays as it was.
+    super::refuse_excess_credentials([&vp]).map_err(AppError::Validation)?;
 
     redecide(state, request, applicant_did, vp, extensions, transport).await
 }

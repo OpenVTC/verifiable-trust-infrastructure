@@ -5003,6 +5003,104 @@ async fn supplementing_a_deferred_request_re_decides_it_in_place() {
     );
 }
 
+/// A presentation carries at most 32 credentials, however it reaches a join
+/// decision, and is counted before any of them is looked at.
+#[tokio::test]
+async fn a_presentation_past_the_credential_limit_is_refused_unread() {
+    use vtc_service::join::ops::present::present_and_decide_join;
+    use vtc_service::join::{JoinTransport, submit_inner, supplement_inner};
+    use vti_common::error::AppError;
+
+    let f = build_fixture().await;
+    let refused = |e: AppError| e.to_string().contains("carries 33 credentials");
+    // No one signed it, which an invitation is refused for when it is read.
+    let invitation = json!({
+        "type": ["VerifiableCredential", "InvitationCredential"],
+        "issuer": "did:key:zNobody",
+    });
+    let unsigned = json!({ "type": ["VerifiableCredential"], "issuer": "did:key:zNobody" });
+    let vp = |credentials: Vec<Value>| json!({ "type": ["VerifiablePresentation"], "verifiableCredential": credentials });
+    let mut over = vec![unsigned.clone(); 32];
+    over.push(invitation);
+    let over = vp(over);
+    let at_limit = vp(vec![unsigned.clone(); 32]);
+
+    let submit = |vp: Value| {
+        let state = f.state.clone();
+        async move {
+            submit_inner(
+                &state,
+                "did:key:zLimitApplicant".into(),
+                vp,
+                false,
+                json!({}),
+                Vec::new(),
+                None,
+                None,
+                JoinTransport::DIDComm,
+            )
+            .await
+            .map(|out| out.request.id)
+            .map_err(AppError::from)
+        }
+    };
+    assert!(refused(submit(over.clone()).await.unwrap_err()));
+    submit(at_limit.clone()).await.expect("at the limit");
+
+    let applicant = "did:key:zLimitSupplement";
+    let id = seed_request(&f, applicant, JoinStatus::Deferred).await;
+    let supplement = |vp: Value| {
+        let state = f.state.clone();
+        async move {
+            supplement_inner(
+                &state,
+                applicant,
+                Some(id),
+                vp,
+                json!({}),
+                JoinTransport::Rest,
+            )
+            .await
+            .map(|out| out.request.id)
+            .map_err(AppError::from)
+        }
+    };
+    assert!(refused(supplement(over.clone()).await.unwrap_err()));
+    let stored = get_join_request(&f.state.join_requests_ks, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, JoinStatus::Deferred);
+    assert_ne!(stored.vp, over, "the request keeps the presentation it had");
+    supplement(at_limit.clone()).await.expect("at the limit");
+
+    let present = |vp_token: Value| {
+        let state = f.state.clone();
+        async move {
+            present_and_decide_join(
+                &state,
+                &vp_token,
+                VTC_AUD,
+                "nonce",
+                "query-thread",
+                None,
+                JoinTransport::DIDComm,
+                vti_rooms::clock::now(),
+            )
+            .await
+            .map(|out| out.request.id)
+            .unwrap_err()
+        }
+    };
+    assert!(refused(present(json!({ "q": over })).await));
+    assert!(refused(
+        present(json!({ "q": at_limit, "r": ["eyJ.not.read"] })).await
+    ));
+    // At the limit it is read, and found to be nobody's.
+    let read = present(json!({ "q": at_limit })).await;
+    assert!(!read.to_string().contains("credentials; at most"), "{read}");
+}
+
 /// The precondition that is not an authorization rule. A `Pending` request
 /// waits on the community; accepting evidence into it would swap what a
 /// maintainer is mid-review on.
