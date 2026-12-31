@@ -1526,6 +1526,7 @@ mod tests {
     /// personhood was REST-only, so `openvtc` — which talks to the VTC over
     /// DIDComm/TSP and holds no bearer token — could not reach it at all.
     #[test]
+    #[allow(deprecated)] // assert/0.2 is superseded by 0.3 and still served.
     fn personhood_verbs_are_dispatched() {
         for u in [
             PERSONHOOD_CHALLENGE_TYPE,
