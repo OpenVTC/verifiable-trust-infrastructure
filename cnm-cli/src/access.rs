@@ -625,14 +625,14 @@ fn print_entry(e: &Value) {
     };
     let community = e["ext"]["org.openvtc"]["communityRole"]
         .as_str()
-        .map(|c| format!("  {DIM}community role {c}{RESET}"))
+        .map(|c| format!("  {DIM}community role {}{RESET}", shown(c)))
         .unwrap_or_default();
-    let scopes = holds;
+    let scopes = shown(&holds);
     // A cooling-off reduction is open: the entry authorizes nothing until it
     // lands or is cancelled (`vtc-action-list.md` §8.2).
     let suspended = e["ext"]["org.openvtc"]["suspended"]["landsAt"]
         .as_str()
-        .map(|t| format!("  {YELLOW}suspended — removal lands {t}{RESET}"))
+        .map(|t| format!("  {YELLOW}suspended — removal lands {}{RESET}", shown(t)))
         .unwrap_or_default();
     println!(
         "  {}  {role}  {scopes}{community}{}{}{suspended}",

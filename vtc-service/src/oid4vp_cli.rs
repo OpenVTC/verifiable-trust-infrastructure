@@ -36,7 +36,7 @@
 use crate::clock;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use vti_common::terminal::shown;
+use vti_common::terminal::{OwnText, print_own, shown};
 
 use vta_sdk::keys::KeyType;
 use vta_sdk::sealed_transfer::{
@@ -105,7 +105,7 @@ pub async fn run_request(
     let json = serde_json::to_string_pretty(&request)?;
     match &out {
         Some(path) => std::fs::write(path, &json)?,
-        None => println!("{json}"),
+        None => print_own(&OwnText::json(&request)?),
     }
 
     eprintln!();
@@ -419,7 +419,11 @@ pub async fn run_csr(
             std::fs::write(path, &pem)?;
             eprintln!("Certificate signing request written to {}.", path.display());
         }
-        None => print!("{pem}"),
+        None => {
+            for line in pem.lines() {
+                println!("{line}");
+            }
+        }
     }
     eprintln!(
         "Submit it to your registrar for an access certificate, then:\n  vtc oid4vp certificate \

@@ -1,5 +1,10 @@
 //! `vti-witness` — the witness host service binary.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -79,6 +84,8 @@ struct SetupArgs {
 async fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(false)
+        .with_writer(|| vti_common::terminal::LogWriter::new(std::io::stdout()))
         .init();
     // rustls cannot pick a provider on its own with two compiled in.
     vta_sdk::crypto_init::install_default_crypto_provider();
@@ -86,6 +93,7 @@ async fn main() -> std::process::ExitCode {
     vta_sdk::keyring_init::warn_store_unavailable("vti-witness");
 
     let cli = Cli::parse();
+    let running = matches!(cli.command, Command::Run { .. });
     let result = match cli.command {
         Command::Setup(args) => match (args.setup_key_out, args.from) {
             (Some(out), None) => vti_witness::setup::run_phase1(&out, &args.context).await,
@@ -99,7 +107,12 @@ async fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            // A service's last word is for its log, which its journal keeps.
+            if running {
+                tracing::error!("{e:#}");
+            } else {
+                eprintln!("error: {e:#}");
+            }
             std::process::ExitCode::FAILURE
         }
     }

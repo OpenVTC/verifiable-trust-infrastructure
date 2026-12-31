@@ -157,7 +157,7 @@ pub async fn cmd_rooms_memberships(
         let condition = room_condition(&room_state, room_access.as_deref(), purge_at.as_deref());
         println!(
             "{room_id}  {}  [{}]  {}  {}{}",
-            inert(r.label.as_str()),
+            inert_line(r.label.as_str()),
             r.visibility,
             actions.join(","),
             standing.label(),

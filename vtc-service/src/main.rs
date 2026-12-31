@@ -629,7 +629,7 @@ async fn main() {
                     }
                 };
                 if let Err(e) = result {
-                    eprintln!("Setup failed: {e}");
+                    vti_common::terminal::report_failure(&format!("Setup failed: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -664,7 +664,9 @@ async fn main() {
                     AdminCommands::EmergencyBootstrap { yes, context } => {
                         if let Err(e) = run_emergency_bootstrap_cli(cli.config, yes, context).await
                         {
-                            eprintln!("Emergency bootstrap failed: {e}");
+                            vti_common::terminal::report_failure(&format!(
+                                "Emergency bootstrap failed: {e}"
+                            ));
                             std::process::exit(1);
                         }
                     }
@@ -916,7 +918,7 @@ async fn main() {
             let (config, unknown_keys) = match AppConfig::load_with_unknown_keys(cli.config) {
                 Ok(loaded) => loaded,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     eprintln!();
                     eprintln!("To set up a new VTC instance, run:");
                     eprintln!("  vtc setup");
@@ -1511,8 +1513,14 @@ fn init_tracing(config: &AppConfig) {
     let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
 
     match config.log.format {
-        LogFormat::Json => subscriber.json().init(),
-        LogFormat::Text => subscriber.init(),
+        LogFormat::Json => subscriber
+            .json()
+            .with_writer(|| vti_common::terminal::LogWriter::json(std::io::stdout()))
+            .init(),
+        LogFormat::Text => subscriber
+            .with_ansi(false)
+            .with_writer(|| vti_common::terminal::LogWriter::new(std::io::stdout()))
+            .init(),
     }
 }
 

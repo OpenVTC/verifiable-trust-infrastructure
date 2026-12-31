@@ -83,7 +83,7 @@ impl Prompter for DialoguerPrompter {
         allow_empty: bool,
         validate: Option<&dyn Fn(&str) -> Result<(), String>>,
     ) -> Result<String, DynErr> {
-        let mut input = Input::<String>::new().with_prompt(prompt);
+        let mut input = Input::<String>::new().with_prompt(vti_common::terminal::shown(prompt));
         if let Some(d) = default {
             input = input.default(d.to_owned());
         }
@@ -101,15 +101,15 @@ impl Prompter for DialoguerPrompter {
 
     fn confirm(&self, prompt: &str, default: bool) -> Result<bool, DynErr> {
         Ok(Confirm::new()
-            .with_prompt(prompt)
+            .with_prompt(vti_common::terminal::shown(prompt))
             .default(default)
             .interact()?)
     }
 
     fn select(&self, prompt: &str, items: &[&str], default: usize) -> Result<usize, DynErr> {
         Ok(Select::new()
-            .with_prompt(prompt)
-            .items(items)
+            .with_prompt(vti_common::terminal::shown(prompt))
+            .items(items.iter().map(|item| vti_common::terminal::shown(item)))
             .default(default)
             .interact()?)
     }
@@ -121,8 +121,8 @@ impl Prompter for DialoguerPrompter {
         defaults: &[bool],
     ) -> Result<Vec<usize>, DynErr> {
         Ok(MultiSelect::new()
-            .with_prompt(prompt)
-            .items(items)
+            .with_prompt(vti_common::terminal::shown(prompt))
+            .items(items.iter().map(|item| vti_common::terminal::shown(item)))
             .defaults(defaults)
             .interact()?)
     }

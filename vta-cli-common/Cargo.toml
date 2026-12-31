@@ -15,7 +15,11 @@ repository.workspace = true
 # Forwarded to `vta-sdk`; off by default because a lookup costs network.
 agent-names = ["vta-sdk/agent-names"]
 # Test helpers shared with the CLIs: what an answer from another party shows as.
-test-support = ["dep:affinidi-secrets-resolver", "dep:didwebvh-rs"]
+test-support = [
+  "dep:affinidi-secrets-resolver",
+  "dep:didwebvh-rs",
+  "vti-common/test-support",
+]
 
 [dependencies]
 # The generated Trust Task payloads, for commands that build one from flags
@@ -97,6 +101,8 @@ affinidi-secrets-resolver = { workspace = true, optional = true }
 didwebvh-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `terminal::commands_can_be_copied`.
+vti-common = { path = "../vti-common", features = ["test-support"] }
 affinidi-secrets-resolver = { workspace = true }
 didwebvh-rs = { workspace = true }
 # `VtaClient::loopback`: a VTA answered in-process, for the tests of a room client.

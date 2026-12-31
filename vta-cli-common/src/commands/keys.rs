@@ -12,6 +12,7 @@ use vta_sdk::protocols::key_management::revoke::{KeySecretLeft, secrets_left_ext
 use crate::render::{
     BOLD, RESET, YELLOW, is_full_display, print_full_entry, print_full_list_title, print_widget,
 };
+use crate::render::{OwnText, eprint_own, own_text};
 
 #[allow(clippy::too_many_arguments)]
 /// Render a key type with the quantum-resistance axis it answers.
@@ -485,25 +486,73 @@ pub async fn cmd_key_revoke(
 /// to be, for whoever ended them because they leaked.
 pub(crate) fn warn_secrets_left(left: &[KeySecretLeft]) {
     if let Some(text) = secrets_left_warning(left) {
-        eprintln!("{text}");
+        eprint_own(&text);
     }
 }
 
-fn secrets_left_warning(left: &[KeySecretLeft]) -> Option<String> {
+fn secrets_left_warning(left: &[KeySecretLeft]) -> Option<OwnText> {
     if left.is_empty() {
         return None;
     }
-    let mut text = String::from("\nwarning: the VTA did NOT destroy the stored secret of:\n");
+    let mut text = own_text!("\nwarning: the VTA did NOT destroy the stored secret of:\n");
     for one in left {
-        text += &format!(
+        text.add(&own_text!(
             "  - {}: {}\n",
             one.key_id.escape_debug(),
             one.reason.escape_debug()
-        );
+        ));
     }
-    text += "The key no longer works, but its secret may still be on the VTA's host and in its \
-             backups. Run `vta keys check` there.";
+    text.add(&own_text!(
+        "The key no longer works, but its secret may still be on the VTA's host and in its \
+         backups. Run `vta keys check` there."
+    ));
     Some(text)
+}
+
+#[cfg(test)]
+mod sign_csr_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const KEY: &str = "zDnaerx9CtbPJ1q36T5Ln5wYt3MQYeGRG5ehnPAmxcf5mDZpv";
+    const CSR: &str = "-----BEGIN CERTIFICATE REQUEST-----\nMIIBAAAA\nMIIBBBBB\n\
+                       -----END CERTIFICATE REQUEST-----\n";
+
+    struct Vta;
+
+    impl vta_sdk::client::loopback::LoopbackSink for Vta {
+        fn dispatch(&self, uri: &str, _: &Value) -> Result<Value, vta_sdk::error::VtaError> {
+            Ok(if uri.contains("sign-csr") {
+                json!({ "keyId": "k1", "publicKey": KEY, "csr": CSR })
+            } else {
+                json!({ "key": {
+                    "keyId": "k1", "derivationPath": "m/1", "keyType": "p256",
+                    "status": "active", "publicKey": KEY,
+                    "createdAt": "2026-12-30T00:00:00Z", "updatedAt": "2026-12-30T00:00:00Z",
+                }})
+            })
+        }
+    }
+
+    fn sign_csr() {
+        let client = VtaClient::loopback(std::sync::Arc::new(Vta));
+        let subject = CsrSubjectArgs {
+            common_name: "x".into(),
+            ..Default::default()
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(cmd_key_sign_csr(&client, "k1", None, &subject, None))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_request_is_written_as_the_vta_answers_it() {
+        assert_eq!(crate::render::saved(sign_csr), CSR);
+        assert!(crate::render::overheard(sign_csr).contains(CSR));
+    }
 }
 
 #[cfg(test)]
@@ -516,6 +565,7 @@ mod secrets_left_tests {
         let text =
             secrets_left_warning(&[KeySecretLeft::new("leaked", "no secret found")]).unwrap();
         assert!(text.contains("did NOT destroy") && text.contains("leaked: no secret found"));
+        assert!(!text.contains("  | "), "{text}");
     }
 }
 
@@ -653,7 +703,10 @@ pub async fn cmd_key_list(
 /// Tell the operator how to fetch the next page, when there is one.
 fn print_next_cursor(next: Option<&str>) {
     if let Some(next) = next {
-        println!("More keys remain: pass --cursor {next} for the next page.");
+        println!(
+            "More keys remain: pass --cursor {next} for the next page.",
+            next = shown(next)
+        );
     }
 }
 
@@ -888,7 +941,7 @@ pub async fn cmd_key_sign_csr(
                 path.display()
             );
         }
-        None => print!("{}", response.csr.as_str()),
+        None => crate::render::print_data(response.csr.as_str()),
     }
     eprintln!("Key:        {key_id} ({})", record.key_type);
     eprintln!("Public key: {}", record.public_key);

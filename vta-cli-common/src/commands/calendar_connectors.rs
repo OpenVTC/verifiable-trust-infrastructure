@@ -211,7 +211,9 @@ pub(crate) fn read_secret(
     prompt: &str,
 ) -> Result<zeroize::Zeroizing<String>, Box<dyn std::error::Error>> {
     let s = zeroize::Zeroizing::new(if std::io::stdin().is_terminal() {
-        dialoguer::Password::new().with_prompt(prompt).interact()?
+        dialoguer::Password::new()
+            .with_prompt(crate::render::shown(prompt))
+            .interact()?
     } else {
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;

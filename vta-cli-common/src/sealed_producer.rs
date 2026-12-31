@@ -409,7 +409,9 @@ pub fn emit_sealed_output(
             eprintln!("Armored bundle written to {}", path.display());
         }
         None => {
-            println!("{}", sealed.armored);
+            for line in sealed.armored.lines() {
+                println!("{line}");
+            }
         }
     }
 

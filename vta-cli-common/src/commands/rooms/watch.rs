@@ -296,10 +296,7 @@ pub(super) fn print_live_signal(frame: &str, member: &str, host: &str, vta_did: 
         return;
     }
     if crate::render::is_json_output() {
-        println!(
-            "{}",
-            crate::render::json_for_terminal(&serde_json::to_string(&signal).unwrap_or_default())
-        );
+        crate::render::print_json_text(&serde_json::to_string(&signal).unwrap_or_default());
     } else {
         println!(
             "{}  room {} is at version {}",
@@ -402,9 +399,9 @@ pub(super) fn watch_reason(reason: &str, host_code: Option<&str>) -> String {
         }
         "hostRefused" => format!(
             "the host refused ({}); poll this room with `pnm rooms list --since-version`",
-            host_code.unwrap_or("no code")
+            inert_line(host_code.unwrap_or("no code"))
         ),
-        other => other.to_string(),
+        other => inert_line(other),
     }
 }
 
@@ -628,5 +625,17 @@ mod tests {
             forbidden_watch_address("did:key:zWatches", me, Some(vta), Some(m)),
             None
         );
+    }
+
+    #[test]
+    fn the_code_of_a_host_stays_in_its_place() {
+        let said = watch_reason("hostRefused", Some("x)\n\u{2713} Watching room\u{1b}[2J"));
+        assert!(
+            said.starts_with("the host refused (x) \u{2713} Watching room"),
+            "{said}"
+        );
+        for said in [said, watch_reason("later\nthan this", None)] {
+            assert!(!said.contains(['\n', '\u{1b}']), "{said}");
+        }
     }
 }

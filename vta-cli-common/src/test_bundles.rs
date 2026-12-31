@@ -409,6 +409,13 @@ pub async fn check_open(open: impl Fn(&OpenedArmored, bool, &str) -> (String, Op
 
     // A DID whose document cannot be checked offline. A did:scid signs as its did:webvh.
     let witnessed = Maker::webvh_witnessed().await;
+    // Named by its last entry, and not well formed.
+    let mut odd = webvh.clone();
+    let log = odd.log.as_mut().unwrap();
+    let at_last = log.trim_end().rfind('\n').map_or(0, |i| i + 1);
+    let mut last: Value = serde_json::from_str(&log[at_last..]).unwrap();
+    last["parameters"]["witness"] = json!({ "threshold": "1", "witnesses": [] });
+    log.replace_range(at_last.., &last.to_string());
     let scid = Maker {
         did: "did:scid:vh:1:QmA?src=vta.example".into(),
         ..webvh.clone()
@@ -420,7 +427,12 @@ pub async fn check_open(open: impl Fn(&OpenedArmored, bool, &str) -> (String, Op
     };
     let offline = "cannot be checked offline";
     let proofs = "this DID has witnesses; their proofs are not in the bundle";
-    for (vta, why) in [(&scid, offline), (&web, offline), (&witnessed, proofs)] {
+    for (vta, why) in [
+        (&scid, offline),
+        (&web, offline),
+        (&witnessed, proofs),
+        (&odd, proofs),
+    ] {
         let bundle = vta.bundle(&dir).await;
         let said = shows(&bundle, true, vta);
         at(&said, "VC and producer's signature NOT verified");

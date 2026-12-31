@@ -227,7 +227,8 @@ pub async fn cmd_webs_get(client: &VtaClient, did: &str, keri_cesr: bool) -> Cmd
         println!("  A rotation is staged; the next write completes it.");
     }
     if let Some(stream) = r.keri_cesr {
-        println!("\n{stream}");
+        println!();
+        crate::render::print_data(&format!("{stream}\n"));
     }
     Ok(())
 }

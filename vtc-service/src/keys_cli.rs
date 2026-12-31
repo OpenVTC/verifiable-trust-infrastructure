@@ -17,7 +17,7 @@
 //! Offline: run on a **stopped** daemon, which loads the bundle at boot.
 
 use std::path::{Path, PathBuf};
-use vti_common::terminal::shown;
+use vti_common::terminal::{OwnText, print_own, shown};
 
 use vta_sdk::sealed_transfer::{
     BootstrapRequest, SealedPayloadV1, armor, ed25519_seed_to_x25519_secret,
@@ -68,7 +68,7 @@ pub async fn run_request(config_path: Option<PathBuf>, out: Option<PathBuf>) -> 
     let json = serde_json::to_string_pretty(&request)?;
     match &out {
         Some(path) => std::fs::write(path, &json)?,
-        None => println!("{json}"),
+        None => print_own(&OwnText::json(&request)?),
     }
 
     let context = config.vta_context.as_deref().unwrap_or("<context>");

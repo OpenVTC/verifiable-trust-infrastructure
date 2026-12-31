@@ -400,8 +400,8 @@ pub async fn cmd_diff(
         name = shown(name)
     );
     println!("  {DIM}(\u{2212} stored, + local){RESET}");
-    for line in &differences {
-        println!("{line}");
+    for difference in &differences {
+        crate::render::print_own(difference);
     }
     Err(format!("{} field(s) differ", differences.len()).into())
 }
@@ -413,7 +413,7 @@ fn walk_json_diff(
     path: &str,
     remote: &serde_json::Value,
     local: &serde_json::Value,
-    out: &mut Vec<String>,
+    out: &mut Vec<crate::render::OwnText>,
 ) {
     use serde_json::Value;
     match (remote, local) {
@@ -429,13 +429,16 @@ fn walk_json_diff(
                 match (a.get(key), b.get(key)) {
                     (Some(av), Some(bv)) => walk_json_diff(&child_path, av, bv, out),
                     (Some(av), None) => {
-                        out.push(format!(
+                        out.push(crate::render::own_text!(
                             "  {RED}\u{2212}{RESET} {} = {av}",
                             shown(&child_path)
                         ));
                     }
                     (None, Some(bv)) => {
-                        out.push(format!("  {GREEN}+{RESET} {} = {bv}", shown(&child_path)));
+                        out.push(crate::render::own_text!(
+                            "  {GREEN}+{RESET} {} = {bv}",
+                            shown(&child_path)
+                        ));
                     }
                     (None, None) => unreachable!(),
                 }
@@ -444,7 +447,7 @@ fn walk_json_diff(
         (Value::Array(a), Value::Array(b)) => {
             if a.len() != b.len() {
                 let path = shown(path);
-                out.push(format!(
+                out.push(crate::render::own_text!(
                     "  {YELLOW}~{RESET} {path}: array length {} \u{2192} {}",
                     a.len(),
                     b.len()
@@ -458,7 +461,7 @@ fn walk_json_diff(
         (a, b) if a == b => {}
         (a, b) => {
             let path = shown(path);
-            out.push(format!(
+            out.push(crate::render::own_text!(
                 "  {RED}\u{2212}{RESET} {path} = {a}\n  {GREEN}+{RESET} {path} = {b}"
             ));
         }

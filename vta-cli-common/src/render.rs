@@ -214,14 +214,13 @@ pub fn is_json_output() -> bool {
 /// as a CLI error rather than a panic so the caller can render via
 /// `print_cli_error`.
 pub fn print_json<T: serde::Serialize>(value: &T) -> Result<(), serde_json::Error> {
-    let text = serde_json::to_string_pretty(value)?;
-    println!("{}", json_for_terminal(&text));
+    print_own(&OwnText::json(value)?);
     Ok(())
 }
 
 /// `value` as one line of JSON, for a stream of them.
 pub fn print_json_line(value: &serde_json::Value) {
-    println!("{}", json_for_terminal(&value.to_string()));
+    print_json_text(&value.to_string());
 }
 
 /// The same JSON with the characters serde writes raw and a terminal acts on (C1 controls,
@@ -418,6 +417,7 @@ fn in_rows(text: &str, width: usize) -> String {
 thread_local! {
     static HEARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `f` and return what it told, for a test of what a command shows.
@@ -437,18 +437,37 @@ pub fn overheard_at(width: usize, f: impl FnOnce()) -> String {
     text
 }
 
-fn heard(text: &str) -> bool {
-    heard_as_is(text) && heard_as_is("\n")
+/// Run `f` and return what it writes to stdout when that is a file: the text as it is. What goes to
+/// stderr is left out.
+#[doc(hidden)]
+pub fn saved(f: impl FnOnce()) -> String {
+    SAVED.set(true);
+    let text = overheard(f);
+    SAVED.set(false);
+    text
 }
 
-fn heard_as_is(text: &str) -> bool {
+fn heard(text: &str, stdout: bool) -> bool {
     HEARD.with(|h| match h.borrow_mut().as_mut() {
         Some(all) => {
-            all.push_str(text);
+            if stdout || !SAVED.get() {
+                all.push_str(text);
+            }
             true
         }
         None => false,
     })
+}
+
+/// Whether stdout, or stderr, is a terminal. What a test listens to is one, but for [`saved`].
+fn is_terminal(stdout: bool) -> bool {
+    if HEARD.with(|h| h.borrow().is_some()) {
+        !SAVED.get()
+    } else if stdout {
+        std::io::stdout().is_terminal()
+    } else {
+        std::io::stderr().is_terminal()
+    }
 }
 
 pub(crate) fn for_terminal(text: &str, terminal: bool) -> String {
@@ -462,45 +481,72 @@ pub(crate) fn for_terminal(text: &str, terminal: bool) -> String {
     }
 }
 
-/// Print one line to stdout: the body of [`tell!`](crate::tell).
+/// Print one line to stdout: the body of [`tell!`](crate::tell). A terminal gets it through
+/// [`clean`], in marked rows; a file or a pipe gets it as it is.
 pub fn tell_line(text: &str) {
-    let text = for_terminal(text, std::io::stdout().is_terminal());
-    if !heard(&text) {
-        println!("{text}");
-    }
+    write_stdout(&told(text, usize::MAX, is_terminal(true)));
 }
 
 /// Print one line to stderr: the body of [`tell_err!`](crate::tell_err).
 pub fn tell_err_line(text: &str) {
-    let text = for_terminal(text, std::io::stderr().is_terminal());
-    if !heard(&text) {
-        eprintln!("{text}");
-    }
+    write_stderr(&told(text, usize::MAX, is_terminal(false)));
+}
+
+/// The line of `tell!`: through [`finished_line`] if a value brought a line break.
+fn told(text: &str, own: usize, terminal: bool) -> String {
+    // A test that gives no width hears whole lines.
+    let rows = HEARD.with(|h| h.borrow().is_none());
+    let marked;
+    let mut out = if !terminal {
+        text.to_string()
+    } else if text.matches('\n').count() > own {
+        marked = finished_line(text, own);
+        for_terminal(&marked, rows)
+    } else {
+        for_terminal(text, rows)
+    };
+    out.push('\n');
+    out
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn told_out(text: &str, own: usize) -> String {
+    told(text, own, is_terminal(true))
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn told_err(text: &str, own: usize) -> String {
+    told(text, own, is_terminal(false))
 }
 
 /// `println!` for a line that may hold another party's text.
 #[macro_export]
 macro_rules! tell {
     () => { $crate::render::tell_line("") };
-    ($($arg:tt)*) => { $crate::render::tell_line(&format!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::render::write_stdout(&$crate::terminal_line!($crate::render::told_out; $($arg)*)) };
 }
 
 /// `eprintln!` for a line that may hold another party's text.
 #[macro_export]
 macro_rules! tell_err {
     () => { $crate::render::tell_err_line("") };
-    ($($arg:tt)*) => { $crate::render::tell_err_line(&format!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::render::write_stderr(&$crate::terminal_line!($crate::render::told_err; $($arg)*)) };
 }
 
 // ── Text from elsewhere ─────────────────────────────────────────────
 
-// Two layers. Every line both CLIs and this crate print goes through [`terminal_text`]: the crate
-// roots define `println!` and its kin that way, and deny clippy's `print_stdout` and
-// `print_stderr`. It works on a finished line, so it has to leave line breaks and this module's
-// own colours, and with those another party's text could still draw a line of its own ("✓
-// approved"). So a screen that someone decides on, and any listing of what others wrote, also
-// makes each value plain with [`shown`] or [`shown_json`] before it is put in a line, and a screen
-// that someone decides on is printed with `tell!`, which marks the rows a long line goes on in.
+// Two layers, both for a terminal alone: a file or a pipe gets the text as it is. Every line both
+// CLIs and this crate print goes through [`terminal_text`]: the crate roots define `println!` and
+// its kin that way, and deny clippy's `print_stdout` and `print_stderr`. It works on a finished
+// line, so it has to leave this module's own colours. A line break stays as it is where the format
+// string has it, and one that a value brought is marked ([`finished_line`]), so that a value does
+// not begin a line that looks like one of ours. Text of
+// several lines that a command puts together is an [`OwnText`], printed with [`print_own`]. A
+// screen that someone decides on, and any listing of what others wrote, also makes each value
+// plain with [`shown`] or [`shown_json`] before it is put in a line, and a screen that someone
+// decides on is printed with `tell!`, which marks the rows a long line goes on in.
 
 /// One value that another party chose, for a line of ours: every character a terminal acts on is
 /// escaped, line breaks and our own colours among them, and every one that shows nothing or looks
@@ -559,10 +605,25 @@ pub fn shown_json(value: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Write `data` to stdout: exactly as it is into a file or a pipe, through [`terminal_text`] on a
-/// terminal. For output that is itself the result (a DID log, a calendar file), where an escape
-/// would change what the next program reads.
+/// terminal, without a mark on its lines. For output that is itself the result and is copied as a
+/// whole (a certificate request, a DID log, a calendar file), and after which nothing of ours
+/// follows.
 pub fn print_data(data: &str) {
-    write_stdout(&data_text(data, std::io::stdout().is_terminal()));
+    write_stdout(&data_text(data, is_terminal(true)));
+}
+
+/// Print one line, or one text, of JSON that is already written: as it is into a file or a pipe,
+/// through [`json_for_terminal`] on a terminal.
+pub fn print_json_text(json: &str) {
+    let mut text = if is_terminal(true) {
+        json_for_terminal(json)
+    } else {
+        json.to_string()
+    };
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    write_stdout(&text);
 }
 
 fn data_text(data: &str, terminal: bool) -> String {
@@ -577,7 +638,7 @@ fn data_text(data: &str, terminal: bool) -> String {
 /// that another party chose may be in it unless it is already plain.
 #[allow(clippy::print_stdout)]
 pub fn write_stdout(text: &str) {
-    if !heard_as_is(text) {
+    if !heard(text, true) {
         ::std::print!("{text}");
     }
 }
@@ -585,66 +646,41 @@ pub fn write_stdout(text: &str) {
 /// [`write_stdout`] to stderr: a banner, a progress line that is written over.
 #[allow(clippy::print_stderr)]
 pub fn write_stderr(text: &str) {
-    if !heard_as_is(text) {
+    if !heard(text, false) {
         ::std::eprint!("{text}");
     }
 }
 
-/// How a line that reports an error begins. What follows is the error, in whatever words it has.
-const ERROR_HEADS: [&str; 8] = [
-    "Error: ",
-    "Setup failed: ",
-    "Export failed: ",
-    "Import failed: ",
-    "Discard failed: ",
-    "Invite failed: ",
-    "Approver invite failed: ",
-    "Emergency bootstrap failed: ",
-];
+pub use vti_common::own_text;
+pub use vti_common::terminal::{LogWriter, OwnText, finished_line};
 
 /// `text` with what would drive the terminal escaped (`\u{1b}`): control characters but
 /// newline and tab, and the characters that reorder or hide text. The two joiners and the selector
-/// that scripts and emoji are written with stay, and so do this module's own colours,
-/// which is what lets a finished line go through here with a server's words in it.
+/// that scripts and emoji are written with stay, and so do our own colours, which is what lets a
+/// finished line go through here with a server's words in it.
 ///
 /// An error may quote a server or a stored value at any length. After the words that a report of
 /// one begins with, no colour stays, and a further line begins with `|`, so that it does not pass
 /// for a line of the program.
+///
+/// The macros here use [`finished_line`], which also marks a line break that a value brings.
 #[must_use]
 pub fn terminal_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let error = ERROR_HEADS.iter().find(|head| text.starts_with(**head));
-    if let Some(head) = error {
-        out.push_str(head);
-        rest = &rest[head.len()..];
-    }
-    while let Some(c) = rest.chars().next() {
-        let ours = [BOLD, DIM, GREEN, RED, CYAN, YELLOW, RESET]
-            .into_iter()
-            .find(|a| rest.starts_with(a.code()));
-        if let Some(colour) = ours {
-            if error.is_none() {
-                out.push_str(colour.code());
-            }
-            rest = &rest[colour.code().len()..];
-            continue;
-        }
-        let plain = matches!(c, '\n' | '\t' | '\u{200c}' | '\u{200d}' | '\u{fe0f}');
-        if plain || !vta_sdk::untrusted_text::is_unsafe_display_char(c) {
-            out.push(c);
-        } else {
-            out.extend(c.escape_default());
-        }
-        rest = &rest[c.len_utf8()..];
-        if c == '\n' && error.is_some() && !rest.is_empty() {
-            out.push_str("  | ");
-        }
-    }
-    out
+    vti_common::terminal::line_text(text)
 }
 
-/// A finished line through [`terminal_text`], with its line break: the body of the `ln` macros.
+/// Print to stdout text of several lines that a command put together, and a line break if it
+/// does not end with one.
+pub fn print_own(text: &OwnText) {
+    write_stdout(&text.to_print(is_terminal(true)));
+}
+
+/// [`print_own`] to stderr.
+pub fn eprint_own(text: &OwnText) {
+    write_stderr(&text.to_print(is_terminal(false)));
+}
+
+/// A finished line through [`terminal_text`], with its line break.
 #[must_use]
 pub fn terminal_line(line: std::fmt::Arguments<'_>) -> String {
     let mut text = terminal_text(&line.to_string());
@@ -652,31 +688,59 @@ pub fn terminal_line(line: std::fmt::Arguments<'_>) -> String {
     text
 }
 
+/// What the macros print to stdout: see [`vti_common::terminal::on_stream`].
+#[doc(hidden)]
+#[must_use]
+pub fn on_stdout(text: &str, own: usize) -> String {
+    vti_common::terminal::on_stream(text, own, is_terminal(true))
+}
+
+/// [`on_stdout`] for stderr.
+#[doc(hidden)]
+#[must_use]
+pub fn on_stderr(text: &str, own: usize) -> String {
+    vti_common::terminal::on_stream(text, own, is_terminal(false))
+}
+
+/// [`on_stdout`] with its line break.
+#[doc(hidden)]
+#[must_use]
+pub fn line_on_stdout(text: &str, own: usize) -> String {
+    on_stdout(text, own) + "\n"
+}
+
+/// [`on_stderr`] with its line break.
+#[doc(hidden)]
+#[must_use]
+pub fn line_on_stderr(text: &str, own: usize) -> String {
+    on_stderr(text, own) + "\n"
+}
+
 /// [`std::println`] through [`terminal_text`], for output that carries what a server or
 /// another person wrote.
 #[macro_export]
 macro_rules! terminal_println {
     () => { $crate::render::write_stdout("\n") };
-    ($($arg:tt)*) => { $crate::render::write_stdout(&$crate::render::terminal_line(::std::format_args!($($arg)*))) };
+    ($($arg:tt)*) => { $crate::render::write_stdout(&$crate::terminal_line!($crate::render::line_on_stdout; $($arg)*)) };
 }
 
 /// [`std::print`] through [`terminal_text`]; see [`terminal_println`].
 #[macro_export]
 macro_rules! terminal_print {
-    ($($arg:tt)*) => { $crate::render::write_stdout(&$crate::render::terminal_text(&::std::format!($($arg)*))) };
+    ($($arg:tt)*) => { $crate::render::write_stdout(&$crate::terminal_line!($crate::render::on_stdout; $($arg)*)) };
 }
 
 /// [`std::eprint`] through [`terminal_text`]; see [`terminal_println`].
 #[macro_export]
 macro_rules! terminal_eprint {
-    ($($arg:tt)*) => { $crate::render::write_stderr(&$crate::render::terminal_text(&::std::format!($($arg)*))) };
+    ($($arg:tt)*) => { $crate::render::write_stderr(&$crate::terminal_line!($crate::render::on_stderr; $($arg)*)) };
 }
 
 /// [`std::eprintln`] through [`terminal_text`]; see [`terminal_println`].
 #[macro_export]
 macro_rules! terminal_eprintln {
     () => { $crate::render::write_stderr("\n") };
-    ($($arg:tt)*) => { $crate::render::write_stderr(&$crate::render::terminal_line(::std::format_args!($($arg)*))) };
+    ($($arg:tt)*) => { $crate::render::write_stderr(&$crate::terminal_line!($crate::render::line_on_stderr; $($arg)*)) };
 }
 
 // ── Error reporting ─────────────────────────────────────────────────
@@ -689,22 +753,41 @@ macro_rules! terminal_eprintln {
 /// chain for anything else, so unknown failures still get their underlying
 /// cause surfaced.
 ///
-/// Printed through [`terminal_text`] and [`clean`]: an error often quotes what a server answered.
+/// A terminal gets it through [`terminal_text`] and [`clean`]: an error often quotes what a server
+/// answered.
 ///
 /// Call this from the top-level CLI match instead of `eprintln!("Error:
 /// {e}")` — the raw form loses auth/network context that operators need
 /// to fix things themselves.
 pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
-    eprint!("{}", clean(&terminal_text(&cli_error_text(err))));
+    let terminal = is_terminal(false);
+    let text = error_text(err, terminal);
+    write_stderr(&if terminal {
+        clean(&terminal_text(&text))
+    } else {
+        text
+    });
+}
+
+/// [`error_text`] for a terminal.
+#[cfg(test)]
+pub(crate) fn cli_error_text(err: &(dyn std::error::Error + 'static)) -> String {
+    error_text(err, true)
 }
 
 /// What [`print_cli_error`] prints, before [`terminal_text`].
-pub(crate) fn cli_error_text(err: &(dyn std::error::Error + 'static)) -> String {
+fn error_text(err: &(dyn std::error::Error + 'static), terminal: bool) -> String {
     let mut out = String::new();
     macro_rules! line {
         ($($arg:tt)*) => {{
             // A line break in it is one of the error's words: it does not start a line of ours.
-            out.push_str(&format!($($arg)*).trim_end().replace('\n', "\n  | "));
+            let line = format!($($arg)*);
+            let line = line.trim_end();
+            out.push_str(&if terminal {
+                vti_common::terminal::error_line(line)
+            } else {
+                line.to_string()
+            });
             out.push('\n');
         }};
     }
@@ -1390,6 +1473,95 @@ mod rate_limit_render_tests {
         );
         let error: Box<dyn std::error::Error> = "a\nb".into();
         assert!(super::cli_error_text(error.as_ref()).ends_with("Error: a\n  | b\n"));
+    }
+
+    /// Whatever a server answers, the lines of a report begin with our words or the mark.
+    #[test]
+    fn every_kind_of_error_keeps_its_words_apart() {
+        use super::terminal_text;
+        use vta_sdk::error::VtaError;
+        let words = "no\n\u{2713} Done\r\n  Error: x\u{85}z\u{b}";
+        let said = || words.to_string();
+        let rejected = |code: &str, details| VtaError::Rejected {
+            code: code.into(),
+            message: said(),
+            details,
+        };
+        let details = serde_json::json!({ "safeSequence": words });
+        let errors: Vec<Box<dyn std::error::Error>> = vec![
+            Box::new(VtaError::Auth(said())),
+            Box::new(VtaError::Forbidden(said())),
+            Box::new(VtaError::NotFound(said())),
+            Box::new(VtaError::Conflict(said())),
+            Box::new(VtaError::Conflict(
+                serde_json::json!({ "message": words }).to_string(),
+            )),
+            Box::new(VtaError::Gone(said())),
+            Box::new(VtaError::Validation(said())),
+            Box::new(VtaError::Server {
+                status: 500,
+                body: said(),
+            }),
+            Box::new(VtaError::UnsupportedTransport(said())),
+            Box::new(VtaError::DidcommTransport(said())),
+            Box::new(VtaError::DidcommRemote {
+                code: said(),
+                comment: said(),
+            }),
+            Box::new(VtaError::Protocol(said())),
+            Box::new(rejected(words, None)),
+            Box::new(rejected("x:heldElsewhere", Some(details))),
+            words.into(),
+            format!("ctx: {}", VtaError::Validation(said())).into(),
+        ];
+        for error in &errors {
+            let text = terminal_text(&super::cli_error_text(error.as_ref()));
+            assert!(!text.contains(['\r', '\u{85}', '\u{b}']), "{text:?}");
+            for line in text.lines() {
+                let own = line.trim_start_matches([' ', '\u{1b}']);
+                let theirs = own.starts_with('\u{2713}') || own.starts_with("Error:");
+                assert!(!theirs, "{error:?}: {text}");
+            }
+        }
+        let padded = format!("no{}\u{2713} Done", " ".repeat(200));
+        let text = super::cli_error_text(&VtaError::Validation(padded));
+        assert!(!text.contains(&" ".repeat(17)), "{text:?}");
+    }
+
+    #[test]
+    fn a_file_gets_what_is_printed_as_it_is() {
+        use super::saved;
+        let value = "a\r\n\u{1b}[32m\u{2713} b\u{202e}\t";
+        assert_eq!(
+            saved(|| {
+                crate::terminal_println!("x: {value}");
+                crate::terminal_print!("{value}|");
+                crate::tell!("{value}");
+                super::print_data(value);
+                super::tell_line(value);
+                super::print_own(&super::own_text!("\ny: {value}\n"));
+                super::print_json_text("\"\u{9b}\"");
+                crate::terminal_eprintln!("{value}");
+            }),
+            format!("x: {value}\n{value}|{value}\n{value}{value}\n\ny: {value}\n\"\u{9b}\"\n")
+        );
+        let error = vta_sdk::error::VtaError::Validation(value.into());
+        let text = super::error_text(&error, false);
+        assert!(text.contains(value.trim_end()), "{text:?}");
+    }
+
+    #[test]
+    fn a_printed_line_marks_what_a_value_brings() {
+        use super::{GREEN, RESET, overheard};
+        let code = "x)\n\u{2713} Watching room";
+        assert_eq!(
+            overheard(|| crate::tell!("{GREEN}refused{RESET} ({code})\nnext")),
+            "refused (x)\n  | \u{2713} Watching room)\n  | next\n"
+        );
+        assert_eq!(
+            overheard(|| crate::tell!("{GREEN}refused{RESET} (x)\nnext")),
+            format!("{GREEN}refused{RESET} (x)\nnext\n")
+        );
     }
 
     use std::time::{Duration, SystemTime};

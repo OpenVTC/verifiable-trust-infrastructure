@@ -1730,13 +1730,12 @@ async fn revoke_previous_offline(
     previous: &[(String, Option<String>)],
 ) {
     for (did, _) in previous {
-        let fix = format!("Revoke it with:\n  vta acl delete {did}");
         let written = match vti_common::acl::get_acl_entry_with_bytes(&state.acl_ks, did).await {
             Ok(Some((_, bytes))) => bytes,
             Ok(None) => continue,
             Err(e) => {
                 eprintln!(
-                    "Could not read the earlier admin entry for {did} ({e}). {fix}",
+                    "Could not read the earlier admin entry for {did} ({e}). Revoke it with:\n  vta acl delete {did}",
                     e = vti_common::terminal::shown(&e.to_string())
                 );
                 continue;
@@ -1744,7 +1743,7 @@ async fn revoke_previous_offline(
         };
         if let Err(e) = undo_created_entry(&state.acl_ks, did, written).await {
             eprintln!(
-                "Could not revoke the earlier admin entry for {did} ({e}). {fix}",
+                "Could not revoke the earlier admin entry for {did} ({e}). Revoke it with:\n  vta acl delete {did}",
                 e = vti_common::terminal::shown(&e.to_string())
             );
             continue;
@@ -1769,7 +1768,7 @@ async fn revoke_previous_offline(
         match cs.persist().await {
             Ok(()) => eprintln!("Revoked the earlier admin entry for {did}."),
             Err(e) => eprintln!(
-                "The revocation of {did} was not persisted ({e}). {fix}",
+                "The revocation of {did} was not persisted ({e}). Revoke it with:\n  vta acl delete {did}",
                 e = vti_common::terminal::shown(&e.to_string())
             ),
         }
@@ -1787,13 +1786,9 @@ async fn withdraw_unissued_admin_entry(
     admin_did: &str,
     written: Vec<u8>,
 ) {
-    let fix = format!(
-        "Its key was never handed out, so nobody can use it. Remove it with:\n\n  \
-         vta acl delete {admin_did}"
-    );
     if let Err(e) = undo_created_entry(&state.acl_ks, admin_did, written).await {
         eprintln!(
-            "The admin entry for {admin_did} could not be removed ({e}). {fix}",
+            "The admin entry for {admin_did} could not be removed ({e}). Its key was never handed out, so nobody can use it. Remove it with:\n\n  vta acl delete {admin_did}",
             e = vti_common::terminal::shown(&e.to_string())
         );
         return;
@@ -1818,7 +1813,7 @@ async fn withdraw_unissued_admin_entry(
         Ok(()) => eprintln!("Removed the admin entry for {admin_did}; nothing was left behind."),
         Err(e) => {
             eprintln!(
-                "The removal of {admin_did}'s admin entry was not persisted ({e}). {fix}",
+                "The removal of {admin_did}'s admin entry was not persisted ({e}). Its key was never handed out, so nobody can use it. Remove it with:\n\n  vta acl delete {admin_did}",
                 e = vti_common::terminal::shown(&e.to_string())
             )
         }

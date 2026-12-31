@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use vta_cli_common::render::{BOLD, DIM, GREEN, RESET, YELLOW, print_json_line};
+use vta_cli_common::render::{BOLD, DIM, GREEN, RESET, YELLOW, print_json_line, shown};
 use vta_sdk::trust_task_sign::{HolderKey, build_unsigned, sign_in_place_with};
 
 use crate::vtc::VtcTarget;
@@ -303,8 +303,8 @@ async fn once(
                     .unwrap_or_default();
                 println!(
                     "{DIM}{}{RESET}  {}{count}",
-                    p["observedAt"].as_str().unwrap_or_default(),
-                    p["topic"].as_str().unwrap_or_default()
+                    shown(p["observedAt"].as_str().unwrap_or_default()),
+                    shown(p["topic"].as_str().unwrap_or_default())
                 );
             }
         }

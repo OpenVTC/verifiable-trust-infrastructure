@@ -504,7 +504,8 @@ pub fn confirm_publish(body: &UpdateDidWebvhBody, no_confirm: bool) -> Result<()
 
     let go = dialoguer::Confirm::new()
         .with_prompt(format!(
-            "Publish a new LogEntry with these changes ({summary})?"
+            "Publish a new LogEntry with these changes ({})?",
+            crate::render::shown(&summary)
         ))
         .default(false)
         .interact()

@@ -1,4 +1,5 @@
 use crate::render::shown;
+use crate::render::{OwnText, own_text, print_own};
 use ratatui::{
     layout::Constraint,
     style::{Color, Modifier, Style},
@@ -262,31 +263,40 @@ pub fn format_attestation_grants(role: &str, grants: &[String]) -> String {
     }
 }
 
-/// An entry's grants for display, as [`format_attestation_grants`], with each
-/// grant the VTA marked as having no writing entry — never honoured
-/// (VTI-ACL-112) — named, and the two commands that restore it: stating a
-/// grant the entry already holds keeps it unchanged, so it is removed and then
-/// granted again. A grant whose writer lapsed later is not marked by the VTA;
-/// `vta/dids/attest` is what refuses it.
-pub fn format_entry_attestation_grants(entry: &AclEntryResponse) -> String {
-    let base = format_attestation_grants(&entry.role, entry.attestation_grants());
-    let unbound = entry.unbound_attestation_grants();
-    if unbound.is_empty() {
-        return base;
-    }
+/// Each grant of an entry that the VTA marked as having no writing entry, never honoured
+/// (VTI-ACL-112), and the two commands that restore it: stating a grant the entry already holds
+/// keeps it unchanged, so it is removed and then granted again. A grant whose writer lapsed later
+/// is not marked by the VTA; `vta/dids/attest` is what refuses it.
+fn unhonoured_grants(entry: &AclEntryResponse) -> OwnText {
     let bin = crate::render::bin_name();
-    let mut out = base;
-    for did in unbound {
-        out.push_str(&format!(
-            "\n    NOT HONOURED: the grant for {did} has no writing entry (VTI-ACL-112). An \
+    let subject = shown(&entry.did);
+    let mut out = OwnText::default();
+    for did in &entry.unbound_attestation_grants() {
+        out.add(&own_text!(
+            "    NOT HONOURED: the grant for {did} has no writing entry (VTI-ACL-112). An \
              administrator holding sign-attestation for it restores it in two writes:\n      \
              {bin} acl update {subject} --remove-attestation-grant {did}\n      \
              {bin} acl update {subject} --attestation-grant {did}   (name every other grant \
-             the entry keeps too)",
-            subject = entry.did
+             the entry keeps too)\n",
+            did = shown(did)
         ));
     }
     out
+}
+
+/// An entry's grants under `label`, and what [`unhonoured_grants`] says of them.
+fn print_attestation_grants(label: &str, entry: &AclEntryResponse) {
+    println!(
+        "{label}{}",
+        shown(&format_attestation_grants(
+            &entry.role,
+            entry.attestation_grants()
+        ))
+    );
+    let unhonoured = unhonoured_grants(entry);
+    if !unhonoured.is_empty() {
+        print_own(&unhonoured);
+    }
 }
 
 /// A refusal of a write that carried `sign-attestation` grants, with the
@@ -495,7 +505,10 @@ pub async fn cmd_acl_list(
                 fields.push(("Approve", a));
             }
             if !entry.attestation_grants().is_empty() {
-                fields.push(("Attestation", format_entry_attestation_grants(entry)));
+                fields.push((
+                    "Attestation",
+                    format_attestation_grants(&entry.role, entry.attestation_grants()),
+                ));
             }
             if let Some(rooms) = format_rooms(entry) {
                 fields.push(("Rooms", rooms));
@@ -505,6 +518,11 @@ pub async fn cmd_acl_list(
             }
             fields.push(("Created By", book.render_inline(&entry.created_by)));
             print_full_entry_owned(&fields);
+            let unhonoured = unhonoured_grants(entry);
+            if !unhonoured.is_empty() {
+                print_own(&unhonoured);
+                println!();
+            }
         }
         return Ok(());
     }
@@ -608,16 +626,13 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
         shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(keys) = format_allowed_keys(entry.allowed_keys.as_deref()) {
-        println!("Allowed keys:     {keys}");
+        println!("Allowed keys:     {keys}", keys = shown(&keys));
     }
     println!(
         "Capabilities:     {}",
         shown(&format_capabilities(&entry.role, &entry.capabilities()))
     );
-    println!(
-        "Attestation:      {}",
-        shown(&format_entry_attestation_grants(&entry))
-    );
+    print_attestation_grants("Attestation:      ", &entry);
     println!(
         "Purposes:         {}",
         shown(&format_purposes(entry.purposes()))
@@ -630,10 +645,10 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     println!("Created At:       {}", entry.created_at);
     println!("Created By:       {}", shown(&entry.created_by));
     if let Some(rooms) = format_rooms(&entry) {
-        println!("Rooms:            {rooms}");
+        println!("Rooms:            {rooms}", rooms = shown(&rooms));
     }
     if let Some(cap) = format_leaf_lifetime(&entry) {
-        println!("Leaf lifetime:    at most {cap}");
+        println!("Leaf lifetime:    at most {cap}", cap = shown(&cap));
     }
     match entry.claim_by() {
         Ok(Some(secs)) => println!(
@@ -739,7 +754,7 @@ pub async fn cmd_acl_create(
         shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(keys) = format_allowed_keys(entry.allowed_keys.as_deref()) {
-        println!("  Allowed keys: {keys}");
+        println!("  Allowed keys: {keys}", keys = shown(&keys));
     }
     // Echoed from the entry the VTA stored, so an operator sees the narrowing
     // that actually took effect rather than the one they asked for — and shown
@@ -754,10 +769,7 @@ pub async fn cmd_acl_create(
         shown(&format_purposes(entry.purposes()))
     );
     if !grants_echo.is_empty() || !entry.attestation_grants().is_empty() {
-        println!(
-            "  Attestation: {}",
-            shown(&format_entry_attestation_grants(&entry))
-        );
+        print_attestation_grants("  Attestation: ", &entry);
     }
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
@@ -950,7 +962,7 @@ pub async fn cmd_acl_update(
             Some([]) => "(none — may invoke the signing oracle on no keys)".to_string(),
             Some(keys) => format!("keys [{}]", keys.join(", ")),
         };
-        println!("  Allowed keys: {rendered}");
+        println!("  Allowed keys: {rendered}", rendered = shown(&rendered));
     }
     // Echo the scope only when this call set it, so "unchanged" is visibly
     // different from "set to confer nothing".
@@ -960,7 +972,7 @@ pub async fn cmd_acl_update(
             ApproveScope::All => "all contexts".to_string(),
             ApproveScope::Contexts(cs) => format!("contexts [{}]", cs.join(", ")),
         };
-        println!("  Approve:  {rendered}");
+        println!("  Approve:  {rendered}", rendered = shown(&rendered));
     }
     // Echoed from the entry the VTA returned, not from the flags: a narrowing
     // an operator cannot read back is one they cannot verify, and the whole
@@ -972,17 +984,14 @@ pub async fn cmd_acl_update(
         } else {
             held.join(", ")
         };
-        println!("  Capabilities: {rendered}");
+        println!("  Capabilities: {rendered}", rendered = shown(&rendered));
     }
     if purposes.is_some() {
         println!("  Purposes: {}", shown(&format_purposes(entry.purposes())));
     }
     // Read back from the entry the VTA returned, like the capabilities.
     if attestation_grants.is_some() {
-        println!(
-            "  Attestation: {}",
-            shown(&format_entry_attestation_grants(&entry))
-        );
+        print_attestation_grants("  Attestation: ", &entry);
     }
     Ok(())
 }

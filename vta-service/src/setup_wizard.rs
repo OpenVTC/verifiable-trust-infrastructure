@@ -36,7 +36,7 @@ pub(crate) fn prompt_webvh_url(label: &str) -> Result<WebVHURL, Box<dyn std::err
 
     loop {
         let raw: String = Input::new()
-            .with_prompt(format!("{label} DID URL"))
+            .with_prompt(format!("{} DID URL", vti_common::terminal::shown(label)))
             .default("http://localhost:8000/".into())
             .interact_text()?;
 

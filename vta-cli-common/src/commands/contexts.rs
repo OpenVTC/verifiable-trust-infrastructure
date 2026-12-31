@@ -674,7 +674,7 @@ pub async fn cmd_context_delete(
             orphans.len()
         );
         for line in &orphans {
-            eprintln!("  - {line}");
+            eprintln!("  - {line}", line = shown(line));
         }
     }
     super::keys::warn_secrets_left(&left);
@@ -1383,7 +1383,8 @@ pub async fn cmd_context_reprovision(
             eprintln!(
                 "Could not read the ACL of context '{id}' ({e}); no earlier entry is offered \
                  for revocation.",
-                id = shown(id)
+                id = shown(id),
+                e = shown(&e.to_string())
             );
             Vec::new()
         }
@@ -1635,7 +1636,8 @@ async fn revoke_previous(
             Err(e) => eprintln!(
                 "Could not revoke the earlier admin entry for {did} ({e}). Revoke it with:\n  \
                  {bin} acl delete {did}",
-                did = shown(did)
+                did = shown(did),
+                e = shown(&e.to_string())
             ),
         }
     }
@@ -1659,7 +1661,8 @@ async fn pick_admin_credential(
             // so none is offered.
             eprintln!(
                 "Could not read the ACL of context '{id}' ({e}).",
-                id = shown(id)
+                id = shown(id),
+                e = shown(&e.to_string())
             );
             std::collections::HashSet::new()
         }
@@ -1745,7 +1748,8 @@ async fn undo_unissued_admin_entry(client: &VtaClient, admin_did: &str) {
             "The admin entry for {admin_did} could not be removed ({e}). Its bundle was never \
              handed out. Remove it with:\n\n  {} acl delete {admin_did}",
             crate::render::bin_name(),
-            admin_did = shown(admin_did)
+            admin_did = shown(admin_did),
+            e = shown(&e.to_string())
         ),
     }
 }

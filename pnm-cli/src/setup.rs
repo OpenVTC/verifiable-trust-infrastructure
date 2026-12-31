@@ -34,9 +34,8 @@ fn emit_json(slug: &str, admin_did: &str, state: &'static str) -> io::Result<()>
         state,
     })
     .expect("SetupOutput serializes");
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{line}")?;
-    stdout.flush()
+    vta_cli_common::render::print_json_text(&line);
+    std::io::Write::flush(&mut std::io::stdout())
 }
 
 // ── Interactive entry point ─────────────────────────────────────────
@@ -120,8 +119,9 @@ async fn start_non_tee_setup_interactive(
             ];
             let choice = Select::new()
                 .with_prompt(format!(
-                    "A pending setup already exists for '{slug}':\n  Admin DID: {existing_did}\n\
-                     Choose"
+                    "A pending setup already exists for '{}':\n  Admin DID: {}\nChoose",
+                    vta_cli_common::render::shown(&slug),
+                    vta_cli_common::render::shown(&existing_did)
                 ))
                 .items(prompt_choices)
                 .default(0)

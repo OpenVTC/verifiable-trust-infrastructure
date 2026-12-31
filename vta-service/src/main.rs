@@ -2212,7 +2212,7 @@ async fn main() {
                     None => setup_wizard::run_setup_wizard(cli.config).await,
                 };
                 if let Err(e) = result {
-                    eprintln!("Setup failed: {e}");
+                    vti_common::terminal::report_failure(&format!("Setup failed: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2477,7 +2477,7 @@ async fn main() {
                     scid_also_known_as,
                 };
                 if let Err(e) = did_webvh::run_create_did_webvh(args).await {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2510,7 +2510,7 @@ async fn main() {
                     admin,
                 };
                 if let Err(e) = did_peer::run_create_did_peer(args).await {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -3108,7 +3108,7 @@ async fn main() {
             let mut config = match AppConfig::load(cli.config) {
                 Ok(config) => config,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     eprintln!();
                     eprintln!("To set up a new VTA instance, run:");
                     eprintln!("  vta setup");
@@ -3382,7 +3382,7 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
         }
     };
     if let Err(e) = result {
-        eprintln!("Error: {e}");
+        vti_common::terminal::report_failure(&format!("Error: {e}"));
         std::process::exit(1);
     }
 }

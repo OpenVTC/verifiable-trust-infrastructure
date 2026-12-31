@@ -52,10 +52,12 @@ use vta_sdk::provision_client::{
 
 use vti_common::config::StoreConfig;
 use vti_common::error::AppError;
+use vti_common::own_text;
 use vti_common::setup::secrets_prompt::{
     BackendResolvers, SecretsBackendChoice, SecretsPromptError,
 };
 use vti_common::store::Store;
+use vti_common::terminal::{OwnText, print_own};
 use vti_common::terminal::{one_word, shown_short};
 use vti_secrets::setup::SetupPrompter;
 
@@ -1937,9 +1939,11 @@ async fn prompt_webvh_domain(
 fn prompt_hosted_path(method: IdentityMethod, server_id: &str) -> Result<Option<String>, AppError> {
     let (explanation, prompt) = hosted_path_text(method, &shown_short(server_id));
     println!();
-    println!("{explanation}");
+    for line in explanation.lines() {
+        println!("{line}");
+    }
     let raw: String = Input::new()
-        .with_prompt(prompt)
+        .with_prompt(vti_common::terminal::shown(prompt))
         .default(String::new())
         .allow_empty(true)
         .validate_with(|s: &String| check_hosted_path(method, s))
@@ -2050,7 +2054,7 @@ fn aws_resolver() -> Result<(String, Option<String>), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -2106,7 +2110,7 @@ fn gcp_resolver() -> Result<(String, String), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -2169,7 +2173,7 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -3263,11 +3267,16 @@ impl OperatorMessages for VtcHostMessages {
         // form failed against a fresh VTA where the target context
         // hadn't been created yet — the VTA returned "context not
         // found" and the wizard hung.
-        format!(
-            "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
-             --admin-did {setup_did} --admin-claim-by 1h"
-        )
+        context_command(context_id, setup_did).to_string()
     }
+}
+
+/// [`OperatorMessages::pnm_admin_command_hint`] of the VTC, as text of this program.
+fn context_command(context_id: &str, setup_did: &str) -> OwnText {
+    own_text!(
+        "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
+         --admin-did {setup_did} --admin-claim-by 1h"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3503,15 +3512,12 @@ fn intro_banner() {
 fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey, needs_super_admin: bool) {
     println!();
     println!("\x1b[1;33m── Operator action required ──\x1b[0m");
-    print!(
-        "{}",
-        acl_step_text(
-            &inputs.context,
-            &inputs.vta_did,
-            &setup_key.did,
-            needs_super_admin
-        )
-    );
+    print_own(&acl_step_text(
+        &inputs.context,
+        &inputs.vta_did,
+        &setup_key.did,
+        needs_super_admin,
+    ));
 }
 
 /// What the wizard says first about a level-2 VTA, before any grant: the
@@ -3530,68 +3536,71 @@ const LEVEL_TWO_VTA_NOTE: [&str; 3] = [
 /// which needs `sign-attestation` for it — a super-admin's — so a grant
 /// scoped to the context can never pass: print the super-admin form, no
 /// `--contexts`, with why and the level-1 alternative.
-fn acl_step_text(context: &str, vta_did: &str, setup_did: &str, needs_super_admin: bool) -> String {
-    use std::fmt::Write as _;
+fn acl_step_text(
+    context: &str,
+    vta_did: &str,
+    setup_did: &str,
+    needs_super_admin: bool,
+) -> OwnText {
     use vta_sdk::provision_client::grant;
 
-    let mut out = String::new();
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Authorize this ephemeral DID at the VTA before continuing:"
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "  DID:      {setup_did}");
-    let _ = writeln!(out, "  Context:  {context}");
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Run on a machine with PNM admin access to the VTA ({vta_did}):"
-    );
-    let _ = writeln!(out);
+    let mut out = OwnText::default();
+    out.add(&own_text!("\n"));
+    out.add(&own_text!(
+        "Authorize this ephemeral DID at the VTA before continuing:\n"
+    ));
+    out.add(&own_text!("\n"));
+    out.add(&own_text!("  DID:      {setup_did}\n"));
+    out.add(&own_text!("  Context:  {context}\n"));
+    out.add(&own_text!("\n"));
+    out.add(&own_text!(
+        "Run on a machine with PNM admin access to the VTA ({vta_did}):\n"
+    ));
+    out.add(&own_text!("\n"));
     if needs_super_admin {
         // Said first, before any command (#3382 review, L4): the operator must
         // not be walked into a super-admin grant without hearing why.
         for line in LEVEL_TWO_VTA_NOTE {
-            let _ = writeln!(out, "  {line}");
+            out.add(&own_text!("  {line}\n"));
         }
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "  The ephemeral DID therefore needs a super-admin grant (no --contexts)."
-        );
-        let _ = writeln!(out, "  Create the context if it does not exist yet:");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  pnm contexts create --id {context} --name \"VTC\"");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  then grant the ephemeral DID:");
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "  {}",
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  The ephemeral DID therefore needs a super-admin grant (no --contexts).\n"
+        ));
+        out.add(&own_text!(
+            "  Create the context if it does not exist yet:\n"
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  pnm contexts create --id {context} --name \"VTC\"\n"
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!("  then grant the ephemeral DID:\n"));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  {}\n",
             grant::super_admin_grant_command(setup_did, true, false)
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(out, "  Why: {}.", grant::SUPER_ADMIN_GRANT_WHY);
-        let _ = writeln!(out, "  {}", grant::SUPER_ADMIN_GRANT_RISK);
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!("  Why: {}.\n", grant::SUPER_ADMIN_GRANT_WHY));
+        out.add(&own_text!("  {}\n", grant::SUPER_ADMIN_GRANT_RISK));
     } else {
-        let _ = writeln!(
-            out,
-            "  {}",
-            VtcHostMessages.pnm_admin_command_hint(context, setup_did)
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "  If the context already exists, grant admin access to the ephemeral DID instead:"
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "  pnm acl create --did {setup_did} \\\n    --role admin --contexts {context} --claim-by 1h"
-        );
+        out.add(&own_text!("  "));
+        out.add(&context_command(context, setup_did));
+        out.add(&own_text!(
+            "
+"
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  If the context already exists, grant admin access to the ephemeral DID instead:\n"
+        ));
+        out.add(&own_text!("\n"));
+        out.add(&own_text!(
+            "  pnm acl create --did {setup_did} \\\n    --role admin --contexts {context} --claim-by 1h\n"
+        ));
     }
-    let _ = writeln!(out);
+    out.add(&own_text!("\n"));
     out
 }
 
@@ -5141,5 +5150,27 @@ mod key_assurance_tests {
                 if reason.contains("no") && command.starts_with("pnm acl create")),
             "{refused:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod copied_command_tests {
+    #[test]
+    fn the_commands_of_the_setup_can_be_copied() {
+        let command = super::context_command("vtc", "did:key:z6MkSetup");
+        assert!(
+            command.contains("\\\n  --admin-did did:key:z6MkSetup"),
+            "{command}"
+        );
+        vti_common::terminal::commands_can_be_copied(&command.to_print(true));
+        for needs_super_admin in [false, true] {
+            let text = super::acl_step_text(
+                "vtc",
+                "did:web:vta.example",
+                "did:key:z6MkSetup",
+                needs_super_admin,
+            );
+            vti_common::terminal::commands_can_be_copied(&text.to_print(true));
+        }
     }
 }

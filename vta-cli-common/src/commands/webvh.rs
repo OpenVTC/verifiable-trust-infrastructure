@@ -14,6 +14,7 @@ use crate::render::{
     CYAN, DIM, GREEN, RESET, YELLOW, is_full_display, print_full_entry_owned,
     print_full_list_title, print_widget, shown, shown_json, shown_short,
 };
+use crate::render::{eprint_own, own_text};
 
 pub async fn cmd_webvh_server_add(
     client: &VtaClient,
@@ -1054,7 +1055,10 @@ pub async fn cmd_did_upgrade(
 /// then hand `e` back for the usual rendering.
 fn suggest_holder_break(e: VtaError, acknowledged: bool, command: &str) -> VtaError {
     if let Some(fix) = super::did_raise::holder_break_fix(&e, acknowledged, command) {
-        eprintln!("{YELLOW}{fix}{RESET}");
+        let mut text = own_text!("{YELLOW}");
+        text.add(&fix);
+        text.add(&own_text!("{RESET}"));
+        eprint_own(&text);
     }
     e
 }
@@ -1334,7 +1338,7 @@ pub async fn cmd_webvh_did_create_presented(
     if let Some(ref log_entry) = result.log_entry {
         println!();
         println!("Log Entry (did.jsonl):");
-        println!("{}", crate::render::json_for_terminal(log_entry));
+        crate::render::print_json_text(log_entry);
         println!();
         for line in hosting_guidance(result.is_serverless(), result.server_id.as_deref()) {
             println!("{line}");
