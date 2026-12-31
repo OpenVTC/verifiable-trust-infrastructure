@@ -54,7 +54,7 @@ def command(env, members):
 def workspace():
     out = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"],
-        capture_output=True, text=True, check=True,
+        stdout=subprocess.PIPE, text=True, check=True,
     ).stdout
     return {p["name"]: set(p["features"]) for p in json.loads(out)["packages"]}
 

@@ -457,7 +457,7 @@ fn arrival_transport() -> DisableTransport {
 /// What a build without DIDComm answers where a task is about that transport.
 #[cfg(not(feature = "didcomm"))]
 fn no_didcomm() -> AppError {
-    AppError::Validation("this VTA is built without DIDComm".into())
+    AppError::Conflict("this VTA is built without DIDComm".into())
 }
 
 /// `config.url`, or a validation refusal naming the member that is missing.
