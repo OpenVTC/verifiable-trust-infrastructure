@@ -414,7 +414,7 @@ impl HcpClient {
                 &self.vta_did,
                 handed_over,
                 now,
-                resolver,
+                &resolver,
             )
         };
         match target {
