@@ -25,6 +25,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::render::{BOLD, GREEN, RESET, YELLOW, shown};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::sealed_transfer::verify::{
     VerifiedAssertion, verify_producer_assertion_v2_with_pubkey,
@@ -874,6 +875,158 @@ fn check_anchor(
     }
 
     Ok(())
+}
+
+/// Check a `TemplateBootstrap` bundle against the VTA DID that the operator pinned, and say in this
+/// program's words what vouches for it: its authorization VC, the producer's signature over this
+/// request, and the out-of-band digest.
+///
+/// The VC and the signature are judged by the VTA's document as its DID gives it
+/// ([`verify_template_bootstrap`](vta_sdk::provision_integration::template_verify::verify_template_bootstrap)).
+/// What cannot be checked that way needs the digest. Without the digest nothing is called verified.
+///
+/// # Errors
+/// The payload is of another kind, the VC or the signature does not verify, the bundle was made by
+/// another DID than the pinned one, it carries a TEE attestation instead, or something could not be
+/// checked and the digest was not checked either.
+pub fn check_template_bundle(
+    opened: &OpenedArmored,
+    pinned_vta_did: &str,
+    digest_checked: bool,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
+
+    let good = |text: &str| format!("{BOLD}{GREEN}✓ {text}{RESET}");
+    let warning = |text: &str| format!("{BOLD}{YELLOW}⚠ {text}{RESET}");
+    let SealedPayloadV1::TemplateBootstrap(payload) = &opened.payload else {
+        return Err("this sealed payload is not a TemplateBootstrap".into());
+    };
+    let named = &payload.config.vta_trust.vta_did;
+    if named != pinned_vta_did {
+        return Err(format!("the bundle is of the VTA {named}, not of {pinned_vta_did}").into());
+    }
+    let producer = &opened.producer;
+    let signed = match &producer.proof {
+        AssertionProof::DidSigned(proof) => Some(proof),
+        AssertionProof::PinnedOnly => None,
+        AssertionProof::Attested(_) => {
+            return Err(
+                "the bundle carries a TEE attestation, which this command does not verify".into(),
+            );
+        }
+    };
+    // A did:scid VTA signs under the did:webvh its log is named for.
+    let scid = pinned_vta_did.starts_with("did:scid:");
+    if signed.is_some() && producer.producer_did != pinned_vta_did && !scid {
+        return Err(format!(
+            "the bundle is signed by {}, not by the expected VTA {pinned_vta_did}",
+            producer.producer_did
+        )
+        .into());
+    }
+
+    let method = pinned_vta_did.split(':').nth(1).unwrap_or_default();
+    let log = payload.config.vta_trust.vta_did_log.as_deref();
+    let witnessed = method == "webvh" && log.is_some_and(names_witnesses);
+    let checkable = matches!(method, "webvh" | "key") && !witnessed;
+    let open = if checkable {
+        // The VTA's document, as its DID gives it.
+        let verified = verify_template_bootstrap(
+            (**payload).clone(),
+            pinned_vta_did,
+            std::time::Duration::from_secs(5 * 60),
+        )?;
+        let document = &verified.vta_trust().vta_did_document;
+        match signed {
+            None => Some("The bundle holds no signature of its producer".to_string()),
+            Some(proof) => {
+                match signing_key(pinned_vta_did, document, &proof.verification_method) {
+                    Ok(key) => {
+                        opened.verify_producer(Some(&key))?;
+                        None
+                    }
+                    Err(why) => Some(format!("Producer's signature NOT checked: {}", shown(&why))),
+                }
+            }
+        }
+    } else if witnessed {
+        Some(
+            "VC and producer's signature NOT verified: this DID has witnesses; their proofs are \
+             not in the bundle"
+                .to_string(),
+        )
+    } else {
+        Some(format!(
+            "VC and producer's signature NOT verified: the DID document of a did:{} cannot be \
+             checked offline",
+            shown(method)
+        ))
+    };
+    let Some(open) = open else {
+        if digest_checked {
+            return Ok(vec![
+                good("VC verified against pinned VTA DID"),
+                good("Producer's signature verified: made by that VTA"),
+            ]);
+        }
+        let mut said = vec![
+            warning("Digest NOT checked — do not rely on this bundle before you have checked it."),
+            "  Its VC and its producer's signature fit the pinned VTA DID.".into(),
+        ];
+        if method == "webvh" {
+            said.push("  They were checked with the DID log in the bundle, which can be an".into());
+            said.push("  old one: a key that the VTA has replaced since would pass.".into());
+        }
+        return Ok(said);
+    };
+    if !digest_checked {
+        return Err(format!(
+            "{open}, and the digest was not checked: nothing shows that {pinned_vta_did} made \
+             this bundle. Run the command again with --expect-digest"
+        )
+        .into());
+    }
+    let mut said = vec![warning(&open)];
+    if checkable {
+        said.push(good("VC verified against pinned VTA DID"));
+    }
+    said.push("  Only the digest vouches for who made the bundle.".into());
+    Ok(said)
+}
+
+/// Whether an entry of a `did:webvh` log names witnesses. Their proofs are kept beside the log and
+/// are not in a bundle, so such a log cannot be checked offline.
+fn names_witnesses(log: &str) -> bool {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|entry| {
+            let witness = &entry["parameters"]["witness"];
+            witness
+                .as_object()
+                .map_or(!witness.is_null(), |w| !w.is_empty())
+        })
+}
+
+/// The key that the VTA `did` signs bundles with, by its DID `document`, if the signature names it as
+/// `method`. The error is why the signature cannot be checked.
+fn signing_key(did: &str, document: &serde_json::Value, method: &str) -> Result<[u8; 32], String> {
+    use vta_sdk::node_keys::{NodeKeyIds, ed25519_public_key};
+
+    let id = match did.strip_prefix("did:key:") {
+        // The DID gives one key. A VTA signs bundles with another, which it does not give.
+        Some(multikey) => format!("{did}#{multikey}"),
+        None => NodeKeyIds::for_sending(did, document)
+            .map_err(|e| e.to_string())?
+            .sealed_transfer
+            .ok_or("the VTA's DID document lists no sealed-transfer key")?,
+    };
+    if method != id {
+        return Err(format!(
+            "it names the key {method}, and the VTA's DID gives {id}"
+        ));
+    }
+    ed25519_public_key(did, document, &id)
+        .ok_or_else(|| format!("the VTA's DID document gives no Ed25519 key for {id}"))
 }
 
 /// A [`ContextAdminGrantBundle`](vta_sdk::context_provision::ContextAdminGrantBundle)

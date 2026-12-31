@@ -48,6 +48,8 @@ pub mod sealed_producer;
 pub mod secret_input;
 pub mod secure_file;
 #[cfg(any(test, feature = "test-support"))]
+pub mod test_bundles;
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 // Instants as the CLIs show them (local time) and read them (`--from`).
 pub mod time_fmt;
