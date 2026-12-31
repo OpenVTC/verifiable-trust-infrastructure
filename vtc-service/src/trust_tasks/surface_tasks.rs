@@ -1008,29 +1008,33 @@ async fn handle_accepts_register(
                 format!("vetting: {e}"),
             );
         }
-        if let Some(wanted) = crate::schemas::accepts::excess_statements(vetting) {
-            return declared(
-                &doc,
-                ACCEPTS_REGISTER_ERR_INVALID_VETTING,
-                format!(
-                    "vetting: minStatements asks for {wanted} statements, and one submission \
-                     carries at most {} credentials, so nobody could meet it",
-                    crate::join::MAX_CREDENTIALS_PER_PRESENTATION
-                ),
-            );
-        }
     }
     if let Some(reason) = unsupported_requirement(state, &criterion) {
         return declared(&doc, ACCEPTS_REGISTER_ERR_UNSUPPORTED_REQUIREMENT, reason);
+    }
+    let stored = match crate::schemas::get_accepts(&state.schemas_ks, &criterion.id).await {
+        Ok(c) => c,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    // A replacement keeps the hidden vetting of the stored criterion, whose
+    // proof carries no statement: only without it does the number bind.
+    if stored.as_ref().is_none_or(|c| c.hidden_vetting.is_none())
+        && let Some(wanted) = criterion.unmeetable_statements()
+    {
+        return declared(
+            &doc,
+            ACCEPTS_REGISTER_ERR_INVALID_VETTING,
+            format!(
+                "vetting: minStatements asks for {wanted} statements, and one submission carries \
+                 at most {} credentials, so nobody could meet it",
+                crate::join::MAX_CREDENTIALS_PER_PRESENTATION
+            ),
+        );
     }
     // VTI-APV-023: a criterion that differs from the one stored under its id —
     // a new one, or any requirement changed — takes the requester's bound
     // gesture and the other `vtc.surface.admin` holders' consent. Last, so a
     // criterion the checks above refuse asks nobody for anything.
-    let stored = match crate::schemas::get_accepts(&state.schemas_ks, &criterion.id).await {
-        Ok(c) => c,
-        Err(e) => return app_error_to_reject(&doc, &e),
-    };
     if !criterion.id.is_empty()
         && stored.as_ref().map(stated_requirements) != Some(stated_requirements(&criterion))
     {

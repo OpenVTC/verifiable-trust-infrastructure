@@ -1166,6 +1166,9 @@ async fn saving_a_criterion_keeps_its_hidden_vetting_until_it_stops_asking_for_v
         hidden_in_manifest(&manifest),
         "an edit kept hidden vetting: {manifest}"
     );
+    // Its proof carries no statement, so the number asked for has no upper limit here.
+    let (status, body) = register(&tv, &mut gesturer, &a, &b, criterion(33)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     // The criterion stops asking for vetting: nothing left for the parameters to qualify.
     let (status, body) = register(

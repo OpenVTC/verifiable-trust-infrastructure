@@ -407,9 +407,10 @@ const DURATION_NAMES = {
 /**
  * Every problem with a `vetting` requirements object, as sentences an admin can
  * act on; empty when the daemon would accept it (bar the endorsement-type
- * registration only the daemon can check).
+ * registration only the daemon can check). With `hiddenVetting` on, the proof
+ * carries no statements, so their number has no upper limit.
  */
-export function validateRequirements(value: unknown): string[] {
+export function validateRequirements(value: unknown, hiddenVetting = false): string[] {
   if (!isObject(value)) {
     return ["The vetting requirements must be an object."];
   }
@@ -440,7 +441,7 @@ export function validateRequirements(value: unknown): string[] {
         ? "Require at least 1 statement. A criterion that needs no vetting should have no vetting requirements."
         : "Set minStatements to a whole number of at least 1.",
     );
-  } else if (v.minStatements > MAX_STATEMENTS) {
+  } else if (!hiddenVetting && v.minStatements > MAX_STATEMENTS) {
     problems.push(
       `Require at most ${MAX_STATEMENTS} statements. An application carries at most ${MAX_STATEMENTS} credentials, so nobody can present ${v.minStatements}.`,
     );
@@ -925,6 +926,7 @@ export interface CriterionProblems {
 export function criterionProblems(
   draft: CriterionDraft,
   existingIds: readonly string[] = [],
+  hiddenVetting = false,
 ): CriterionProblems {
   const problems: CriterionProblems = { requirements: [] };
   const id = draft.id.trim();
@@ -962,7 +964,10 @@ export function criterionProblems(
   }
 
   if (draft.vets) {
-    problems.requirements = validateRequirements(draftToRequirements(draft.requirements));
+    problems.requirements = validateRequirements(
+      draftToRequirements(draft.requirements),
+      hiddenVetting,
+    );
   }
   return problems;
 }

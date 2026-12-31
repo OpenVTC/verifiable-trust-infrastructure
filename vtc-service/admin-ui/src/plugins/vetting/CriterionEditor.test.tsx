@@ -186,15 +186,21 @@ describe("CriterionEditor", () => {
       acceptedMethods: ["inPerson"],
       eligibleVetters: { role: "vetter" },
     };
-    const editor = (minStatements: number) => (
+    const editor = (hiddenVetting: boolean) => (
       <CriterionEditor
-        criterion={stored({ ...vetting, minStatements })}
+        criterion={stored(vetting)}
         existingIds={["kernel-developer"]}
         statementTypes={TYPES}
+        hiddenVetting={hiddenVetting}
         onDone={() => {}}
       />
     );
-    renderWithProviders(editor(33));
+    // A hidden-vetting proof carries no statements: the number does not bind.
+    const hidden = renderWithProviders(editor(true));
+    expect(screen.queryByText(/nobody can present/)).toBeNull();
+    hidden.unmount();
+
+    renderWithProviders(editor(false));
     expect(screen.getByText(/nobody can present 33/)).toBeTruthy();
     const save = screen.getByRole("button", { name: "Save criterion" }) as HTMLButtonElement;
     expect(save.disabled).toBe(true);

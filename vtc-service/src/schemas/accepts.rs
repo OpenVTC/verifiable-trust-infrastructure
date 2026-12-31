@@ -396,7 +396,7 @@ fn check_trusted_authorities(
 
 /// `vetting.minStatements`, where it is more than the credentials one
 /// submission may carry.
-pub(crate) fn excess_statements(vetting: &VettingRequirements) -> Option<u64> {
+fn excess_statements(vetting: &VettingRequirements) -> Option<u64> {
     let wanted = u64::from(vetting.min_statements);
     (wanted > crate::join::MAX_CREDENTIALS_PER_PRESENTATION as u64).then_some(wanted)
 }

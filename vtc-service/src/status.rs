@@ -222,6 +222,11 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
             eprintln!();
             eprintln!("  {YELLOW}Note:{RESET} The VTC daemon is running and holds the data store.");
             eprintln!("        Stop the VTC service and re-run `vtc status` for full diagnostics.");
+            eprintln!(
+                "        Only then can it name join criteria that nobody can meet (more than {} \
+                 vetting statements).",
+                crate::join::MAX_CREDENTIALS_PER_PRESENTATION
+            );
             eprintln!();
             return Ok(());
         }
