@@ -890,7 +890,7 @@ async fn vti_vot_067_a_group_with_fewer_members_than_the_floor_is_said_to_be() {
     let (tv, me) = credential_community(InProcessBox::new()).await;
     let chair = admin(&tv).await;
     let alice = member(&tv).await;
-    let group = super::group_of_one(&tv, &alice).await;
+    let group = super::group_of(&tv, &[&alice]).await;
     let m = credential_manifest("offsite", &me.did, &group.did);
     let (status, doc) = create_0_6(&tv, &chair, m).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
