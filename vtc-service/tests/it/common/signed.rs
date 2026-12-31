@@ -117,7 +117,8 @@ pub async fn post(vtc: &TestVtc, doc: &Value) -> (StatusCode, Value) {
     req.extensions_mut()
         .insert(axum::extract::ConnectInfo(peer));
     // As a task of its own, so that the service runs on the stack its runtime gives a task and not
-    // below the test's own frames, which can be large.
+    // below the test's own frames, which can be large. Dropping this future does not stop the
+    // request.
     let answer = tokio::spawn(vtc.router.clone().oneshot(req));
     let res = answer.await.expect("the service answers").unwrap();
     let status = res.status();
