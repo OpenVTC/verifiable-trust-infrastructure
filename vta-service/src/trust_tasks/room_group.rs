@@ -794,7 +794,9 @@ impl MemberSendError {
 }
 
 /// [`send_as_member`], keeping the host's failures apart from this agent's, so a task that
-/// declares `hostUnreachable` / `hostRefused` can say which.
+/// declares `hostUnreachable` / `hostRefused` can say which. The caller is asked about again
+/// once the host has answered: what is done with the answer (opened, stored, handed back)
+/// is done for them.
 pub(super) async fn send_as_member_typed(
     state: &AppState,
     auth: &AuthClaims,
@@ -810,7 +812,7 @@ pub(super) async fn send_as_member_typed(
     let document = crate::operations::room_act::sign_as(state, auth, &member.did, document)
         .await
         .map_err(MemberSendError::Local)?;
-    crate::operations::room_host::send_signed_room_task_typed(
+    let answer = crate::operations::room_host::send_signed_room_task_typed(
         &state.room_groups_ks,
         &member.member,
         &crate::operations::outbound::Outbound::for_caller(state, resolver, auth),
@@ -819,7 +821,11 @@ pub(super) async fn send_as_member_typed(
         &format!("{task}#response"),
     )
     .await
-    .map_err(MemberSendError::Host)
+    .map_err(MemberSendError::Host)?;
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(MemberSendError::Local)?;
+    Ok(answer)
 }
 
 /// A failed send as the task's declared `hostUnreachable` / `hostRefused` (`rooms/keys/read`

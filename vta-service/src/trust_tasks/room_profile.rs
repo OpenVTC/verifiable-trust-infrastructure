@@ -683,7 +683,10 @@ pub(super) async fn handle_read(
         let sp =
             Speaker::for_caller(state, auth, &resolver, &room_id, &host, named.as_deref()).await?;
         let sealed = sp.sealed().await?;
-        resolve(&sp, sealed, WALK_BOUND).await
+        let read = resolve(&sp, sealed, WALK_BOUND).await?;
+        // The host answered meanwhile.
+        crate::auth::standing::recheck(auth).await?;
+        Ok(read)
     }
     .await;
     let (resolution, verification) = match outcome {
