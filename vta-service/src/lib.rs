@@ -13,6 +13,9 @@
 // it in and took it over, on a path that does not pass through the pushes.
 #![recursion_limit = "256"]
 
+#[macro_use]
+mod print_macros;
+
 // Re-exported so front-end binaries (e.g. `vta-enclave`, which only depends
 // on this crate) can install the rustls aws-lc-rs CryptoProvider at startup
 // without taking a direct `vta-sdk` dependency.

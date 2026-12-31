@@ -1,3 +1,6 @@
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable

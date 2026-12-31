@@ -15,6 +15,7 @@
 //! The pnm session's own `did:key` is also offered: its key is already this
 //! client's (VTI-CLT-002), so using it exports nothing.
 
+use crate::bootstrap::shown;
 use affinidi_messaging_mediator_admin::{
     AddressBook, ConsoleError, Identity, IdentityChoice, IdentitySource, MediatorConsole,
 };
@@ -81,7 +82,7 @@ pub(crate) async fn run(
                 .unwrap_or_else(|| "unknown".into());
             println!("{target}");
             println!("  account {hash}");
-            println!("  at      {}", console.mediator_did());
+            println!("  at      {}", shown(console.mediator_did()));
             println!("  is now  {recorded}");
             if recorded != grant_role_wire(role) {
                 return Err(format!(
@@ -148,7 +149,7 @@ async fn connect(
 ) -> Result<MediatorConsole, Box<dyn std::error::Error>> {
     let mut identity = source.load(choice).await?;
     identity.mediator_did = mediator.map(str::to_string);
-    eprintln!("connecting to the mediator as {} …", identity.alias);
+    eprintln!("connecting to the mediator as {} …", shown(&identity.alias));
     match MediatorConsole::connect(identity.clone()).await {
         // No mediator given and none in the DID document: fall back to the
         // mediator this pnm is configured with.

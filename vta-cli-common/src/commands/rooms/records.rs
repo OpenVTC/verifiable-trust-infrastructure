@@ -4,7 +4,6 @@
 use super::*;
 // What a host, a community or another member wrote is in what is printed here, so none of
 // it goes to the terminal as it came. JSON goes out through `render::print_json`.
-use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 /// `rooms list` — the room's records, metadata only, read as the member.
 pub async fn cmd_rooms_list(

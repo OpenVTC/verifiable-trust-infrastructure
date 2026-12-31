@@ -12,6 +12,7 @@
 
 use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
+use vtc_client::election_disclosure::plain as shown;
 use vti_specs::vta::webs::dids;
 
 use crate::render::{is_json_output, print_json};
@@ -120,18 +121,22 @@ async fn cmd_webs_create_0_2(client: &VtaClient, args: &CreateArgs, class: &str)
         return Ok(());
     }
     println!("did:webs created (alpha):");
-    println!("  DID:            {}", *r.did);
+    println!("  DID:            {}", shown(&r.did));
     println!("  Class:          {}", r.did_class);
-    println!("  Context:        {}", r.context_id);
-    println!("  Hosted at:      {}", r.keri_cesr_url);
-    println!("  Signing key:    {}", r.signing_key_id);
-    println!("  Key agreement:  {}", r.key_agreement_key_id);
-    println!("  Version:        {}", *r.version_id);
+    println!("  Context:        {}", shown(&r.context_id));
+    println!("  Hosted at:      {}", shown(&r.keri_cesr_url));
+    println!("  Signing key:    {}", shown(&r.signing_key_id));
+    println!("  Key agreement:  {}", shown(&r.key_agreement_key_id));
+    println!("  Version:        {}", shown(&r.version_id));
     if !r.service_ids.is_empty() {
-        println!("  Services:       {}", r.service_ids.join(", "));
+        println!("  Services:       {}", shown(&r.service_ids.join(", ")));
     }
     if let (Some(t), Some(scope)) = (&r.template, &r.template_scope) {
-        println!("  Template:       {t} ({scope})");
+        println!(
+            "  Template:       {t} ({scope})",
+            t = shown(t),
+            scope = shown(scope)
+        );
     }
     if r.did_class.to_string() == "service" {
         println!(
@@ -183,14 +188,14 @@ async fn cmd_webs_create_0_1(client: &VtaClient, args: CreateArgs) -> CmdResult 
         return Ok(());
     }
     println!("did:webs created (alpha):");
-    println!("  DID:            {}", *r.did);
-    println!("  Context:        {}", r.context_id);
-    println!("  Hosted at:      {}", r.keri_cesr_url);
-    println!("  Signing key:    {}", r.signing_key_id);
-    println!("  Key agreement:  {}", r.key_agreement_key_id);
-    println!("  Version:        {}", *r.version_id);
+    println!("  DID:            {}", shown(&r.did));
+    println!("  Context:        {}", shown(&r.context_id));
+    println!("  Hosted at:      {}", shown(&r.keri_cesr_url));
+    println!("  Signing key:    {}", shown(&r.signing_key_id));
+    println!("  Key agreement:  {}", shown(&r.key_agreement_key_id));
+    println!("  Version:        {}", shown(&r.version_id));
     if !r.service_ids.is_empty() {
-        println!("  Services:       {}", r.service_ids.join(", "));
+        println!("  Services:       {}", shown(&r.service_ids.join(", ")));
     }
     Ok(())
 }
@@ -206,13 +211,13 @@ pub async fn cmd_webs_get(client: &VtaClient, did: &str, keri_cesr: bool) -> Cmd
     let rec = serde_json::to_value(&r.record)?;
     let field = |k: &str| rec.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     println!("did:webs:");
-    println!("  DID:            {}", field("did"));
-    println!("  Context:        {}", field("contextId"));
-    println!("  Server:         {}", field("serverId"));
-    println!("  Hosted at:      {}", field("keriCesrUrl"));
-    println!("  Version:        {}", field("versionId"));
-    println!("  Signing key:    {}", field("signingKeyId"));
-    println!("  Key agreement:  {}", field("keyAgreementKeyId"));
+    println!("  DID:            {}", shown(&field("did")));
+    println!("  Context:        {}", shown(&field("contextId")));
+    println!("  Server:         {}", shown(&field("serverId")));
+    println!("  Hosted at:      {}", shown(&field("keriCesrUrl")));
+    println!("  Version:        {}", shown(&field("versionId")));
+    println!("  Signing key:    {}", shown(&field("signingKeyId")));
+    println!("  Key agreement:  {}", shown(&field("keyAgreementKeyId")));
     let deactivated = rec.get("deactivated").and_then(Value::as_bool) == Some(true);
     println!(
         "  Deactivated:    {}",
@@ -301,11 +306,11 @@ pub async fn cmd_webs_update(client: &VtaClient, args: UpdateArgs) -> CmdResult 
                 .collect()
         })
         .unwrap_or_default();
-    println!("did:webs updated: {}", r.did);
-    println!("  Replaced:       {}", replaced.join(", "));
-    println!("  Version:        {}", *r.version_id);
-    println!("  Key agreement:  {}", r.key_agreement_key_id);
-    println!("  Services:       {}", r.service_ids.join(", "));
+    println!("did:webs updated: {}", shown(&r.did));
+    println!("  Replaced:       {}", shown(&replaced.join(", ")));
+    println!("  Version:        {}", shown(&r.version_id));
+    println!("  Key agreement:  {}", shown(&r.key_agreement_key_id));
+    println!("  Services:       {}", shown(&r.service_ids.join(", ")));
     Ok(())
 }
 
@@ -364,11 +369,11 @@ pub async fn cmd_webs_rotate(
         } else {
             ""
         },
-        r.did
+        shown(&r.did)
     );
-    println!("  Signing key:    {}", r.signing_key_id);
-    println!("  Retired:        {}", r.retired_key_id);
-    println!("  Version:        {}", *r.version_id);
+    println!("  Signing key:    {}", shown(&r.signing_key_id));
+    println!("  Retired:        {}", shown(&r.retired_key_id));
+    println!("  Version:        {}", shown(&r.version_id));
     Ok(())
 }
 
@@ -388,14 +393,17 @@ pub async fn cmd_webs_delete(
         return Ok(());
     }
     if r.newly_deactivated {
-        println!("did:webs deactivated for good: {}", r.did);
+        println!("did:webs deactivated for good: {}", shown(&r.did));
     } else {
-        println!("did:webs was already deactivated: {}", r.did);
+        println!("did:webs was already deactivated: {}", shown(&r.did));
     }
     if r.slot_removed {
         println!("  Its slot was removed from the hosting server.");
     } else if let Some(e) = r.host_cleanup_error {
-        println!("  The hosting server did not remove its slot: {e}");
+        println!(
+            "  The hosting server did not remove its slot: {e}",
+            e = vtc_client::election_disclosure::plain(&e.to_string())
+        );
         println!("  Run the same delete again to retry the removal.");
     }
     Ok(())

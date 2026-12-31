@@ -12,6 +12,7 @@
 //! entry to the host itself.
 
 use std::path::{Path, PathBuf};
+use vtc_client::election_disclosure::plain as shown;
 
 use clap::Subcommand;
 use vta_cli_common::render::{BOLD, DIM, GREEN, RESET};
@@ -127,10 +128,10 @@ async fn cmd_install(
     })?;
     let record = &response.record;
     println!("{GREEN}DID log installed.{RESET}");
-    println!("  {BOLD}DID{RESET}        {did}");
+    println!("  {BOLD}DID{RESET}        {did}", did = shown(&did));
     println!("  {BOLD}Entries{RESET}    {}", record.version_count);
     if let Some(url) = &record.did_url {
-        println!("  {BOLD}Served at{RESET}  {url}");
+        println!("  {BOLD}Served at{RESET}  {url}", url = shown(url));
     }
     println!(
         "  {DIM}Served now, with no restart. Resolvers see the new version as their cache \

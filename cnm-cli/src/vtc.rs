@@ -315,7 +315,10 @@ async fn connect_with_identity(
     }
     if try_didcomm && let Some(m) = &didcomm {
         if !failed.is_empty() {
-            eprintln!("warning: {}; using DIDComm via {m}", failed.join("; "));
+            eprintln!(
+                "warning: {}; using DIDComm via {m}",
+                vtc_client::election_disclosure::plain(&failed.join("; "))
+            );
         }
         match VtcClient::connect_didcomm(did, key, &target.did, m, Some(&target.base)).await {
             Ok(c) => return Ok(connected(c)),

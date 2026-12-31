@@ -426,8 +426,8 @@ pub async fn run_setup_from_file(file_path: PathBuf, single_admin: bool) -> Resu
 /// + claim code are the actionable outputs.
 fn print_setup_summary_terse(outcome: &SetupOutcome) {
     println!("VTC setup complete.");
-    println!("vtc_did={}", outcome.vtc_did);
-    println!("admin_did={}", outcome.admin_did);
+    println!("vtc_did={}", crate::acl_cli::shown(&outcome.vtc_did));
+    println!("admin_did={}", crate::acl_cli::shown(&outcome.admin_did));
     println!("config_path={}", outcome.config_path.display());
     println!("data_dir={}", outcome.data_dir.display());
     println!("install_url={}", outcome.install_url);

@@ -122,7 +122,10 @@ async fn prompt_vta_did(label: &str) -> Result<(String, String), Box<dyn std::er
 
     eprintln!("Resolving DID...");
     let url = resolve_vta_url(&did).await?;
-    eprintln!("  REST endpoint: {url}");
+    eprintln!(
+        "  REST endpoint: {url}",
+        url = vtc_client::election_disclosure::plain(&url)
+    );
     Ok((did, url))
 }
 
@@ -192,7 +195,7 @@ pub async fn run_setup_wizard() -> CliResult {
     save_config(&config)?;
 
     eprintln!();
-    eprintln!("\x1b[1;32mSetup complete!\x1b[0m");
+    eprintln!("\x1b[1m\x1b[32mSetup complete!\x1b[0m");
     let path = crate::config::config_path()?;
     eprintln!("  Config saved to: {}", path.display());
     if let Some(d) = &config.default_community {
@@ -348,7 +351,7 @@ async fn authenticate_and_report(
     // leaves the pending state intact for `continue`.
     save_config(config)?;
     let rotated = result?;
-    eprintln!("\x1b[1;32mPersonal VTA ready.\x1b[0m cnm now authenticates as {rotated}");
+    eprintln!("\x1b[1m\x1b[32mPersonal VTA ready.\x1b[0m cnm now authenticates as {rotated}");
     eprintln!("  (the temporary DID's ACL entry was replaced and removed)");
     Ok(())
 }
@@ -506,7 +509,7 @@ pub async fn continue_community(
         onboard::continue_community(&mut config, &store, slug, vtc_did, vta_did, url).await?;
     save_config(&config)?;
     let did = &confirmed.did;
-    eprintln!("\x1b[1;32mCommunity '{slug}' ready.\x1b[0m cnm authenticates to it as {did}.");
+    eprintln!("\x1b[1m\x1b[32mCommunity '{slug}' ready.\x1b[0m cnm authenticates to it as {did}.");
     report_rotation(slug, &confirmed.rotation);
     onboard::emit_json(slug, did, "complete")?;
     Ok(())
@@ -518,10 +521,14 @@ fn report_rotation(slug: &str, rotation: &onboard::Rotation) {
         onboard::Rotation::Rotated { from, .. } => {
             eprintln!("  Rotated off the granted key: {from} no longer has standing at the VTC.")
         }
-        onboard::Rotation::Skipped(why) => eprintln!("  Not rotated: {why}."),
+        onboard::Rotation::Skipped(why) => eprintln!(
+            "  Not rotated: {why}.",
+            why = vtc_client::election_disclosure::plain(&why.to_string())
+        ),
         onboard::Rotation::Failed(why) => eprintln!(
             "\x1b[33m  The key was not rotated, and the granted one is still in use:\x1b[0m \
-             {why}\n  Retry with: cnm community rotate {slug}"
+             {why}\n  Retry with: cnm community rotate {slug}",
+            why = vtc_client::election_disclosure::plain(&why.to_string())
         ),
     }
 }
@@ -533,7 +540,7 @@ pub async fn rotate_community(slug: &str, vtc_did: Option<&str>, url: Option<&st
     let store = auth::store();
     let (from, to) = onboard::rotate_community(&config, &store, slug, vtc_did, url).await?;
     eprintln!(
-        "\x1b[1;32mCommunity '{slug}' rotated.\x1b[0m cnm authenticates to it as {to}; {from} \
+        "\x1b[1m\x1b[32mCommunity '{slug}' rotated.\x1b[0m cnm authenticates to it as {to}; {from} \
          no longer has standing at the VTC."
     );
     onboard::emit_json(slug, &to, "rotated")?;
@@ -632,8 +639,8 @@ async fn community_step_interactive(config: &mut CnmConfig, store: &SessionStore
                 onboard::continue_community(config, store, &community_slug, None, None, None)
                     .await?;
             eprintln!(
-                "\x1b[1;32mCommunity '{community_slug}' ready\x1b[0m as {}.",
-                confirmed.did
+                "\x1b[1m\x1b[32mCommunity '{community_slug}' ready\x1b[0m as {}.",
+                vtc_client::election_disclosure::plain(&confirmed.did)
             );
             report_rotation(&community_slug, &confirmed.rotation);
             Ok(())
@@ -674,7 +681,11 @@ async fn generate_from_personal(config: &mut CnmConfig, name: &str, slug: &str) 
     let ctx_req = CreateContextRequest::new(&context_slug, &context_name)
         .description(format!("Community admin identity for {name}"));
     match personal_client.create_context(ctx_req).await {
-        Ok(ctx) => eprintln!("  Context created: {} ({})", ctx.id, ctx.base_path),
+        Ok(ctx) => eprintln!(
+            "  Context created: {} ({})",
+            vtc_client::election_disclosure::plain(&ctx.id),
+            vtc_client::election_disclosure::plain(&ctx.base_path)
+        ),
         Err(ref e) if matches!(e, vta_sdk::error::VtaError::Conflict(_)) => {
             eprintln!("  Context '{context_slug}' already exists, reusing it.");
         }
@@ -701,7 +712,7 @@ async fn generate_from_personal(config: &mut CnmConfig, name: &str, slug: &str) 
     )?;
 
     eprintln!();
-    eprintln!("\x1b[1;32mGenerated community admin DID:\x1b[0m {admin_did}");
+    eprintln!("\x1b[1m\x1b[32mGenerated community admin DID:\x1b[0m {admin_did}");
     eprintln!();
     eprintln!("Share this DID with the community administrator.");
     eprintln!("They will run:");
@@ -786,7 +797,7 @@ pub async fn bootstrap_community_session(
     )?;
 
     eprintln!();
-    eprintln!("\x1b[1;32mBootstrapped community session with new DID:\x1b[0m {admin_did}");
+    eprintln!("\x1b[1m\x1b[32mBootstrapped community session with new DID:\x1b[0m {admin_did}");
     eprintln!();
     eprintln!("This is a NEW DID. You must grant it access on the community VTA:");
     eprintln!("  vta import-did --did {admin_did} --role admin");

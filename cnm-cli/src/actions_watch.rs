@@ -260,10 +260,7 @@ async fn once(
                     Duration::from_secs(p["heartbeatSeconds"].as_u64().unwrap_or(60).clamp(5, 60));
                 *since = p["resumeToken"].as_str().map(str::to_string);
                 if as_json {
-                    println!(
-                        "{}",
-                        json!({ "live": true, "topics": p["topics"], "resumed": p["resumed"] })
-                    );
+                    println!("{}", vta_cli_common::render::json_for_terminal(&json!({ "live": true, "topics": p["topics"], "resumed": p["resumed"] }).to_string()));
                 } else {
                     let names: Vec<&str> = p["topics"]
                         .as_array()
@@ -291,10 +288,7 @@ async fn once(
                 .map(str::to_string)
                 .or(since.take());
             if as_json {
-                println!(
-                    "{}",
-                    json!({ "topic": p["topic"], "observedAt": p["observedAt"], "count": p.get("count") })
-                );
+                println!("{}", vta_cli_common::render::json_for_terminal(&json!({ "topic": p["topic"], "observedAt": p["observedAt"], "count": p.get("count") }).to_string()));
             } else {
                 let count = p
                     .get("count")

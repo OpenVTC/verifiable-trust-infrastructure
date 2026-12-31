@@ -6,6 +6,7 @@ use ratatui::{
 };
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::key_management::revoke::{KeySecretLeft, secrets_left_ext};
+use vtc_client::election_disclosure::plain as shown;
 
 use crate::render::{is_full_display, print_full_entry, print_full_list_title, print_widget};
 
@@ -111,13 +112,13 @@ pub async fn cmd_key_create(
     }
     let resp = client.create_key(req).await?;
     println!("Key created:");
-    println!("  Key ID:          {}", resp.key_id);
+    println!("  Key ID:          {}", shown(&resp.key_id));
     println!(
         "  Key Type:        {}",
         key_type_with_posture(&resp.key_type)
     );
-    println!("  Derivation Path: {}", resp.derivation_path);
-    println!("  Public Key:      {}", resp.public_key);
+    println!("  Derivation Path: {}", shown(&resp.derivation_path));
+    println!("  Public Key:      {}", shown(&resp.public_key));
     println!("  Status:          {}", resp.status);
     if resp.origin == vta_sdk::keys::KeyOrigin::Internal {
         println!();
@@ -126,7 +127,7 @@ pub async fn cmd_key_create(
         println!("     storage is lost, this key is gone.");
     }
     if let Some(label) = &resp.label {
-        println!("  Label:           {label}");
+        println!("  Label:           {label}", label = shown(label));
     }
     println!(
         "  Created At:      {}",
@@ -231,13 +232,13 @@ pub async fn cmd_key_import(
     let resp = client.import_key(req).await?;
 
     println!("Key imported successfully:");
-    println!("  Key ID:     {}", resp.key_id);
+    println!("  Key ID:     {}", shown(&resp.key_id));
     println!("  Key Type:   {}", key_type_with_posture(&resp.key_type));
-    println!("  Public Key: {}", resp.public_key);
+    println!("  Public Key: {}", shown(&resp.public_key));
     println!("  Status:     {}", resp.status);
     println!("  Origin:     imported");
     if let Some(label) = &resp.label {
-        println!("  Label:      {label}");
+        println!("  Label:      {label}", label = shown(label));
     }
     println!(
         "  Created At: {}",
@@ -245,7 +246,7 @@ pub async fn cmd_key_import(
     );
     eprintln!();
     eprintln!(
-        "\x1b[1;33mWarning: securely delete the source key material \u{2014} the VTA now holds this secret.\x1b[0m"
+        "\x1b[1m\x1b[33mWarning: securely delete the source key material \u{2014} the VTA now holds this secret.\x1b[0m"
     );
 
     Ok(())
@@ -329,13 +330,19 @@ pub async fn cmd_key_get(
             crate::render::print_json(&resp)?;
             return Ok(());
         }
-        println!("Key ID:               {}", resp.key_id);
+        println!("Key ID:               {}", shown(&resp.key_id));
         println!(
             "Key Type:             {}",
             key_type_with_posture(&resp.key_type)
         );
-        println!("Public Key Multibase: {}", resp.public_key_multibase);
-        println!("Secret Key Multibase: {}", resp.private_key_multibase);
+        println!(
+            "Public Key Multibase: {}",
+            shown(&resp.public_key_multibase)
+        );
+        println!(
+            "Secret Key Multibase: {}",
+            shown(&resp.private_key_multibase)
+        );
     } else {
         let resp = client.get_key(key_id).await?;
         // JSON under --json or off a terminal, like every read (#2588).
@@ -343,10 +350,10 @@ pub async fn cmd_key_get(
             crate::render::print_json(&resp)?;
             return Ok(());
         }
-        println!("Key ID:          {}", resp.key_id);
+        println!("Key ID:          {}", shown(&resp.key_id));
         println!("Key Type:        {}", key_type_with_posture(&resp.key_type));
-        println!("Derivation Path: {}", resp.derivation_path);
-        println!("Public Key:      {}", resp.public_key);
+        println!("Derivation Path: {}", shown(&resp.derivation_path));
+        println!("Public Key:      {}", shown(&resp.public_key));
         println!("Status:          {}", resp.status);
         // Printed only when it has been decided. A line reading "Exportable:
         // yes" on every key would turn "nobody has considered this" into
@@ -356,7 +363,7 @@ pub async fn cmd_key_get(
             println!("Exportable:      no — the private half is never released");
         }
         if let Some(label) = &resp.label {
-            println!("Label:           {label}");
+            println!("Label:           {label}", label = shown(label));
         }
         println!(
             "Created At:      {}",
@@ -386,7 +393,7 @@ pub async fn cmd_key_set_exportability(
         return Ok(());
     }
     if resp.key.exportable == Some(false) {
-        println!("{} is no longer exportable.", resp.key.key_id);
+        println!("{} is no longer exportable.", shown(&resp.key.key_id));
         println!(
             "Its private half will not be released to any caller. It can still be used for \
              signing and key agreement, so anything that asks the VTA to *use* it keeps working."
@@ -396,7 +403,7 @@ pub async fn cmd_key_set_exportability(
              step-up on your session."
         );
     } else {
-        println!("{} is exportable.", resp.key.key_id);
+        println!("{} is exportable.", shown(&resp.key.key_id));
         println!("Ordinary release rules apply: a caller entitled to the key can be given it.");
     }
     Ok(())
@@ -440,7 +447,7 @@ pub async fn cmd_key_revoke(
         return Ok(());
     }
     println!("Key revoked:");
-    println!("  Key ID:     {}", resp.key_id);
+    println!("  Key ID:     {}", shown(&resp.key_id));
     println!("  Status:     {}", resp.status);
     println!(
         "  Updated At: {}",

@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use vtc_client::election_disclosure::plain as shown;
 
 use ratatui::{
     layout::Constraint,
@@ -58,9 +59,9 @@ pub async fn cmd_context_bootstrap(
     let ctx_req = create_request_for_path(id, name, description)?;
     let ctx = client.create_context(ctx_req).await?;
     println!("Context created:");
-    println!("  ID:        {}", ctx.id);
-    println!("  Name:      {}", ctx.name);
-    println!("  Base Path: {}", ctx.base_path);
+    println!("  ID:        {}", shown(&ctx.id));
+    println!("  Name:      {}", shown(&ctx.name));
+    println!("  Base Path: {}", shown(&ctx.base_path));
 
     // Fetch VTA config so the minted CredentialBundle carries VTA DID/URL.
     let config = client.get_config().await?;
@@ -87,10 +88,10 @@ pub async fn cmd_context_bootstrap(
     .await?;
     println!();
     println!("Admin credential created:");
-    println!("  DID:  {admin_did}");
+    println!("  DID:  {admin_did}", admin_did = shown(&admin_did));
     println!("  Role: admin");
     if let Some(ref label) = recipient.label {
-        println!("  Recipient: {label}");
+        println!("  Recipient: {label}", label = shown(label));
     }
     println!();
 
@@ -187,14 +188,17 @@ pub fn render_context_list(contexts: &[ContextResponse]) {
 /// Render a single context record's details, used by `get` and the
 /// success path of `update`. Shared by online + offline call sites.
 pub fn render_context_record(ctx: &ContextResponse) {
-    println!("ID:          {}", ctx.id);
-    println!("Name:        {}", ctx.name);
-    println!("DID:         {}", ctx.did.as_deref().unwrap_or("(not set)"));
+    println!("ID:          {}", shown(&ctx.id));
+    println!("Name:        {}", shown(&ctx.name));
+    println!(
+        "DID:         {}",
+        shown(ctx.did.as_deref().unwrap_or("(not set)"))
+    );
     println!(
         "Description: {}",
-        ctx.description.as_deref().unwrap_or("(not set)")
+        shown(ctx.description.as_deref().unwrap_or("(not set)"))
     );
-    println!("Base Path:   {}", ctx.base_path);
+    println!("Base Path:   {}", shown(&ctx.base_path));
     println!(
         "Created At:  {}",
         crate::duration::format_local_datetime(ctx.created_at)
@@ -295,7 +299,8 @@ pub async fn cmd_context_create(
             let did = admin.did.as_deref().unwrap_or_default();
             let bin = crate::render::bin_name();
             eprintln!(
-                "{YELLOW}\u{26a0}{RESET}  Context '{effective_id}' already exists — skipping context creation."
+                "{YELLOW}\u{26a0}{RESET}  Context '{effective_id}' already exists — skipping context creation.",
+                effective_id = shown(effective_id)
             );
             eprintln!();
             eprintln!("  The --admin-did was NOT added. To grant admin access to an existing");
@@ -326,9 +331,9 @@ pub async fn cmd_context_create(
         Err(e) => return Err(e.into()),
     };
     println!("Context created:");
-    println!("  ID:        {}", resp.id);
-    println!("  Name:      {}", resp.name);
-    println!("  Base Path: {}", resp.base_path);
+    println!("  ID:        {}", shown(&resp.id));
+    println!("  Name:      {}", shown(&resp.name));
+    println!("  Base Path: {}", shown(&resp.base_path));
 
     if admin.is_requested() {
         let did = admin.did.as_deref().unwrap_or_default();
@@ -361,11 +366,11 @@ pub async fn cmd_context_create(
 
         println!();
         println!("Admin ACL entry created:");
-        println!("  DID:        {}", acl.did);
-        println!("  Role:       {}", acl.role);
-        println!("  Contexts:   {}", acl.allowed_contexts.join(", "));
+        println!("  DID:        {}", shown(&acl.did));
+        println!("  Role:       {}", shown(&acl.role));
+        println!("  Contexts:   {}", shown(&acl.allowed_contexts.join(", ")));
         if let Some(ref label) = acl.label {
-            println!("  Label:      {label}");
+            println!("  Label:      {label}", label = shown(label));
         }
         if admin.holder {
             println!("  Identity:   holder (persona-holder capability granted)");
@@ -422,10 +427,10 @@ pub async fn cmd_context_clear_did(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resp = client.clear_context_did(id).await?;
     println!("Context DID cleared:");
-    println!("  ID:         {}", resp.id);
+    println!("  ID:         {}", shown(&resp.id));
     println!(
         "  DID:        {}",
-        resp.did.as_deref().unwrap_or("(not set)")
+        shown(resp.did.as_deref().unwrap_or("(not set)"))
     );
     println!(
         "  Updated At: {}",
@@ -441,10 +446,10 @@ pub async fn cmd_context_update_did(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resp = client.update_context_did(id, did).await?;
     println!("Context DID updated:");
-    println!("  ID:         {}", resp.id);
+    println!("  ID:         {}", shown(&resp.id));
     println!(
         "  DID:        {}",
-        resp.did.as_deref().unwrap_or("(not set)")
+        shown(resp.did.as_deref().unwrap_or("(not set)"))
     );
     println!(
         "  Updated At: {}",
@@ -493,7 +498,7 @@ pub fn render_delete_context_preview(
 
     crate::tell!(
         "Deleting context '{}' will remove the following resources:\n",
-        id
+        shown(id)
     );
 
     // First, because it reframes everything below it: those lists are the
@@ -616,11 +621,13 @@ pub async fn cmd_context_delete(
                     eprintln!(
                         "\nwarning: context `{id}` was NOT deleted — the VTA could not confirm \
                          removing published DID logs from their hosting server, but did not \
-                         say which ({why})."
+                         say which ({why}).",
+                        id = shown(id)
                     );
                     println!(
                         "Nothing was deleted. Retry once the host is back:\n  \
-                         {bin} contexts delete {id}"
+                         {bin} contexts delete {id}",
+                        id = shown(id)
                     );
                     return Err(e.into());
                 }
@@ -637,7 +644,8 @@ pub async fn cmd_context_delete(
                 println!(
                     "Nothing was deleted. Retry once the host is back:\n  \
                      {bin} contexts delete {id}\nor finish now, leaving those logs behind:\n  \
-                     {bin} contexts delete {id} --yes --abandon-host-copies"
+                     {bin} contexts delete {id} --yes --abandon-host-copies",
+                    id = shown(id)
                 );
                 return Err(e.into());
             }
@@ -648,7 +656,7 @@ pub async fn cmd_context_delete(
         &result.ext,
     )?);
     let orphans = deletion_outcome(id, result)?;
-    println!("Context deleted: {id}");
+    println!("Context deleted: {id}", id = shown(id));
     // The deletion succeeded and is still not finished. Said plainly, and
     // last, so it is the thing left on screen.
     if !orphans.is_empty() {
@@ -693,7 +701,8 @@ fn render_host_cleanup_failures(
     crate::tell_err!(
         "\nwarning: context `{id}` was NOT deleted — {} published DID(s) could not be removed \
          from their hosting server:",
-        failures.len()
+        failures.len(),
+        id = shown(id)
     );
     for f in failures {
         match &f.server {
@@ -722,7 +731,7 @@ pub async fn cmd_context_provision(
     recipient: SealedRecipient,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Create the context
-    eprintln!("Creating context '{id}'...");
+    eprintln!("Creating context '{id}'...", id = shown(id));
     let ctx_req = create_request_for_path(id, name, description)?;
     client.create_context(ctx_req).await?;
 
@@ -850,7 +859,7 @@ pub async fn cmd_context_reprovision(
     recipient: SealedRecipient,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 1. Fetch the existing context
-    eprintln!("Fetching context '{id}'...");
+    eprintln!("Fetching context '{id}'...", id = shown(id));
     let ctx = client.get_context(id).await?;
 
     // 2. Fetch VTA config for URL/DID
@@ -860,7 +869,7 @@ pub async fn cmd_context_reprovision(
     // 3. Resolve admin credential
     let (admin_credential, admin_did) = if let Some(ref kid) = key_id {
         // Direct key ID specified
-        eprintln!("Using key '{kid}'...");
+        eprintln!("Using key '{kid}'...", kid = shown(kid));
         credential_from_key(client, kid, vta_did, config.public_url()).await?
     } else {
         // Interactive: list existing Ed25519 keys and let user choose
@@ -874,7 +883,10 @@ pub async fn cmd_context_reprovision(
             .collect();
 
         eprintln!();
-        eprintln!("Select an admin credential key for context '{id}':");
+        eprintln!(
+            "Select an admin credential key for context '{id}':",
+            id = shown(id)
+        );
         eprintln!();
         for (i, key) in ed25519_keys.iter().enumerate() {
             tell_choice(i + 1, &key.key_id, key.label.as_deref());
@@ -915,7 +927,7 @@ pub async fn cmd_context_reprovision(
             credential_from_key(client, &key_resp.key_id, vta_did, config.public_url()).await?
         } else if choice >= 1 && choice <= ed25519_keys.len() {
             let selected = &ed25519_keys[choice - 1];
-            eprintln!("Using key '{}'...", selected.key_id);
+            eprintln!("Using key '{}'...", shown(&selected.key_id));
             credential_from_key(client, &selected.key_id, vta_did, config.public_url()).await?
         } else {
             return Err(format!("Invalid choice: {choice}").into());
@@ -924,7 +936,10 @@ pub async fn cmd_context_reprovision(
 
     // 4. Ensure an ACL entry exists for this admin DID
     if client.get_acl(&admin_did).await.is_err() {
-        eprintln!("Creating ACL entry for {admin_did}...");
+        eprintln!(
+            "Creating ACL entry for {admin_did}...",
+            admin_did = shown(&admin_did)
+        );
         client
             .create_acl(
                 vta_sdk::client::CreateAclRequest::new(&admin_did, "admin")

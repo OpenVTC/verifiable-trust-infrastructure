@@ -25,7 +25,6 @@ use super::rooms::{RoomTarget, inert, inert_line};
 // What a host, a community or another member wrote is in much of what these commands print,
 // so all of it is printed without what would drive the terminal. JSON goes out through
 // `render::print_json`.
-use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 type CmdResult = Result<(), Box<dyn std::error::Error>>;
 

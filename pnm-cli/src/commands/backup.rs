@@ -6,6 +6,7 @@
 //! destructive write so an operator can inspect a backup before
 //! committing.
 
+use crate::bootstrap::shown;
 use vta_cli_common::confirm::confirm_destructive;
 use vta_cli_common::render::{DIM, GREEN, RED, RESET};
 use vta_cli_common::secret_input::backup_password;
@@ -102,7 +103,7 @@ async fn cmd_backup_export_descriptor(
     println!("{GREEN}✓{RESET} Backup saved to {}", path.display());
     println!(
         "  Source DID: {}",
-        envelope.source_did.as_deref().unwrap_or("(none)")
+        shown(envelope.source_did.as_deref().unwrap_or("(none)"))
     );
     println!("  Includes audit: {}", envelope.includes_audit);
     println!("  File size: {} bytes", bytes.len());
@@ -135,7 +136,7 @@ fn flow_detail(surface: SurfaceTransport) -> &'static str {
 /// nothing extra.
 fn progress_line(verb: &'static str) -> impl FnMut(TransferProgress) + Send {
     move |p: TransferProgress| {
-        eprint!(
+        ::std::eprint!(
             "\r  {verb} chunk {}/{} ({} / {})",
             p.chunks_done,
             p.chunks_total,
@@ -293,7 +294,7 @@ async fn cmd_backup_import_descriptor(
     };
     println!(
         "{GREEN}✓{RESET} {}",
-        result.message.as_deref().unwrap_or("Import complete")
+        shown(result.message.as_deref().unwrap_or("Import complete"))
     );
 
     if result.status == "committed" {

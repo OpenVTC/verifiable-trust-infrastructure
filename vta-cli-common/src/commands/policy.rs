@@ -15,6 +15,7 @@ use vta_sdk::prelude::*;
 use vta_sdk::protocols::policy_management::{
     DeletePolicyBody, ListPoliciesBody, PolicyModuleView, UpsertPolicyBody,
 };
+use vtc_client::election_disclosure::plain as shown;
 
 /// `policy list` — enumerate stored policy modules.
 pub async fn cmd_list(
@@ -43,7 +44,10 @@ pub async fn cmd_list(
     }
 
     if crate::render::is_json_output() {
-        println!("{}", serde_json::to_string_pretty(&policies)?);
+        println!(
+            "{}",
+            crate::render::json_for_terminal(&serde_json::to_string_pretty(&policies)?)
+        );
         return Ok(());
     }
 
@@ -59,11 +63,11 @@ pub async fn cmd_list(
     for p in &policies {
         println!(
             "{:<24} {:<8} {:<8} {:<7} {}",
-            truncate(&p.id, 24),
+            shown(&truncate(&p.id, 24)),
             p.priority,
             if p.enabled { "yes" } else { "no" },
             p.version,
-            p.name
+            shown(&p.name)
         );
     }
     Ok(())
@@ -73,13 +77,17 @@ pub async fn cmd_list(
 pub async fn cmd_show(client: &VtaClient, id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let p = client.get_policy(id).await?.policy;
     if crate::render::is_json_output() {
-        println!("{}", serde_json::to_string_pretty(&p)?);
+        println!(
+            "{}",
+            crate::render::json_for_terminal(&serde_json::to_string_pretty(&p)?)
+        );
         return Ok(());
     }
     print_header(&p);
     println!("\n--- module ---\n{}", p.module);
     if !p.ext.is_null() {
-        println!("--- ext ---\n{}", serde_json::to_string_pretty(&p.ext)?);
+        println!("--- ext ---");
+        crate::render::print_json(&p.ext)?;
     }
     Ok(())
 }
@@ -120,7 +128,7 @@ pub async fn cmd_upsert(
         } else {
             "updated"
         },
-        result.policy.id
+        shown(&result.policy.id)
     );
     print_header(&result.policy);
     Ok(())
@@ -141,13 +149,17 @@ pub async fn cmd_delete(
             body
         })
         .await?;
-    println!("Deleted policy {} at {}", result.id, result.deleted_at);
+    println!(
+        "Deleted policy {} at {}",
+        shown(&result.id),
+        shown(&result.deleted_at)
+    );
     Ok(())
 }
 
 fn print_header(p: &PolicyModuleView) {
-    println!("  ID:        {}", p.id);
-    println!("  Name:      {}", p.name);
+    println!("  ID:        {}", shown(&p.id));
+    println!("  Name:      {}", shown(&p.name));
     if let Some(d) = &p.description {
         println!("  Purpose:   {d}");
     }
@@ -162,7 +174,7 @@ fn print_header(p: &PolicyModuleView) {
             p.applies_to.join(", ")
         }
     );
-    println!("  Updated:   {}", p.updated_at);
+    println!("  Updated:   {}", shown(&p.updated_at));
 }
 
 fn truncate(s: &str, max: usize) -> String {

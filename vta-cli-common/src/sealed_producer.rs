@@ -191,7 +191,7 @@ pub async fn emit_did_secrets_bundle(
     let sealed = seal_for_recipient(recipient, &payload).await?;
 
     eprintln!();
-    eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════╗");
+    eprintln!("\x1b[1m\x1b[33m╔══════════════════════════════════════════════════════════╗");
     eprintln!("║  DID secrets bundle (sealed — armored to the recipient)  ║");
     eprintln!("╚══════════════════════════════════════════════════════════╝\x1b[0m");
     eprintln!();
@@ -224,7 +224,7 @@ pub async fn emit_raw_private_key_bundle(
     let sealed = seal_for_recipient(recipient, &payload).await?;
 
     eprintln!();
-    eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════╗");
+    eprintln!("\x1b[1m\x1b[33m╔══════════════════════════════════════════════════════════╗");
     eprintln!("║  Private key (sealed — armored to the recipient)         ║");
     eprintln!("╚══════════════════════════════════════════════════════════╝\x1b[0m");
     eprintln!();
@@ -259,7 +259,7 @@ pub async fn emit_context_provision_bundle(
     let sealed = seal_for_recipient(recipient, &payload).await?;
 
     eprintln!();
-    eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════════╗");
+    eprintln!("\x1b[1m\x1b[33m╔══════════════════════════════════════════════════════════════╗");
     eprintln!("║  Context provision bundle (sealed — hand off armored output) ║");
     eprintln!("╚══════════════════════════════════════════════════════════════╝\x1b[0m");
     eprintln!();

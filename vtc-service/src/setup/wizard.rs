@@ -55,6 +55,9 @@ use vti_common::setup::secrets_prompt::{
 };
 use vti_common::store::Store;
 
+use crate::one_word::one_word;
+use crate::print_macros::shown_short;
+
 use crate::config::{AppConfig, AuthConfig, LogConfig, MessagingConfig, SecretsConfig};
 use crate::install::{
     INSTALL_TOKEN_DEFAULT_TTL_SECS, InstallTokenSigner, InstallTokenStore,
@@ -418,8 +421,11 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
     println!();
     println!("\x1b[1;32m✅ VTC setup complete.\x1b[0m");
     println!();
-    println!("VTC DID:       {}", outcome.vtc_did);
-    println!("Admin DID:     {}", outcome.admin_did);
+    println!("VTC DID:       {}", crate::acl_cli::shown(&outcome.vtc_did));
+    println!(
+        "Admin DID:     {}",
+        crate::acl_cli::shown(&outcome.admin_did)
+    );
     println!("Config:        {}", outcome.config_path.display());
     println!("Data dir:      {}", outcome.data_dir.display());
     if outcome.single_admin_mode {
@@ -1028,7 +1034,7 @@ fn prompt_messaging(
     if let Some(med) = vta_mediator.as_ref() {
         labels.push(format!(
             "Use the VTA's mediator ({}, {})",
-            med.did,
+            one_word(&med.did),
             transport_names(&med.transports)
         ));
         tags.push("vta-mediator");
@@ -1115,7 +1121,10 @@ fn prompt_transports(mediator_did: &str) -> Result<Vec<Transport>, AppError> {
     println!("  Which transports should this community advertise in its DID document?");
     println!();
     println!("  Both entries point at your mediator:");
-    println!("    {mediator_did}");
+    println!(
+        "    {mediator_did}",
+        mediator_did = crate::acl_cli::shown(mediator_did)
+    );
     println!();
     println!("  ⚠ Advertising a transport your mediator does not route makes this");
     println!("    community unreachable on it — clients will prefer it and fail.");
@@ -1232,7 +1241,8 @@ async fn select_webvh_target(
                 warn!(error = %e, "could not connect to the VTA to list did-hosting servers");
                 println!(
                     "  Could not reach the VTA to list did-hosting servers ({e}); for a \
-                     did:webvh the VTA will auto-select one (or self-host)."
+                     did:webvh the VTA will auto-select one (or self-host).",
+                    e = crate::acl_cli::shown(&e.to_string())
                 );
                 None
             }
@@ -1432,7 +1442,10 @@ async fn prompt_webvh_server(
             )));
         }
         Err(e) => {
-            println!("  Could not list did-hosting servers ({e}); defaulting to serverless.");
+            println!(
+                "  Could not list did-hosting servers ({e}); defaulting to serverless.",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             return Ok(None);
         }
     };
@@ -1450,10 +1463,7 @@ async fn prompt_webvh_server(
 
     let mut labels: Vec<String> = servers
         .iter()
-        .map(|s| match s.label.as_deref() {
-            Some(label) if !label.is_empty() => format!("{} — {label}  ({})", s.id, s.did),
-            _ => format!("{}  ({})", s.id, s.did),
-        })
+        .map(|s| hosting_choice(&s.id, s.label.as_deref(), &s.did))
         .collect();
     if method == IdentityMethod::Webvh {
         labels.push("Serverless — self-host did.jsonl at the VTC base URL".to_string());
@@ -1473,6 +1483,26 @@ async fn prompt_webvh_server(
     }
 }
 
+/// A hosting server as the operator chooses it. The VTA's administrators wrote its name and label.
+fn hosting_choice(id: &str, label: Option<&str>, did: &str) -> String {
+    let (id, did) = (shown_short(id), one_word(did));
+    match label.map(shown_short).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{id} — {label}  ({did})"),
+        None => format!("{id}  ({did})"),
+    }
+}
+
+/// A hosting server's domain as the operator chooses it. The server wrote its name and label.
+fn domain_choice(name: &str, default: bool, disabled: bool, label: Option<&str>) -> String {
+    let name = one_word(name);
+    let default = if default { " (default)" } else { "" };
+    let disabled = if disabled { " [disabled]" } else { "" };
+    match label.map(shown_short).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{name}{default}{disabled} — {label}"),
+        None => format!("{name}{default}{disabled}"),
+    }
+}
+
 /// On a multi-domain hosting server, let the operator pick the tenant
 /// domain the DID is allocated under. A 0-or-1-domain server (or a
 /// listing error) returns `None` so the server resolves its own default.
@@ -1489,7 +1519,9 @@ async fn prompt_webvh_domain(
             warn!(error = %e, server_id, "could not list hosting domains");
             println!(
                 "  Could not list hosting domains on `{server_id}` ({e}); using the \
-                 server's default domain."
+                 server's default domain.",
+                server_id = crate::acl_cli::shown(server_id),
+                e = crate::acl_cli::shown(&e.to_string())
             );
             return Ok(None);
         }
@@ -1505,16 +1537,12 @@ async fn prompt_webvh_domain(
         .domains
         .iter()
         .map(|d| {
-            let default = if d.default_domain { " (default)" } else { "" };
-            let disabled = if d.status == "disabled" {
-                " [disabled]"
-            } else {
-                ""
-            };
-            match d.label.as_deref() {
-                Some(l) if !l.is_empty() => format!("{}{default}{disabled} — {l}", d.name),
-                _ => format!("{}{default}{disabled}", d.name),
-            }
+            domain_choice(
+                &d.name,
+                d.default_domain,
+                d.status == "disabled",
+                d.label.as_deref(),
+            )
         })
         .collect();
     labels.push("Use the server's default domain".to_string());
@@ -1528,7 +1556,7 @@ async fn prompt_webvh_domain(
         .unwrap_or(domains.domains.len());
 
     let idx = Select::new()
-        .with_prompt(format!("Tenant domain on `{server_id}`"))
+        .with_prompt(format!("Tenant domain on `{}`", shown_short(server_id)))
         .items(&labels)
         .default(default_idx)
         .interact()
@@ -1546,7 +1574,7 @@ async fn prompt_webvh_domain(
 /// hosted mode: serverless self-hosting always resolves at
 /// `<host>/.well-known/did.jsonl`, so it has no path to pick.
 fn prompt_hosted_path(method: IdentityMethod, server_id: &str) -> Result<Option<String>, AppError> {
-    let (explanation, prompt) = hosted_path_text(method, server_id);
+    let (explanation, prompt) = hosted_path_text(method, &shown_short(server_id));
     println!();
     println!("{explanation}");
     let raw: String = Input::new()
@@ -1682,7 +1710,10 @@ fn aws_resolver() -> Result<(String, Option<String>), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list AWS secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("AWS Secrets Manager secret name")
                 .default(default_name.into())
@@ -1735,7 +1766,10 @@ fn gcp_resolver() -> Result<(String, String), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list GCP secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("GCP Secret Manager secret name")
                 .default(default_name.into())
@@ -1795,7 +1829,10 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list Azure secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("Azure Key Vault secret name")
                 .default(default_name.into())
@@ -2130,6 +2167,29 @@ fn provision_failed(msg: &str) -> AppError {
 #[cfg(test)]
 mod provision_failed_tests {
     use super::provision_failed;
+
+    #[test]
+    fn a_hosting_choice_is_one_plain_line() {
+        assert_eq!(
+            super::hosting_choice("main", Some("Our host"), "did:web:host.example"),
+            "main — Our host  (did:web:host.example)"
+        );
+        assert_eq!(
+            super::domain_choice("dids.example", true, true, None),
+            "dids.example (default) [disabled]"
+        );
+        let said = "x\u{1b}[2J\r\n\u{202e}          y";
+        for choice in [
+            super::hosting_choice(said, Some(said), said),
+            super::domain_choice(said, false, false, Some(said)),
+        ] {
+            assert!(!choice.chars().any(char::is_control), "{choice:?}");
+            assert!(
+                !choice.contains('\u{202e}') && !choice.contains("   "),
+                "{choice:?}"
+            );
+        }
+    }
 
     /// The exact message that shipped the misleading hint: a 30s DIDComm
     /// timeout between the VTA and its DID-hosting host. It must NOT tell the

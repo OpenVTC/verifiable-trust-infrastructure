@@ -1,3 +1,4 @@
+use crate::bootstrap::shown;
 use ed25519_dalek::{Signer, SigningKey};
 use vta_sdk::session::{SessionStore, TokenStatus};
 
@@ -86,7 +87,7 @@ pub fn sign_unseal_challenge(
     let signature = signing_key.sign(&challenge_bytes);
 
     eprintln!();
-    eprintln!("  Admin DID: {}", session.client_did);
+    eprintln!("  Admin DID: {}", shown(&session.client_did));
     eprintln!("  Signature (hex):");
     println!("{}", hex::encode(signature.to_bytes()));
     eprintln!();
@@ -176,10 +177,10 @@ pub fn status(keyring_key: &str) {
 
     match store().session_status(keyring_key) {
         Some(status) => {
-            println!("Client DID: {}", status.client_did);
+            println!("Client DID: {}", shown(&status.client_did));
             println!(
                 "VTA DID:    {}",
-                status.vta_did.as_deref().unwrap_or("(pending setup)")
+                shown(status.vta_did.as_deref().unwrap_or("(pending setup)"))
             );
             match status.token_status {
                 TokenStatus::Valid { expires_in_secs } => {

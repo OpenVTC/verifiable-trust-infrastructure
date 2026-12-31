@@ -21,6 +21,11 @@ use crate::keys::seed_store::create_seed_store;
 use crate::keys::{KeyRecord, KeyStatus, KeyType};
 use crate::store::Store;
 
+/// A value on one line: line breaks, control and format characters are escaped.
+fn shown(value: &str) -> String {
+    vta_sdk::untrusted_text::sanitize_display_bounded(value, 8192)
+}
+
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
 const GREEN: &str = "\x1b[32m";
@@ -33,7 +38,8 @@ fn section(title: &str) {
     let pad = 46usize.saturating_sub(title.len());
     eprintln!(
         "\n{DIM}──{RESET} {BOLD}{title}{RESET} {DIM}{}{RESET}",
-        "─".repeat(pad)
+        "─".repeat(pad),
+        title = shown(title)
     );
 }
 
@@ -59,7 +65,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         if name == "(not set)" {
             format!("{DIM}{name}{RESET}")
         } else {
-            name.to_string()
+            shown(name)
         }
     );
     eprintln!("  {CYAN}{:<13}{RESET} {GREEN}✓{RESET} complete", "Setup");
@@ -88,7 +94,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     // 3. VTA DID + resolution check → extract mediator DID from DIDCommMessaging
     let mut discovered_mediator: Option<String> = None;
     if let Some(ref did) = config.vta_did {
-        eprintln!("  {CYAN}{:<13}{RESET} {did}", "VTA DID");
+        eprintln!("  {CYAN}{:<13}{RESET} {did}", "VTA DID", did = shown(did));
         if let Some(ref resolver) = did_resolver {
             match resolver.resolve(did).await {
                 Ok(resolved) => {
@@ -113,7 +119,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                         }
                     }
                 }
-                Err(e) => eprintln!("                {RED}✗ resolution failed: {e}{RESET}"),
+                Err(e) => eprintln!(
+                    "                {RED}✗ resolution failed: {e}{RESET}",
+                    e = shown(&e.to_string())
+                ),
             }
         }
     } else {
@@ -128,7 +137,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         if url == "(not set)" {
             format!("{DIM}{url}{RESET}")
         } else {
-            url.to_string()
+            shown(url)
         }
     );
     eprintln!(
@@ -144,11 +153,11 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         .or(config.messaging.as_ref().map(|m| m.mediator_did.as_str()));
 
     if let Some(ref msg) = config.messaging {
-        eprintln!("  {CYAN}{:<13}{RESET} {}", "URL", msg.mediator_url);
+        eprintln!("  {CYAN}{:<13}{RESET} {}", "URL", shown(&msg.mediator_url));
         eprintln!(
             "  {CYAN}{:<13}{RESET} {}",
             "DID",
-            mediator_did.unwrap_or("(unknown)")
+            shown(mediator_did.unwrap_or("(unknown)"))
         );
         if let Some(ref resolver) = did_resolver
             && let Some(did) = mediator_did
@@ -161,7 +170,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                         .unwrap_or("?");
                     eprintln!("                {GREEN}✓{RESET} resolves ({method})");
                 }
-                Err(e) => eprintln!("                {RED}✗ resolution failed: {e}{RESET}"),
+                Err(e) => eprintln!(
+                    "                {RED}✗ resolution failed: {e}{RESET}",
+                    e = shown(&e.to_string())
+                ),
             }
         }
     } else {
@@ -181,7 +193,8 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
             eprintln!();
             eprintln!(
                 "  {YELLOW}Note:{RESET} Could not derive the storage-encryption key ({e}). \
-                 Encrypted keyspaces below will read as unavailable."
+                 Encrypted keyspaces below will read as unavailable.",
+                e = shown(&e.to_string())
             );
             None
         }
@@ -212,7 +225,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                 eprintln!("                {GREEN}✓{RESET} pong ({latency}ms)");
             }
             Ok(Err(e)) => {
-                eprintln!("                {RED}✗{RESET} trust-ping failed: {e}");
+                eprintln!(
+                    "                {RED}✗{RESET} trust-ping failed: {e}",
+                    e = shown(&e.to_string())
+                );
             }
             Err(_) => {
                 eprintln!("                {RED}✗{RESET} trust-ping timed out");
@@ -252,9 +268,15 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         };
 
         if resolution.is_empty() {
-            eprintln!("  {CYAN}{:<16}{RESET} {DIM}{did_display}{RESET}", ctx.id);
+            eprintln!(
+                "  {CYAN}{:<16}{RESET} {DIM}{did_display}{RESET}",
+                shown(&ctx.id)
+            );
         } else {
-            eprintln!("  {CYAN}{:<16}{RESET} {did_display}   {resolution}", ctx.id);
+            eprintln!(
+                "  {CYAN}{:<16}{RESET} {did_display}   {resolution}",
+                shown(&ctx.id)
+            );
         }
     }
 

@@ -253,7 +253,7 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
                 // This program's own file, to redirect or copy: as written.
                 #[allow(clippy::print_stdout)]
                 {
-                    print!("{text}");
+                    ::std::print!("{text}");
                 }
                 return Ok(());
             };

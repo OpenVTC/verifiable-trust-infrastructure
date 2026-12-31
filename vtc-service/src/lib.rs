@@ -19,6 +19,9 @@
 // a future hard error). Same limit and cause as `vta-service`.
 #![recursion_limit = "256"]
 
+#[macro_use]
+mod print_macros;
+
 pub mod acl;
 pub mod acl_cli;
 pub mod admin_actions;

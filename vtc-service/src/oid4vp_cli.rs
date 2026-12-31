@@ -33,6 +33,7 @@
 //! Offline: run on a **stopped** daemon, which holds the store's lock and
 //! loads the identities at boot. Not for TEE deployments (the VTC has none).
 
+use crate::acl_cli::shown;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -215,7 +216,7 @@ pub async fn run_attach(
     println!(
         "  pnm acl create --did {} --role application --contexts <the key's context> \
          --capabilities sign-jws",
-        config.vtc_did.as_deref().unwrap_or("<this VTC's DID>")
+        shown(config.vtc_did.as_deref().unwrap_or("<this VTC's DID>"))
     );
     if config.vta_did.is_none() {
         println!("and set `vta_did` in this VTC's config: the daemon will not start without it.");
@@ -287,17 +288,23 @@ fn print_identity(record: &VerifierIdentityRecord) {
     println!("  kind:      {:?}", record.kind);
     match record.custody() {
         Ok(KeyCustody::Local(_)) => println!("  key held:  here (signs locally)"),
-        Ok(KeyCustody::Vta(id)) => println!("  key held:  in the VTA, as {id} (keys/sign-jws)"),
-        Err(e) => println!("  key held:  {e}"),
+        Ok(KeyCustody::Vta(id)) => println!(
+            "  key held:  in the VTA, as {id} (keys/sign-jws)",
+            id = shown(id)
+        ),
+        Err(e) => println!(
+            "  key held:  {e}",
+            e = crate::acl_cli::shown(&e.to_string())
+        ),
     }
     if let Some(did) = &record.did {
-        println!("  DID:       {did}");
+        println!("  DID:       {did}", did = shown(did));
     }
     if let Some(kid) = &record.kid {
-        println!("  key:       {kid}");
+        println!("  key:       {kid}", kid = shown(kid));
     }
     match record.client_id() {
-        Some(client_id) => println!("  client_id: {client_id}"),
+        Some(client_id) => println!("  client_id: {client_id}", client_id = shown(&client_id)),
         None => println!("  client_id: (none yet — install its access certificate)"),
     }
     let now = now_secs() as i64;
@@ -413,7 +420,7 @@ pub async fn run_certificate(
     store.persist().await?;
 
     println!("Installed the access certificate of verifier identity '{identity}'.");
-    println!("  subject:   {}", checked.subject);
+    println!("  subject:   {}", shown(&checked.subject));
     println!(
         "  expires:   {}",
         chrono::DateTime::from_timestamp(checked.not_after, 0)
@@ -629,7 +636,7 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
         return Ok(());
     }
     for r in identities {
-        println!("{}", r.id);
+        println!("{}", shown(&r.id));
         print_identity(&r);
     }
     Ok(())

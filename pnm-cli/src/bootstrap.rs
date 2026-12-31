@@ -132,7 +132,7 @@ fn parse_var(raw: &str) -> Result<(String, serde_json::Value), Box<dyn std::erro
 
 /// A value that a bundle holds, on one line: line breaks, control and format characters are escaped.
 /// The other characters that show nothing are removed when `tell!` prints the line.
-fn shown(value: &str) -> String {
+pub(crate) fn shown(value: &str) -> String {
     vta_sdk::untrusted_text::sanitize_display_bounded(value, 8192)
 }
 

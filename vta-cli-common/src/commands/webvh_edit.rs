@@ -21,6 +21,7 @@
 //! treats it as a permanent commitment from the first LogEntry.
 
 use serde_json::Value;
+use vtc_client::election_disclosure::plain as shown;
 
 use vta_sdk::protocols::did_management::update::UpdateDidWebvhBody;
 
@@ -240,14 +241,14 @@ pub fn diff_summary(prior: &Value, edited: &Value) -> String {
 
     for (k, v) in edited_obj {
         match prior_obj.get(k) {
-            None => added.push(k.as_str()),
-            Some(prior_v) if prior_v != v => changed.push(k.as_str()),
+            None => added.push(shown(k)),
+            Some(prior_v) if prior_v != v => changed.push(shown(k)),
             Some(_) => {}
         }
     }
     for k in prior_obj.keys() {
         if !edited_obj.contains_key(k) {
-            removed.push(k.as_str());
+            removed.push(shown(k));
         }
     }
 

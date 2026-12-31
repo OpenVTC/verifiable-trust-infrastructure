@@ -14,6 +14,26 @@
 //!   4. Resolve the active VTA + (if needed) authenticate.
 //!   5. Run the post-auth dispatch.
 
+// Every line this crate prints may hold what a server or another person wrote, so the four print
+// macros go through `vta_cli_common::render::terminal_text` in the whole crate. They stand before
+// the modules, which is what puts them in scope there. Output that is data goes through `::std`.
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_println!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_print!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprintln!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::std::eprint!("{}", ::vta_cli_common::render::terminal_text(&::std::format!($($arg)*))) };
+}
+
 mod auth;
 mod bootstrap;
 mod bootstrap_claim;
@@ -457,7 +477,8 @@ fn apply_mediator_hint(pnm_config: &mut config::PnmConfig, slug: &str, new_hint:
         eprintln!(
             "\n  Warning: could not update the pinned mediator DID for '{slug}': {e}\n  \
              Edit `mediator_did` under [vtas.{slug}] in the PNM config by hand, or \
-             later commands will keep using the old mediator."
+             later commands will keep using the old mediator.",
+            e = crate::bootstrap::shown(&e.to_string())
         );
         return;
     }

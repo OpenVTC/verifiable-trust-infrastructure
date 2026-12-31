@@ -121,7 +121,10 @@ pub(crate) async fn run(
                         }
                         Err(e) => {
                             report.record("resolution", false, Some(e.to_string()));
-                            hprintln!("                {RED}✗{RESET} resolution failed: {e}")
+                            hprintln!(
+                                "                {RED}✗{RESET} resolution failed: {e}",
+                                e = crate::bootstrap::shown(&e.to_string())
+                            )
                         }
                     }
                 }
@@ -234,7 +237,8 @@ pub(crate) async fn run(
                 report.record("service", false, Some(e.to_string()));
                 hprintln!(
                     "  {CYAN}{:<13}{RESET} {RED}✗{RESET} unreachable ({e})",
-                    "Service"
+                    "Service",
+                    e = crate::bootstrap::shown(&e.to_string())
                 );
             }
         }
@@ -270,7 +274,11 @@ pub(crate) async fn run(
                 }
                 Err(e) => {
                     report.record("token", false, Some(e.to_string()));
-                    hprintln!("  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}", "Token");
+                    hprintln!(
+                        "  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}",
+                        "Token",
+                        e = crate::bootstrap::shown(&e.to_string())
+                    );
                 }
             }
         } else {
@@ -319,7 +327,10 @@ pub(crate) async fn run(
                 print_deployment(&client).await;
                 client.shutdown().await;
             }
-            Err(e) => println!("  {DIM}(could not connect: {e}){RESET}"),
+            Err(e) => println!(
+                "  {DIM}(could not connect: {e}){RESET}",
+                e = crate::bootstrap::shown(&e.to_string())
+            ),
         }
     }
 
@@ -357,13 +368,19 @@ pub(crate) async fn run(
                                 }
                                 Ok(_) => Ok(None),
                                 Err(e) => {
-                                    hprintln!("  {DIM}(status check failed: {e}){RESET}");
+                                    hprintln!(
+                                        "  {DIM}(status check failed: {e}){RESET}",
+                                        e = crate::bootstrap::shown(&e.to_string())
+                                    );
                                     Ok(None)
                                 }
                             }
                         }
                         Err(e) => {
-                            hprintln!("  {DIM}(auth for status check failed: {e}){RESET}");
+                            hprintln!(
+                                "  {DIM}(auth for status check failed: {e}){RESET}",
+                                e = crate::bootstrap::shown(&e.to_string())
+                            );
                             Ok(None)
                         }
                     }
@@ -394,7 +411,10 @@ pub(crate) async fn run(
                         }
                         Err(e) => {
                             report.record("resolution", false, Some(e.to_string()));
-                            hprintln!("                {RED}✗{RESET} resolution failed: {e}");
+                            hprintln!(
+                                "                {RED}✗{RESET} resolution failed: {e}",
+                                e = crate::bootstrap::shown(&e.to_string())
+                            );
                         }
                     }
                 }
@@ -431,7 +451,10 @@ pub(crate) async fn run(
                             }
                             Ok(Err(e)) => {
                                 report.record("trust-ping", false, Some(e.to_string()));
-                                hprintln!("                {RED}✗{RESET} trust-ping failed: {e}");
+                                hprintln!(
+                                    "                {RED}✗{RESET} trust-ping failed: {e}",
+                                    e = crate::bootstrap::shown(&e.to_string())
+                                );
                             }
                             Err(_) => {
                                 report.record("trust-ping", false, None);
@@ -459,7 +482,8 @@ pub(crate) async fn run(
                                 report.record("trust-ping", false, Some(e.to_string()));
                                 hprintln!(
                                     "  {CYAN}{:<13}{RESET} {RED}✗{RESET} trust-ping failed: {e}",
-                                    "Trust-ping"
+                                    "Trust-ping",
+                                    e = crate::bootstrap::shown(&e.to_string())
                                 );
                             }
                             Err(_) => {
@@ -475,7 +499,10 @@ pub(crate) async fn run(
                     }
                     Ok(Err(e)) => {
                         report.record("setup", false, Some(e.to_string()));
-                        hprintln!("                {RED}✗{RESET} DIDComm setup failed: {e}");
+                        hprintln!(
+                            "                {RED}✗{RESET} DIDComm setup failed: {e}",
+                            e = crate::bootstrap::shown(&e.to_string())
+                        );
                     }
                     Err(_) => {
                         report.record("setup", false, None);
@@ -490,7 +517,8 @@ pub(crate) async fn run(
                 report.record("vta-did", false, Some(e.to_string()));
                 hprintln!(
                     "  {CYAN}{:<13}{RESET} {RED}✗{RESET} could not resolve VTA DID: {e}",
-                    "DID"
+                    "DID",
+                    e = crate::bootstrap::shown(&e.to_string())
                 );
             }
         }
@@ -634,7 +662,8 @@ async fn tsp_probe(
                         report.record("cold-send", false, Some(e.to_string()));
                         hprintln!(
                             "  {CYAN}{:<13}{RESET} {RED}✗{RESET} cold send failed: {e}",
-                            "Cold-send"
+                            "Cold-send",
+                            e = crate::bootstrap::shown(&e.to_string())
                         );
                     }
                 }
@@ -670,7 +699,8 @@ async fn tsp_probe(
                         report.record("ping", false, Some(e.to_string()));
                         hprintln!(
                             "  {CYAN}{:<13}{RESET} {RED}✗{RESET} TSP ping failed: {e}",
-                            "Trust-ping"
+                            "Trust-ping",
+                            e = crate::bootstrap::shown(&e.to_string())
                         );
                     }
                 }
@@ -681,7 +711,8 @@ async fn tsp_probe(
             report.record("setup", false, Some(e.to_string()));
             hprintln!(
                 "  {CYAN}{:<13}{RESET} {RED}✗{RESET} TSP setup failed: {e}",
-                "Trust-ping"
+                "Trust-ping",
+                e = crate::bootstrap::shown(&e.to_string())
             );
         }
         Err(_) => {
@@ -760,7 +791,11 @@ async fn print_deployment(client: &VtaClient) {
                 println!("  {CYAN}{:<13}{RESET} {kind}, {state}{version}", "TEE");
             }
         }
-        Err(e) => println!("  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}", "Health"),
+        Err(e) => println!(
+            "  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}",
+            "Health",
+            e = crate::bootstrap::shown(&e.to_string())
+        ),
     }
 
     match client.restore_status().await {
@@ -814,7 +849,11 @@ async fn print_deployment(client: &VtaClient) {
         Err(e) if e.is_auth() => {
             println!("  {DIM}(version and restore record are shown to administrators only){RESET}")
         }
-        Err(e) => println!("  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}", "Restore"),
+        Err(e) => println!(
+            "  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}",
+            "Restore",
+            e = crate::bootstrap::shown(&e.to_string())
+        ),
     }
 }
 

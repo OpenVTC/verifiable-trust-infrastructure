@@ -76,7 +76,7 @@ pub async fn require_unsealed(acl_ks: &KeyspaceHandle) -> Result<(), AppError> {
              Manage the VTA via the REST API or DIDComm.\n\
              \n\
              To unseal (requires super admin key): vta unseal",
-            seal.sealed_by,
+            shown(&seal.sealed_by),
             format_local_datetime(seal.sealed_at),
         )));
     }
@@ -89,7 +89,7 @@ pub async fn seal(acl_ks: &KeyspaceHandle, admin_did: &str) -> Result<SealRecord
     if let Some(existing) = get_seal(acl_ks).await? {
         return Err(AppError::Conflict(format!(
             "VTA is already sealed (by {} on {})",
-            existing.sealed_by,
+            shown(&existing.sealed_by),
             format_local_datetime(existing.sealed_at),
         )));
     }
@@ -178,6 +178,17 @@ pub(crate) async fn remove_seal_marker(
     Ok(true)
 }
 
+/// A stored value on one line: line breaks, control and format characters are escaped.
+fn shown(value: &str) -> String {
+    vta_sdk::untrusted_text::sanitize_display_bounded(value, 8192)
+}
+
+/// How the unseal screen names a super admin.
+fn admin_line(admin: &acl::AclEntry) -> String {
+    let label = admin.label.as_deref().unwrap_or("no label");
+    format!("{} ({})", shown(&admin.did), shown(label))
+}
+
 /// Run the interactive unseal challenge-response protocol.
 ///
 /// 1. [`read_unseal_state`] — open store, read seal + super-admins,
@@ -203,16 +214,12 @@ pub async fn run_unseal_challenge(
     eprintln!();
     eprintln!("=== VTA Unseal Challenge ===");
     eprintln!();
-    eprintln!("  Sealed by: {}", seal.sealed_by);
+    eprintln!("  Sealed by: {}", shown(&seal.sealed_by));
     eprintln!("  Sealed at: {}", format_local_datetime(seal.sealed_at));
     eprintln!();
     eprintln!("  Authorized super admin DIDs:");
     for admin in &super_admins {
-        eprintln!(
-            "    - {} ({})",
-            admin.did,
-            admin.label.as_deref().unwrap_or("no label")
-        );
+        eprintln!("    - {}", admin_line(admin));
     }
     eprintln!();
     eprintln!("  Challenge (hex):");
@@ -251,7 +258,9 @@ pub async fn run_unseal_challenge(
     let admin_entry = super_admins
         .iter()
         .find(|e| e.did == admin_did)
-        .ok_or_else(|| AppError::Forbidden(format!("DID is not a super admin: {admin_did}")))?;
+        .ok_or_else(|| {
+            AppError::Forbidden(format!("DID is not a super admin: {}", shown(admin_did)))
+        })?;
 
     // Read the signature
     eprint!("  Signature (hex): ");
@@ -276,14 +285,13 @@ pub async fn run_unseal_challenge(
 
     eprintln!();
     eprintln!("  VTA unsealed successfully.");
-    eprintln!(
-        "  Authenticated as: {} ({})",
-        admin_did,
-        admin_entry.label.as_deref().unwrap_or("no label")
-    );
+    eprintln!("  Authenticated as: {}", admin_line(admin_entry));
     eprintln!();
     eprintln!("  WARNING: Offline CLI commands are now re-enabled.");
-    eprintln!("  Re-seal when done: vta bootstrap-admin --did {admin_did}");
+    eprintln!(
+        "  Re-seal when done: vta bootstrap-admin --did {}",
+        shown(admin_did)
+    );
     eprintln!();
 
     Ok(())
@@ -356,6 +364,15 @@ fn verify_challenge_signature(
 mod tests {
     use super::*;
     use vti_common::acl::AclEntry;
+
+    #[test]
+    fn a_super_admin_is_named_on_one_line() {
+        let admin = AclEntry::new("did:key:z6MkA\n", Role::Admin, "test")
+            .with_label(Some("a\u{1b}[2J\r\n    - did:key:z6MkB".into()));
+        let line = admin_line(&admin);
+        assert!(!line.contains(char::is_control), "{line:?}");
+        assert!(line.starts_with("did:key:z6MkA"), "{line}");
+    }
 
     /// Seal a fresh store under `data_dir` with a single super-admin
     /// ACL entry. The store is opened, populated, and dropped — the

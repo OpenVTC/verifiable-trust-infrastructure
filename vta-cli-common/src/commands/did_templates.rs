@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use vtc_client::election_disclosure::plain as shown;
 
 use ratatui::layout::Constraint;
 use ratatui::style::{Color, Modifier, Style};
@@ -33,27 +34,31 @@ pub fn cmd_validate(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         Ok(tpl) => {
             println!(
                 "{GREEN}\u{2713}{RESET} Template {CYAN}'{}'{RESET} ({DIM}{}{RESET}) is valid.",
-                tpl.name, tpl.kind
+                shown(&tpl.name),
+                shown(&tpl.kind)
             );
             println!("  schemaVersion: {}", tpl.schema_version);
             if let Some(desc) = &tpl.description {
-                println!("  description:   {desc}");
+                println!("  description:   {desc}", desc = shown(desc));
             }
             if !tpl.methods.is_empty() {
-                println!("  methods:       {}", tpl.methods.join(", "));
+                println!("  methods:       {}", shown(&tpl.methods.join(", ")));
             }
             if !tpl.required_vars.is_empty() {
-                println!("  requiredVars:  {}", tpl.required_vars.join(", "));
+                println!("  requiredVars:  {}", shown(&tpl.required_vars.join(", ")));
             }
             if !tpl.optional_vars.is_empty() {
                 let names: Vec<&str> = tpl.optional_vars.keys().map(String::as_str).collect();
-                println!("  optionalVars:  {}", names.join(", "));
+                println!("  optionalVars:  {}", shown(&names.join(", ")));
             }
             Ok(())
         }
         Err(e) => {
             eprintln!("{RED}\u{2717}{RESET} Template validation failed:");
-            eprintln!("  {e}");
+            eprintln!(
+                "  {e}",
+                e = vtc_client::election_disclosure::plain(&e.to_string())
+            );
             Err(format!("invalid template at {}", path.display()).into())
         }
     }
@@ -95,7 +100,8 @@ pub fn cmd_init(kind: String) -> Result<(), Box<dyn std::error::Error>> {
     let Some(builtin_name) = resolve_builtin_kind(&kind) else {
         eprintln!(
             "{RED}\u{2717}{RESET} Unknown builtin kind '{kind}'. Available: {}",
-            BUILTIN_NAMES.join(", ")
+            shown(&BUILTIN_NAMES.join(", ")),
+            kind = shown(&kind)
         );
         return Err("unknown builtin".into());
     };
@@ -103,7 +109,7 @@ pub fn cmd_init(kind: String) -> Result<(), Box<dyn std::error::Error>> {
     // Load the builtin, re-serialize as pretty-printed JSON for editing.
     let tpl = load_embedded(builtin_name)?;
     let pretty = serde_json::to_string_pretty(&tpl)?;
-    println!("{pretty}");
+    println!("{}", crate::render::json_for_terminal(&pretty));
 
     // Hint goes to stderr so stdout stays redirect-friendly.
     eprintln!();
@@ -113,7 +119,8 @@ pub fn cmd_init(kind: String) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("     and any placeholder values before uploading. For example:");
     eprintln!(
         "       {bin} did-templates init {kind} > my-{builtin_name}.json",
-        bin = crate::render::bin_name()
+        bin = crate::render::bin_name(),
+        kind = shown(&kind)
     );
     Ok(())
 }
@@ -149,7 +156,10 @@ pub async fn cmd_list(
 
     if records.is_empty() {
         match context {
-            Some(ctx) => println!("No DID templates stored in context '{ctx}'."),
+            Some(ctx) => println!(
+                "No DID templates stored in context '{ctx}'.",
+                ctx = shown(ctx)
+            ),
             None => println!("No DID templates stored on the VTA."),
         }
         let bin = crate::render::bin_name();
@@ -265,7 +275,10 @@ pub async fn cmd_show(
             }
             None => client.render_did_template(name, vars_map).await?,
         };
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        println!(
+            "{}",
+            crate::render::json_for_terminal(&serde_json::to_string_pretty(&doc)?)
+        );
         return Ok(());
     }
 
@@ -274,7 +287,7 @@ pub async fn cmd_show(
         None => client.get_did_template(name).await?,
     };
     let pretty = serde_json::to_string_pretty(&r)?;
-    println!("{pretty}");
+    println!("{}", crate::render::json_for_terminal(&pretty));
     Ok(())
 }
 
@@ -295,9 +308,9 @@ pub async fn cmd_create(
     };
     println!(
         "{GREEN}\u{2713}{RESET} Created {CYAN}'{}'{RESET} ({DIM}{}{RESET}) in {}.",
-        record.template.name,
-        record.template.kind,
-        scope_label(context)
+        shown(&record.template.name),
+        shown(&record.template.kind),
+        shown(&scope_label(context))
     );
     Ok(())
 }
@@ -324,8 +337,8 @@ pub async fn cmd_update(
     };
     println!(
         "{GREEN}\u{2713}{RESET} Updated {CYAN}'{}'{RESET} in {}.",
-        record.template.name,
-        scope_label(context)
+        shown(&record.template.name),
+        shown(&scope_label(context))
     );
     Ok(())
 }
@@ -347,7 +360,7 @@ pub async fn cmd_export(
         None => client.get_did_template(name).await?,
     };
     let pretty = serde_json::to_string_pretty(&record.template)?;
-    println!("{pretty}");
+    println!("{}", crate::render::json_for_terminal(&pretty));
     Ok(())
 }
 
@@ -383,15 +396,17 @@ pub async fn cmd_diff(
     if differences.is_empty() {
         println!(
             "{GREEN}\u{2713}{RESET} Local {CYAN}'{name}'{RESET} matches stored {}.",
-            scope_label(context)
+            shown(&scope_label(context)),
+            name = shown(name)
         );
         return Ok(());
     }
 
     println!(
         "{YELLOW}Differences{RESET} between stored {CYAN}'{name}'{RESET} ({}) and {}:",
-        scope_label(context),
-        file.display()
+        shown(&scope_label(context)),
+        file.display(),
+        name = shown(name)
     );
     println!("  {DIM}(\u{2212} stored, + local){RESET}");
     for line in &differences {
@@ -423,10 +438,13 @@ fn walk_json_diff(
                 match (a.get(key), b.get(key)) {
                     (Some(av), Some(bv)) => walk_json_diff(&child_path, av, bv, out),
                     (Some(av), None) => {
-                        out.push(format!("  {RED}\u{2212}{RESET} {child_path} = {av}"));
+                        out.push(format!(
+                            "  {RED}\u{2212}{RESET} {} = {av}",
+                            shown(&child_path)
+                        ));
                     }
                     (None, Some(bv)) => {
-                        out.push(format!("  {GREEN}+{RESET} {child_path} = {bv}"));
+                        out.push(format!("  {GREEN}+{RESET} {} = {bv}", shown(&child_path)));
                     }
                     (None, None) => unreachable!(),
                 }
@@ -434,6 +452,7 @@ fn walk_json_diff(
         }
         (Value::Array(a), Value::Array(b)) => {
             if a.len() != b.len() {
+                let path = shown(path);
                 out.push(format!(
                     "  {YELLOW}~{RESET} {path}: array length {} \u{2192} {}",
                     a.len(),
@@ -447,6 +466,7 @@ fn walk_json_diff(
         }
         (a, b) if a == b => {}
         (a, b) => {
+            let path = shown(path);
             out.push(format!(
                 "  {RED}\u{2212}{RESET} {path} = {a}\n  {GREEN}+{RESET} {path} = {b}"
             ));
@@ -466,7 +486,8 @@ pub async fn cmd_delete(
     }
     println!(
         "{GREEN}\u{2713}{RESET} Deleted {CYAN}'{name}'{RESET} from {}.",
-        scope_label(context)
+        shown(&scope_label(context)),
+        name = shown(name)
     );
     Ok(())
 }

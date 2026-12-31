@@ -26,6 +26,11 @@ use crate::config::AppConfig;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
+/// A value on one line: line breaks, control and format characters are escaped.
+pub(crate) fn shown(value: &str) -> String {
+    vta_sdk::untrusted_text::sanitize_display_bounded(value, 8192)
+}
+
 fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -83,19 +88,19 @@ pub async fn run_acl_list(config_path: Option<PathBuf>) -> CliResult {
             let name = book.name_of(&e.did).unwrap_or_else(|| "\u{2014}".into());
             println!(
                 "   {:<24} {:<44} {:<14} {:<12} {}",
-                name,
-                did,
+                shown(&name),
+                shown(&did),
                 e.role.to_string(),
-                expires,
-                contexts
+                shown(&expires),
+                shown(&contexts)
             );
         } else {
             println!(
                 "   {:<44} {:<14} {:<12} {}",
-                did,
+                shown(&did),
                 e.role.to_string(),
-                expires,
-                contexts
+                shown(&expires),
+                shown(&contexts)
             );
         }
     }
@@ -205,9 +210,9 @@ pub async fn run_acl_add(args: AclAddArgs) -> CliResult {
     println!(
         "{} ACL entry for {} (role {}; {}).",
         if existed { "Updated" } else { "Added" },
-        args.did,
-        entry.role,
-        describe_authority(&entry.admin)
+        shown(&args.did),
+        shown(&entry.role.to_string()),
+        shown(&describe_authority(&entry.admin))
     );
     Ok(())
 }
@@ -277,9 +282,15 @@ pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliRes
         Err(_) => true,
     };
     if !present {
-        println!("No ACL entry for {did} — nothing to remove.");
+        println!(
+            "No ACL entry for {did} — nothing to remove.",
+            did = shown(&did)
+        );
         if let Some(now) = crate::acl::moves::moved_to(&acl_ks, &did).await? {
-            println!("The entry it had has moved to a new key and is now {now}.");
+            println!(
+                "The entry it had has moved to a new key and is now {now}.",
+                now = shown(&now)
+            );
         }
         return Ok(());
     }
@@ -299,11 +310,12 @@ pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliRes
     crate::install::record_offline_acl_write(&store, "vtc acl remove", "remove", &did, None, &[])
         .await?;
     store.persist().await?;
-    println!("Removed ACL entry for {did}.");
+    println!("Removed ACL entry for {did}.", did = shown(&did));
     if owed > 0 {
         println!(
             "{did} is owed removal from {owed} room(s) the community owns; the daemon removes \
-             them when it next runs."
+             them when it next runs.",
+            did = shown(&did)
         );
     }
     Ok(())

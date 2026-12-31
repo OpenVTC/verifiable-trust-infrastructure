@@ -4,7 +4,6 @@
 use super::*;
 // What a host, a community or another member wrote is in what is printed here, so none of
 // it goes to the terminal as it came. JSON goes out through `render::print_json`.
-use crate::{terminal_eprintln as eprintln, terminal_println as println};
 
 /// What `rooms watch` asks for when the VTA watches (`rooms/keys/watch/0.1`).
 #[derive(Debug, Clone)]
@@ -202,7 +201,7 @@ pub async fn cmd_rooms_watch_live(
                     // minute away and the lease outlasts it. Two in a row end the tail.
                     Err(e) => {
                         failed_renewals += 1;
-                        eprintln!("Could not renew the live watch: {e}");
+                        eprintln!("Could not renew the live watch: {e}", e = vtc_client::election_disclosure::plain(&e.to_string()));
                         if failed_renewals >= 2 {
                             break Err(format!("the live watch could not be renewed: {e}").into());
                         }
@@ -318,7 +317,8 @@ pub(super) async fn cancel_live(client: &VtaClient, member: &str, host: &str, ro
     match client.room_watch_cancel(member, host, &rooms).await {
         Ok(_) => eprintln!("Live watch cancelled."),
         Err(e) => eprintln!(
-            "Could not cancel the live watch ({e}); it ends by itself within two minutes."
+            "Could not cancel the live watch ({e}); it ends by itself within two minutes.",
+            e = vtc_client::election_disclosure::plain(&e.to_string())
         ),
     }
 }

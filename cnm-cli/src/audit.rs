@@ -12,6 +12,7 @@
 use serde_json::Value;
 use vta_cli_common::render::{DIM, GREEN, RED, RESET, bin_name};
 use vta_sdk::session::TransportChoice;
+use vtc_client::election_disclosure::plain as shown;
 
 use crate::vtc::{self, VtcTarget};
 
@@ -62,7 +63,7 @@ pub async fn cmd_verify(
     println!("  {DIM}entries examined:{RESET} {examined}");
     println!("  {DIM}chain-verified:  {RESET} {chain_verified}");
     if let Some(head) = body["head"].as_str() {
-        println!("  {DIM}chain head:      {RESET} {head}");
+        println!("  {DIM}chain head:      {RESET} {head}", head = shown(head));
     }
 
     // Skipped rows are not a pass — they are rows nothing checked.
@@ -104,7 +105,7 @@ pub async fn cmd_verify(
             );
             println!("  {DIM}attested entries:{RESET} {attested}");
             if let Some(at) = checkpoints["newestCheckpointAt"].as_str() {
-                println!("  {DIM}newest checkpoint:{RESET} {at}");
+                println!("  {DIM}newest checkpoint:{RESET} {at}", at = shown(at));
             }
             if unattested > 0 {
                 // Not a failure, but not nothing: this tail is covered by the
@@ -133,7 +134,11 @@ pub async fn cmd_verify(
         let index = brk["index"].as_u64().unwrap_or(0);
         let event_id = brk["eventId"].as_str().unwrap_or("?");
         println!();
-        println!("  {RED}break:{RESET} {kind} at index {index} (event {event_id})");
+        println!(
+            "  {RED}break:{RESET} {kind} at index {index} (event {event_id})",
+            kind = shown(kind),
+            event_id = shown(event_id)
+        );
         match kind {
             "tamperedEntry" => {
                 println!("  {DIM}That envelope's content changed after it was written.{RESET}")

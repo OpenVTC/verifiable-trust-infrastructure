@@ -234,7 +234,7 @@ pub fn run_init(command: BoardsCommands) -> CliResult {
     match out {
         // This program's own file, to redirect or copy: as written.
         #[allow(clippy::print_stdout)]
-        None => print!("{text}"),
+        None => ::std::print!("{text}"),
         Some(path) => {
             if path.exists() && !force {
                 return Err(

@@ -5,6 +5,7 @@ use ratatui::{
 };
 use vta_sdk::client::{AddWebvhServerRequest, CreateDidWebvhRequest, UpdateWebvhServerRequest};
 use vta_sdk::prelude::*;
+use vtc_client::election_disclosure::plain as shown;
 
 use crate::display::{
     NAME_HEADER, NameBook, book_from_webvh_servers, did_cell, full_display_pairs, name_cell,
@@ -24,10 +25,10 @@ pub async fn cmd_webvh_server_add(
     let req = AddWebvhServerRequest { id, did, label };
     let record = client.add_webvh_server(req).await?;
     println!("WebVH server added:");
-    println!("  ID:  {}", record.id);
-    println!("  DID: {}", record.did);
+    println!("  ID:  {}", shown(&record.id));
+    println!("  DID: {}", shown(&record.did));
     if let Some(label) = &record.label {
-        println!("  Label: {label}");
+        println!("  Label: {label}", label = shown(label));
     }
     Ok(())
 }
@@ -131,10 +132,10 @@ pub async fn cmd_webvh_server_update(
     let req = UpdateWebvhServerRequest { label };
     let record = client.update_webvh_server(id, req).await?;
     println!("WebVH server updated:");
-    println!("  ID:  {}", record.id);
-    println!("  DID: {}", record.did);
+    println!("  ID:  {}", shown(&record.id));
+    println!("  DID: {}", shown(&record.did));
     if let Some(label) = &record.label {
-        println!("  Label: {label}");
+        println!("  Label: {label}", label = shown(label));
     }
     Ok(())
 }
@@ -175,7 +176,10 @@ pub async fn cmd_webvh_server_remove(
     };
 
     client.remove_webvh_server(id).await?;
-    println!("{GREEN}\u{2713}{RESET} WebVH server deleted: {CYAN}{id}{RESET}");
+    println!(
+        "{GREEN}\u{2713}{RESET} WebVH server deleted: {CYAN}{id}{RESET}",
+        id = shown(id)
+    );
 
     match dependents.as_deref() {
         Some([]) => {}
@@ -184,22 +188,25 @@ pub async fn cmd_webvh_server_remove(
             eprintln!(
                 "{YELLOW}\u{26a0}{RESET} Only the registry entry was deleted. {} DID(s) are still \
                  registered against server '{id}', and their logs are still hosted on it:",
-                dids.len()
+                dids.len(),
+                id = shown(id)
             );
             for did in dids {
-                eprintln!("    {did}");
+                eprintln!("    {did}", did = shown(did));
             }
             eprintln!(
                 "  While the id is unregistered, `did-mgmt dids delete` removes only the local \
                  record and leaves the hosted log behind. To delete those DIDs completely, \
                  re-add the server and delete them first:\n    \
                  did-mgmt servers add --id {id} --did {server_did}\n    \
-                 did-mgmt dids delete <did>"
+                 did-mgmt dids delete <did>",
+                id = shown(id)
             );
         }
         None => eprintln!(
             "{DIM}Could not check for DIDs still registered against '{id}'; \
-             `did-mgmt dids list --server {id}` shows any that remain.{RESET}"
+             `did-mgmt dids list --server {id}` shows any that remain.{RESET}",
+            id = shown(id)
         ),
     }
     Ok(())
@@ -229,13 +236,13 @@ pub async fn cmd_webvh_did_register_server(
         .register_did_with_server(did, server_id, force, domain.as_deref())
         .await?;
     println!("DID registered with WebVH server.");
-    println!("  DID:        {}", result.did);
-    println!("  Server:     {}", result.server_id);
+    println!("  DID:        {}", shown(&result.did));
+    println!("  Server:     {}", shown(&result.server_id));
     println!("  Log entries: {}", result.log_entry_count);
     println!();
     println!(
         "Future `pnm services …` mutations will auto-publish to `{}`.",
-        result.server_id
+        shown(&result.server_id)
     );
     Ok(())
 }
@@ -374,9 +381,9 @@ pub async fn cmd_webvh_did_edit(
         }
     };
     println!("WebVH DID updated.");
-    println!("  DID:             {}", result.did);
-    println!("  New version ID:  {}", result.new_version_id);
-    println!("  New SCID:        {}", result.new_scid);
+    println!("  DID:             {}", shown(&result.did));
+    println!("  New version ID:  {}", shown(&result.new_version_id));
+    println!("  New SCID:        {}", shown(&result.new_scid));
     println!("  Update keys:     {}", result.update_keys_count);
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
     // The VTA serves its own DID's log; any other self-hosted DID it manages —
@@ -411,7 +418,7 @@ pub async fn cmd_webvh_did_scid_alias(
     let expected_version_id = super::webvh_edit::extract_latest_version_id(&log_str).ok();
 
     let verb = if list { "List" } else { "Remove" };
-    eprintln!("{verb} the did:scid alias of {did}.");
+    eprintln!("{verb} the did:scid alias of {did}.", did = shown(did));
     eprintln!(
         "  This publishes a new log entry and ROTATES the DID's update key: the current \
          update key stops being able to authorize further changes."
@@ -474,11 +481,11 @@ pub async fn cmd_webvh_did_scid_alias(
             None => "updated",
         }
     );
-    println!("  DID:             {}", result.did);
+    println!("  DID:             {}", shown(&result.did));
     if let Some(url) = &result.scid_did_url {
-        println!("  did:scid DID:    {url}");
+        println!("  did:scid DID:    {url}", url = shown(url));
     }
-    println!("  New version ID:  {}", result.new_version_id);
+    println!("  New version ID:  {}", shown(&result.new_version_id));
     println!(
         "  Update keys:     {} (rotated — the previous update key no longer authorizes changes)",
         result.update_keys_count
@@ -509,18 +516,18 @@ pub async fn cmd_webvh_did_create_presented(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let result = client.create_did_webvh_presented(req, presentation).await?;
     println!("WebVH DID created:");
-    println!("  DID:              {}", result.did);
+    println!("  DID:              {}", shown(&result.did));
     if result.log_did() != result.did {
-        println!("  Log:              {}", result.log_did());
+        println!("  Log:              {}", shown(result.log_did()));
     }
     if result.scid_also_known_as == Some(true)
         && let Some(ref url) = result.scid_did_url
     {
-        println!("  did:scid:         {url}");
+        println!("  did:scid:         {url}", url = shown(url));
     }
-    println!("  Context:          {}", result.context_id);
+    println!("  Context:          {}", shown(&result.context_id));
     if let Some(ref server_id) = result.server_id {
-        println!("  Server:           {}", server_id);
+        println!("  Server:           {}", shown(server_id));
     }
     // Stated by the VTA from create/1.1 (VTI-20), so the summary says it even
     // when no log entry is printed below.
@@ -528,27 +535,23 @@ pub async fn cmd_webvh_did_create_presented(
         println!("  Hosting:          serverless (you must serve did.jsonl)");
     }
     if let Some(ref mnemonic) = result.mnemonic {
-        println!("  Mnemonic:         {}", mnemonic);
+        println!("  Mnemonic:         {}", shown(mnemonic));
     }
-    println!("  SCID:             {}", result.scid);
+    println!("  SCID:             {}", shown(&result.scid));
     println!("  Portable:         {}", result.portable);
-    println!("  Signing key:      {}", result.signing_key_id);
-    println!("  KA key:           {}", result.ka_key_id);
+    println!("  Signing key:      {}", shown(&result.signing_key_id));
+    println!("  KA key:           {}", shown(&result.ka_key_id));
     println!("  Pre-rotation keys: {}", result.pre_rotation_key_count);
 
     if let Some(ref did_document) = result.did_document {
         println!();
         println!("DID Document:");
-        println!(
-            "{}",
-            serde_json::to_string_pretty(did_document)
-                .unwrap_or_else(|_| format!("{did_document}"))
-        );
+        crate::render::print_json(did_document)?;
     }
     if let Some(ref log_entry) = result.log_entry {
         println!();
         println!("Log Entry (did.jsonl):");
-        println!("{}", log_entry);
+        println!("{}", crate::render::json_for_terminal(log_entry));
         println!();
         for line in hosting_guidance(result.is_serverless(), result.server_id.as_deref()) {
             println!("{line}");
@@ -679,12 +682,12 @@ pub async fn cmd_webvh_did_delete(
     did: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let outcome = client.delete_did_webvh_with_outcome(did).await?;
-    println!("WebVH DID deleted: {did}");
+    println!("WebVH DID deleted: {did}", did = shown(did));
     // A partial success: the record is gone, but the host did not confirm
     // deleting the published log, so the DID may still resolve. The spec says a
     // consumer MUST surface it.
     if let Some(reason) = &outcome.daemon_cleanup_error {
-        eprintln!("warning: {reason}");
+        eprintln!("warning: {reason}", reason = shown(reason));
     }
     Ok(())
 }
@@ -717,19 +720,24 @@ pub async fn cmd_webvh_did_realign_keys(
         for key in &result.moved {
             println!(
                 "  {}\n    → {}\n    key {}",
-                key.from, key.to, key.public_key
+                shown(&key.from),
+                shown(&key.to),
+                shown(&key.public_key)
             );
         }
     }
     if !result.already_aligned.is_empty() {
-        println!("Already correct: {}", result.already_aligned.join(", "));
+        println!(
+            "Already correct: {}",
+            shown(&result.already_aligned.join(", "))
+        );
     }
     // Said out loud rather than omitted: a method with no record here is not
     // "nothing to do", it is a key this agent does not hold.
     if !result.unmatched.is_empty() {
         println!(
             "No key held for: {} — realign cannot name these.",
-            result.unmatched.join(", ")
+            shown(&result.unmatched.join(", "))
         );
     }
     println!(
@@ -772,7 +780,7 @@ pub async fn cmd_webvh_did_log(
         None => {
             // Raw to stdout — pipe to a file, to `curl --data-binary`,
             // or to `.well-known/did.jsonl` directly.
-            print!("{log}");
+            ::std::print!("{log}");
         }
     }
     Ok(())

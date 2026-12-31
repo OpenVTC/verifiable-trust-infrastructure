@@ -79,7 +79,7 @@ async fn run_open_in(
     }
     println!();
     println!(
-        "\x1b[1;33m⚠ This is the VTA's root seed. Anyone who has it can re-derive every key \
+        "\x1b[1m\x1b[33m⚠ This is the VTA's root seed. Anyone who has it can re-derive every key \
          the VTA holds. Write the words down on paper, offline — not a screenshot, not a \
          synced note — then clear this terminal's scrollback. The VTA will not release it \
          again.\x1b[0m"

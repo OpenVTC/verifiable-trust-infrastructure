@@ -1,3 +1,6 @@
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -3270,9 +3273,9 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
     eprintln!();
 
     for admin in &admins {
-        eprintln!("Admin DID: {}", admin.did);
+        eprintln!("Admin DID: {}", acl_cli::shown(&admin.did));
         if let Some(label) = &admin.label {
-            eprintln!("  Label: {label}");
+            eprintln!("  Label: {}", acl_cli::shown(label));
         }
 
         // For did:key admins, reconstruct the credential
@@ -3284,7 +3287,10 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
                     eprintln!("  {credential}");
                 }
                 Err(e) => {
-                    eprintln!("  Could not reconstruct credential: {e}");
+                    eprintln!(
+                        "  Could not reconstruct credential: {e}",
+                        e = crate::acl_cli::shown(&e.to_string())
+                    );
                 }
             }
         }

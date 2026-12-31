@@ -13,6 +13,7 @@
 //! `--resolve-agent-names` exists.
 
 use vta_sdk::prelude::*;
+use vtc_client::election_disclosure::plain as shown;
 
 use crate::display::shorten_did;
 use crate::render::{BOLD, CYAN, DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
@@ -61,9 +62,9 @@ pub async fn cmd_agent_name_set(
     println!("{GREEN}\u{2713}{RESET} Agent name bound.");
     println!(
         "  {CYAN}Name:{RESET}   {BOLD}{}{RESET}",
-        qualified(did, name)
+        shown(&qualified(did, name))
     );
-    println!("  {CYAN}DID:{RESET}    {did}");
+    println!("  {CYAN}DID:{RESET}    {did}", did = shown(did));
     println!(
         "  {DIM}The DID document now claims this name; the hosting server \
          serves it as a redirect.{RESET}"
@@ -83,7 +84,7 @@ pub async fn cmd_agent_name_remove(
     }
     println!(
         "{GREEN}\u{2713}{RESET} Agent name released: {}",
-        qualified(did, name)
+        shown(&qualified(did, name))
     );
     println!(
         "  {DIM}The claim is gone from the DID document and the name is free \
@@ -104,7 +105,7 @@ pub async fn cmd_agent_name_disable(
     }
     println!(
         "{GREEN}\u{2713}{RESET} Agent name parked: {}",
-        qualified(did, name)
+        shown(&qualified(did, name))
     );
     println!(
         "  {DIM}It no longer resolves, but stays reserved to this DID. \
@@ -125,7 +126,7 @@ pub async fn cmd_agent_name_enable(
     }
     println!(
         "{GREEN}\u{2713}{RESET} Agent name back in service: {}",
-        qualified(did, name)
+        shown(&qualified(did, name))
     );
     Ok(())
 }
@@ -141,13 +142,13 @@ pub async fn cmd_agent_name_list(
     }
 
     if result.names.is_empty() {
-        println!("No agent names bound to {}.", shorten_did(did));
+        println!("No agent names bound to {}.", shown(&shorten_did(did)));
         println!("  {DIM}Bind one with `agent-names set --did <did> --name <name>`.{RESET}");
         return Ok(());
     }
 
     println!();
-    println!("{BOLD}Agent names for {}{RESET}", shorten_did(did));
+    println!("{BOLD}Agent names for {}{RESET}", shown(&shorten_did(did)));
     println!();
     for entry in &result.names {
         // A parked name is deliberately absent from the DID document, so it
@@ -158,7 +159,10 @@ pub async fn cmd_agent_name_list(
         } else {
             format!("{YELLOW}parked{RESET}")
         };
-        println!("  {BOLD}{}{RESET}  {state}", qualified(did, &entry.name));
+        println!(
+            "  {BOLD}{}{RESET}  {state}",
+            shown(&qualified(did, &entry.name))
+        );
     }
     println!();
     Ok(())

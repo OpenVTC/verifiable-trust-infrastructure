@@ -1,5 +1,6 @@
 //! Dispatch for `pnm did-mgmt …` (the module keeps the retired `webvh` name).
 
+use crate::bootstrap::shown;
 use vta_cli_common::commands::webvh;
 use vta_cli_common::confirm::confirm_or_cancel;
 use vta_sdk::client::VtaClient;
@@ -192,7 +193,8 @@ async fn cmd_reconcile(
     if report.host_only.is_empty() && report.agent_only.is_empty() {
         println!(
             "`{server_id}` and this VTA agree on all {} DID(s).",
-            report.in_both
+            report.in_both,
+            server_id = shown(server_id)
         );
         return Ok(());
     }
@@ -210,7 +212,12 @@ async fn cmd_reconcile(
                 .map(|d| format!("  [{d}]"))
                 .unwrap_or_default();
             let disabled = if e.disabled { "  (disabled)" } else { "" };
-            println!("  {:<20} {did}{domain}{disabled}", e.slot_id);
+            println!(
+                "  {:<20} {did}{domain}{disabled}",
+                shown(&e.slot_id),
+                did = shown(did),
+                domain = shown(&domain)
+            );
         }
         println!(
             "\n  This VTA holds no update key for these, so nothing can sign a new\n  \
@@ -229,11 +236,17 @@ async fn cmd_reconcile(
             report.agent_only.len()
         );
         for e in &report.agent_only {
-            println!("  {:<20} {}  (context {})", e.slot_id, e.did, e.context_id);
+            println!(
+                "  {:<20} {}  (context {})",
+                shown(&e.slot_id),
+                shown(&e.did),
+                shown(&e.context_id)
+            );
         }
         println!(
             "\n  Usually a create whose publish never reached the host. `pnm did-mgmt\n  \
-             dids register --did <did> --server {server_id}` re-publishes one."
+             dids register --did <did> --server {server_id}` re-publishes one.",
+            server_id = shown(server_id)
         );
     }
 
@@ -252,17 +265,19 @@ async fn cmd_list_domains(
         println!(
             "No hosting domains available to this VTA on `{server_id}`. \
              Ask the server's admin to grant your VTA's DID an ACL entry \
-             scoped to the domain(s) you need."
+             scoped to the domain(s) you need.",
+            server_id = shown(server_id)
         );
         return Ok(());
     }
     println!(
         "Hosting domains on `{server_id}`:{}",
         if let Some(d) = &domains.default {
-            format!(" (system default: {d})")
+            format!(" (system default: {})", shown(d))
         } else {
             String::new()
-        }
+        },
+        server_id = shown(server_id)
     );
     for entry in &domains.domains {
         let default = if entry.default_domain {
@@ -278,9 +293,15 @@ async fn cmd_list_domains(
         let label = entry
             .label
             .as_ref()
-            .map(|l| format!(" — {l}"))
+            .map(|l| format!(" — {}", shown(l)))
             .unwrap_or_default();
-        println!("  - {}{}{}{}", entry.name, default, status, label);
+        println!(
+            "  - {}{}{}{}",
+            shown(&entry.name),
+            default,
+            status,
+            shown(&label)
+        );
     }
     Ok(())
 }
@@ -306,7 +327,8 @@ async fn prompt_domain_if_interactive(
         Err(e) => {
             eprintln!(
                 "warning: could not list hosting domains on `{server_id}` ({e}); \
-                 falling back to the server's default domain."
+                 falling back to the server's default domain.",
+                server_id = shown(server_id)
             );
             return Ok(None);
         }
@@ -318,7 +340,10 @@ async fn prompt_domain_if_interactive(
         // Single-domain host — no point prompting.
         return Ok(None);
     }
-    println!("Available hosting domains on `{server_id}`:");
+    println!(
+        "Available hosting domains on `{server_id}`:",
+        server_id = shown(server_id)
+    );
     for (i, entry) in domains.domains.iter().enumerate() {
         let default = if entry.default_domain {
             " (default)"
@@ -330,7 +355,7 @@ async fn prompt_domain_if_interactive(
         } else {
             ""
         };
-        println!("  [{}] {}{}{}", i + 1, entry.name, default, status);
+        println!("  [{}] {}{}{}", i + 1, shown(&entry.name), default, status);
     }
     println!("  [0] use server default");
     eprint!(

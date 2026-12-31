@@ -63,7 +63,10 @@ fn print_result(label: &str, value: &Value) -> CmdResult {
         print_json(value)?;
     } else {
         println!("{label}");
-        println!("{}", serde_json::to_string_pretty(value)?);
+        println!(
+            "{}",
+            crate::render::json_for_terminal(&serde_json::to_string_pretty(value)?)
+        );
     }
     Ok(())
 }

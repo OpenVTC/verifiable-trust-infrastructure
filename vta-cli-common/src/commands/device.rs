@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
+use vtc_client::election_disclosure::plain as shown;
 
 use crate::render::{DIM, RESET, is_json_output, print_json};
 
@@ -16,8 +17,11 @@ fn print_result(label: &str, value: &Value) -> Result<(), Box<dyn std::error::Er
     if is_json_output() {
         print_json(value)?;
     } else {
-        println!("{label}");
-        println!("{}", serde_json::to_string_pretty(value)?);
+        println!("{label}", label = shown(label));
+        println!(
+            "{}",
+            crate::render::json_for_terminal(&serde_json::to_string_pretty(value)?)
+        );
     }
     Ok(())
 }
@@ -100,7 +104,10 @@ pub async fn cmd_device_wipe(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let scope = camel(&scope);
     let result = client.device_wipe(&device_id, &reason, &scope).await?;
-    println!("{DIM}Device {device_id} wiped (scope: {scope}).{RESET}");
+    println!(
+        "{DIM}Device {device_id} wiped (scope: {scope}).{RESET}",
+        scope = shown(&scope)
+    );
     print_result("Result:", &result)
 }
 

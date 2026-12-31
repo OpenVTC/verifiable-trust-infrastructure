@@ -1,3 +1,23 @@
+// Every line this crate prints may hold what a server or another person wrote, so the four print
+// macros go through `vta_cli_common::render::terminal_text` in the whole crate. They stand before
+// the modules, which is what puts them in scope there. Output that is data goes through `::std`.
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_println!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_print!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprintln!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::std::eprint!("{}", ::vta_cli_common::render::terminal_text(&::std::format!($($arg)*))) };
+}
+
 mod access;
 mod actions;
 mod actions_watch;
@@ -1097,7 +1117,7 @@ fn print_banner() {
     let dim = banner_color("\x1b[2m");
     let reset = banner_color("\x1b[0m");
 
-    eprintln!(
+    ::std::eprintln!(
         r#"
 {green}  ██████╗ {magenta}███╗   ██╗ {yellow}███╗   ███╗{reset}
 {green} ██╔════╝ {magenta}████╗  ██║ {yellow}████╗ ████║{reset}
@@ -2373,7 +2393,10 @@ async fn cmd_community_set_vtc(
                 );
             }
         }
-        Err(e) => println!("  {YELLOW}Its API base could not be resolved yet:{RESET} {e}"),
+        Err(e) => println!(
+            "  {YELLOW}Its API base could not be resolved yet:{RESET} {e}",
+            e = vtc_client::election_disclosure::plain(&e.to_string())
+        ),
     }
     if let Some(session) = auth::loaded_session(&community_keyring_key(&slug)) {
         println!(
@@ -2434,7 +2457,8 @@ async fn cmd_community_ping(
         ),
         Ok(Err(e)) => println!(
             "  {CYAN}{:<13}{RESET} {RED}✗{RESET} failed: {e}",
-            "Trust-ping"
+            "Trust-ping",
+            e = vtc_client::election_disclosure::plain(&e.to_string())
         ),
         Err(_) => println!(
             "  {CYAN}{:<13}{RESET} {RED}✗{RESET} timed out",
@@ -2468,7 +2492,8 @@ async fn cmd_health(
         Err(e) => {
             println!(
                 "  {CYAN}{:<13}{RESET} {RED}✗{RESET} unreachable ({e})",
-                "Service"
+                "Service",
+                e = vtc_client::election_disclosure::plain(&e.to_string())
             );
             // Continue to personal VTA section instead of returning error
             print_personal_vta_section(cnm_config, None, ping_timeout).await;
@@ -2481,7 +2506,10 @@ async fn cmd_health(
     let resolver = match vta_sdk::resolver::shared_did_resolver_from_env().await {
         Ok(r) => Some(r),
         Err(e) => {
-            println!("  {DIM}DID resolution skipped (resolver unavailable: {e}){RESET}");
+            println!(
+                "  {DIM}DID resolution skipped (resolver unavailable: {e}){RESET}",
+                e = vtc_client::election_disclosure::plain(&e.to_string())
+            );
             None
         }
     };
@@ -2518,7 +2546,8 @@ async fn cmd_health(
                         ),
                         Ok(Err(e)) => println!(
                             "  {CYAN}{:<13}{RESET} {RED}✗{RESET} trust-ping failed: {e}",
-                            "Trust-ping"
+                            "Trust-ping",
+                            e = vtc_client::election_disclosure::plain(&e.to_string())
                         ),
                         Err(_) => println!(
                             "  {CYAN}{:<13}{RESET} {RED}✗{RESET} trust-ping timed out",
@@ -2568,7 +2597,8 @@ async fn print_personal_vta_section(
         Err(e) => {
             println!(
                 "  {CYAN}{:<13}{RESET} {RED}✗{RESET} could not resolve REST endpoint from {personal_did}: {e}",
-                "URL"
+                "URL",
+                e = vtc_client::election_disclosure::plain(&e.to_string())
             );
             return;
         }
@@ -2586,7 +2616,8 @@ async fn print_personal_vta_section(
         Err(e) => {
             println!(
                 "  {CYAN}{:<13}{RESET} {RED}✗{RESET} unreachable ({e})",
-                "Service"
+                "Service",
+                e = vtc_client::election_disclosure::plain(&e.to_string())
             );
             return;
         }
@@ -2624,7 +2655,8 @@ async fn print_personal_vta_section(
                         ),
                         Ok(Err(e)) => println!(
                             "  {CYAN}{:<13}{RESET} {RED}✗{RESET} trust-ping failed: {e}",
-                            "Trust-ping"
+                            "Trust-ping",
+                            e = vtc_client::election_disclosure::plain(&e.to_string())
                         ),
                         Err(_) => println!(
                             "  {CYAN}{:<13}{RESET} {RED}✗{RESET} trust-ping timed out",
@@ -2664,7 +2696,10 @@ async fn print_did_resolution(
     let resolved = match resolver.resolve(did).await {
         Ok(r) => r,
         Err(e) => {
-            println!("                {RED}✗{RESET} resolution failed: {e}");
+            println!(
+                "                {RED}✗{RESET} resolution failed: {e}",
+                e = vtc_client::election_disclosure::plain(&e.to_string())
+            );
             return None;
         }
     };

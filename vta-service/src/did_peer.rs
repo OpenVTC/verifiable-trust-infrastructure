@@ -126,7 +126,7 @@ pub async fn run_create_did_peer(
         eprintln!("║  Redirect to a file with restrictive permissions.        ║");
         eprintln!("╚══════════════════════════════════════════════════════════╝\x1b[0m");
         eprintln!();
-        println!("{json}");
+        println!("{}", vta_cli_common::render::json_for_terminal(&json));
         eprintln!();
     }
 

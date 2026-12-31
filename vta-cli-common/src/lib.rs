@@ -1,3 +1,23 @@
+// Every line this crate prints may hold what a server or another person wrote, so the four print
+// macros go through `render::terminal_text` in the whole crate. They stand before
+// the modules, which is what puts them in scope there. Output that is data goes through `::std`.
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($arg:tt)*) => { $crate::terminal_println!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::terminal_print!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { $crate::terminal_eprintln!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::std::eprint!("{}", $crate::render::terminal_text(&::std::format!($($arg)*))) };
+}
+
 pub mod commands;
 // Reading and atomically saving a CLI's TOML profile (#2582).
 pub mod config_file;
