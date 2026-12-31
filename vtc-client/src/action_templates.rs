@@ -46,6 +46,7 @@ const KNOWN: &[&str] = &[
     "zQmSCbudt2Arz4PCwpWmzhMhA4gLfVjxmAd5UMZi8bef7hq",
     "zQmR79wDEhh2mEJLRAbTgWiYWgtEby8xcwzEQFQQJ63mqZs",
     "zQmVDaP58EusQDuDEKJ9TU289EvDHpbQwdYbzZhZoF5BSEE",
+    "zQmPhCB9cFvVwaEUCotnGDyxyAPZTQhwabsrYi7CGwWYqvk",
     // directory.field.widen
     "zQmafxMMkTfH4kb9QgoUQEJtUs4tuZFvqM8nxhjEawj6vYZ",
     // policy.recognition.change

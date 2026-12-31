@@ -631,6 +631,16 @@ async fn member(tv: &TestVtc) -> Party {
     m
 }
 
+/// Members for a roll that names one other party, so that it reaches the crowd floor.
+async fn as_many_as_the_floor_needs_beside_one(tv: &TestVtc) -> Vec<Party> {
+    let floor = tv.state.config.read().await.voting.crowd_floor;
+    let mut others = Vec::new();
+    for _ in 1..floor {
+        others.push(member(tv).await);
+    }
+    others
+}
+
 /// As many members as the crowd floor: no version creates an election for fewer.
 async fn enough_members(tv: &TestVtc) {
     let floor = tv.state.config.read().await.voting.crowd_floor;
@@ -1021,9 +1031,14 @@ async fn a_ticket_is_refused_for_each_rule_it_breaks() {
     let tv = community(InProcessBox::new()).await;
     let chair = admin(&tv).await;
     let alice = member(&tv).await;
-    // A roll of one listed party, so the chair — who sees every election — is not on it.
+    // A roll of listed parties, so the chair — who sees every election — is not on it.
+    let others = as_many_as_the_floor_needs_beside_one(&tv).await;
+    let listed: Vec<_> = std::iter::once(&alice)
+        .chain(&others)
+        .map(|p| &p.did)
+        .collect();
     let mut m = manifest("listed", false);
-    m["roll"] = json!({ "rule": "listed", "listed": [alice.did] });
+    m["roll"] = json!({ "rule": "listed", "listed": listed });
     let (status, doc) = create(&tv, &chair, m).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     let b = read_election(&tv, &alice, "listed").await;
@@ -3521,8 +3536,8 @@ async fn vti_vot_018_an_outage_is_the_same_indeterminate_for_an_existing_and_a_m
     );
 }
 
-/// A group of the community's, which issues credentials and has `one` as its only member.
-async fn group_of_one(tv: &TestVtc, one: &Party) -> Party {
+/// A group of the community's, which issues credentials and has `members`.
+async fn group_of(tv: &TestVtc, members: &[&Party]) -> Party {
     let ks = tv.state.directory.ks();
     let group = Party::new();
     let slot = vtc_service::status_list::with_locked(
@@ -3549,28 +3564,30 @@ async fn group_of_one(tv: &TestVtc, one: &Party) -> Party {
     }))
     .unwrap();
     vtc_service::groups::put(ks, &g).await.unwrap();
-    let card = vtc_service::directory::cards::ensure(
-        ks,
-        &one.did,
-        &vtc_service::directory::model::Settings::default(),
-        None,
-    )
-    .await
-    .unwrap();
-    vtc_service::groups::put_membership(
-        ks,
-        &vtc_service::groups::Membership {
-            group_id: "grp_eng".into(),
-            entry_id: card.entry_id.clone(),
-            source: "added".into(),
-            since: now,
-            state: "active".into(),
-            credential_id: None,
-            credential_valid_until: None,
-        },
-    )
-    .await
-    .unwrap();
+    for m in members {
+        let card = vtc_service::directory::cards::ensure(
+            ks,
+            &m.did,
+            &vtc_service::directory::model::Settings::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        vtc_service::groups::put_membership(
+            ks,
+            &vtc_service::groups::Membership {
+                group_id: "grp_eng".into(),
+                entry_id: card.entry_id.clone(),
+                source: "added".into(),
+                since: now,
+                state: "active".into(),
+                credential_id: None,
+                credential_valid_until: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
     group
 }
 
@@ -3583,7 +3600,12 @@ async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
     let chair = admin(&tv).await;
     let alice = member(&tv).await;
     let ks = tv.state.directory.ks();
-    let group = group_of_one(&tv, &alice).await;
+    let others = as_many_as_the_floor_needs_beside_one(&tv).await;
+    let group = group_of(
+        &tv,
+        &std::iter::once(&alice).chain(&others).collect::<Vec<_>>(),
+    )
+    .await;
     let (status, doc) = create(
         &tv,
         &chair,

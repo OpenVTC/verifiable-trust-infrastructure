@@ -1052,11 +1052,13 @@ vtc/directory/query/0.2
 vtc/elections/ballot-boxes/list/0.1
 vtc/elections/cancel/0.1
 vtc/elections/certify/0.1
+vtc/elections/certify/0.2 = a manager's own request to the community, which verifies the count itself
 vtc/elections/close/0.1
 vtc/elections/create/0.1
 vtc/elections/create/0.3
 vtc/elections/create/0.4
 vtc/elections/create/0.5
+vtc/elections/create/0.6 = a manager's own request to the community, which parks a binding one for another manager's consent
 vtc/elections/list/0.3
 vtc/elections/list/0.5
 vtc/elections/list/0.6

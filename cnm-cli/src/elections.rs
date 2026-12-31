@@ -225,6 +225,7 @@ pub fn low_text_release(manifest: &Value) -> Option<String> {
 ///
 /// # Errors
 /// The first problem, as the community would name it.
+#[allow(deprecated)] // checked against the version this client sends
 pub fn check_manifest_offline(
     manifest: &Value,
     community: &str,
