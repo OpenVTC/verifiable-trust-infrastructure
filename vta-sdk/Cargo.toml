@@ -196,7 +196,8 @@ session = [
   # DIDComm message vouches for is its document's verified proof signer.
   "proof-verify",
 ]
-integration = ["client", "session"]
+# `sealed-transfer`: `KeyRelease::Sealed` opens `vta/contexts/secrets/2.0`.
+integration = ["client", "session", "sealed-transfer"]
 # OS keyring backend for session storage. Pulls in `keyring-core` plus
 # the per-target platform store. Each binary that enables this feature
 # must call `vta_sdk::keyring_init::install_default_store()` once at startup
