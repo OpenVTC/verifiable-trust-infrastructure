@@ -1179,6 +1179,59 @@ async fn the_https_door_resolves_only_a_signer_it_has_a_reason_to_know() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A community with an Ed25519 and an ML-DSA key signs each request with both. The set is
+/// accepted only when every proof is the community's and verifies.
+#[tokio::test]
+async fn a_community_that_signs_with_two_keys_is_served() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let svc = state(&dir);
+    let service_did = svc.identity.did.clone();
+    let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+    let community = Identity {
+        did: bundle.did.clone(),
+        key: vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap(),
+    };
+
+    let register = doc(
+        "election/register",
+        &service_did,
+        Some(&community),
+        registration(&community, &service_did, "e-two-keys"),
+    )
+    .await;
+    assert_eq!(register["proof"].as_array().map(Vec::len), Some(2));
+    let (status, answer) = send(&svc, register).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    let sel = json!({ "community": community.did, "electionId": "e-two-keys" });
+    let read = doc("board/head", &service_did, Some(&community), sel.clone()).await;
+    // A proof of the same key over another document: well formed, and wrong.
+    let elsewhere = doc("board/head", &service_did, Some(&community), sel).await;
+    for i in 0..2 {
+        let mut foreign = read.clone();
+        foreign["proof"][i]["verificationMethod"] =
+            json!("did:webvh:QmStranger:stranger.example#key-0");
+        let mut broken = read.clone();
+        broken["proof"][i] = elsewhere["proof"][i].clone();
+        let mut unknown = read.clone();
+        unknown["proof"][i]["cryptosuite"] = json!("made-up-2099");
+        for (bad, why) in [
+            (foreign, "the proof is not the issuer's"),
+            (broken, "the proof does not verify"),
+            (unknown, "the proof does not verify"),
+        ] {
+            let (status, answer) = send(&svc, bad).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert_eq!(answer["payload"]["code"], "proofInvalid", "{answer}");
+            assert!(answer.to_string().contains(why), "member {i}: {answer}");
+        }
+    }
+
+    let (status, answer) = send(&svc, read).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// On an open box (`allow_any`), anyone can mint a `did:key`, register over HTTPS as that
 /// community and name any DID as an auditor or a trustee. Those parties are not vouched for, so
 /// a request signed as one of them is refused before its DID is fetched.
