@@ -554,3 +554,307 @@ impl VtaClient {
         .await
     }
 }
+
+/// The versions for an election registered under `voting/election/register/0.5` (VTI-VOT-061, 066,
+/// 067), each named by its version: the methods above keep sending what they always sent. Which
+/// to use is the election's to say, by its `crowdFloor`; a refusal here is never retried with the
+/// earlier version, whose rules are weaker.
+///
+/// The `_json` forms carry a manifest and signed documents byte for byte
+/// ([`VtaClient::pcs_voter_register_json`] says why).
+impl VtaClient {
+    /// `vta/pcs/voter/read/0.9` — `list`, `show` or `tombstone`, signed as the member. Its `show`
+    /// is `vtc/elections/show/0.9`, whose answer carries the `crowdFloor` that marks an election
+    /// registered under `voting/election/register/0.5` (VTI-VOT-066) and says of a small group vote
+    /// that it is not secret (`disclosure.ballotSecrecy`, VTI-VOT-067). Check the answer as that
+    /// specification requires before a ticket is requested on it.
+    pub async fn pcs_voter_read_0_9(
+        &self,
+        req: &pcs::voter::read::v0_9::Payload,
+    ) -> Result<pcs::voter::read::v0_9::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_VOTER_READ_0_9,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_voter_read_0_9`], with the payload and the answer as JSON.
+    pub async fn pcs_voter_read_0_9_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_VOTER_READ_0_9,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/voter/register/0.6` — [`Self::pcs_voter_register`] naming the digest the election was
+    /// registered under (`manifestDigest`). A small group vote is refused `smallGroupNotConfirmed`
+    /// unless `smallGroupConfirmed` is true: set it only once the member has read the warning and
+    /// confirmed it for this election, never by default (VTI-VOT-067).
+    pub async fn pcs_voter_register_0_6(
+        &self,
+        req: &pcs::voter::register::v0_6::Payload,
+    ) -> Result<pcs::voter::register::v0_6::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_6,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_voter_register_0_6`], with the payload and the answer as JSON.
+    pub async fn pcs_voter_register_0_6_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_6,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/vote/0.6` — [`Self::pcs_vote`] building `voting/ballot/cast/0.2`, whose receipt
+    /// carries the board entry (`entry`) [`Self::pcs_voter_receipt_0_2_json`] checks it by.
+    pub async fn pcs_vote_0_6(
+        &self,
+        req: &pcs::vote::v0_6::Payload,
+    ) -> Result<pcs::vote::v0_6::Response, VtaError> {
+        self.pcs_call(trust_tasks::TASK_VTA_PCS_VOTE_0_6, req, PCS_PROOF_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::pcs_vote_0_6`], with the payload and the answer as JSON.
+    pub async fn pcs_vote_0_6_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(trust_tasks::TASK_VTA_PCS_VOTE_0_6, req, PCS_PROOF_TIMEOUT)
+            .await
+    }
+
+    /// `vta/pcs/vote-encrypted/0.6` — [`Self::pcs_vote_encrypted`] over the voting/_shared/0.5
+    /// manifest.
+    pub async fn pcs_vote_encrypted_0_6(
+        &self,
+        req: &pcs::vote_encrypted::v0_6::Payload,
+    ) -> Result<pcs::vote_encrypted::v0_6::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_6,
+            req,
+            PCS_PROOF_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_vote_encrypted_0_6`], with the payload and the answer as JSON.
+    pub async fn pcs_vote_encrypted_0_6_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_VOTE_ENCRYPTED_0_6,
+            req,
+            PCS_PROOF_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/voter/receipt/0.2` — [`Self::pcs_voter_receipt`] for a committed cast too: `entry` as the
+    /// ballot box answered it and, after close, the `revealedCast` entry and its audit path
+    /// (`reveal`, `revealInclusion`). `notIncluded` and `revealMismatch` are to be shown to the
+    /// voter plainly and unasked (VTI-VOT-053).
+    pub async fn pcs_voter_receipt_0_2(
+        &self,
+        req: &pcs::voter::receipt::v0_2::Payload,
+    ) -> Result<pcs::voter::receipt::v0_2::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_VOTER_RECEIPT_0_2,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_voter_receipt_0_2`], with the payload and the answer as JSON.
+    pub async fn pcs_voter_receipt_0_2_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_VOTER_RECEIPT_0_2,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/trustee/enrol/0.5` — [`Self::pcs_trustee_enrol`] naming the digest and the crowd
+    /// floor the election was registered with, which this trustee then holds it to (VTI-VOT-066).
+    pub async fn pcs_trustee_enrol_0_5(
+        &self,
+        req: &pcs::trustee::enrol::v0_5::Payload,
+    ) -> Result<pcs::trustee::enrol::v0_5::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_ENROL_0_5,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_trustee_enrol_0_5`], with the payload and the answer as JSON.
+    pub async fn pcs_trustee_enrol_0_5_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_ENROL_0_5,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/trustee/deal/0.6` — [`Self::pcs_trustee_deal`] over the voting/_shared/0.5 manifest.
+    pub async fn pcs_trustee_deal_0_6(
+        &self,
+        req: &pcs::trustee::deal::v0_6::Payload,
+    ) -> Result<pcs::trustee::deal::v0_6::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_DEAL_0_6,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_trustee_deal_0_6`], with the payload and the answer as JSON.
+    pub async fn pcs_trustee_deal_0_6_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_DEAL_0_6,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/trustee/keys/0.6` — [`Self::pcs_trustee_keys`] over the voting/_shared/0.5 manifest.
+    pub async fn pcs_trustee_keys_0_6(
+        &self,
+        req: &pcs::trustee::keys::v0_6::Payload,
+    ) -> Result<pcs::trustee::keys::v0_6::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_KEYS_0_6,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_trustee_keys_0_6`], with the payload and the answer as JSON.
+    pub async fn pcs_trustee_keys_0_6_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_KEYS_0_6,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/trustee/justify/0.6` — [`Self::pcs_trustee_justify`] over the voting/_shared/0.5
+    /// manifest.
+    pub async fn pcs_trustee_justify_0_6(
+        &self,
+        req: &pcs::trustee::justify::v0_6::Payload,
+    ) -> Result<pcs::trustee::justify::v0_6::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_6,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_trustee_justify_0_6`], with the payload and the answer as JSON.
+    pub async fn pcs_trustee_justify_0_6_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_6,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/trustee/read/0.5` — `voting/trustees/status/0.2` or `voting/election/show/0.5`,
+    /// signed as the trustee.
+    pub async fn pcs_trustee_read_0_5(
+        &self,
+        req: &pcs::trustee::read::v0_5::Payload,
+    ) -> Result<pcs::trustee::read::v0_5::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_READ_0_5,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_trustee_read_0_5`], with the payload and the answer as JSON.
+    pub async fn pcs_trustee_read_0_5_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_READ_0_5,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/pcs/trustee/decrypt/0.3` — [`Self::pcs_trustee_decrypt`] with the community's signed
+    /// count of the tickets it issued (`ticketCount`). `belowCrowdFloor` without one is
+    /// retryable; below the floor the election is withheld for good (VTI-VOT-066).
+    pub async fn pcs_trustee_decrypt_0_3(
+        &self,
+        req: &pcs::trustee::decrypt::v0_3::Payload,
+    ) -> Result<pcs::trustee::decrypt::v0_3::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_DECRYPT_0_3,
+            req,
+            PCS_PROOF_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_trustee_decrypt_0_3`], with the payload and the answer as JSON.
+    pub async fn pcs_trustee_decrypt_0_3_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_TRUSTEE_DECRYPT_0_3,
+            req,
+            PCS_PROOF_TIMEOUT,
+        )
+        .await
+    }
+}
