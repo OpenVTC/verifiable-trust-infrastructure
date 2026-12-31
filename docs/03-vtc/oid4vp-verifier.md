@@ -396,6 +396,16 @@ Wallet evidence counts toward the criterion its session was opened for, and no
 other. It is bound to the applicant by the session, not by a key: the wallet's
 holder key is recorded beside the applicant DID, never as it.
 
+A credential in a wallet's answer must be bound to the key that presents it: an
+SD-JWT VC by its confirmation key, a Data Integrity credential by naming the
+holder's DID as its `credentialSubject.id`, a bbs-2023 credential by a pseudonym
+proof. A basic bbs-2023 proof shows possession alone and is refused, also where
+the criterion's query sets `require_cryptographic_holder_binding` to `false`. A
+`witnessed/1` statement answers no query here, because a wallet session carries
+no evidence that the witnessing completed. **Upgrading:** a criterion that relied
+on any of these is met by wallet no longer, and evidence recorded earlier is read
+by the same rules.
+
 - **With `requestId`**, the evidence is recorded on that request. A `deferred`
   request — typically one waiting for exactly this credential — is decided
   again at once, on its own presentation plus the wallet evidence, under the
