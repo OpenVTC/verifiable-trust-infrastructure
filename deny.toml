@@ -114,15 +114,6 @@ ignore = [
   RUSTSEC-2026-0543.
   """ },
 
-  { id = "RUSTSEC-2026-0542", reason = """
-  humantime is marked unmaintained because chrono is (RUSTSEC-2026-0543).
-  Status only, no vulnerability; humantime 2.4.0 has no dependencies in
-  Cargo.lock, so chrono's status does not reach it. Reached through
-  object_store and the mediator. Drop when those leave humantime, or with
-  RUSTSEC-2026-0543.
-  """ },
-
-
   { id = "RUSTSEC-2026-0545", reason = """
   zip < 9: AES entries returned without checking their authentication code.
   Same sole path as RUSTSEC-2026-0367 (nitro_attest's build script), which
@@ -180,17 +171,6 @@ ignore = [
   time-zone builtins. "Unmaintained" is the only flagged risk.
 
   Drop when regorus moves off chrono-tz (or with RUSTSEC-2026-0543).
-  """ },
-
-  { id = "RUSTSEC-2026-0542", reason = """
-  humantime is unmaintained (informational; no patched release). Reached
-  only through affinidi-messaging-test-mediator, an optional dependency
-  behind the test-harness features of vta-service, vtc-service and
-  vta-test-support (an embedded mediator for transport tests), which uses it
-  to parse duration strings in its own configuration. "Unmaintained" is the
-  only flagged risk.
-
-  Drop when the mediator moves off humantime.
   """ },
 
   { id = "RUSTSEC-2021-0127", reason = """
