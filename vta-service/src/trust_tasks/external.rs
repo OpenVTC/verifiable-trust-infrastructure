@@ -2027,44 +2027,14 @@ fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Result<Vec<Stri
         if has_ended(&vm) {
             continue;
         }
-        let ml_dsa = is_ml_dsa_method(&vm).map_err(|e| {
+        let key = vta_sdk::trust_task_proof::method_key_type_of_json(&vm).map_err(|e| {
             format!("{id}, listed under authentication, has a key that cannot be read: {e}")
         })?;
-        if ml_dsa && !out.contains(&id) {
+        if key.is_ml_dsa() && !out.contains(&id) {
             out.push(id);
         }
     }
     Ok(out)
-}
-
-/// Whether `method` publishes an ML-DSA key, read as the proof verifier reads
-/// it. An error is a key that cannot be read, unless the method shows it is of
-/// another type: a JWK whose `kty` is `EC`, `OKP` or `RSA`, or a method of an
-/// older type, which publishes neither `publicKeyMultibase` nor `publicKeyJwk`.
-fn is_ml_dsa_method(method: &Value) -> Result<bool, String> {
-    use affinidi_crypto::ml_dsa::ParameterSet;
-    let read =
-        serde_json::from_value::<affinidi_did_common::verification_method::VerificationMethod>(
-            method.clone(),
-        )
-        .map_err(|e| e.to_string())
-        .and_then(|m| m.decode_public_key().map_err(|e| e.to_string()));
-    let error = match read {
-        Ok((codec, _)) => {
-            return Ok(ParameterSet::from_public_codec(codec).is_some());
-        }
-        Err(e) => e,
-    };
-    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_owned();
-    let another_type = match (method.get("publicKeyMultibase"), method.get("publicKeyJwk")) {
-        (None, None) => !matches!(
-            text(method.get("type")).as_str(),
-            "Multikey" | "JsonWebKey" | "JsonWebKey2020"
-        ),
-        (None, Some(jwk)) => matches!(text(jwk.get("kty")).as_str(), "EC" | "OKP" | "RSA"),
-        (Some(_), _) => false,
-    };
-    if another_type { Ok(false) } else { Err(error) }
 }
 
 /// A method id made absolute against `did` (`#key-2` → `<did>#key-2`).

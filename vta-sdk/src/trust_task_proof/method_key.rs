@@ -1,6 +1,9 @@
 //! What key a verification method holds — the one reading of a method's
-//! `publicKeyMultibase` or `publicKeyJwk` that every check of a DID document's
-//! key types goes through.
+//! `publicKeyMultibase` or `publicKeyJwk` that the checks of a DID document's
+//! key types in the VTA, the VTC and the VTN share.
+//!
+//! Two readers stay apart: `vta-key-roles`, whose documents must list their
+//! keys as Multikeys, and `pnm health`, which describes a key and refuses none.
 //!
 //! Three answers, kept apart because a caller must treat them differently:
 //!
@@ -75,15 +78,11 @@ pub fn method_key_type_of_json(method: &Value) -> Result<MethodKeyType, Unreadab
     })
 }
 
-/// The older public-key members, which this build reads no key from: a method
-/// carrying one is well-formed and of a type it does not implement.
-const OTHER_KEY_MEMBERS: [&str; 5] = [
-    "publicKeyBase58",
-    "publicKeyHex",
-    "publicKeyPem",
-    "blockchainAccountId",
-    "ethereumAddress",
-];
+/// The method types whose key is one of the two members read here. A method of
+/// another type may publish its key in a member of its own
+/// (`publicKeyBase58`, `blockchainAccountId`): it is of a type this build does
+/// not implement. One of these without either member is broken.
+const READ_TYPES: [&str; 3] = ["Multikey", "JsonWebKey", "JsonWebKey2020"];
 
 fn read<'a>(
     method_type: Option<&str>,
@@ -95,8 +94,8 @@ fn read<'a>(
         of_multibase(multibase)?
     } else if let Some(jwk) = jwk {
         of_jwk(jwk)?
-    } else if let Some(other) = OTHER_KEY_MEMBERS.iter().find(|m| member(m).is_some()) {
-        MethodKeyType::Unknown(format!("a key published as `{other}`"))
+    } else if let Some(other) = method_type.filter(|t| !READ_TYPES.contains(t)) {
+        MethodKeyType::Unknown(format!("a method of type {}", quoted(other)))
     } else {
         return Err(unreadable(
             "the verificationMethod has neither `publicKeyMultibase` nor `publicKeyJwk`, so \
@@ -357,7 +356,10 @@ mod tests {
             json!({ "publicKeyJwk": { "kty": "EC", "crv": "P-384", "x": "AA", "y": "AA" } }),
             json!({ "publicKeyJwk": { "kty": "OKP", "crv": "Ed448", "x": "AA" } }),
             json!({ "publicKeyJwk": { "kty": "AKP", "alg": "SLH-DSA-SHA2-128s", "pub": "AA" } }),
-            json!({ "publicKeyBase58": "4zvwRjXUKGfvwnParsHAS3HuSVzV5cA4McphgmoCtajS" }),
+            json!({ "type": "Ed25519VerificationKey2018",
+                    "publicKeyBase58": "4zvwRjXUKGfvwnParsHAS3HuSVzV5cA4McphgmoCtajS" }),
+            json!({ "type": "PgpVerificationKey2021", "publicKeyGpg": "-----BEGIN" }),
+            json!({ "type": "ConditionalProof2022", "threshold": 2 }),
             // p384-pub (0x1201).
             multikey(&[0x81, 0x24, 2, 2, 2]),
         ] {
@@ -378,6 +380,8 @@ mod tests {
         };
         for members in [
             json!({}),
+            json!({ "type": "Multikey", "publicKeyBase58": "4zvw" }),
+            json!({ "type": "MlDsa65VerificationKey" }),
             json!({ "publicKeyMultibase": null }),
             json!({ "publicKeyMultibase": "" }),
             json!({ "publicKeyMultibase": "not multibase" }),
