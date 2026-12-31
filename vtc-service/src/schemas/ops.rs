@@ -264,8 +264,6 @@ mod tests {
                 .unwrap();
             let logs = logs.text();
             assert_eq!(logs.contains(own), warned, "{asked}: {logs}");
-            let bbs = cfg!(feature = "bbs");
-            assert_eq!(logs.contains("pseudonym proof"), bbs, "{logs}");
         }
     }
 }

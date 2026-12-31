@@ -421,3 +421,56 @@ async fn a_lapsed_verified_value_is_withdrawn() {
         .unwrap();
     assert!(!after.values.contains_key(FIELD));
 }
+
+/// A card's field takes a presentation its member signed. A bbs-2023 proof about
+/// the member proves no key of theirs, so it fills none.
+#[cfg(feature = "bbs")]
+#[tokio::test]
+async fn a_bbs_proof_fills_no_field() {
+    use crate::common::bbs::{Issuer, KINDS};
+    const LEVEL: &str = "org.example.level";
+    let f = fixture().await;
+    let issuer = Issuer::new();
+    let (status, body) = GatedAdmin::new(&f.vtc)
+        .await
+        .call(
+            &f.vtc,
+            &task("fields/define"),
+            json!({ "field": {
+                "key": LEVEL, "label": "Level", "type": "claim", "source": "credential",
+                "ceiling": "members", "defaultVisibility": "members",
+                "constraints": { "claim": {
+                    "credentialType": "MembershipCredential", "claimPath": "/memberLevel",
+                    "issuers": [issuer.did],
+                } },
+            } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for kind in KINDS {
+        let mut doc = vta_sdk::trust_task_sign::build_unsigned(
+            &task("card/present"),
+            json!({}),
+            &f.member.did,
+            &f.community,
+        )
+        .unwrap();
+        let proof = issuer.membership(kind, &f.member.did, &doc.id, &f.community);
+        doc.payload = json!({ "fields": [LEVEL], "presentation": proof, "clear": false });
+        let key = vta_sdk::trust_task_sign::HolderKey::from_did_key(
+            &f.member.did,
+            &f.member.secret_multibase,
+        )
+        .unwrap();
+        vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &key)
+            .await
+            .unwrap();
+        let (_, reply) = post(&f.vtc, &serde_json::to_value(doc).unwrap()).await;
+        assert_eq!(
+            tt_error_code(&reply),
+            PRESENT_ERR_PRESENTATION_INVALID,
+            "{kind:?}: {reply}"
+        );
+        assert!(!f.card().await.to_string().contains("gold"), "{kind:?}");
+    }
+}

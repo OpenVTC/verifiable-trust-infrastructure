@@ -48,6 +48,8 @@ mod authcrypt_only_census;
 mod backup;
 mod backup_didcomm;
 mod badges;
+#[cfg(feature = "bbs")]
+mod bbs_present;
 mod board_tasks;
 mod booking;
 mod booking_team;
