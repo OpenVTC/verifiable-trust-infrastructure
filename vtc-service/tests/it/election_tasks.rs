@@ -431,6 +431,7 @@ impl BallotBoxChannel for InProcessBox {
 
 async fn community(bx: Arc<InProcessBox>) -> TestVtc {
     TestVtc::builder()
+        .with_public_url("https://vtc.example.com")
         .with_signers(true)
         .with_audit(true)
         .with_elections(

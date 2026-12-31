@@ -670,14 +670,14 @@ async fn verify_vp_token_refuses_more_credentials_than_one_presentation_may_carr
     let bare = |n: usize| json!({ "q": vec!["not a credential"; n] });
     let nested = |n: usize| json!({ "q": { "verifiableCredential": vec![json!({}); n] } });
     for token in [bare(33), nested(33)] {
-        let err = verify_vp_token(&token, "aud", "nonce", None, SystemTime::now())
+        let err = verify_vp_token(&token, "aud", "nonce", None, std::time::SystemTime::now())
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("carries 33 credentials; at most 32"), "{err}");
     }
     for token in [bare(32), nested(32)] {
-        let err = verify_vp_token(&token, "aud", "nonce", None, SystemTime::now())
+        let err = verify_vp_token(&token, "aud", "nonce", None, std::time::SystemTime::now())
             .await
             .unwrap_err()
             .to_string();
