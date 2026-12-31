@@ -2,6 +2,67 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.100.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.99.0...vti-common-v0.100.0) — 2026-12-31
+
+
+### Added
+
+- **keys**: Warn when an SSHSIG signature rests on the general sign right alone ([#3622](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3622))
+
+
+### Chore
+
+- **deps**: Move to affinidi-messaging-sdk 0.62, affinidi-tdk 0.64 and trust-tasks-rs 0.49 ([#3624](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3624))
+
+
+### Fixed
+
+- **cli**: Mark every line break that a value brings, on a terminal alone
+
+The print macros count the line breaks of their format string. If a finished
+  line has more, a value brought one: each further line begins with a bar. Text of
+  several lines of our own is built with `own_text!`.
+
+  - What goes to a file or a pipe is the text as it is. Each of stdout and stderr
+    is looked at by itself. A log is cleaned wherever it goes, and has no colours.
+  - A signing request, a policy module, an event log and a DID log are written
+    without the mark on a terminal as well, since a person copies them. So are the
+    commands of `vta room-floors`.
+  - The services report the error that ends them to their log. The exit code stays
+    1.
+  - The SDK refuses a bundled DID log if any entry names witnesses, in whatever
+    form.
+  - A test over the sources lists each place that goes around the macros, with its
+    reason.
+
+  BREAKING CHANGE: `vta_cli_common::commands::acl::format_entry_attestation_grants`
+  is gone.
+- **cli**: Keep a value in a listing on its line
+
+The line-based listings of pnm, cnm, vta and vtc, the status of the services and
+  the set-up dialogues show each name, label, DID and description on one line.
+  Tables and JSON are unchanged. A report of an error keeps no colours, and its
+  further lines begin with a bar.
+- **cli**: Print text from others as plain text
+
+pnm, cnm, vta and vtc print through one filter. The crate roots define
+  `println!` and its kin, and clippy refuses the standard ones, so a new command
+  uses the filter without asking for it.
+
+  - The screens on which somebody approves or confirms, those of the offline
+    commands too, also clean each value (`shown`, `shown_json`) and are printed
+    with `tell!`, which marks the rows a long line goes on in. A row is measured
+    so that it fits terminals that draw a ligature or an emoji with a modifier as
+    separate characters.
+  - `vta_sdk::untrusted_text` holds the one list of characters, with the line and
+    paragraph separators and the characters that show nothing or look blank.
+    Running text keeps the two joiners and the emoji selector.
+  - JSON on stdout stays valid JSON, one-line events and starter files included.
+    A DID log or a calendar file is written to a file or a pipe as it is.
+  - `shown` cuts a value after 8192 characters and says how many more there are.
+    Names in the questions of the prompt library have at most 60.
+
+
 ## [0.99.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.98.0...vti-common-v0.99.0) — 2026-12-30
 
 

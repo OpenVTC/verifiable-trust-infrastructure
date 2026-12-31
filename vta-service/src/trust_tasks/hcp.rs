@@ -2075,7 +2075,9 @@ pub(crate) async fn record_restore_revocations(state: &AppState) {
 /// `hcp/grants/revoked`, "Errors"): a non-retryable one abandons delivery; a
 /// retryable one (`unavailable`) leaves the notice to be retried. Honoured only
 /// from the transport-authenticated sender the notice went to (the provider
-/// checks). `true` when the error answered a notice, so the spine consumes it.
+/// checks), and only with that sender's proof (`error_is_proven`): without one
+/// the notice stays owed until its 24 hours end. `true` when the error answered
+/// a notice, so the spine consumes it.
 pub(crate) async fn notice_error(state: &AppState, sender: &str, body: &[u8]) -> bool {
     let Ok(doc) = serde_json::from_slice::<Value>(body) else {
         return false;
@@ -2095,10 +2097,10 @@ pub(crate) async fn notice_error(state: &AppState, sender: &str, body: &[u8]) ->
         return consumed;
     }
     let notice = NoticeId::new(thread);
-    match state.hcp.stores.notice(&notice).await {
-        Ok(Some(_)) => {}
+    let record = match state.hcp.stores.notice(&notice).await {
+        Ok(Some(record)) => record,
         _ => return false,
-    }
+    };
     let retryable = doc
         .pointer("/payload/retryable")
         .and_then(Value::as_bool)
@@ -2109,6 +2111,9 @@ pub(crate) async fn notice_error(state: &AppState, sender: &str, body: &[u8]) ->
         .unwrap_or_default();
     if retryable || code == "unavailable" {
         tracing::info!(notice = %notice, code, "client asked for the hcp notice to be retried");
+        return true;
+    }
+    if record.notice_vid.as_str() == sender && !super::error_is_proven(state, sender, &doc).await {
         return true;
     }
     let transport = match super::transport::binding() {

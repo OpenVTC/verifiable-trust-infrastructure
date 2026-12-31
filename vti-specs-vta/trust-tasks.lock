@@ -639,6 +639,12 @@ type_uri = "https://trusttasks.org/spec/vta/dids/attest/0.1"
 digest = "sha256:5a1383e285b12f525b7f470ea80c22130fa84a1dbc184264f120fee468c68ae8"
 
 [[task]]
+slug = "vta/dids/attest"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/dids/attest/0.2"
+digest = "sha256:98e97ce460b925a69844e7706cf979a4a581b2d5db2e6a0e2e44d1f89efab2d2"
+
+[[task]]
 slug = "vta/dids/changes/abort"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/changes/abort/0.1"

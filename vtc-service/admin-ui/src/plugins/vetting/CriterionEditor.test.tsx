@@ -178,6 +178,43 @@ describe("CriterionEditor", () => {
     ).toBeTruthy();
   });
 
+  it("says that nobody can meet a stored criterion asking for more statements than one application carries", () => {
+    const vetting = (minStatements: number) => ({
+      version: "0.1",
+      statementType: STATEMENT_TYPE,
+      minStatements,
+      acceptedMethods: ["inPerson"],
+      eligibleVetters: { role: "vetter" },
+    });
+    const editor = (hiddenVetting: boolean, minStatements = 33) => (
+      <CriterionEditor
+        criterion={stored(vetting(minStatements))}
+        existingIds={["kernel-developer"]}
+        statementTypes={TYPES}
+        hiddenVetting={hiddenVetting}
+        onDone={() => {}}
+      />
+    );
+    // A hidden-vetting proof carries at most 64.
+    for (const n of [33, 64]) {
+      const hidden = renderWithProviders(editor(true, n));
+      expect(screen.queryByText(/nobody can present/)).toBeNull();
+      hidden.unmount();
+    }
+    const tooMany = renderWithProviders(editor(true, 65));
+    expect(screen.getByText(/at most 64, so nobody can present 65/)).toBeTruthy();
+    tooMany.unmount();
+
+    renderWithProviders(editor(false));
+    expect(screen.getByText(/nobody can present 33/)).toBeTruthy();
+    const save = screen.getByRole("button", { name: "Save criterion" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText("Statements required"), { target: { value: "32" } });
+    expect(screen.queryByText(/nobody can present/)).toBeNull();
+    expect(save.disabled).toBe(false);
+  });
+
   it("names a criterion that already exists rather than replacing it", () => {
     mockFetch([saveRoute]);
     renderWithProviders(

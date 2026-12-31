@@ -150,10 +150,10 @@ async fn url_direct_admin_rotation_round_trips_against_rest_only_mock() {
 
     let mock = MockVta::start_provisionable().await;
 
-    // Cold-start: authorize the setup did:key as super-admin so the relayer is
-    // authorized and the holder VP passes the provision gate.
+    // Cold-start: authorize the setup did:key, with the window to hand over to
+    // the administrator the VTA mints.
     let setup = EphemeralSetupKey::generate().expect("generate setup key");
-    mock.grant_super_admin(&setup.did).await;
+    mock.authorize_setup_key(&setup.did, Vec::new()).await;
 
     let reply = provision_admin_rotated_via_rest(
         mock.base_url(),

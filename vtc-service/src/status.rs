@@ -222,6 +222,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
             eprintln!();
             eprintln!("  {YELLOW}Note:{RESET} The VTC daemon is running and holds the data store.");
             eprintln!("        Stop the VTC service and re-run `vtc status` for full diagnostics.");
+            eprintln!(
+                "        Only then can it name join criteria that nobody can meet, because they ask \
+                 for too many vetting statements."
+            );
             eprintln!();
             return Ok(());
         }
@@ -313,6 +317,38 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     eprintln!("  {CYAN}{:<13}{RESET} {member_count}", "Member");
     if custom_count > 0 {
         eprintln!("  {CYAN}{:<13}{RESET} {custom_count}", "Custom");
+    }
+
+    // --- Join criteria nobody can meet ---
+    let schemas_ks = store.keyspace(keyspaces::SCHEMAS)?;
+    match crate::schemas::accepts::readable_accepts(&schemas_ks).await {
+        Ok((criteria, unreadable)) => {
+            let notes: Vec<String> = criteria
+                .into_iter()
+                .filter_map(|c| {
+                    let why = c.unmeetable_statements()?;
+                    Some(format!(
+                        "{}: nobody can meet it: {why}; lower the number in the console",
+                        shown(&c.id)
+                    ))
+                })
+                .chain(
+                    unreadable
+                        .iter()
+                        .map(|id| format!("{}: its stored record could not be read", shown(id))),
+                )
+                .collect();
+            if !notes.is_empty() {
+                section("Join criteria");
+                for note in notes {
+                    eprintln!("  {YELLOW}!{RESET} {note}");
+                }
+            }
+        }
+        Err(e) => {
+            section("Join criteria");
+            eprintln!("  {YELLOW}!{RESET} could not be read: {e}");
+        }
     }
 
     // --- Sessions ---

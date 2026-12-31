@@ -68,7 +68,7 @@ use crate::auth::AuthClaims;
 use crate::auth::session::{now_epoch, update_session_with};
 use crate::operations::passkey_login::{VtaVmResolver, verify_passkey_login};
 use crate::server::AppState;
-use vti_common::acl::{delegated_any_approver_covers, get_acl_entry};
+use vti_common::acl::get_acl_entry;
 use vti_common::auth::step_up::{
     ConsumeOutcome, PendingStepUp, consume_pending_step_up, get_pending_step_up,
     new_pending_step_up, store_pending_step_up,
@@ -294,11 +294,9 @@ async fn verify_webauthn_gate(
 
 /// The checks that tie an approve-response's signer to the step-up it answers:
 /// the echoed subject and session, and that the issuer is the approver the
-/// relying party addressed (or, for delegated-any, an admin covering the
-/// subject). Read-only, so it can run on a peeked record before the
-/// single-use consume as well as on the consumed one (VTI-B180).
-async fn authorize_step_up_signer(
-    state: &AppState,
+/// relying party addressed. Read-only, so it can run on a peeked record before
+/// the single-use consume as well as on the consumed one (VTI-B180).
+fn authorize_step_up_signer(
     doc: &TrustTask<Value>,
     pending: &PendingStepUp,
     subject: &str,
@@ -318,51 +316,14 @@ async fn authorize_step_up_signer(
     }
     // 4b. Authorize the signer. The gate (4/5) proves the proof VM == issuer;
     //     this ties that issuer to the step-up the relying party minted.
-    if pending.approver_any {
-        // delegated-any: no single bound approver. The issuer must meet the
-        // maintainer's criterion — an admin whose contexts cover the subject's
-        // (super-admin covers all). Expired approver entries can't ratify.
-        let now = now_epoch();
-        let issuer_entry = match get_acl_entry(&state.acl_ks, issuer).await {
-            Ok(Some(e)) if vti_common::acl::entry_stands(&state.acl_ks, &e, now).await => e,
-            _ => {
-                return Err(reject_with(
-                    doc,
-                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-                ));
-            }
-        };
-        let subject_entry = match get_acl_entry(&state.acl_ks, subject).await {
-            Ok(Some(e)) => e,
-            _ => {
-                return Err(reject_with(
-                    doc,
-                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-                ));
-            }
-        };
-        if !delegated_any_approver_covers(&issuer_entry, &subject_entry) {
-            return Err(reject_with(
-                doc,
-                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-            ));
-        }
-    } else {
-        // self / delegated: the relying party elevates only for the approver it
-        // addressed the request to — the subject itself (self) or the delegated
-        // approver recorded at mint. An in-flight record written before the
-        // `approver` field existed has it empty → fall back to self.
-        let authorized_signer = if pending.approver.is_empty() {
-            subject
-        } else {
-            pending.approver.as_str()
-        };
-        if issuer != authorized_signer {
-            return Err(reject_with(
-                doc,
-                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-            ));
-        }
+    //     It elevates only for the approver it addressed the request to: the
+    //     subject itself (self) or the approver recorded at mint (delegated).
+    //     A record that names no approver authorizes nobody.
+    if pending.approver.is_empty() || issuer != pending.approver {
+        return Err(reject_with(
+            doc,
+            step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+        ));
     }
     Ok(())
 }
@@ -471,8 +432,7 @@ pub(super) async fn handle_approve_response(
     //    acts on.
     if let Ok(Some(peeked)) = get_pending_step_up(&state.sessions_ks, &challenge).await
         && peeked.expires_at > now_epoch()
-        && let Err(refused) =
-            authorize_step_up_signer(state, &doc, &peeked, &subject, &payload, &issuer).await
+        && let Err(refused) = authorize_step_up_signer(&doc, &peeked, &subject, &payload, &issuer)
     {
         return refused;
     }
@@ -502,9 +462,7 @@ pub(super) async fn handle_approve_response(
             );
         }
     };
-    if let Err(refused) =
-        authorize_step_up_signer(state, &doc, &pending, &subject, &payload, &issuer).await
-    {
+    if let Err(refused) = authorize_step_up_signer(&doc, &pending, &subject, &payload, &issuer) {
         return refused;
     }
     let session_id = pending.session_id.clone();
@@ -876,7 +834,6 @@ async fn mint_pending_step_up(
     signers: &[Secret],
     subject: &str,
     recipient: &str,
-    approver_any: bool,
     session_id: &str,
     reason: &str,
     // Optional structured context describing *what* is being authorized, shown
@@ -918,10 +875,8 @@ async fn mint_pending_step_up(
         subject,
         // The authorized signer of the eventual approve-response: the subject
         // itself for `self`, or the delegated approver the request is addressed
-        // to. Empty for `delegated-any` (authorization is by criterion, not a
-        // bound approver — `approver_any` selects that path).
+        // to.
         recipient,
-        approver_any,
         STEP_UP_TARGET_ACR,
         acceptable.clone(),
         STEP_UP_TTL_SECS,
@@ -949,15 +904,10 @@ async fn mint_pending_step_up(
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": STEP_UP_APPROVE_REQUEST_TYPE,
         "issuer": vta_did,
+        "recipient": recipient,
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     });
-    // Address the request to the approver for `self`/`delegated`; `delegated-any`
-    // has no single recipient (any qualifying admin may ratify), so the field is
-    // omitted and the carried request is relayed to an eligible approver.
-    if !approver_any && !recipient.is_empty() {
-        doc["recipient"] = json!(recipient);
-    }
     // Carry the structured authorization context when the gated op supplied one,
     // under a reverse-DNS-namespaced `ext` key (SPEC §4.5.1) so the payload stays
     // spec-valid for `deny_unknown_fields` typed consumers (e.g. the mobile
@@ -1506,7 +1456,6 @@ pub(super) async fn initiate_disclosure_step_up(
         &signers,
         &auth.did,
         &auth.did, // the holder approves their own disclosure
-        false,
         &auth.session_id,
         &reason,
         Some(&context),
@@ -1580,7 +1529,6 @@ pub(super) async fn initiate_self_step_up(
         &signers,
         &auth.did,
         &auth.did, // self-approve: the subject is its own approver
-        false,
         &auth.session_id,
         reason,
         authorization_context,
@@ -1746,7 +1694,6 @@ mod tests {
                 "did:key:zHolder",
                 // self-approval: recipient == subject
                 "did:key:zHolder",
-                false,
                 "sess-9",
                 "rotate keys",
                 None,
@@ -1877,7 +1824,6 @@ mod tests {
                 std::slice::from_ref(&secret),
                 "did:key:zHolder",
                 "did:key:zHolder",
-                false,
                 "sess-ctx",
                 "finance wants to share salaryBand with travel",
                 Some(&ctx),
@@ -2179,7 +2125,6 @@ mod tests {
             std::slice::from_ref(&secret),
             "did:key:zPasskeyHolder",
             "did:key:zPasskeyHolder",
-            false,
             "sess-mint-pk",
             "rotate keys",
             None,
@@ -2228,7 +2173,6 @@ mod tests {
             std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
-            false,
             session_id,
             "reason",
             None,
@@ -2399,7 +2343,6 @@ mod tests {
                 std::slice::from_ref(&secret2),
                 &subject_did,
                 &subject_did,
-                false,
                 session_id,
                 "reason",
                 None,
@@ -2499,7 +2442,6 @@ mod tests {
                 std::slice::from_ref(&secret2),
                 &subject_did,
                 &approver_did,
-                false,
                 session_id,
                 "reason",
                 None,
@@ -2607,7 +2549,6 @@ mod tests {
             std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
-            false,
             session_id,
             "reason",
             None,
@@ -2649,7 +2590,6 @@ mod tests {
             std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
-            false,
             session_id,
             "reason",
             None,
@@ -2713,7 +2653,6 @@ mod tests {
             std::slice::from_ref(&secret2),
             &subject_did,
             &subject_did,
-            false,
             session_id,
             "reason",
             None,
@@ -2812,7 +2751,6 @@ mod tests {
                 session_id,
                 subject,
                 subject,
-                false,
                 "aal2",
                 vec!["webauthn".into()],
                 300,
@@ -2939,7 +2877,6 @@ mod tests {
                 std::slice::from_ref(vta_secret),
                 subject,
                 subject,
-                false,
                 session_id,
                 "rotate keys",
                 None,

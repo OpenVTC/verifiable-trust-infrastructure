@@ -15,7 +15,9 @@ export default defineConfig({
   build: {
     outDir: resolve(__dirname, "dist-members"),
     emptyOutDir: true,
-    sourcemap: true,
+    // No source maps: they would be baked into the binary and take up a third of
+    // the crates.io package, which has a size limit. `npm run dev` has its own.
+    sourcemap: false,
   },
   resolve: {
     alias: {
