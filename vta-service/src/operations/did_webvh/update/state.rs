@@ -73,14 +73,48 @@ pub(in crate::operations::did_webvh) fn state_from_jsonl(
     }
 }
 
+/// [`state_from_jsonl`] for a log with witnesses: `proofs`, the text of its
+/// `did-witness.json`, must hold enough of them for every entry that needs any.
+pub(in crate::operations::did_webvh) fn state_with_proofs(
+    did_log: &str,
+    proofs: Option<&str>,
+) -> Result<DIDWebVHState, UpdateDidWebvhError> {
+    match validated(did_log, proofs)? {
+        ValidatedLog::Whole(state) => Ok(state),
+        ValidatedLog::WitnessesUnchecked { why, .. } => Err(UpdateDidWebvhError::Library(format!(
+            "chain validation: {why}"
+        ))),
+    }
+}
+
+/// The stored log of `did` with its stored witness proofs, validated. `None` when
+/// this VTA holds no log for it.
+pub async fn stored_state(
+    webvh_ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<Option<DIDWebVHState>, UpdateDidWebvhError> {
+    let persistence =
+        |e: vti_common::error::AppError| UpdateDidWebvhError::Persistence(e.to_string());
+    let Some(log) = webvh_store::get_did_log(webvh_ks, did)
+        .await
+        .map_err(persistence)?
+    else {
+        return Ok(None);
+    };
+    let proofs = crate::witness_store::get_proofs(webvh_ks, did)
+        .await
+        .map_err(persistence)?;
+    state_with_proofs(&log, proofs.as_deref()).map(Some)
+}
+
 /// A log whose every entry verifies: its hash chain, its SCID and its
 /// controller's proofs.
 pub(in crate::operations::did_webvh) enum ValidatedLog {
     /// And so do the witness proofs its parameters ask for, or they ask for
     /// none.
     Whole(DIDWebVHState),
-    /// The log names witnesses. Their proofs are a file of their own beside a
-    /// published log, which this VTA does not keep, so they are not judged.
+    /// The log names witnesses, and the proofs it was read with, if any, are not
+    /// enough. They are a file of their own beside a published log.
     WitnessesUnchecked { state: DIDWebVHState, why: String },
 }
 
@@ -89,6 +123,10 @@ pub(in crate::operations::did_webvh) enum ValidatedLog {
 pub(in crate::operations::did_webvh) fn validated_from_jsonl(
     did_log: &str,
 ) -> Result<ValidatedLog, UpdateDidWebvhError> {
+    validated(did_log, None)
+}
+
+fn validated(did_log: &str, proofs: Option<&str>) -> Result<ValidatedLog, UpdateDidWebvhError> {
     use didwebvh_rs::log_entry_state::LogEntryValidationStatus;
     let mut state = DIDWebVHState::default();
     for line in did_log.lines() {
@@ -108,6 +146,8 @@ pub(in crate::operations::did_webvh) fn validated_from_jsonl(
                 validated_parameters: didwebvh_rs::parameters::Parameters::default(),
             });
     }
+    crate::operations::did_webvh::witnesses::proof::put_on(&mut state, proofs)
+        .map_err(|e| UpdateDidWebvhError::Library(format!("stored witness proofs: {e}")))?;
     let entries = state.log_entries().len();
     match state.validate() {
         Ok(report) => report

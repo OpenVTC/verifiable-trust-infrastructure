@@ -99,6 +99,31 @@ A DID whose log already names witnesses, set by an earlier release, is refused
 the same way for every update, key rotation and deactivation, with a message that
 says so. Retrying does not help, and removing the witnesses is refused too.
 
+#### The list of witnesses
+
+Witnesses are being added in steps. The first is the VTA's list of the witnesses
+it may use. A log names a witness only by its public key, so the list also says
+which service holds that key. A witness here is one of a `webvh-witness` service,
+or of a hosting daemon that runs one, not a `vti-witness`. With the VTA stopped:
+
+```bash
+vta witnesses add north --service 'did:webvh:…' --key z6Mk…
+vta witnesses list
+vta witnesses remove north
+```
+
+`add` needs the network. It first asks the service whether this VTA may use the
+witness, and adds nothing if the answer is no. Nothing is signed by that. The
+service's operator allows the VTA's DID there first:
+
+```bash
+webvh-witness add-acl --did '<the VTA DID>' --role service
+```
+
+The list changes no DID, and setting witnesses is still refused. It is in the
+backup. No Trust Task changes it: whoever can run the offline command on the
+VTA's host can.
+
 ### The did:scid alias (`update/1.1`)
 
 Every did:webvh log is also `did:scid:vh:1:<scid>`, and the two forms are one

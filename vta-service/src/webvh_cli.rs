@@ -29,7 +29,7 @@ pub(crate) fn cli_super_admin() -> AuthClaims {
 /// A signing key that will not load is a warning, not an error, so that a
 /// local-only delete, which signs nothing, still works as a break-glass.
 /// Anything that does sign then fails as it did before.
-async fn offline_signing_bridge(
+pub(crate) async fn offline_signing_bridge(
     config: &AppConfig,
     keys_ks: &crate::store::KeyspaceHandle,
     imported_ks: &crate::store::KeyspaceHandle,

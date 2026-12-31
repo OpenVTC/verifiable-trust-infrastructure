@@ -70,7 +70,13 @@ pub(crate) async fn swap(state: &AppState, from: &Party, to: &Party) -> Result<(
 
 /// `from` moves to `to` with `vtc/members/rotate`.
 pub(crate) async fn rotate(state: &AppState, from: &Party, to: &Party) -> Result<(), String> {
-    use crate::members::ops::rotate::{canonical_signing_bytes, challenge_inner, rotate_inner};
+    let body = rotation(state, from, to).await?;
+    send_rotation(state, from, &body).await
+}
+
+/// What `from` sends to move to `to`, over a fresh challenge.
+async fn rotation(state: &AppState, from: &Party, to: &Party) -> Result<serde_json::Value, String> {
+    use crate::members::ops::rotate::{canonical_signing_bytes, challenge_inner};
     use ed25519_dalek::Signer as _;
     let challenge = challenge_inner(state, &from.did, None)
         .await
@@ -83,15 +89,22 @@ pub(crate) async fn rotate(state: &AppState, from: &Party, to: &Party) -> Result
     )
     .unwrap();
     let sig = |p: &Party| hex::encode(signing_key(p).sign(&payload).to_bytes());
-    let body = serde_json::from_value(json!({
+    Ok(json!({
         "rotationId": challenge.rotation_id.to_string(),
         "oldDid": from.did,
         "newDid": to.did,
         "oldSignature": sig(from),
         "newSignature": sig(to),
     }))
-    .unwrap();
-    rotate_inner(state, &from.did, &body)
+}
+
+async fn send_rotation(
+    state: &AppState,
+    from: &Party,
+    body: &serde_json::Value,
+) -> Result<(), String> {
+    let body = serde_json::from_value(body.clone()).unwrap();
+    crate::members::ops::rotate::rotate_inner(state, &from.did, &body)
         .await
         .map(|_| ())
         .map_err(|e| format!("{e:?}"))
@@ -120,7 +133,7 @@ async fn a_removal_during_a_move_finds_the_member_under_one_did() {
         let m = member(state, AdminAuthority::none()).await;
         let new = Party::new();
 
-        let issuance = state.elections.hold_issuance().await;
+        let issuance = state.elections.hold_issuance().await.unwrap();
         let moving = async { move_by(swapped, state, &m, &new).await };
         let removing = async {
             tokio::time::sleep(SETTLE).await;
@@ -692,4 +705,26 @@ async fn a_statements_release_waits_for_a_move() {
     assert!(early.is_err(), "{early:?}");
     drop(moving);
     assert_eq!(release.await.unwrap(), 1);
+}
+
+/// Refused while a backup is restored, a rotation has not spent its challenge: the same request is
+/// accepted afterwards.
+#[tokio::test]
+async fn a_rotation_refused_during_a_restore_can_be_sent_again() {
+    let vtc = vtc().await;
+    let state = &vtc.state;
+    let (m, new) = (member(state, AdminAuthority::none()).await, Party::new());
+    let body = rotation(state, &m, &new).await.unwrap();
+    let restore = state.elections.restore().await;
+    let refused = send_rotation(state, &m, &body).await.unwrap_err();
+    assert!(refused.contains("restored from a backup"), "{refused}");
+    restore.nothing_replaced();
+    drop(restore);
+    send_rotation(state, &m, &body).await.unwrap();
+    assert!(
+        get_member(&state.members_ks, &new.did)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

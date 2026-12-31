@@ -66,7 +66,7 @@ impl Stores {
     }
 }
 
-fn when(at: u64) -> String {
+pub(crate) fn when(at: u64) -> String {
     i64::try_from(at)
         .ok()
         .and_then(affinidi_time::from_unix_seconds)

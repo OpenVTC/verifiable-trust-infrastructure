@@ -1404,5 +1404,6 @@ vtn/relay/deliver/0.1
 vtn/roles/list/0.1
 vtn/rooms/list/0.1
 vtn/rooms/pass/0.1
+webvh/witness/sign/0.1 = a VTA asks a witness service to witness an entry of a DID's log; the service decides by its own access list, and signs only an entry the log's update key signed
 witness/session/0.2
 witness/session/submit/0.2

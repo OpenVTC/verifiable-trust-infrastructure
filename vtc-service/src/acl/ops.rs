@@ -2156,7 +2156,7 @@ pub(crate) async fn swap_key(
     verify_link_proof(state, &proof, new, now).await?;
 
     // VTI-VOT-022: no ticket is issued from here until the rotation has committed.
-    let issuance = state.elections.hold_issuance().await;
+    let issuance = state.elections.hold_issuance().await?;
     let hold = hold_for_move(state, current).await?;
     // Asked again now that no entry can be created.
     if get_acl_entry(&state.acl_ks, new).await?.is_some()

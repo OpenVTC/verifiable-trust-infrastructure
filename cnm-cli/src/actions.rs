@@ -422,11 +422,11 @@ pub fn confirm_match_code(v: &VerifiedAction, given: Option<&str>) -> CliResult<
     Ok(())
 }
 
-/// What an approved election whose ballot box did not answer waits for.
+/// What an approved election that could not be created yet waits for.
 fn waits_for_ballot_box(next_attempt_at: &str) -> String {
     format!(
-        "the ballot box did not answer, so the election is not created yet; the community asks \
-         it again by itself at {next_attempt_at}"
+        "the election is not created yet: its ballot box did not answer, or a backup is being \
+         restored; the community tries again by itself at {next_attempt_at}"
     )
 }
 

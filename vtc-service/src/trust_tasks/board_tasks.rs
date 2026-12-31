@@ -973,6 +973,12 @@ async fn handle_delete(
         Ok(i) => i,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
+    // Held to the end: no backup is restored between reading the board's elections and removing
+    // them.
+    let _acting = match state.elections.acting() {
+        Ok(a) => a,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
     #[cfg(feature = "voting")]
     let mut records = Vec::new();
     #[cfg(feature = "voting")]
