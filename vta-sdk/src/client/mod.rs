@@ -569,7 +569,9 @@ pub use webs::webs_refusal_fix;
 #[cfg(feature = "sealed-transfer")]
 mod context_secrets;
 #[cfg(feature = "sealed-transfer")]
-pub use context_secrets::{ContextSecretsRelease, ReleasedKey, ReleasedKeyState};
+pub use context_secrets::{
+    ContextSecretsRelease, HeldKey, IncompleteRelease, ReleasedKey, ReleasedKeyState,
+};
 mod secrets;
 mod vault;
 mod vta_management;
