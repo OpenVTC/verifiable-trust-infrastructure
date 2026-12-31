@@ -189,7 +189,7 @@ impl EmbeddedVta {
     }
 
     /// Whether the service has stopped on its own (a fatal error, or a
-    /// committed restore waiting for [`start`](Self::start) to apply it).
+    /// staged restore waiting for [`start`](Self::start) to settle it).
     pub fn is_finished(&self) -> bool {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
@@ -254,4 +254,91 @@ async fn prepare_boot(
     // The session-token key stays in the encrypted KEYS row, where `server`
     // reads it: config never holds it.
     Ok(Some(boot.storage_key))
+}
+
+#[cfg(all(test, feature = "setup"))]
+mod tests {
+    use super::*;
+    use crate::setup::{SilentUi, WizardInputs, apply_inputs};
+    use vta_sdk::client::{AutoConnect, VtaClient};
+
+    /// A restart the operator asks for keeps the process, and is a boot instead
+    /// where a restore is staged: only a boot applies or discards it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_is_a_boot_where_a_restore_is_staged() {
+        let root = tempfile::tempdir().unwrap();
+        let (admin, key, _) = vta_sdk::did_key::generate_did_key().unwrap();
+        let config_path = root.path().join("config.toml");
+        let passphrase = root.path().join("passphrase");
+        std::fs::write(&passphrase, "a test passphrase").unwrap();
+        let inputs: WizardInputs = toml::from_str(&format!(
+            r#"
+            config_path = {config_path:?}
+            data_dir = {data:?}
+            rest_local_only = true
+            admin_did = {admin:?}
+            [services]
+            rest = true
+            didcomm = false
+            [secrets]
+            backend = "encrypted_file"
+            kek = {{ source = "passphrase", file = {passphrase:?} }}
+            [messaging]
+            kind = "skip"
+            [vta_did]
+            kind = "create_did_key"
+            "#,
+            data = root.path().join("data"),
+        ))
+        .unwrap();
+        apply_inputs(inputs, &SilentUi).await.unwrap();
+        let config = AppConfig::load(Some(config_path)).unwrap();
+        let vta_did = config.vta_did.clone().unwrap();
+        let vta = EmbeddedVta::start(config, None).await.unwrap();
+        let connect = async || {
+            VtaClient::connect_auto(AutoConnect {
+                vta_url: &vta.rest_url(),
+                vta_did: &vta_did,
+                credential_did: &admin,
+                private_key_multibase: &key,
+                mediator_did: None,
+            })
+            .await
+        };
+        let wait = std::time::Duration::from_millis(100);
+
+        connect().await.unwrap().client.restart().await.unwrap();
+        tokio::time::sleep(wait * 20).await;
+        for left in (0..100).rev() {
+            match connect().await {
+                Ok(_) => break,
+                Err(e) if left == 0 => panic!("the restarted VTA does not answer: {e}"),
+                Err(_) => tokio::time::sleep(wait).await,
+            }
+        }
+        assert!(!vta.is_finished(), "nothing is staged");
+
+        let bootstrap = vta.backup.store.keyspace(crate::keyspaces::BOOTSTRAP);
+        let header = vta_support::restore_stage::StageHeader {
+            restore_id: "of-a-failed-import".into(),
+            chunks: 1,
+            nonce: String::new(),
+        };
+        let row = serde_json::to_vec(&header).unwrap();
+        bootstrap
+            .unwrap()
+            .insert_raw(vta_support::restore_stage::STAGE_HEADER_KEY, row)
+            .await
+            .unwrap();
+        connect().await.unwrap().client.restart().await.unwrap();
+        for _ in 0..300 {
+            if vta.is_finished() {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+        }
+        assert!(vta.is_finished(), "the VTA stops, to be started again");
+        assert!(crate::restore::reboot_requested());
+        vta.shutdown().await.unwrap();
+    }
 }

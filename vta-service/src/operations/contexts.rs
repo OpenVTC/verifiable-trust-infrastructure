@@ -1448,6 +1448,33 @@ async fn refuse_what_must_stay(
     Ok(())
 }
 
+/// Whether two lists name the same things, in whatever order.
+fn same_members(a: &[String], b: &[String]) -> bool {
+    let set = |ids: &[String]| {
+        ids.iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    set(a) == set(b)
+}
+
+/// Deleting a context removes or narrows the entries acting in it: an unclaimed
+/// bootstrap entry does that to no other subject (VTI-ACL-053). Asked before
+/// anything is decided, and again once the hosts are looked up, by which time
+/// another entry may act there.
+async fn refuse_if_unclaimed_for_entries(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    contents: &DeleteContextPreviewResultBody,
+) -> Result<(), AppError> {
+    let entries = contents
+        .acl_entries_removed
+        .iter()
+        .chain(&contents.acl_entries_updated)
+        .map(String::as_str);
+    super::acl::refuse_if_unclaimed_for_others(acl_ks, auth, entries).await
+}
+
 /// [`delete_context`], also reporting which keys' stored secrets it did not
 /// destroy: one it cannot tell from another key's is left where it is.
 #[allow(clippy::too_many_arguments)]
@@ -1522,18 +1549,7 @@ pub async fn delete_context_reporting(
         webs_ks: ks.webs,
     };
     let contents = collect_subtree_resources(stores, acl_ks, did_templates_ks, &to_delete).await?;
-    // Deleting a context removes or narrows the entries acting in it: an
-    // unclaimed bootstrap entry does that to no other subject (VTI-ACL-053).
-    super::acl::refuse_if_unclaimed_for_others(
-        acl_ks,
-        auth,
-        contents
-            .acl_entries_removed
-            .iter()
-            .chain(&contents.acl_entries_updated)
-            .map(String::as_str),
-    )
-    .await?;
+    refuse_if_unclaimed_for_entries(acl_ks, auth, &contents).await?;
     // An entry goes with its last context, and what it may approve elsewhere
     // with it: that is for someone who could write it.
     super::subject_authority::require_authority_over_removed(acl_ks, auth, &to_delete, channel)
@@ -1636,6 +1652,34 @@ pub async fn delete_context_reporting(
         }
         unreached = look_up_hosts(cleanup, hosted).await?;
     }
+    // What was looked up and judged is what goes. A sub-context or a DID that came or
+    // left meanwhile was neither: its host copy would stay published with nothing here
+    // left to end it, and no one told.
+    let mut there_now = list_descendants(contexts_ks, id).await?;
+    there_now.push(id.to_string());
+    #[allow(unused_mut)]
+    let mut unchanged = same_members(&there_now, &to_delete);
+    #[cfg(feature = "webvh")]
+    {
+        unchanged &= same_members(
+            &subtree_webvh_dids(webvh_ks, &there_now).await?,
+            &subtree_dids,
+        );
+    }
+    #[cfg(feature = "webs")]
+    {
+        unchanged &= same_members(
+            &subtree_webs_dids(ks.webs, &there_now).await?,
+            &subtree_webs,
+        );
+    }
+    if !unchanged {
+        return Err(AppError::Conflict(format!(
+            "the sub-contexts or DIDs of context `{id}` changed while its deletion was being \
+             prepared; nothing was deleted, send it again"
+        ))
+        .into());
+    }
     #[allow(unused_mut)]
     let mut judged: Vec<String> = Vec::new();
     #[cfg(feature = "webvh")]
@@ -1646,6 +1690,8 @@ pub async fn delete_context_reporting(
     #[cfg(feature = "hcp")]
     hcp.check(ks.acl, auth, &to_delete).await?;
     refuse_what_must_stay(ks, auth, &going, channel).await?;
+    let now_held = collect_subtree_resources(stores, acl_ks, did_templates_ks, &to_delete).await?;
+    refuse_if_unclaimed_for_entries(acl_ks, auth, &now_held).await?;
     crate::auth::standing::recheck(auth).await?;
     let whole = async {
         // ---- Host copies, before anything local --------------------------------

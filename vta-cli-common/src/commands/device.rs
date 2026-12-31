@@ -5,6 +5,7 @@
 //! (`consumerKind.serviceKind = "aiAgent"`); these commands enroll, list, and
 //! retire its `DeviceBinding`. See `docs/02-vta/personal-ai-agents.md`.
 
+use crate::render::shown;
 use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
 
@@ -16,8 +17,8 @@ fn print_result(label: &str, value: &Value) -> Result<(), Box<dyn std::error::Er
     if is_json_output() {
         print_json(value)?;
     } else {
-        println!("{label}");
-        println!("{}", serde_json::to_string_pretty(value)?);
+        println!("{label}", label = shown(label));
+        print_json(value)?;
     }
     Ok(())
 }
@@ -100,7 +101,10 @@ pub async fn cmd_device_wipe(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let scope = camel(&scope);
     let result = client.device_wipe(&device_id, &reason, &scope).await?;
-    println!("{DIM}Device {device_id} wiped (scope: {scope}).{RESET}");
+    println!(
+        "{DIM}Device {device_id} wiped (scope: {scope}).{RESET}",
+        scope = shown(&scope)
+    );
     print_result("Result:", &result)
 }
 

@@ -217,6 +217,13 @@ const WRITERS: &[(&str, &str, Rule)] = &[
         ),
     ),
     (
+        "vta-service/src/operations/uv_pin.rs",
+        "replace_verifier",
+        Exempt(
+            "boot conversion of an old PIN: the binding's PIN verifier alone, no field item 2 names",
+        ),
+    ),
+    (
         "vta-service/src/routes/bootstrap.rs",
         "enrol_mode_b",
         Exempt(

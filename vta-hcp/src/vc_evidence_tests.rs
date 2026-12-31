@@ -21,7 +21,7 @@ use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver, TrustTaskVmReso
 
 use crate::check::{Demand, verify_grant};
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
-use crate::error::{HcpError, NotPermittedCause, RefusalCode};
+use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause, RefusalCode};
 use crate::model::EntryStatus;
 use crate::provider::{EntryAuthor, HcpProvider};
 use crate::tests::{ADMIN, AGENT, Harness, OTHER, PURPOSE, agent_origin, issue};
@@ -1630,4 +1630,498 @@ async fn import_one(h: &Harness, export: Value, now: SystemTime) -> Value {
     let by = ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
     let r = VtaHcp.import(&ctx, &by, &payload, &received).await.unwrap();
     serde_json::to_value(&r.response).unwrap()["outcomes"][0].clone()
+}
+
+// ---- what a write was admitted on, after the credentials are verified ----
+
+/// What changes while an entry's credential is verified.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    Nothing,
+    Sender,
+    Revoked,
+    Narrowed,
+    /// The grant's time is over.
+    Ended,
+    /// The person denies the entry's category to every client.
+    Denied,
+}
+
+/// How long the grant of [`Change::Ended`] has left when the wait begins.
+const LEFT: Duration = Duration::from_secs(2);
+
+/// The person's rule that no client reads or writes `category`.
+fn denying(category: &str) -> crate::model::RuleRecord {
+    crate::model::RuleRecord {
+        rule: serde_json::from_value(json!({
+            "ruleId": "urn:uuid:00000000-0000-4000-8000-0000000000bb",
+            "effect": "deny",
+            "setBy": "context-subject",
+            "createdAt": "2026-11-25T10:00:01Z",
+            "categories": [category],
+        }))
+        .unwrap(),
+        set_by_client: Vid::new(ADMIN),
+    }
+}
+
+/// [`IssuerKeys`], making `change` as it is asked for a key.
+struct Meanwhile {
+    stores: crate::store::HcpStores,
+    change: Change,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl PurposeVmResolver for Meanwhile {
+    async fn resolve_vm_for_purpose(
+        &self,
+        vm_url: &str,
+        purpose: ProofPurpose,
+    ) -> Result<ResolvedKey, DataIntegrityError> {
+        if self.change == Change::Sender {
+            self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if self.change == Change::Ended {
+            tokio::time::sleep(LEFT).await;
+        }
+        if self.change == Change::Denied {
+            self.stores
+                .insert_rule(&denying("preferences"))
+                .await
+                .unwrap();
+        }
+        for mut rec in self.stores.grants().await.unwrap() {
+            match self.change {
+                Change::Nothing | Change::Sender | Change::Ended | Change::Denied => {}
+                Change::Revoked => {
+                    let tomb = crate::model::Tombstone {
+                        grant_id: rec.grant_id(),
+                        revoked_at: crate::clock::now(),
+                        revoked_by: Vid::new(ADMIN),
+                    };
+                    self.stores.insert_tombstone(&tomb).await.unwrap();
+                }
+                Change::Narrowed => {
+                    let mut access = serde_json::to_value(&rec.grant.access).unwrap();
+                    access[0]["categories"] = json!(["another"]);
+                    rec.grant.access = serde_json::from_value(access).unwrap();
+                    self.stores.put_grant(&rec).await.unwrap();
+                }
+            }
+        }
+        IssuerKeys.resolve_vm_for_purpose(vm_url, purpose).await
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        IssuerKeys.published_key_types(did, purpose).await
+    }
+}
+
+/// A sender that stands until it is said to be gone.
+struct Until(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl crate::Standing for Until {
+    async fn recheck(&self, _: Option<&ManagementAuthority>) -> Result<(), HcpError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(HcpError::NotPermitted(NotPermittedCause::AccessChanged));
+        }
+        Ok(())
+    }
+}
+
+/// `origin`'s context in `h`, whose credentials are verified while `change` is made.
+fn while_changing<'a>(
+    h: &'a Harness,
+    origin: &'a RequestOrigin,
+    now: SystemTime,
+    change: Change,
+) -> crate::HcpCtx<'a> {
+    let gone = Arc::default();
+    let keys = Meanwhile {
+        stores: h.stores.clone(),
+        change,
+        gone: Arc::clone(&gone),
+    };
+    h.ctx(origin, now)
+        .with_credentials(CredentialSources::new(Arc::new(keys), None))
+        .with_standing(Until(gone))
+}
+
+/// An entry is created and revised under a grant only if the grant and its client
+/// are as they were once the entry's credential is verified.
+#[tokio::test]
+async fn an_entry_is_written_only_under_a_grant_that_still_holds() {
+    let now = crate::clock::now();
+    for change in [
+        Change::Nothing,
+        Change::Sender,
+        Change::Revoked,
+        Change::Narrowed,
+        Change::Ended,
+        Change::Denied,
+    ] {
+        for revises in [false, true] {
+            let h = Harness::new();
+            let origin = agent_origin("t-wait");
+            let issued = issue(&h, "t-wait", now).await;
+            let subject = issued.grant.subject.id.as_str().to_owned();
+            let cred = signed(credential(&subject, now), now).await;
+            if change == Change::Ended {
+                let mut rec = h.stores.grants().await.unwrap().remove(0);
+                let mut grant = serde_json::to_value(&rec.grant).unwrap();
+                grant["expiresAt"] = json!(ts(now + LEFT));
+                rec.grant = serde_json::from_value(grant).unwrap();
+                h.stores.put_grant(&rec).await.unwrap();
+            }
+            let create = async |change| {
+                let ctx = while_changing(&h, &origin, now, change);
+                let grant = verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
+                    .await
+                    .unwrap();
+                let doc = entry_body(
+                    &subject,
+                    issued.token.expose(),
+                    json!([content_item(cred.clone())]),
+                );
+                VtaHcp
+                    .create_entry(
+                        &ctx,
+                        EntryAuthor::Grant(Box::new(grant)),
+                        serde_json::from_value(doc).unwrap(),
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap())
+            };
+            let versions = async || -> Vec<u64> {
+                let held = h.stores.entries().await.unwrap();
+                held.iter().map(|e| e.version.get()).collect()
+            };
+            if !revises {
+                let done = create(change).await;
+                let expected = change == Change::Nothing;
+                assert_eq!(done.is_ok(), expected, "{change:?}: {done:?}");
+                assert_eq!(versions().await.is_empty(), !expected, "{change:?}");
+                continue;
+            }
+            let r#ref = create(Change::Nothing).await.unwrap()["entry"]["ref"].clone();
+            let ctx = while_changing(&h, &origin, now, change);
+            let grant = verify_grant(&ctx, &issued.token, &Demand::write_any())
+                .await
+                .unwrap();
+            let revise: crate::wire::entries_revise::Payload = serde_json::from_value(json!({
+                "accessToken": issued.token.expose(),
+                "ref": r#ref,
+                "expectedVersion": 1,
+                "reason": "renewed",
+                "content": { "profile": VC_EVIDENCE_PROFILE, "evidence": 0 },
+                "evidence": [content_item(cred.clone())],
+            }))
+            .unwrap();
+            let done = VtaHcp.revise_entry(&ctx, &grant, &revise).await;
+            let version = if change == Change::Nothing { 2 } else { 1 };
+            assert_eq!(versions().await, [version], "{change:?}: {done:?}");
+            assert_eq!(done.is_ok(), change == Change::Nothing, "{change:?}");
+        }
+    }
+}
+
+/// What the person's own client writes with credentials in it, itself, as a
+/// revision or by an import, is written only if that client still stands once they
+/// are verified.
+#[tokio::test]
+async fn the_persons_client_writes_only_while_it_still_stands() {
+    let now = crate::clock::now();
+    let admin = crate::tests::admin_origin();
+    let by = || ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
+    let cred = signed(credential("urn:x:subject", now), now).await;
+    let supports = json!([
+        { "role": "supports", "type": "verifiable-credential", "credential": cred },
+    ]);
+    let content =
+        |value: &str| json!({ "profile": crate::stub::fixtures::TEXT_PROFILE, "value": value });
+    for change in [Change::Nothing, Change::Sender] {
+        let stands = change == Change::Nothing;
+        let h = Harness::new();
+        let create = async |change| {
+            let body = json!({
+                "schema": entries::ENTRY_SCHEMA,
+                "subject": { "id": "urn:x:subject" },
+                "content": content("A member"),
+                "assertion": { "declarationType": "person-declared" },
+                "classification": { "categories": ["preferences"] },
+                "record": { "provenance": { "source": "person-input" } },
+                "evidence": supports,
+            });
+            let ctx = while_changing(&h, &admin, now, change);
+            let payload = serde_json::from_value(body).unwrap();
+            VtaHcp
+                .create_entry(&ctx, EntryAuthor::Person(by()), payload)
+                .await
+        };
+        let done = create(change).await;
+        assert_eq!(done.is_ok(), stands, "create, {change:?}: {done:?}");
+        let held = h.stores.entries().await.unwrap();
+        assert_eq!(held.is_empty(), !stands, "create, {change:?}");
+        if !stands {
+            create(Change::Nothing).await.unwrap();
+        }
+
+        let id = h.stores.entries().await.unwrap()[0].id.clone();
+        let revise: crate::wire::entries_revise_0_2::Payload = serde_json::from_value(json!({
+            "entryId": id.as_str(),
+            "expectedVersion": 1,
+            "reason": "renewed",
+            "content": content("Still a member"),
+            "evidence": supports,
+        }))
+        .unwrap();
+        let ctx = while_changing(&h, &admin, now, change);
+        let done = VtaHcp.revise_entry_managed(&ctx, &by(), &revise).await;
+        assert_eq!(done.is_ok(), stands, "revise, {change:?}: {done:?}");
+        let version = h.stores.entries().await.unwrap()[0].version.get();
+        assert_eq!(version, if stands { 2 } else { 1 }, "revise, {change:?}");
+
+        let ex: crate::wire::export::Payload = serde_json::from_value(json!({})).unwrap();
+        let exported = VtaHcp.export(&ctx, &by(), &ex).await.unwrap();
+        let received = json!({ "export": serde_json::to_value(exported).unwrap()["export"] });
+        let payload = serde_json::from_value(received.clone()).unwrap();
+        let fresh = Harness::new();
+        let ctx = while_changing(&fresh, &admin, now, change);
+        let done = VtaHcp.import(&ctx, &by(), &payload, &received).await;
+        assert_eq!(done.is_ok(), stands, "import, {change:?}");
+        let held = fresh.stores.entries().await.unwrap();
+        assert_eq!(held.is_empty(), !stands, "import, {change:?}");
+    }
+}
+
+/// What the person does to an entry while its revision's credential is verified.
+/// None of it makes a new version.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edit {
+    /// To a category the grant covers too.
+    Category,
+    /// To a category the grant covers, which the person denies to every client.
+    DeniedCategory,
+    /// To a category outside the grant.
+    OtherCategory,
+    Purposes,
+    Confirms,
+}
+
+/// [`IssuerKeys`], while the person makes `edit` as it is asked for a key.
+struct Edits {
+    stores: crate::store::HcpStores,
+    edit: Edit,
+}
+
+#[async_trait]
+impl PurposeVmResolver for Edits {
+    async fn resolve_vm_for_purpose(
+        &self,
+        vm_url: &str,
+        purpose: ProofPurpose,
+    ) -> Result<ResolvedKey, DataIntegrityError> {
+        for e in self.stores.entries().await.unwrap() {
+            let read = self.stores.entry_for_update(&e.id).await.unwrap().unwrap();
+            let mut next = read.record.clone();
+            let mut moved = |category: &str| {
+                next.write.classification.categories =
+                    serde_json::from_value(json!([category])).unwrap();
+            };
+            match self.edit {
+                Edit::Category => moved("health"),
+                Edit::DeniedCategory => {
+                    moved("health");
+                    self.stores.insert_rule(&denying("health")).await.unwrap();
+                }
+                Edit::OtherCategory => moved("another"),
+                Edit::Purposes => {
+                    next.restricted_purposes = Some(vec!["https://none.example".into()]);
+                }
+                Edit::Confirms => {
+                    next.confirmations = vec![crate::model::ConfirmationRecord {
+                        disposition: crate::model::Disposition::Confirmed,
+                        confirmed_by: "urn:x:subject".into(),
+                        confirmed_at: SystemTime::UNIX_EPOCH,
+                        confirmed_with: None,
+                    }];
+                }
+            }
+            assert!(self.stores.replace_entry(&read, &next).await.unwrap());
+        }
+        IssuerKeys.resolve_vm_for_purpose(vm_url, purpose).await
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        IssuerKeys.published_key_types(did, purpose).await
+    }
+}
+
+/// The one entry of `h` is at version 1 and holds what `edit` made of it.
+async fn assert_keeps(h: &Harness, edit: Edit) {
+    let e = h.stores.entries().await.unwrap().remove(0);
+    assert_eq!(e.version.get(), 1, "{edit:?}");
+    let (categories, narrowed, confirmed): (&[&str], _, _) = match edit {
+        Edit::Category | Edit::DeniedCategory => (&["health"], false, false),
+        Edit::OtherCategory => (&["another"], false, false),
+        Edit::Purposes => (&["preferences"], true, false),
+        Edit::Confirms => (&["preferences"], false, true),
+    };
+    assert_eq!(e.categories(), categories, "{edit:?}");
+    assert_eq!(e.restricted_purposes.is_some(), narrowed, "{edit:?}");
+    assert_eq!(e.is_confirmed(), confirmed, "{edit:?}");
+}
+
+/// A revision is written over the entry it was built from only: what the person
+/// changed in it meanwhile is kept, and the client is told to read it again, or,
+/// where it may no longer see it, what it would be told of any such entry.
+#[tokio::test]
+async fn a_revision_keeps_what_the_person_changed_meanwhile() {
+    let now = crate::clock::now();
+    for edit in [
+        Edit::Category,
+        Edit::DeniedCategory,
+        Edit::OtherCategory,
+        Edit::Purposes,
+        Edit::Confirms,
+    ] {
+        let h = Harness::new();
+        let origin = agent_origin("t-wait");
+        let issued = issue(&h, "t-wait", now).await;
+        let mut rec = h.stores.grants().await.unwrap().remove(0);
+        let mut access = serde_json::to_value(&rec.grant.access).unwrap();
+        access[0]["categories"] = json!(["preferences", "health"]);
+        rec.grant.access = serde_json::from_value(access).unwrap();
+        h.stores.put_grant(&rec).await.unwrap();
+
+        let subject = issued.grant.subject.id.as_str().to_owned();
+        let cred = signed(credential(&subject, now), now).await;
+        let ctx = while_changing(&h, &origin, now, Change::Nothing);
+        let grant = verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
+            .await
+            .unwrap();
+        let evidence = json!([content_item(cred)]);
+        let doc = entry_body(&subject, issued.token.expose(), evidence.clone());
+        let made = VtaHcp
+            .create_entry(
+                &ctx,
+                EntryAuthor::Grant(Box::new(grant)),
+                serde_json::from_value(doc).unwrap(),
+            )
+            .await
+            .unwrap();
+        let revise: crate::wire::entries_revise::Payload = serde_json::from_value(json!({
+            "accessToken": issued.token.expose(),
+            "ref": serde_json::to_value(made).unwrap()["entry"]["ref"],
+            "expectedVersion": 1,
+            "reason": "renewed",
+            "content": { "profile": VC_EVIDENCE_PROFILE, "evidence": 0 },
+            "evidence": evidence,
+        }))
+        .unwrap();
+
+        let edits = Edits {
+            stores: h.stores.clone(),
+            edit,
+        };
+        let edited = h
+            .ctx(&origin, now)
+            .with_credentials(CredentialSources::new(Arc::new(edits), None));
+        let grant = verify_grant(&edited, &issued.token, &Demand::write_any())
+            .await
+            .unwrap();
+        let refused = VtaHcp
+            .revise_entry(&edited, &grant, &revise)
+            .await
+            .unwrap_err();
+        let expected = match edit {
+            Edit::DeniedCategory => HcpError::OutsideGrant(OutsideGrantCause::StandingRule),
+            Edit::OtherCategory => HcpError::OutsideGrant(OutsideGrantCause::EntryCategory),
+            Edit::Category | Edit::Purposes | Edit::Confirms => HcpError::VersionConflict,
+        };
+        assert_eq!(format!("{refused:?}"), format!("{expected:?}"), "{edit:?}");
+        assert_keeps(&h, edit).await;
+
+        // Read again and sent again, it is written, and the person's change stays.
+        if matches!(edit, Edit::Category | Edit::Purposes) {
+            let ctx = while_changing(&h, &origin, now, Change::Nothing);
+            let grant = verify_grant(&ctx, &issued.token, &Demand::write_any())
+                .await
+                .unwrap();
+            VtaHcp.revise_entry(&ctx, &grant, &revise).await.unwrap();
+            let e = h.stores.entries().await.unwrap().remove(0);
+            assert_eq!(e.version.get(), 2, "{edit:?}");
+            let narrowed = edit == Edit::Purposes;
+            assert_eq!(e.restricted_purposes.is_some(), narrowed, "{edit:?}");
+            assert_eq!(e.categories() == ["health"], !narrowed, "{edit:?}");
+        }
+    }
+}
+
+/// The same for a revision by the person's own client.
+#[tokio::test]
+async fn the_persons_revision_keeps_what_was_changed_meanwhile() {
+    let now = crate::clock::now();
+    let admin = crate::tests::admin_origin();
+    let by = || ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
+    let cred = signed(credential("urn:x:subject", now), now).await;
+    let supports = json!([
+        { "role": "supports", "type": "verifiable-credential", "credential": cred },
+    ]);
+    let content =
+        |value: &str| json!({ "profile": crate::stub::fixtures::TEXT_PROFILE, "value": value });
+    for edit in [Edit::Category, Edit::Purposes, Edit::Confirms] {
+        let h = Harness::new();
+        let body = json!({
+            "schema": entries::ENTRY_SCHEMA,
+            "subject": { "id": "urn:x:subject" },
+            "content": content("A member"),
+            "assertion": { "declarationType": "person-declared" },
+            "classification": { "categories": ["preferences"] },
+            "record": { "provenance": { "source": "person-input" } },
+        });
+        VtaHcp
+            .create_entry(
+                &h.ctx(&admin, now),
+                EntryAuthor::Person(by()),
+                serde_json::from_value(body).unwrap(),
+            )
+            .await
+            .unwrap();
+        let id = h.stores.entries().await.unwrap()[0].id.clone();
+        let revise: crate::wire::entries_revise_0_2::Payload = serde_json::from_value(json!({
+            "entryId": id.as_str(),
+            "expectedVersion": 1,
+            "reason": "renewed",
+            "content": content("Still a member"),
+            "evidence": supports,
+        }))
+        .unwrap();
+        let edits = Edits {
+            stores: h.stores.clone(),
+            edit,
+        };
+        let ctx = h
+            .ctx(&admin, now)
+            .with_credentials(CredentialSources::new(Arc::new(edits), None));
+        let refused = VtaHcp
+            .revise_entry_managed(&ctx, &by(), &revise)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, HcpError::VersionConflict),
+            "{edit:?}: {refused:?}"
+        );
+        assert_keeps(&h, edit).await;
+    }
 }

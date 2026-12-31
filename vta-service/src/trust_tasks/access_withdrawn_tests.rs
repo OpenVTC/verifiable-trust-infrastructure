@@ -17,6 +17,8 @@ use crate::test_support::{
 };
 
 const HOSTED: &str = "did:web:hosted.example";
+/// Another DID that resolves, not in the cache either.
+const ELSEWHERE: &str = "did:web:elsewhere.example";
 const KEY: u8 = 0x51;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,7 +103,13 @@ async fn world(hold: Arc<ResolutionHold>) -> TestAppContext {
     let (_, ctx) = build_test_app_holding(
         TestAppOptions {
             provisionable_vta: true,
-            preseed_did_docs: vec![(HOSTED.into(), document)],
+            preseed_did_docs: vec![
+                (HOSTED.into(), document),
+                (
+                    ELSEWHERE.into(),
+                    json!({ "@context": ["https://www.w3.org/ns/did/v1"], "id": ELSEWHERE }),
+                ),
+            ],
             ..Default::default()
         },
         hold,
@@ -112,6 +120,7 @@ async fn world(hold: Arc<ResolutionHold>) -> TestAppContext {
         .unwrap();
     let resolver = ctx.state.did_resolver.as_ref().unwrap();
     resolver.remove(HOSTED).await;
+    resolver.remove(ELSEWHERE).await;
     ctx
 }
 
@@ -315,6 +324,35 @@ async fn a_step_that_waited_for_another_party_needs_access_afterwards() {
             }
         }
     }
+}
+
+/// A host registered under an id while another was being looked up for that id stays.
+#[cfg(feature = "webvh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_registered_meanwhile_is_kept() {
+    let hold = ResolutionHold::new(HOSTED);
+    let ctx = Arc::new(world(hold.clone()).await);
+    let caller = did_for_seed(0x76).0;
+    store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+        .await
+        .unwrap();
+    let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &ctx.state.sessions_ks)
+        .await
+        .unwrap();
+    let request = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            let step = take(Step::Register, &ctx.state, &auth);
+            with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), step).await
+        }
+    });
+    hold.reached().await;
+    crate::test_support::seed_webvh_server(&ctx.state.webvh_ks, "host", ELSEWHERE).await;
+    hold.release();
+    let done = request.await.unwrap();
+    assert!(matches!(done, Err(AppError::Conflict(_))), "{done:?}");
+    let held = crate::webvh_store::get_server(&ctx.state.webvh_ks, "host").await;
+    assert_eq!(held.unwrap().unwrap().did, ELSEWHERE);
 }
 
 /// A DID is created only while its caller is known to stand: on a task that was
@@ -522,6 +560,87 @@ async fn a_context_is_deleted_only_for_a_caller_who_still_stands() {
     }
 }
 
+/// An unclaimed caller deletes a context in which only it acts, and not one in which
+/// another entry acts once the hosts of its DIDs are looked up (VTI-ACL-053).
+#[cfg(feature = "webvh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unclaimed_caller_deletes_no_context_in_which_another_acts_by_then() {
+    for joined in [false, true] {
+        let hold = ResolutionHold::new(HOSTED);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let state = &ctx.state;
+        let did = context_with_a_hosted_did(state).await;
+        let caller = did_for_seed(0x76).0;
+        let until = vti_common::auth::session::now_epoch() + 600;
+        let entry = AclEntry::new(&caller, Role::Admin, "test")
+            .with_contexts(vec!["made".into()])
+            .with_claim_by(Some(until));
+        store_acl_entry(&ctx.acl_ks, &entry).await.unwrap();
+        let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &state.sessions_ks)
+            .await
+            .unwrap();
+        let doc = deletion_of_made(&caller);
+        let request = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let delete = contexts::handle_delete(&ctx.state, &auth, doc);
+                with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), delete).await
+            }
+        });
+        hold.reached().await;
+        if joined {
+            let other = AclEntry::new(did_for_seed(0x77).0, Role::Reader, "test")
+                .with_contexts(vec!["made".into()]);
+            store_acl_entry(&ctx.acl_ks, &other).await.unwrap();
+        }
+        hold.release();
+        let text = String::from_utf8_lossy(&request.await.unwrap().body).to_string();
+        let left = crate::contexts::get_context(&state.contexts_ks, "made").await;
+        assert_eq!(left.unwrap().is_some(), joined, "{did}: {text}");
+    }
+}
+
+/// The context `made`, with a DID that the host `HOSTED` serves.
+#[cfg(feature = "webvh")]
+async fn context_with_a_hosted_did(state: &AppState) -> String {
+    use crate::operations::did_webvh as ops;
+    crate::contexts::create_context(&state.contexts_ks, "made", "made")
+        .await
+        .unwrap();
+    let config = state.config.read().await.clone();
+    let resolver = state.did_resolver.as_ref().unwrap();
+    let deps = ops::CreateDidWebvhDeps::from_app_state(state, &config, resolver);
+    let made: vta_sdk::protocols::did_management::create::CreateDidWebvhBody =
+        serde_json::from_value(json!({ "contextId": "made", "url": "https://made.example" }))
+            .unwrap();
+    let node = crate::test_support::super_admin_claims();
+    let did = ops::create_did_webvh(&deps, &node, made.into(), "test")
+        .await
+        .unwrap()
+        .did;
+    crate::test_support::seed_webvh_server(&state.webvh_ks, "host", HOSTED).await;
+    let mut record = crate::webvh_store::get_did(&state.webvh_ks, &did)
+        .await
+        .unwrap()
+        .unwrap();
+    record.server_id = "host".into();
+    crate::webvh_store::store_did(&state.webvh_ks, &record)
+        .await
+        .unwrap();
+    did
+}
+
+#[cfg(feature = "webvh")]
+fn deletion_of_made(caller: &str) -> TrustTask<Value> {
+    serde_json::from_value(json!({
+        "id": "urn:uuid:7c0e9a44-2b1d-4f6e-9a35-1d2c3b4a5e61",
+        "type": vta_sdk::trust_tasks::TASK_CONTEXTS_DELETE_1_2,
+        "issuer": caller, "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+        "payload": { "id": "made", "force": true, "abandonHostCopies": true },
+    }))
+    .unwrap()
+}
+
 /// A status list whose host does not answer, and whose look-up changes the entry
 /// of the caller meanwhile.
 struct ChangesTheCaller {
@@ -711,5 +830,335 @@ impl affinidi_sd_jwt::signer::JwtSigner for IssuerKey {
         );
         let signature = B64.encode(self.0.sign(input.as_bytes()).to_bytes());
         Ok(format!("{input}.{signature}"))
+    }
+}
+
+/// What a task that only reads answers is handed to a caller whose access is as it was
+/// once the answer is there. The one question for every such task is the dispatcher's:
+/// this handler asks none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reading_is_answered_only_to_a_caller_who_still_stands() {
+    for change in all_changes() {
+        let hold = ResolutionHold::new(ELSEWHERE);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let uri = vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2;
+        let doc = document(&ctx, uri, json!({ "did": ELSEWHERE })).await;
+        let body = serde_json::to_vec(&doc).unwrap();
+        let request = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let sealed = transport::TransportConfidentiality::EndToEnd;
+                transport::with_binding(
+                    "didcomm",
+                    accept_from_proven_sender(&ctx.state, HOSTED, &body, sealed),
+                )
+                .await
+            }
+        });
+        hold.reached().await;
+        apply(&ctx, change).await;
+        hold.release();
+        let out: Value = serde_json::from_slice(&request.await.unwrap().body).unwrap();
+        let expected = change == Change::Nothing;
+        assert_eq!(
+            out["type"].as_str().unwrap().ends_with("#response"),
+            expected,
+            "{change:?}: {out}"
+        );
+        assert_eq!(
+            out["payload"]["code"] == "permissionDenied",
+            !expected,
+            "{change:?}: {out}"
+        );
+    }
+}
+
+/// A task that acts and is stopped because its caller's access changed says so, and
+/// what its handler reported with it. One that was not stopped by that, or that did
+/// what it was asked, is answered as its handler has it.
+/// A task that only reads hands nothing to a caller that no longer stands.
+#[tokio::test]
+async fn a_task_stopped_by_changed_access_says_so_and_keeps_its_report() {
+    use trust_tasks_rs::{StandardCode, TrustTaskCode};
+    let acts = vta_sdk::trust_tasks::TASK_CONTEXTS_DELETE_1_2;
+    let reads = vta_sdk::trust_tasks::TASK_VTA_DIDS_LIST_0_1;
+    for (task, asked, fails) in [
+        (acts, true, true),
+        (acts, true, false),
+        (acts, false, true),
+        (reads, false, false),
+        (reads, false, true),
+    ] {
+        let ctx = world(ResolutionHold::new("did:web:none.example")).await;
+        let state = &ctx.state;
+        let auth = crate::messaging::auth::auth_from_did(HOSTED, &ctx.acl_ks, &state.sessions_ks)
+            .await
+            .unwrap();
+        let doc = document(&ctx, task, json!({})).await;
+        let run = async {
+            apply(&ctx, Change::Revoked).await;
+            if asked {
+                crate::auth::standing::recheck(&auth).await.unwrap_err();
+            }
+            let outcome = if fails {
+                helpers::reject_with_code(
+                    &doc,
+                    TrustTaskCode::Standard(StandardCode::TaskFailed),
+                    "the host did not answer",
+                    Some(json!({ "sent": true })),
+                )
+            } else {
+                helpers::success_response(&doc, json!({ "done": true }))
+            };
+            answer_for(&auth, &doc, task, outcome).await
+        };
+        let out = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), run).await;
+        let out: Value = serde_json::from_slice(&out.body).unwrap();
+        let p = &out["payload"];
+        if task == reads {
+            assert_eq!(p["code"], "permissionDenied", "{out}");
+            continue;
+        }
+        if !fails {
+            assert_eq!(p["done"], true, "{out}");
+            continue;
+        }
+        assert_eq!(p["code"] == "permissionDenied", asked, "{out}");
+        let says = p["message"].as_str().unwrap();
+        assert!(says.contains("the host did not answer"), "{out}");
+        assert_eq!(p["details"]["sent"], true, "{out}");
+    }
+}
+
+/// A context is deleted with the DIDs whose hosts were looked up, and no other: one that
+/// came or left meanwhile refuses the deletion, and nothing goes.
+#[cfg(feature = "webvh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_context_whose_dids_changed_meanwhile_is_not_deleted() {
+    let cases = [
+        "",
+        "did",
+        "sub-context",
+        #[cfg(feature = "webs")]
+        "did:webs",
+    ];
+    for changes in cases {
+        let hold = ResolutionHold::new(HOSTED);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let state = &ctx.state;
+        let did = context_with_a_hosted_did(state).await;
+        let caller = did_for_seed(0x76).0;
+        store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+            .await
+            .unwrap();
+        let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &state.sessions_ks)
+            .await
+            .unwrap();
+        let doc = deletion_of_made(&caller);
+        let request = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let delete = contexts::handle_delete(&ctx.state, &auth, doc);
+                with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), delete).await
+            }
+        });
+        hold.reached().await;
+        match changes {
+            "did" => {
+                let held = crate::webvh_store::get_did(&state.webvh_ks, &did).await;
+                let mut record = held.unwrap().unwrap();
+                record.did = format!("{did}:another");
+                crate::webvh_store::store_did(&state.webvh_ks, &record)
+                    .await
+                    .unwrap();
+            }
+            #[cfg(feature = "webs")]
+            "did:webs" => {
+                let (_, mut record) = crate::self_keys::tests::key_role_webs_record();
+                record.context_id = "made".into();
+                crate::webs_store::put(&state.webs_ks, &record)
+                    .await
+                    .unwrap();
+            }
+            "sub-context" => {
+                crate::operations::contexts::create_context(
+                    &state.contexts_ks,
+                    &ctx.acl_ks,
+                    &crate::test_support::super_admin_claims(),
+                    "sub",
+                    "sub".into(),
+                    None,
+                    Some("made".into()),
+                    "test",
+                )
+                .await
+                .unwrap();
+            }
+            _ => {}
+        }
+        hold.release();
+        let text = String::from_utf8_lossy(&request.await.unwrap().body).to_string();
+        let left = crate::contexts::get_context(&state.contexts_ks, "made").await;
+        assert_eq!(
+            left.unwrap().is_some(),
+            !changes.is_empty(),
+            "{changes}: {text}"
+        );
+        let left = crate::webvh_store::get_did(&state.webvh_ks, &did).await;
+        assert_eq!(
+            left.unwrap().is_some(),
+            !changes.is_empty(),
+            "{changes}: {text}"
+        );
+    }
+}
+
+/// The context `made`, and a persona in it.
+async fn context_with_a_persona(state: &AppState) -> String {
+    crate::contexts::create_context(&state.contexts_ks, "made", "made")
+        .await
+        .unwrap();
+    crate::operations::persona::test_fixture::did_key_persona(
+        &state.keys_ks,
+        &state.internal_ks,
+        &state.contexts_ks,
+        &state.acl_ks,
+        &state.key_engine,
+        &state.audit_sink,
+        "made",
+        "the-persona",
+    )
+    .await
+    .did
+}
+
+/// A principal's answer to a request for free times is recorded, and stops the agent, only
+/// for a caller whose access is as it was once the request's host is looked up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_with_free_times_is_kept_only_for_a_caller_who_still_stands() {
+    use crate::operations::findtime as ftop;
+    use crate::operations::notifications::{HeldRecord, HeldState};
+    const REQUEST: &str = "ftr_AskedMeanwhile0000001";
+    for change in all_changes() {
+        let hold = ResolutionHold::new(HOSTED);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let state = &ctx.state;
+        let persona = context_with_a_persona(state).await;
+        let caller = did_for_seed(0x76).0;
+        store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+            .await
+            .unwrap();
+        let auth = crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &state.sessions_ks)
+            .await
+            .unwrap();
+        let held = HeldRecord {
+            record_id: "rec_asked".into(),
+            context_id: "made".into(),
+            addressee: persona,
+            originator: HOSTED.into(),
+            relayed_by: Vec::new(),
+            delivered_by: HOSTED.into(),
+            notification: json!({ "subject": { "heldBy": HOSTED, "id": REQUEST } }),
+            revision: 1,
+            kind: "findTime".into(),
+            held_by: HOSTED.into(),
+            withdrawn: false,
+            valid_until: None,
+            state: HeldState::Active,
+            received_at: crate::clock::now(),
+            dismissed_at: None,
+            lapsed_at: None,
+            document: json!({}),
+        };
+        state
+            .notifications_ks
+            .insert("held:made\0rec_asked", &held)
+            .await
+            .unwrap();
+        let recorded = async || {
+            let kept = ["ftrun:made\0", "ftout:made\0"];
+            let mut n = 0;
+            for prefix in kept {
+                n += state
+                    .calendar_ks
+                    .prefix_iter_raw(prefix)
+                    .await
+                    .unwrap()
+                    .len();
+            }
+            n
+        };
+        let request = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let answers = json!([{ "slotId": "sat-am", "choice": "yes" }]);
+                let answer = ftop::answer(
+                    &ctx.state, &auth, "made", HOSTED, REQUEST, &answers, None, "key",
+                );
+                with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), answer)
+                    .await
+                    .map_err(|e| format!("{e:?}"))
+            }
+        });
+        hold.reached().await;
+        assert_eq!(recorded().await, 0);
+        apply_to(&ctx, &caller, change).await;
+        hold.release();
+        // With its access as it was, the host is asked, and cannot be reached.
+        let refused = request.await.unwrap().unwrap_err();
+        let stands = change == Change::Nothing;
+        assert_eq!(
+            refused.contains("Forbidden"),
+            !stands,
+            "{change:?}: {refused}"
+        );
+        assert_eq!(recorded().await == 0, !stands, "{change:?}: {refused}");
+        let by = &ftop::held(state, "made").await.unwrap()[0].answered_by;
+        assert_eq!(by, if stands { "invitee" } else { "none" }, "{change:?}");
+    }
+}
+
+/// What a caller asks of a community is signed by the agent, and sent only while the caller
+/// itself has the access it had, once the community is looked up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_community_is_asked_only_for_a_caller_who_still_stands() {
+    use crate::operations::agenda::{Asked, SEAT_RESERVE_TYPE, acting_as, ask_for};
+    for change in all_changes() {
+        let hold = ResolutionHold::new(HOSTED);
+        let ctx = Arc::new(world(hold.clone()).await);
+        let identifier = context_with_a_persona(&ctx.state).await;
+        let caller = did_for_seed(0x76).0;
+        store_acl_entry(&ctx.acl_ks, &AclEntry::new(&caller, Role::Admin, "test"))
+            .await
+            .unwrap();
+        let auth =
+            crate::messaging::auth::auth_from_did(&caller, &ctx.acl_ks, &ctx.state.sessions_ks)
+                .await
+                .unwrap();
+        let request = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let member = crate::operations::calendar::Membership {
+                    community: HOSTED.into(),
+                    identifier,
+                };
+                let own = acting_as("made");
+                let seat = json!({ "sessionId": "ses_AskedMeanwhile0000001" });
+                let ask = ask_for(&ctx.state, &own, &auth, &member, SEAT_RESERVE_TYPE, seat);
+                with_dispatch(&ctx.state, ClaimsSource::Sender, &auth, Vec::new(), ask).await
+            }
+        });
+        hold.reached().await;
+        apply_to(&ctx, &caller, change).await;
+        hold.release();
+        // With its access as it was, a transport is chosen, and this community offers none.
+        let Asked::Unreachable(why) = request.await.unwrap() else {
+            panic!("{change:?}: nobody answers");
+        };
+        assert_eq!(
+            why.starts_with("forbidden"),
+            change != Change::Nothing,
+            "{change:?}: {why}"
+        );
     }
 }
