@@ -486,7 +486,11 @@ async fn handle_create(
     // Held until the election stands: no backup is restored between the checks and the creation.
     let acting = match state.elections.acting() {
         Ok(a) => a,
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => {
+            // An approved election is created once the restore is over, not lost to it.
+            crate::admin_actions::note_ballot_box_unanswered();
+            return app_error_to_reject(&doc, &e);
+        }
     };
     // Items 2 – 8.
     let checked = match ops::check_create(state, &acting, &manifest, under, now).await {
