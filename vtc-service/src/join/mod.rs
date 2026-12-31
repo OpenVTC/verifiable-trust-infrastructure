@@ -44,6 +44,7 @@ pub use storage::{
     list_join_requests_filtered, list_join_requests_paginated, store_credential_resends,
     store_criterion, store_join_request, store_vetting_facts,
 };
+pub(crate) use storage::{MAX_CREDENTIALS_PER_PRESENTATION, refuse_excess_credentials};
 
 /// State of a join request through its lifecycle.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

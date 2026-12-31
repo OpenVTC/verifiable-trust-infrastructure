@@ -138,7 +138,7 @@ own dispatch table — before anything is minted:
 
 | what you see | what it means | what to do |
 |---|---|---|
-| `<did> is not authorized on <vta>` | no ACL entry for the setup DID **on the VTA you reached** | run `pnm acl create --did <did> --role admin` against *that* VTA, and check it is the one you meant |
+| `<did> is not authorized on <vta>` | no ACL entry for the setup DID **on the VTA you reached** | run `pnm acl create --did <did> --role admin --claim-by 1h` against *that* VTA, and check it is the one you meant |
 | `<vta> serves …/0.2 but this client dispatches …/0.3` | version skew | upgrade the VTA, or point the client at one that serves the version it dispatches |
 | `<vta> does not serve …, or anything else in that family` | the VTA has no provisioning surface | it is built without the `webvh` feature, or it is not the VTA you meant |
 | `Skipped` | the probe could not be answered (old VTA, transport error) | not a failure — the provisioning call still decides |
@@ -388,10 +388,10 @@ What it does:
    Pages) later.
 5. Mints the long-term admin DID if `adminTemplate` is set.
 6. Issues a `VtaAuthorizationCredential` signed with the VTA's key.
-7. Writes the admin ACL row.
-8. HPKE-seals a `TemplateBootstrapPayload` (integration keys, admin
+7. HPKE-seals a `TemplateBootstrapPayload` (integration keys, admin
    keys, webvh log, VTA trust bundle, VC) to the VP holder's X25519
    derivation.
+8. Writes the admin ACL row, once the bundle is sealed.
 9. Writes the armored bundle to `--out` and prints the SHA-256 digest
    plus provisioning summary.
 
@@ -901,12 +901,13 @@ pub enum TemplateOutput {
     // Grow here as new template kinds need new side-outputs.
 }
 
+/// Proves nothing by itself: whoever makes the bundle chooses all three.
+/// Checked against the VTA DID known from elsewhere, see below.
 pub struct VtaTrustBundle {
     pub vta_did: String,
     pub vta_did_document: serde_json::Value,
-    /// For `did:webvh` VTAs — raw `did.jsonl` so the integration can
-    /// replay the log and verify the doc independently. None for
-    /// self-resolving methods like `did:key`.
+    /// For `did:webvh` VTAs — raw `did.jsonl`, which the document is
+    /// verified by. None for self-resolving methods like `did:key`.
     pub vta_did_log: Option<String>,
 }
 ```
@@ -1031,9 +1032,10 @@ look up `secrets[credentialSubject.id]` to find the matching keys.
 1. Parse the armored bundle, run sealed-transfer integrity checks
    (digest matches `--expect-digest`).
 2. Verify sealed-transfer producer assertion: `DidSigned` by `vta_did`.
-   Resolve `vta_did` offline via the `VtaTrustBundle` (replay
-   `vta_did_log` to verify the shipped doc; extract assertion key;
-   verify signature over producer pubkey + bundle digest).
+   The integration must know `vta_did` from elsewhere; the one in the
+   bundle is compared with it. Work its document out from that DID
+   ([what an offline check covers](#what-an-offline-check-covers)),
+   and verify the signature by it.
 3. Open the HPKE envelope (integration's X25519 secret, derived
    from the Ed25519 seed it kept at request-creation time).
 4. Deserialize `TemplateBootstrapPayload`.
@@ -1067,6 +1069,32 @@ authoritative channel.
 tolerance as the VP's. The VC's `validFrom` is checked with the same
 skew. This is a verifier-library default; we rely on
 `affinidi-data-integrity`'s defaults rather than overriding.
+
+### What an offline check covers
+
+`verify_template_bootstrap` in `vta-sdk` works the VTA's document out from
+the DID the integration expects, and never takes it from the bundle as it is:
+
+- `did:webvh`: the log in the bundle is replayed. The bundle is refused if
+  the log is missing, does not verify, belongs to another DID, says that the
+  DID is deactivated, or gives another document than the one in the bundle.
+- `did:key`: the DID is the key.
+- Any other method: refused, because its document has to be resolved.
+
+Its limits:
+
+- An old log verifies too. A log that ends before a later key change still
+  gives the earlier key, and nothing in the bundle shows that. The
+  out-of-band digest, or resolving the DID, does.
+- The witness proofs of a DID log are not in the bundle, so
+  `verify_template_bootstrap` refuses a log that names witnesses.
+- A `did:key` VTA signs bundles as `#sealed-transfer-0`, a key that a
+  `did:key` does not give. The VC can be checked, that signature cannot.
+
+`pnm bootstrap open` and `vta bootstrap open` with `--expect-vta-did` say
+which of these were checked. What could not be checked, such as a DID with
+witnesses, is accepted only with `--expect-digest` and is not called
+verified. Without the digest nothing is called verified.
 
 ## Admin-DID rollover (optional)
 
@@ -1144,14 +1172,62 @@ the acl 0.3 wire):
   entry id and creator (VTI-CLT-025 – 030). The claim rotation may
   narrow the entry to the template's admin, never widen it.
 
-An expiring ephemeral entry with no `claimBy` is refused, with a hint
-to re-grant it with `--claim-by 1h` (or have the operator run the
-provisioning itself). The old `--handoff` / `--admin-handoff` flags
+An ephemeral entry with no `claimBy`, expiring or not, is refused before
+anything is minted, with a hint to grant a new setup key with
+`--claim-by 1h` (or have the operator run the provisioning itself). The old `--handoff` / `--admin-handoff` flags
 remain only as hidden, deprecated aliases: the `--expires` /
 `--admin-expires` value becomes the claim deadline and the entry gets no
 expiry. The one-time hand-off marker and its rollover (VTI-ACL-054 –
 058, VTI-CLT-017) are withdrawn; a grant still asking for either is
 refused with a validation error pointing at `claimBy`.
+
+#### A service whose administrator entry is suspended
+
+From vta-service 0.112.0 until the refusal above was added, a setup key
+with neither a `claimBy` nor an expiry was accepted. The setup completed,
+but the service's administrator entry was suspended when the setup key's
+entry was removed, because the setup key had written it (VTI-ACL-075). The
+service runs, and the VTA refuses everything it asks for with
+`ACL entry suspended: <did>`. Granting `<did>` again changes the entry and
+leaves the suspension.
+
+An administrator lifts it, at a running VTA:
+
+```sh
+pnm acl re-establish <did>
+```
+
+It shows the entry, whose entry wrote it and until when this is possible,
+and asks. The service keeps its DID and its keys. The administrator is the
+entry's writer from then on: removing the administrator's own entry later
+asks what happens to this one.
+
+A pnm without that command cannot do it. The commands on the `vta` host
+can, with the VTA stopped:
+
+```sh
+vta unseal                                   # asks for `pnm auth sign-challenge <hex>`
+vta acl delete <did>
+vta acl lift-revocation <did> --reason "setup key without a claim window"
+vta bootstrap-admin --did <new admin DID>    # seals the VTA again
+```
+
+Sealing needs a DID that has no entry yet, and makes it a second super
+administrator; `vta bootstrap-admin` refuses a present administrator's DID
+and leaves the VTA unsealed. Use a DID whose key you hold. Then start the
+VTA, grant the entry anew, and remove the second administrator if you do
+not want it. The VTA stays sealed:
+
+```sh
+pnm acl create --did <did> --role admin --contexts <ctx>
+pnm acl delete <new admin DID>
+```
+
+This is possible for 30 days from the setup. After that the VTA removes the
+suspended entry; the DID is not revoked, so the same `pnm acl create`
+gives the service its access back.
+
+### Without a rollover
 
 Absent `adminTemplate`, behaviour is unchanged: VC subject =
 `client_did`, ACL row for `client_did`.
@@ -1574,8 +1650,8 @@ Inside:
    store to prevent replay.
 9. Armor, digest, return.
 
-Persistence: admin ACL row written atomically with the seal (same
-pattern as `vta context provision`). Integration DID + log cached in
+Persistence: the admin ACL row is written once the bundle is sealed, so a
+run that fails before then leaves the caller's own entry as it was. Integration DID + log cached in
 the VTA's webvh store (existing schema) so `GET /did/{did}/log` can
 serve it later.
 

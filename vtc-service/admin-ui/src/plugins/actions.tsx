@@ -39,9 +39,11 @@ import { Tabs } from "@/components/Tabs";
 import {
   ABSENT,
   SUMMARY_REFUSED_MESSAGE,
+  SUMMARY_UNKNOWN_MESSAGE,
   SummaryRefusal,
   humanizeFieldName,
   matchCode,
+  payloadText,
   verifySummary,
   type VerifiedSummary,
 } from "@/lib/action-summary";
@@ -306,6 +308,7 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
   const summary = useVerifiedSummary(action);
   const book = useNameBook();
   const ext = actionExt(action);
+  const waitingOn = ext.waitingOn;
   const code = matchCode(action.payloadDigest);
   const open = action.status === "open";
   const ack = isAcknowledgeItem(action);
@@ -360,7 +363,14 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
         {summary.state === "refused" && (
           <section className="card error" role="alert">
             <h3>Summary refused</h3>
-            <p>{SUMMARY_REFUSED_MESSAGE}</p>
+            {summary.refusal.reason === "unpinnedTemplate" ? (
+              <>
+                <p>{SUMMARY_UNKNOWN_MESSAGE}</p>
+                <pre>{payloadText(action.payload)}</pre>
+              </>
+            ) : (
+              <p>{SUMMARY_REFUSED_MESSAGE}</p>
+            )}
           </section>
         )}
         {summary.state === "ok" && <SummaryView summary={summary.summary} />}
@@ -448,7 +458,18 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
                       : action.approvals.length}
                     {action.approvals.length > 0 && <ApprovalList action={action} book={book} />}
                   </dd>
-                  {open && (
+                  {open && waitingOn && (
+                    <>
+                      <dt>Waiting for</dt>
+                      <dd>
+                        The election is not created yet: its ballot box did not answer, or a backup
+                        is being restored. The community tries again by itself at{" "}
+                        <strong>{formatIso(waitingOn.nextAttemptAt)}</strong>, and keeps trying
+                        until it succeeds or this request expires.
+                      </dd>
+                    </>
+                  )}
+                  {open && !waitingOn && (
                     <>
                       <dt>Who can approve</dt>
                       <dd>

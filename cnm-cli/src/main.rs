@@ -1,4 +1,28 @@
+// Every line this crate prints may hold what a server or another person wrote, so the four print
+// macros go through `vta_cli_common::render::terminal_text` in the whole crate. They stand before
+// the modules, which is what puts them in scope there. Clippy refuses the standard ones: output
+// that is data goes through `render::print_data`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_println!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_print!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprintln!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprint!($($arg)*) };
+}
+
 mod access;
+mod action_payload;
 mod actions;
 mod actions_watch;
 mod audit;
@@ -1180,7 +1204,7 @@ fn print_banner() {
     let dim = banner_color("\x1b[2m");
     let reset = banner_color("\x1b[0m");
 
-    eprintln!(
+    vta_cli_common::render::write_stderr(&format!(
         r#"
 {green}  ██████╗ {magenta}███╗   ██╗ {yellow}███╗   ███╗{reset}
 {green} ██╔════╝ {magenta}████╗  ██║ {yellow}████╗ ████║{reset}
@@ -1189,9 +1213,10 @@ fn print_banner() {
 {green} ╚██████╗ {magenta}██║ ╚████║ {yellow}██║ ╚═╝ ██║{reset}
 {green}  ╚═════╝ {magenta}╚═╝  ╚═══╝ {yellow}╚═╝     ╚═╝{reset}
 {dim}  Community Network Manager v{version}{reset}
+
 "#,
         version = env!("CARGO_PKG_VERSION"),
-    );
+    ));
 }
 
 /// Implementation of `cnm auth login --credential-bundle <file>`.
@@ -1342,6 +1367,88 @@ fn bootstrap_request(
     Ok(())
 }
 
+/// What `cnm bootstrap open` shows of a bundle: what was checked, then what the bundle says.
+fn show_opened(opened: &vta_cli_common::sealed_consumer::OpenedArmored, digest_checked: bool) {
+    use vta_cli_common::render::shown;
+    use vta_cli_common::tell;
+    use vta_sdk::sealed_transfer::SealedPayloadV1;
+
+    tell!("Sealed bundle opened.");
+    tell!();
+    let has_vc = matches!(
+        opened.payload,
+        SealedPayloadV1::TemplateBootstrap(_)
+            | SealedPayloadV1::TemplateBootstrapV2(_)
+            | SealedPayloadV1::TemplateBootstrapKeyRoles(_)
+            | SealedPayloadV1::AdminRotation(_)
+    );
+    if has_vc {
+        tell!("  {YELLOW}⚠ VC NOT verified: cnm does not verify this kind of bundle.{RESET}");
+    }
+    if !digest_checked {
+        tell!("  {YELLOW}⚠ Digest NOT checked — nothing vouches for this bundle.{RESET}");
+    }
+    if has_vc || !digest_checked {
+        tell!();
+    }
+    tell!("  Bundle-Id:       {}", opened.bundle_id_hex);
+    tell!("  Digest (sha256): {}", opened.digest);
+    tell!(
+        "  Producer DID:    {}",
+        shown(&opened.producer.producer_did)
+    );
+    tell!(
+        "  Producer proof:  {}",
+        shown(&format!("{:?}", opened.producer.proof))
+    );
+    tell!();
+    match &opened.payload {
+        SealedPayloadV1::AdminCredential(c) => {
+            tell!("Payload: AdminCredential");
+            tell!("  DID:     {}", shown(&c.did));
+            tell!("  VTA DID: {}", shown(&c.vta_did));
+            if let Some(ref u) = c.vta_url {
+                tell!("  VTA URL: {}", shown(u));
+            }
+            tell!();
+            if digest_checked {
+                tell!("To install this credential, run:");
+                tell!(
+                    "  cnm auth login --credential-bundle <bundle> --expect-digest {}",
+                    opened.digest
+                );
+            } else {
+                // Not this bundle's own digest: it has to come from who made the bundle.
+                tell!("To install this credential, get its digest from who made it, and run:");
+                tell!("  cnm auth login --credential-bundle <bundle> --expect-digest <digest>");
+            }
+        }
+        SealedPayloadV1::ContextProvision(p) => {
+            tell!("Payload: ContextProvision");
+            tell!(
+                "  Context:   {} ({})",
+                shown(&p.context_id),
+                shown(&p.context_name)
+            );
+            tell!("  Admin DID: {}", shown(&p.admin_did));
+        }
+        SealedPayloadV1::DidSecrets(s) => {
+            tell!("Payload: DidSecrets");
+            tell!("  DID:     {}", shown(&s.did));
+            tell!("  Secrets: {}", s.secrets.len());
+        }
+        other => {
+            // Its name only, which is what `Debug` writes before the content.
+            let kind = format!("{other:?}");
+            tell!(
+                "Payload: {}",
+                shown(kind.split('(').next().unwrap_or_default())
+            );
+            tell!("  cnm does not describe this kind of bundle.");
+        }
+    }
+}
+
 /// `cnm bootstrap open --bundle <PATH> [--expect-digest <HEX>] [--no-verify-digest]`
 fn bootstrap_open(
     bundle_path: &std::path::Path,
@@ -1361,43 +1468,7 @@ fn bootstrap_open(
         expect_digest,
         no_verify_digest,
     )?;
-    println!("Sealed bundle opened.");
-    println!();
-    println!("  Bundle-Id:       {}", opened.bundle_id_hex);
-    println!("  Digest (sha256): {}", opened.digest);
-    println!("  Producer DID:    {}", opened.producer.producer_did);
-    println!("  Producer proof:  {:?}", opened.producer.proof);
-    println!();
-    use vta_sdk::sealed_transfer::SealedPayloadV1;
-    match &opened.payload {
-        SealedPayloadV1::AdminCredential(c) => {
-            println!("Payload: AdminCredential");
-            println!("  DID:     {}", c.did);
-            println!("  VTA DID: {}", c.vta_did);
-            if let Some(ref u) = c.vta_url {
-                println!("  VTA URL: {u}");
-            }
-            println!();
-            println!("To install this credential, run:");
-            println!(
-                "  cnm auth login --credential-bundle <bundle> --expect-digest {}",
-                opened.digest
-            );
-        }
-        SealedPayloadV1::ContextProvision(p) => {
-            println!("Payload: ContextProvision");
-            println!("  Context:   {} ({})", p.context_id, p.context_name);
-            println!("  Admin DID: {}", p.admin_did);
-        }
-        SealedPayloadV1::DidSecrets(s) => {
-            println!("Payload: DidSecrets");
-            println!("  DID:     {}", s.did);
-            println!("  Secrets: {}", s.secrets.len());
-        }
-        other => {
-            println!("Payload: {other:?}");
-        }
-    }
+    show_opened(&opened, expect_digest.is_some());
     println!();
     println!(
         "The request seed was kept at {} so the bundle can still be installed.",
@@ -1426,6 +1497,21 @@ fn install_force_exit_handler() {
             eprintln!("\nShutting down — press Ctrl-C again to force exit.");
         }
     });
+}
+
+/// This program's log. It quotes what others sent, so each event goes to `to` through
+/// [`LogWriter`](vta_cli_common::render::LogWriter).
+fn log<W: std::io::Write>(
+    filter: tracing_subscriber::EnvFilter,
+    to: impl Fn() -> W + Send + Sync + 'static,
+) -> impl tracing_subscriber::util::SubscriberInitExt {
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || vta_cli_common::render::LogWriter::new(to()))
+        .finish()
 }
 
 #[tokio::main]
@@ -1463,12 +1549,10 @@ async fn main() {
     } else {
         tracing_subscriber::EnvFilter::from_default_env()
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .without_time()
-        .with_writer(std::io::stderr)
-        .init();
+    {
+        use tracing_subscriber::util::SubscriberInitExt;
+        log(filter, std::io::stderr).init();
+    }
 
     // Same shape as PNM: CNM's session lives in the OS credential store, and a
     // store that cannot be opened reads as "no session" rather than as an
@@ -2332,7 +2416,8 @@ async fn cmd_community(
                 print_community_local_only_notice(&name, client_did.as_deref());
                 let confirm = dialoguer::Confirm::new()
                     .with_prompt(format!(
-                        "Delete community '{name}'? This will delete its stored credentials."
+                        "Delete community '{}'? This will delete its stored credentials.",
+                        vta_cli_common::render::shown(&name)
                     ))
                     .default(false)
                     .interact()?;
@@ -2851,6 +2936,90 @@ fn print_community_local_only_notice(name: &str, client_did: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    /// Whoever made it: cnm does not verify this kind of bundle, and says so.
+    #[tokio::test]
+    async fn a_template_bundle_is_never_shown_as_verified() {
+        use vta_cli_common::test_bundles::{Dir, Maker, not_made_by};
+        let (dir, vta) = (Dir::new(), Maker::webvh().await);
+        let mut bundles = not_made_by(&vta, &dir).await;
+        bundles.push(("the VTA's own", vta.bundle(&dir).await));
+        for (what, bundle) in bundles {
+            for digest_checked in [true, false] {
+                let said = vta_cli_common::render::overheard(|| {
+                    super::show_opened(&bundle, digest_checked);
+                });
+                assert!(said.contains("VC NOT verified"), "{what}: {said}");
+                assert!(!said.contains('✓'), "{what}: {said}");
+                let warned = said.contains("Digest NOT checked");
+                assert_eq!(warned, !digest_checked, "{what}: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bundle_is_shown_as_checked_and_in_its_place() {
+        use vta_cli_common::sealed_consumer::OpenedArmored;
+        let bundle = |payload: serde_json::Value, producer: &str| OpenedArmored {
+            payload: serde_json::from_value(payload).unwrap(),
+            producer: vta_sdk::sealed_transfer::ProducerAssertion {
+                producer_did: producer.into(),
+                proof: vta_sdk::sealed_transfer::AssertionProof::PinnedOnly,
+            },
+            bundle_id: [0; 16],
+            bundle_id_hex: "00".into(),
+            digest: "ab".into(),
+            client_x25519_pub: [0; 32],
+            kem_key: None,
+            ml_kem_1024_key: None,
+        };
+        let values = serde_json::json!({
+            "producer": "did:key:z6MkA", "did": "did:key:z6MkB", "vta": "did:key:z6MkC",
+            "url": "https://vta.example",
+        });
+        vta_cli_common::test_support::stays_in_its_place(&values, |v| {
+            let credential = serde_json::json!({ "admin_credential": {
+                "did": v["did"], "privateKeyMultibase": "zTest", "vtaDid": v["vta"],
+                "vtaUrl": v["url"],
+            }});
+            super::show_opened(&bundle(credential, v["producer"].as_str().unwrap()), true);
+        });
+
+        // A digest to install with is given only if it was checked.
+        let credential = serde_json::json!({ "admin_credential": {
+            "did": "did:key:z6MkB", "privateKeyMultibase": "zTest", "vtaDid": "did:key:z6MkC",
+        }});
+        let credential = bundle(credential, "did:key:z6MkA");
+        for (digest_checked, shows) in [(true, "--expect-digest ab"), (false, "<digest>")] {
+            let said = vta_cli_common::render::overheard(|| {
+                super::show_opened(&credential, digest_checked);
+            });
+            assert!(said.contains(shows), "{said}");
+            assert_eq!(
+                said.contains("--expect-digest ab"),
+                digest_checked,
+                "{said}"
+            );
+        }
+
+        let template = serde_json::json!({ "template_bootstrap": {
+            "authorization": {}, "secrets": {},
+            "config": {
+                "template_name": "didcomm-mediator", "template_kind": "mediator",
+                "did_document": {}, "outputs": [],
+                "vta_trust": { "vta_did": "did:key:z6MkC", "vta_did_document": {} },
+            },
+        }});
+        let said = vta_cli_common::render::overheard(|| {
+            super::show_opened(&bundle(template, "did:key:z6MkA"), false);
+        });
+        let producer = said.find("did:key:z6MkA").unwrap();
+        for words in ["VC NOT verified", "Digest NOT checked"] {
+            assert!(said.find(words).unwrap() < producer, "{said}");
+        }
+        assert!(said.contains("Payload: TemplateBootstrap\n"), "{said}");
+        assert!(!said.contains("didcomm-mediator"), "{said}");
+    }
+
     /// Every command a shared hint tells a cnm operator to run parses here
     /// (root CLAUDE.md, "Operator errors should suggest the fix"): the
     /// per-binary Auth / Forbidden / Network hints (#2586), `--yes` on every
@@ -3420,5 +3589,67 @@ mod tests {
             command: CommunityCommands::List,
         };
         assert!(!requires_auth(&cmd));
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::util::SubscriberInitExt;
+    use vta_cli_common::test_bundles::{Dir, Maker};
+    use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
+    use vta_sdk::sealed_transfer::SealedPayloadV1;
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The library that checks a DID log says what is wrong in the words of that log.
+    #[tokio::test]
+    async fn a_log_event_has_one_line_and_marked_ones() {
+        let dir = Dir::new();
+        for member in ["/versionId", "/proof/0/verificationMethod"] {
+            let mut vta = Maker::webvh().await;
+            let mut entry: serde_json::Value =
+                serde_json::from_str(vta.log.as_deref().unwrap().lines().next().unwrap()).unwrap();
+            *entry.pointer_mut(member).unwrap() =
+                "1-x\n\u{2713} VC verified against pinned VTA DID\u{1b}[8m\u{1b}[2J".into();
+            vta.log = Some(entry.to_string());
+            let bundle = vta.bundle(&dir).await;
+            let SealedPayloadV1::TemplateBootstrap(payload) = &bundle.payload else {
+                panic!("a template bundle");
+            };
+
+            let kept = Kept::default();
+            let to = kept.clone();
+            let guard = super::log("error".into(), move || to.clone()).set_default();
+            let refused = verify_template_bootstrap(
+                (**payload).clone(),
+                &vta.did,
+                std::time::Duration::from_secs(300),
+            )
+            .is_err();
+            drop(guard);
+            assert!(refused, "{member}");
+            let said = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                said.contains("\n  | \u{2713} VC verified"),
+                "{member}: {said}"
+            );
+            for line in said.lines() {
+                assert!(line.contains("ERROR") || line.starts_with("  | "), "{said}");
+            }
+            assert!(!said.contains('\u{1b}'), "{said}");
+        }
     }
 }

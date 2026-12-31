@@ -1,3 +1,4 @@
+use crate::render::shown;
 use vta_sdk::prelude::*;
 use vta_sdk::sealed_transfer::SealedPayloadV1;
 
@@ -40,10 +41,10 @@ pub async fn cmd_auth_credential_create(
     .await?;
 
     println!("Credentials generated:");
-    println!("  DID:  {did}");
-    println!("  Role: {role}");
+    println!("  DID:  {did}", did = shown(&did));
+    println!("  Role: {role}", role = shown(&role));
     if !contexts.is_empty() {
-        println!("  Contexts: {}", contexts.join(", "));
+        println!("  Contexts: {}", shown(&contexts.join(", ")));
     }
     if let Some(ref rlabel) = recipient.label {
         println!("  Recipient: {rlabel}");

@@ -1,3 +1,8 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -56,6 +61,8 @@ mod tsp_relationships_cli;
 mod vault_cli;
 #[cfg(feature = "webvh")]
 mod webvh_cli;
+#[cfg(feature = "webvh")]
+mod witnesses_cli;
 
 // Re-export library modules for use by CLI commands
 use vta_service::*;
@@ -199,6 +206,16 @@ enum Commands {
     Holders {
         #[command(subcommand)]
         command: HoldersCommands,
+    },
+    /// The witness services this VTA may use for the logs of its DIDs (offline;
+    /// not for TEE deployments).
+    ///
+    /// A witness is another party that checks each new entry of a DID's log and
+    /// signs it. Its operator must let this VTA ask before it can be added.
+    #[cfg(feature = "webvh")]
+    Witnesses {
+        #[command(subcommand)]
+        command: WitnessesCommands,
     },
     /// Inspect and remove stored policy modules (offline break-glass).
     ///
@@ -1662,6 +1679,27 @@ enum HoldersCommands {
 
 #[cfg(feature = "webvh")]
 #[derive(Subcommand)]
+enum WitnessesCommands {
+    /// The witnesses on the list.
+    List,
+    /// Add a witness. First asks its service whether this VTA may use it, and
+    /// adds nothing if not. Nothing is signed by that.
+    Add {
+        /// A name to choose it by: lowercase letters, digits, `-`, `_`, `.`.
+        name: String,
+        /// The DID of the witness service.
+        #[arg(long, value_name = "DID")]
+        service: String,
+        /// The witness's public key there (`z6Mk…` or `did:key:z6Mk…`).
+        #[arg(long)]
+        key: String,
+    },
+    /// Take a witness off the list.
+    Remove { name: String },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
 enum KeyRolesCommands {
     /// The preview plans of key-role identities.
     Plans {
@@ -2207,7 +2245,7 @@ async fn main() {
                     None => setup_wizard::run_setup_wizard(cli.config).await,
                 };
                 if let Err(e) = result {
-                    eprintln!("Setup failed: {e}");
+                    vti_common::terminal::report_failure(&format!("Setup failed: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2319,6 +2357,25 @@ async fn main() {
                          deletes every rule and approver set. The old name still works."
                     );
                     approvals_cli::run_delete_all(cli.config).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
+        Some(Commands::Witnesses { command }) => {
+            if !matches!(command, WitnessesCommands::List) {
+                check_seal(&cli.config).await;
+            }
+            let result = match command {
+                WitnessesCommands::List => witnesses_cli::run_list(cli.config).await,
+                WitnessesCommands::Add { name, service, key } => {
+                    witnesses_cli::run_add(cli.config, name, service, key).await
+                }
+                WitnessesCommands::Remove { name } => {
+                    witnesses_cli::run_remove(cli.config, name).await
                 }
             };
             if let Err(e) = result {
@@ -2472,7 +2529,7 @@ async fn main() {
                     scid_also_known_as,
                 };
                 if let Err(e) = did_webvh::run_create_did_webvh(args).await {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2505,7 +2562,7 @@ async fn main() {
                     admin,
                 };
                 if let Err(e) = did_peer::run_create_did_peer(args).await {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -3103,7 +3160,7 @@ async fn main() {
             let mut config = match AppConfig::load(cli.config) {
                 Ok(config) => config,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     eprintln!();
                     eprintln!("To set up a new VTA instance, run:");
                     eprintln!("  vta setup");
@@ -3377,7 +3434,7 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
         }
     };
     if let Err(e) = result {
-        eprintln!("Error: {e}");
+        vti_common::terminal::report_failure(&format!("Error: {e}"));
         std::process::exit(1);
     }
 }
@@ -3531,18 +3588,7 @@ async fn run_bootstrap_admin(
     let existing_super_admins: Vec<_> = entries.iter().filter(|e| e.is_super_admin()).collect();
 
     if !existing_super_admins.is_empty() {
-        eprintln!(
-            "WARNING: {} existing super admin(s) found:",
-            existing_super_admins.len()
-        );
-        for admin in &existing_super_admins {
-            eprintln!(
-                "  - {} ({})",
-                admin.did,
-                admin.label.as_deref().unwrap_or("no label")
-            );
-        }
-        eprintln!();
+        acl_cli::show_super_admins(&existing_super_admins);
         eprintln!("Proceeding will add another super admin and seal the VTA.");
         eprintln!("Press Ctrl+C to cancel, or Enter to continue...");
         let mut buf = String::new();
@@ -3783,9 +3829,9 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
     eprintln!();
 
     for admin in &admins {
-        eprintln!("Admin DID: {}", admin.did);
+        eprintln!("Admin DID: {}", vti_common::terminal::shown(&admin.did));
         if let Some(label) = &admin.label {
-            eprintln!("  Label: {label}");
+            eprintln!("  Label: {}", vti_common::terminal::shown(label));
         }
 
         // For did:key admins, reconstruct the credential
@@ -3798,7 +3844,10 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
                     eprintln!("  {credential}");
                 }
                 Err(e) => {
-                    eprintln!("  Could not reconstruct credential: {e}");
+                    eprintln!(
+                        "  Could not reconstruct credential: {e}",
+                        e = vti_common::terminal::shown(&e.to_string())
+                    );
                 }
             }
         }

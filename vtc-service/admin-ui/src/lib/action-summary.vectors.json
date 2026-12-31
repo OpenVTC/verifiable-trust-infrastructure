@@ -493,10 +493,10 @@
           "value": "vtc-host-1"
         }
       },
-      "templateDigest": "zQmaFWSdUF1Ais5qw1yGuSM6oxkarq9VQ4ZKd52ikKXiRcR",
+      "templateDigest": "zQmW1XdJcCdwM5caRgmG8ACMPNRREm8XF3krrheoCRYAnmD",
       "title": "The operator ran {command} on {host}, changing access for {dids}"
     },
-    "typeUri": "https://trusttasks.org/spec/vtc/operator/offline-write/0.2"
+    "typeUri": "https://trusttasks.org/spec/vtc/operator/offline-write/0.3"
   },
   {
     "kind": "operator.offlineWrite",
@@ -537,10 +537,10 @@
           "value": "vtc-host-1"
         }
       },
-      "templateDigest": "zQmaFWSdUF1Ais5qw1yGuSM6oxkarq9VQ4ZKd52ikKXiRcR",
+      "templateDigest": "zQmW1XdJcCdwM5caRgmG8ACMPNRREm8XF3krrheoCRYAnmD",
       "title": "The operator ran {command} on {host}, changing access for {dids}"
     },
-    "typeUri": "https://trusttasks.org/spec/vtc/operator/offline-write/0.2"
+    "typeUri": "https://trusttasks.org/spec/vtc/operator/offline-write/0.3"
   },
   {
     "kind": "gitNs.breakGlass.review",

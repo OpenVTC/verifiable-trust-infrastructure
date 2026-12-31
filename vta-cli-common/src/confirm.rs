@@ -14,6 +14,8 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 
+use crate::render::shown;
+
 /// A destructive command refused because there was no terminal to confirm
 /// on and no `--yes`.
 #[derive(Debug)]
@@ -112,7 +114,7 @@ pub fn confirm_with(
         Guard::Proceed => Ok(true),
         Guard::Refuse => Err(Box::new(NotConfirmed::new(what))),
         Guard::Ask => {
-            write!(prompt, "{lead}{} [y/N] ", capitalise(what))?;
+            write!(prompt, "{}", question(lead, what))?;
             prompt.flush()?;
             let mut answer = String::new();
             input.read_line(&mut answer)?;
@@ -133,6 +135,13 @@ pub fn confirm_or_cancel(what: &str, yes: bool) -> Result<bool, Box<dyn std::err
     Ok(go)
 }
 
+/// The question. `what` often names something that another party named: it is plain, and a row it
+/// goes on in is marked.
+fn question(lead: &str, what: &str) -> String {
+    let text = format!("{lead}{} [y/N] ", capitalise(&shown(what)));
+    crate::render::for_terminal(&text, std::io::stderr().is_terminal())
+}
+
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -144,6 +153,23 @@ fn capitalise(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_in_the_question_stays_in_its_place() {
+        for spaces in 0..80 {
+            let what = format!("delete `n{}OURS?`", " ".repeat(spaces));
+            let mut asked = String::new();
+            crate::render::overheard_at(80, || asked = question("This cannot be undone. ", &what));
+            assert!(
+                asked.ends_with("[y/N] ") && asked.contains("OURS?"),
+                "{asked}"
+            );
+            for row in asked.lines() {
+                assert!(row.trim_end().chars().count() <= 80, "{asked}");
+                assert!(!row.trim_start().starts_with("OURS?"), "{asked}");
+            }
+        }
+    }
 
     fn ask(yes: bool, interactive: bool, answer: &str) -> Result<bool, String> {
         let mut prompt = Vec::new();
@@ -187,6 +213,25 @@ mod tests {
         let err = ask(false, false, "y\n").unwrap_err();
         assert!(err.contains("--yes"), "{err}");
         assert!(err.contains("grant service-owner"), "{err}");
+    }
+
+    #[test]
+    fn a_name_in_the_question_is_plain() {
+        let mut asked = String::new();
+        crate::render::overheard_at(80, || asked = question("", "delete `a\n b`"));
+        assert_eq!(asked, "Delete `a\\n b`? [y/N] ");
+    }
+
+    #[test]
+    fn a_long_question_goes_on_in_marked_rows() {
+        let what = format!("delete `{}`", ["word"; 40].join(" "));
+        let mut asked = String::new();
+        crate::render::overheard_at(80, || asked = question("", &what));
+        assert!(asked.lines().count() > 1, "{asked}");
+        for (n, row) in asked.lines().enumerate() {
+            assert!(row.chars().count() <= 80, "{asked}");
+            assert!(n == 0 || row.starts_with("    | "), "{asked}");
+        }
     }
 
     #[test]

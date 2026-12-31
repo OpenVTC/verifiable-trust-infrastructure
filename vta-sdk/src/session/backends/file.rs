@@ -279,10 +279,10 @@ fn create_owner_only(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 impl SessionBackend for FileBackend {
-    fn load(&self, key: &str) -> Option<String> {
+    fn load(&self, key: &str) -> Option<zeroize::Zeroizing<String>> {
         self.notice_once();
         let map = self.load_map();
-        map.get(key).map(|v| v.to_string())
+        map.get(key).map(|v| v.to_string().into())
     }
 
     fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>> {

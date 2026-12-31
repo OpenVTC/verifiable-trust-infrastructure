@@ -45,6 +45,7 @@ use vti_common::error::AppError;
 
 use crate::ceremony::{Credential, CredentialStatus, Presentation};
 use crate::credentials::present_challenge::{self, DEFAULT_CHALLENGE_TTL};
+use crate::credentials::statement_rule::StatementRule;
 use crate::credentials::task_context::{self, TaskContextBinding};
 use crate::credentials::witness::{self, WitnessBinding};
 use crate::credentials::{VerifiedPresentation, VerifiedPresentationSet};
@@ -85,6 +86,35 @@ pub async fn present_and_decide_join(
     transport: JoinTransport,
     now: SystemTime,
 ) -> Result<JoinSubmitOutcome, AppError> {
+    present_and_decide_join_from(
+        state,
+        vp_token,
+        expected_aud,
+        expected_nonce,
+        thread_id,
+        criterion,
+        transport,
+        now,
+        None,
+    )
+    .await
+}
+
+/// [`present_and_decide_join`] for a `vp_token` that arrived in a document signed
+/// by `document_signer`. A bbs-2023 proof counts only for that DID; with `None`,
+/// and for any other DID, it is refused and no request is recorded.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn present_and_decide_join_from(
+    state: &AppState,
+    vp_token: &JsonValue,
+    expected_aud: &str,
+    expected_nonce: &str,
+    thread_id: &str,
+    criterion: Option<&str>,
+    transport: JoinTransport,
+    now: SystemTime,
+    document_signer: Option<&str>,
+) -> Result<JoinSubmitOutcome, AppError> {
     // 0. A keyed vp_token answers the query's credential queries by `id`: a key
     //    naming none of them is refused (`credential-exchange/present/0.2`,
     //    #1358). A bare SD-JWT-VC string answers the only one.
@@ -100,16 +130,25 @@ pub async fn present_and_decide_join(
         )));
     }
 
+    // 0a. No more credentials than a submitted presentation may carry, counted
+    //     before anything one of them names is fetched.
+    crate::join::refuse_excess_credentials(crate::credentials::exchange::flatten_vp_token(
+        vp_token,
+    )?)
+    .map_err(AppError::Validation)?;
+
     // 1. Cryptographically verify every presentation in the vp_token. The holder
-    //    is proven (kb-jwt / DI holder proof) and consistent across the set.
+    //    is proven (kb-jwt / DI holder proof, or the document's own signature
+    //    for a bbs-2023 proof) and consistent across the set.
     //    did:webvh / did:web issuers + holders resolve through the DID cache.
-    let set = crate::credentials::verify_vp_token_with_anchors(
+    let set = crate::credentials::exchange::verify_vp_token_from(
         vp_token,
         expected_aud,
         expected_nonce,
         state.did_resolver.as_ref(),
         &state.x509_trust_anchors,
         now,
+        document_signer,
     )
     .await?;
     let applicant_did = set.holder.clone();
@@ -120,15 +159,18 @@ pub async fn present_and_decide_join(
     //    credential the specification requires a `taskContext` on and that does
     //    not carry one is refused here, before any decision is taken.
     let presentation = presentation_from_verified_set(state, &set, thread_id).await?;
+    let counted: Vec<VerifiedPresentation> = set
+        .presentations
+        .iter()
+        .filter(|p| is_about_presenter(p))
+        .cloned()
+        .collect();
 
     // Which criterion governs, and whether these credentials meet it. This path
     // carries no invitation and no vetting statements, so a criterion asking
     // for either is not met by it.
     let presented = crate::join::criteria::Presented {
-        credentials: crate::join::criteria::presented_from_verified(
-            &presentation,
-            &set.presentations,
-        ),
+        credentials: crate::join::criteria::presented_from_verified(&presentation, &counted),
         ..Default::default()
     };
     let governing =
@@ -342,6 +384,10 @@ async fn push_credential_query(
 /// issuer's status list ([`resolve_presented_status`]). The credential `type` is
 /// the SD-JWT-VC `vct`.
 ///
+/// A credential about somebody else, or about nobody named, is left out
+/// ([`is_about_presenter`]): it is no evidence for this applicant, whatever a
+/// community's own policy asks of the ones it sees.
+///
 /// `exchange_thread` is the thread the presentation arrived on, against which
 /// each credential's `taskContext` is resolved.
 ///
@@ -367,10 +413,10 @@ async fn presentation_from_verified_set(
     // hide a revocation. Built once for the whole set.
     let status_fetcher = credential_status_fetcher(state);
 
-    // Statements are accepted fail-closed, by predicate: one under a predicate
+    // Predicates are accepted fail-closed: a credential of any type under one
     // this community has not registered is refused rather than processed as a
     // generic statement (vtc/endorsement-types/register/0.1).
-    let accepted = crate::endorsement_types::accept_list(&state.endorsement_types_ks).await?;
+    let statements = StatementRule::load(state).await?;
 
     // The witnesses this community trusts, read once for the whole set. This
     // path has no carriage for a witnessing session's outcome evidence, so a
@@ -391,14 +437,15 @@ async fn presentation_from_verified_set(
 
     let mut credentials = Vec::with_capacity(set.presentations.len());
     for p in &set.presentations {
-        if let Some(predicate) = crate::credentials::ingress::statement_predicate(&p.claims)
-            && !accepted.contains(&predicate)
-        {
+        let predicates = crate::credentials::ingress::stated_predicates(&p.claims);
+        if let Some(refusal) = statements.refusal(p.vct.as_deref(), &p.types, &p.claims) {
             return Err(AppError::Validation(format!(
-                "presented statement from {} is under predicate `{predicate}`, which this \
-                 community does not accept",
+                "presented credential from {} {refusal}",
                 p.issuer_did
             )));
+        }
+        if !is_about_presenter(p) {
+            continue;
         }
         let trusted = issuer_trusted(registry, own_did.as_deref(), &p.issuer_did).await;
         let status = resolve_presented_status(
@@ -419,7 +466,7 @@ async fn presentation_from_verified_set(
         // whole presentation: one unreadable keyspace must not decide a
         // ceremony, and `Unresolved` is the honest answer — we could not find
         // the edge. The policy still sees an unbound witness.
-        let is_witness = witness::is_witness_statement(&p.claims);
+        let is_witness = witness::claims_state_witnessed(&p.claims);
         let witness_binding = if is_witness {
             Some(witness::assess_or_unresolved(&witness_ctx, &p.issuer_did, &p.claims).await)
         } else {
@@ -431,9 +478,11 @@ async fn presentation_from_verified_set(
         // rather than a verdict — and the error is raised instead of filling
         // the current thread in, which would forge the very binding being
         // checked. Everything else resolves to a verdict the policy reads.
-        let requirement = task_context::requirement_for_predicate(
-            crate::credentials::ingress::statement_predicate(&p.claims).as_deref(),
-        );
+        let requirement = predicates
+            .iter()
+            .map(|p| task_context::requirement_for_predicate(Some(p)))
+            .find(|r| *r == task_context::Requirement::Required)
+            .unwrap_or(task_context::Requirement::Optional);
         let task_context = task_context::resolve(
             requirement,
             p.task_context.as_deref(),
@@ -455,6 +504,12 @@ async fn presentation_from_verified_set(
     })
 }
 
+/// Whether a verified credential is about the one who presents it: bound to the
+/// holder's key, or naming the holder as its subject.
+fn is_about_presenter(p: &VerifiedPresentation) -> bool {
+    p.holder_bound || crate::credentials::exchange::subject_is(&p.claims, &p.holder_did)
+}
+
 /// Pure projection of a single [`VerifiedPresentation`] into a ceremony
 /// [`Credential`], with the caller-resolved `issuer_trusted` verdict and
 /// lifecycle `status`. Kept separate from the TRQP + status-list lookups so it
@@ -471,7 +526,9 @@ fn credential_from_verified(
             .vct
             .clone()
             .unwrap_or_else(|| "VerifiableCredential".to_string()),
-        predicate: crate::credentials::ingress::statement_predicate(&p.claims),
+        predicate: crate::credentials::ingress::stated_predicates(&p.claims)
+            .first()
+            .map(|p| p.to_string()),
         issuer: p.issuer_did.clone(),
         issuer_trusted,
         status,

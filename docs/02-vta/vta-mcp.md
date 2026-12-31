@@ -232,9 +232,11 @@ Stated plainly, because the mitigations are operational, not technical:
   cleartext as tool output — it enters the model's context and the host's
   transcript. `issue_vp` signs with `VTA_MCP_HOLDER_KEY`, a raw Ed25519 key held
   in process memory, outside the signing oracle entirely.
-- **Least privilege is coarse.** Capabilities derive from the ACL **role** or
-  are set at `device/register`; per-entry capability overrides are still a
-  deferred gap. Pick the role whose derived set is closest to what you want.
+- **A role is wider than one bridge needs.** `application` carries the signing,
+  vault, memory and room capabilities. Narrow the entry to what this bridge does
+  with `pnm acl create … --capabilities` (or `pnm acl update`); a list can only
+  narrow the role, and the VTA enforces it on every call. See
+  [personal AI agents](personal-ai-agents.md#step-3--acl-role--device-enrollment--capabilities-per-agent).
 - **A compromised host with a legitimate credential is a legitimate caller.**
   No authorization model fixes that; only splitting identities per process does.
   See `docs/05-design-notes/multi-tenant-signing.md` §Finding 2.

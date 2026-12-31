@@ -129,8 +129,8 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
 | 7 | client → VTA → ballot box → VTA | after close (VTI-VOT-053): `vta/pcs/voter/receipts/list` returns the receipts kept and the ballot box; the client reads the head the community kept at close from `show` — or, once the election's board is deleted, from `vtc/elections/tombstones/show` (VTI-BRD-009) — fetches each cast's `voting/board/inclusion` from the ballot box over its own connection, unsigned, with the receipt's token, and hands both to `voter/receipt`, which answers `included` or `notIncluded` (or, of a reveal, as below). A head smaller than the cast's leaf omits it, with no path to fetch |
 
 **Elections registered under `voting/election/register/0.5`.** The voter's tasks for these are
-`voter/register/0.6`, `voter/read/0.8` (which signs `vtc/elections/show/0.8`), `vote/0.6`,
-`vote-encrypted/0.6` and `voter/receipt/0.2`.
+`voter/register/0.6`, `voter/read/0.9` (which signs `vtc/elections/show/0.9`), `vote/0.6`,
+`vote-encrypted/0.7` (or 0.6) and `voter/receipt/0.2`.
 
 - **The rules are recorded at registration** and never read from a later request. Such an election
   is known by the digest of its manifest's *projection*, which leaves the texts out (CONVENTIONS
@@ -138,6 +138,10 @@ The same engine votes in a community's elections (community voting, VTI-VOT-020 
   the election was registered under as `manifestDigest`. Without it, the election is taken for one
   registered under 0.5, and naming the other digest later is `electionChanged`, so a client always
   names it. A digest of neither form is `manifestMismatch`.
+- **A sealed vote is asked for with the texts** (VTI-VOT-014). The projection has the manifest's own
+  digest, so the digest cannot show that the texts were left out. `vote-encrypted/0.7` therefore
+  takes the whole manifest only, and refuses one with a digest in place of a text with
+  `malformedRequest`.
 - **A small group vote** (`smallGroup`, VTI-VOT-067) is registered for only with
   `smallGroupConfirmed: true`: the member was told that others may work out their vote, and
   agreed. Without it the engine refuses `smallGroupNotConfirmed`, and no client may send it on its
@@ -237,7 +241,7 @@ casts and receipts 30 days later (`pcs_voter::RECEIPT_RETENTION`), with the vote
 CONVENTIONS §5 item 3.
 
 In a **sealed** or **tallied-encrypted** election (VTI-VOT-060 – 064, conventions §9) step 4
-is `vta/pcs/vote-encrypted/0.6` (0.5, 0.4 and 0.3 still served), given the ceremony `vtc/elections/show` carries — the
+is `vta/pcs/vote-encrypted/0.7` (0.6, 0.5, 0.4 and 0.3 still served), given the ceremony `vtc/elections/show` carries — the
 trustees' signed steps, from which the VTA forms the election key itself (at least `threshold`
 qualified dealers and confirmations), never a key the ballot box or the community merely
 reports: the ballot is sealed to that key whole, or encrypted option

@@ -9,6 +9,7 @@
 //! commands make, renew, release and list those claims, and show and change each context's
 //! setting.
 
+use crate::render::shown;
 use serde_json::{Value, json};
 use vta_sdk::prelude::*;
 
@@ -97,7 +98,8 @@ pub async fn cmd_collection_claim(
     println!(
         "{GREEN}\u{2713}{RESET} {verb} {BOLD}{identifier}{RESET} until {}. The VTA has stopped \
          collecting for it; stop collecting before that end unless you renew.",
-        resp["endsAt"].as_str().unwrap_or("?")
+        shown(resp["endsAt"].as_str().unwrap_or("?")),
+        identifier = shown(identifier)
     );
     Ok(())
 }
@@ -119,22 +121,27 @@ pub async fn cmd_collection_release(
     match resp["endsAt"].as_str() {
         Some(at) => println!(
             "{GREEN}\u{2713}{RESET} Released the claim for {BOLD}{identifier}{RESET}; it ends \
-             at {at}."
+             at {at}.",
+            identifier = shown(identifier),
+            at = shown(at)
         ),
-        None => println!("No claim for {BOLD}{identifier}{RESET} was in force; nothing changed."),
+        None => println!(
+            "No claim for {BOLD}{identifier}{RESET} was in force; nothing changed.",
+            identifier = shown(identifier)
+        ),
     }
     Ok(())
 }
 
 fn line(item: &Value) -> String {
-    let id = item["identifier"].as_str().unwrap_or("?");
+    let id = shown(item["identifier"].as_str().unwrap_or("?"));
     match item["collector"].as_str() {
         Some("client") => {
             let c = &item["claim"];
             format!(
                 "{CYAN}{id}{RESET}  {BOLD}client{RESET} {}  {DIM}until {}{}{RESET}",
-                c["claimant"].as_str().unwrap_or("?"),
-                c["endsAt"].as_str().unwrap_or("?"),
+                shown(c["claimant"].as_str().unwrap_or("?")),
+                shown(c["endsAt"].as_str().unwrap_or("?")),
                 if c["renewable"].as_bool() == Some(false) {
                     ", not renewable"
                 } else {
@@ -144,7 +151,7 @@ fn line(item: &Value) -> String {
         }
         Some("none") => format!(
             "{CYAN}{id}{RESET}  {YELLOW}nobody{RESET}  {DIM}({}){RESET}",
-            match item["notCollectedReason"].as_str() {
+            shown(match item["notCollectedReason"].as_str() {
                 Some("disabled") =>
                     "collection by default is disabled for this context, or suspended by the operator",
                 Some("limit") => "the VTA is at its bound on collected identifiers",
@@ -152,9 +159,9 @@ fn line(item: &Value) -> String {
                     "another connection kept evicting the VTA's; claim it from that client",
                 Some(other) => other,
                 None => "?",
-            }
+            })
         ),
-        Some(c) => format!("{CYAN}{id}{RESET}  {BOLD}{c}{RESET}"),
+        Some(c) => format!("{CYAN}{id}{RESET}  {BOLD}{}{RESET}", shown(c)),
         None => format!("{CYAN}{id}{RESET}  ?"),
     }
 }
@@ -185,10 +192,16 @@ pub async fn cmd_collection_list(
     }
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
-        println!("No identifiers in context '{context}' that this VTA would collect for.");
+        println!(
+            "No identifiers in context '{context}' that this VTA would collect for.",
+            context = shown(context)
+        );
     } else {
         println!();
-        println!("{BOLD}Collection in context '{context}'{RESET}");
+        println!(
+            "{BOLD}Collection in context '{context}'{RESET}",
+            context = shown(context)
+        );
         println!();
         for item in &items {
             println!("  {}", line(item));
@@ -196,7 +209,7 @@ pub async fn cmd_collection_list(
         println!();
     }
     if let Some(c) = resp["nextCursor"].as_str() {
-        println!("{DIM}More remain: pass --cursor {c}{RESET}");
+        println!("{DIM}More remain: pass --cursor {c}{RESET}", c = shown(c));
     }
     Ok(())
 }
@@ -207,7 +220,7 @@ pub async fn cmd_collection_status(
     client: &VtaClient,
     context: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let shown = client
+    let policy = client
         .collection_settings_show_json(json!({ "contextId": context }))
         .await?;
     let mut items: Vec<Value> = Vec::new();
@@ -238,17 +251,20 @@ pub async fn cmd_collection_status(
     }
     if is_json_output() {
         print_json(&json!({
-            "setting": shown["setting"],
+            "setting": policy["setting"],
             "identifiers": items.len(),
             "byCollector": counts,
         }))?;
         return Ok(());
     }
-    let setting = &shown["setting"];
+    let setting = &policy["setting"];
     let on = setting["collectByDefault"].as_bool() == Some(true);
     let suspended = setting["suspendedByOperator"].as_bool() == Some(true);
     println!();
-    println!("{BOLD}Collection in context '{context}'{RESET}");
+    println!(
+        "{BOLD}Collection in context '{context}'{RESET}",
+        context = shown(context)
+    );
     println!();
     println!(
         "  Collection by default: {}",
@@ -259,7 +275,11 @@ pub async fn cmd_collection_status(
         }
     );
     match (setting["changedBy"].as_str(), setting["changedAt"].as_str()) {
-        (Some(by), Some(at)) => println!("  Last changed:          {at} by {by}"),
+        (Some(by), Some(at)) => println!(
+            "  Last changed:          {at} by {by}",
+            at = shown(at),
+            by = shown(by)
+        ),
         _ => println!("  Last changed:          {DIM}never (enabled by default){RESET}"),
     }
     if suspended {
@@ -279,7 +299,10 @@ pub async fn cmd_collection_status(
         }
     }
     println!();
-    println!("{DIM}`pnm collection list --context {context}` shows each one.{RESET}");
+    println!(
+        "{DIM}`pnm collection list --context {context}` shows each one.{RESET}",
+        context = shown(context)
+    );
     Ok(())
 }
 
@@ -327,11 +350,13 @@ pub async fn cmd_collection_set(
             } else {
                 " The VTA has stopped collecting for its unclaimed personas and closed those \
                  connections."
-            }
+            },
+            context = shown(context)
         );
     } else {
         println!(
-            "Collection by default was already {word} for context '{context}'; nothing changed."
+            "Collection by default was already {word} for context '{context}'; nothing changed.",
+            context = shown(context)
         );
     }
     if resp["setting"]["suspendedByOperator"].as_bool() == Some(true) {

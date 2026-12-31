@@ -25,6 +25,7 @@ use tokio::sync::{RwLock, watch};
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "rest")]
 use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
+#[cfg(feature = "rest")]
 use tracing::Level;
 use tracing::{debug, error, info, warn};
 
@@ -474,7 +475,6 @@ pub struct AppState {
     /// listen on loopback states its own.
     pub endpoint_policy: vta_sdk::http::EndpointPolicy,
     /// Prometheus metrics handle for rendering `/metrics` endpoint.
-    #[cfg(feature = "rest")]
     pub metrics_handle: Option<crate::metrics::PrometheusHandle>,
 }
 
@@ -595,7 +595,6 @@ pub struct AppStateParts {
     /// [`vta_sdk::http::EndpointPolicy::process_default`].
     pub endpoint_policy: Option<vta_sdk::http::EndpointPolicy>,
     /// Prometheus handle for `/metrics`. `None` → no metrics rendering.
-    #[cfg(feature = "rest")]
     pub metrics_handle: Option<crate::metrics::PrometheusHandle>,
 }
 
@@ -1317,7 +1316,6 @@ pub async fn build_app_state(
         endpoint_policy: parts
             .endpoint_policy
             .unwrap_or_else(vta_sdk::http::EndpointPolicy::process_default),
-        #[cfg(feature = "rest")]
         metrics_handle: parts.metrics_handle,
     };
     // The bridge signs under the live ids, so a switch to changed ids
@@ -1426,20 +1424,51 @@ pub struct RunOptions {
 }
 
 /// [`run`], with the hosting knobs of [`RunOptions`].
+///
+/// Once its store is poisoned, so that only a new process can write to it
+/// again, the service stops by itself with an error
+/// ([`PoisonWatch`](vti_common::health::PoisonWatch)). Not when
+/// [`RunOptions::shutdown`] is set, nor with a `tee_context`: nothing would
+/// start it again.
 pub async fn run_with(
-    mut config: AppConfig,
+    config: AppConfig,
     store: Store,
     seed_store: Arc<dyn SeedStore>,
     storage_encryption_key: Option<[u8; 32]>,
     tee_context: Option<TeeContext>,
     options: RunOptions,
 ) -> Result<(), AppError> {
+    run_with_poison_exit(
+        config,
+        store,
+        seed_store,
+        storage_encryption_key,
+        tee_context,
+        options,
+        Default::default(),
+    )
+    .await
+}
+
+/// [`run_with`], with the times of its poisoned-store exit: for the tests of
+/// that exit, which cannot wait for the real ones.
+#[doc(hidden)]
+pub async fn run_with_poison_exit(
+    mut config: AppConfig,
+    store: Store,
+    seed_store: Arc<dyn SeedStore>,
+    storage_encryption_key: Option<[u8; 32]>,
+    tee_context: Option<TeeContext>,
+    options: RunOptions,
+    poison_exit: vti_common::health::PoisonExit,
+) -> Result<(), AppError> {
     let RunOptions {
         allow_degraded,
         #[cfg_attr(not(feature = "didcomm"), allow(unused_variables))]
         flush_queues,
         shutdown: external_shutdown,
-        rest_listener: supplied_rest_listener,
+        #[cfg_attr(not(feature = "rest"), allow(unused_variables))]
+            rest_listener: supplied_rest_listener,
     } = options;
     // Fail fast on a broken config rather than booting a half-started
     // service that passes a port-liveness check but can't function (P0.9).
@@ -1685,7 +1714,6 @@ pub async fn run_with(
     // can only be set once — installing it inside the restart loop panics
     // the REST thread on the second iteration with FailedToSetGlobalRecorder.
     // The handle is cloned into each iteration's AppState below.
-    #[cfg(feature = "rest")]
     let metrics_handle = if rest_enabled {
         Some(crate::metrics::install())
     } else {
@@ -1874,7 +1902,6 @@ pub async fn run_with(
                 #[cfg(any(feature = "didcomm", feature = "tsp"))]
                 didcomm_bridge: Some(didcomm_bridge.clone()),
                 endpoint_policy: None,
-                #[cfg(feature = "rest")]
                 metrics_handle: metrics_handle.clone(), // installed once, before the loop
             };
             build_app_state(
@@ -1989,6 +2016,25 @@ pub async fn run_with(
             ),
             Err(e) => {
                 warn!(error = %e, "uv-pin: could not claim enrolled PIN salts; those PINs are refused until a later boot claims them")
+            }
+        }
+
+        // PINs set with browser plugin 0.2.0 get the form today's plugin
+        // proves, before anything is served, and after their salts are
+        // claimed: the salt's record says how far each one got. Runs at every
+        // boot, so a restored older backup is covered.
+        match crate::operations::uv_pin::convert_old_pins(&app_state.acl_ks, &app_state.audit_sink)
+            .await
+        {
+            Ok(c) if c == Default::default() => {}
+            Ok(c) => info!(
+                converted = c.converted,
+                undecided = c.undecided,
+                unfinished = c.unfinished,
+                "uv-pin: looked for PINs set with browser plugin 0.2.0 to convert"
+            ),
+            Err(e) => {
+                warn!(error = %e, "uv-pin: could not convert the PINs set with browser plugin 0.2.0; those PINs are refused until a later boot converts them")
             }
         }
 
@@ -2110,6 +2156,21 @@ pub async fn run_with(
                 shutdown_rx.clone(),
             );
         }
+
+        // A poisoned store refuses every write until it is reopened, so the
+        // VTA stops with an error for its supervisor to start it again. Not
+        // when embedded (stopping would only take the agent away from its
+        // host), and not in an enclave: nothing restarts one from outside, and
+        // its store is the parent's.
+        let poison_watch = if external_shutdown.is_none() && tee_context.is_none() {
+            vti_common::health::PoisonWatch::spawn(
+                app_state.readiness.clone(),
+                poison_exit,
+                shutdown_tx.clone(),
+            )?
+        } else {
+            vti_common::health::PoisonWatch::off()
+        };
 
         // The did:scid version floors of every ACL subject, persisted as the
         // resolver learns them so a restart does not reset what it refuses
@@ -2802,15 +2863,22 @@ pub async fn run_with(
             ));
         }
 
+        // Before a soft restart is considered: it would keep the database open.
+        poison_watch.outcome()?;
+
         if !is_restart {
             info!("server shut down");
             return Ok(());
         }
+        // Whatever became of a staged restore, only a boot applies or discards it.
+        if crate::restore::stage_is_there(&store).await {
+            crate::restore::request_reboot();
+        }
         if crate::restore::reboot_requested() {
-            // A committed restore: a soft restart would keep this process's
+            // A staged restore: a soft restart would keep this process's
             // storage key, which the restore may have changed. Return, and let
             // the binary boot again from the top (`restore::reexec`).
-            info!("server stopped for a reboot to apply a committed restore");
+            info!("server stopped for a reboot to settle a staged restore");
             return Ok(());
         }
 

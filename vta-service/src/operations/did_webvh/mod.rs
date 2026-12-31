@@ -6,7 +6,7 @@
 //! - `lifecycle` — read ops on stored DID records (`get`, `list`, log)
 //! - `servers` — webvh hosting-server CRUD + DID validation
 
-mod concurrency;
+pub(crate) mod concurrency;
 pub(crate) mod document;
 pub mod holder_guard;
 pub(crate) mod host;
@@ -32,6 +32,7 @@ pub(crate) mod pq_accept;
 pub(crate) mod presentation;
 mod realign;
 mod register_server;
+pub(crate) mod revocation_notices;
 mod servers;
 pub mod sign_in_services;
 pub(crate) mod transport;
@@ -40,6 +41,7 @@ pub(crate) use update::{
     HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
 };
 pub(crate) mod webvh_keys;
+pub mod witnesses;
 
 pub(crate) use host::{
     agent_name_op_on_server, check_agent_name_on_server, delete_log_on_server, host_client,
@@ -71,7 +73,7 @@ pub use update::{
     UpdatePlan, agent_name_op, any_own_rotation_pending, check_agent_name, list_agent_names,
     own_recovery_failed, own_rotation_pending, plan_did_webvh_update, recover_staged_rotations,
     resolve_webvh_did, rotate_did_webvh_keys, set_own_rotation_pending, state_from_jsonl_pub,
-    update_did_webvh, update_did_webvh_reporting_commit,
+    stored_state, update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
 /// Deactivating a single-key identity (VTI-KEY-064), for `rooms/owner/retire`.

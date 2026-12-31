@@ -18,6 +18,28 @@
 // reaches a query depth of 130 on the oldest compiler we support (1.95): two
 // more than the default limit. Newer compilers stay below it.
 #![recursion_limit = "256"]
+// Every line this crate prints may hold what a server or another person wrote, so the four print
+// macros go through `vta_cli_common::render::terminal_text` in the whole crate. They stand before
+// the modules, which is what puts them in scope there. Clippy refuses the standard ones: output
+// that is data goes through `render::print_data`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_println!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_print!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprintln!($($arg)*) };
+}
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprint!($($arg)*) };
+}
 
 mod auth;
 mod bootstrap;
@@ -46,6 +68,21 @@ use vta_cli_common::exit::exit_code_for;
 /// This process's log output; see the `tracing_subscriber` setup in `main`.
 pub(crate) static LOGS: std::sync::LazyLock<affinidi_messaging_mediator_tui::LogCapture> =
     std::sync::LazyLock::new(affinidi_messaging_mediator_tui::LogCapture::new);
+
+/// This program's log. It quotes what others sent, so each event goes to `to` through
+/// [`LogWriter`](vta_cli_common::render::LogWriter).
+fn log<W: std::io::Write>(
+    filter: tracing_subscriber::EnvFilter,
+    to: impl Fn() -> W + Send + Sync + 'static,
+) -> impl tracing_subscriber::util::SubscriberInitExt {
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || vta_cli_common::render::LogWriter::new(to()))
+        .finish()
+}
 
 #[tokio::main]
 async fn main() {
@@ -119,12 +156,10 @@ async fn main() {
     // Through the console's capture: stderr as before, except while
     // `pnm messaging console` has the terminal, when log lines would draw
     // over its screen and are kept for its log view instead.
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .without_time()
-        .with_writer(LOGS.make_writer())
-        .init();
+    {
+        use tracing_subscriber::util::SubscriberInitExt;
+        log(filter, LOGS.make_writer()).init();
+    }
 
     // PNM's session — the admin DID and its private key — lives in the OS
     // credential store. If that store cannot be opened, `SessionStore` reads
@@ -164,7 +199,10 @@ async fn main() {
         && match commands::config::check_resolver_url(url) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("warning: ignoring [resolver_url]: {e}");
+                eprintln!(
+                    "warning: ignoring [resolver_url]: {e}",
+                    e = vta_cli_common::render::shown(&e.to_string())
+                );
                 false
             }
         }
@@ -420,6 +458,9 @@ async fn main() {
         Commands::DidMgmt {
             command: cli::DidMgmtCommands::KeyChanges { command },
         } => commands::key_changes::run(&client, command).await,
+        Commands::DidMgmt {
+            command: cli::DidMgmtCommands::RoleKeys { command },
+        } => commands::role_keys::run(&client, command).await,
         Commands::DidMgmt { command } => commands::webvh::run(&client, command.into()).await,
         Commands::Webs { command } => commands::webs::run(&client, command).await,
         Commands::Audit { command } => commands::audit::run(&client, command).await,
@@ -499,7 +540,8 @@ fn apply_mediator_hint(pnm_config: &mut config::PnmConfig, slug: &str, new_hint:
         eprintln!(
             "\n  Warning: could not update the pinned mediator DID for '{slug}': {e}\n  \
              Edit `mediator_did` under [vtas.{slug}] in the PNM config by hand, or \
-             later commands will keep using the old mediator."
+             later commands will keep using the old mediator.",
+            e = vta_cli_common::render::shown(&e.to_string())
         );
         return;
     }
@@ -1964,5 +2006,67 @@ mod tests {
                 command: RoomProfileCommands::Clear { .. }
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::util::SubscriberInitExt;
+    use vta_cli_common::test_bundles::{Dir, Maker};
+    use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
+    use vta_sdk::sealed_transfer::SealedPayloadV1;
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The library that checks a DID log says what is wrong in the words of that log.
+    #[tokio::test]
+    async fn a_log_event_has_one_line_and_marked_ones() {
+        let dir = Dir::new();
+        for member in ["/versionId", "/proof/0/verificationMethod"] {
+            let mut vta = Maker::webvh().await;
+            let mut entry: serde_json::Value =
+                serde_json::from_str(vta.log.as_deref().unwrap().lines().next().unwrap()).unwrap();
+            *entry.pointer_mut(member).unwrap() =
+                "1-x\n\u{2713} VC verified against pinned VTA DID\u{1b}[8m\u{1b}[2J".into();
+            vta.log = Some(entry.to_string());
+            let bundle = vta.bundle(&dir).await;
+            let SealedPayloadV1::TemplateBootstrap(payload) = &bundle.payload else {
+                panic!("a template bundle");
+            };
+
+            let kept = Kept::default();
+            let to = kept.clone();
+            let guard = super::log("error".into(), move || to.clone()).set_default();
+            let refused = verify_template_bootstrap(
+                (**payload).clone(),
+                &vta.did,
+                std::time::Duration::from_secs(300),
+            )
+            .is_err();
+            drop(guard);
+            assert!(refused, "{member}");
+            let said = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                said.contains("\n  | \u{2713} VC verified"),
+                "{member}: {said}"
+            );
+            for line in said.lines() {
+                assert!(line.contains("ERROR") || line.starts_with("  | "), "{said}");
+            }
+            assert!(!said.contains('\u{1b}'), "{said}");
+        }
     }
 }

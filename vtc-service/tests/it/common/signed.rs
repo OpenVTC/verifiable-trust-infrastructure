@@ -314,3 +314,46 @@ pub fn grant_payload(subject: &str, role: &str) -> Value {
 pub fn revoke_payload(subject: &str) -> Value {
     serde_json::json!({ "subject": subject, "revocation": { "kind": "entry" } })
 }
+
+/// `holder`'s Data Integrity presentation of a credential of type `credential`
+/// that `issuer` signs with `subject` as its `credentialSubject`, bound to
+/// `nonce` and `aud`.
+pub async fn data_integrity_vp(
+    issuer: &Party,
+    holder: &Party,
+    credential: &str,
+    subject: &Value,
+    nonce: &str,
+    aud: &str,
+) -> Value {
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+    let vc = vti_rooms_dtg::test_support::sign_as(
+        issuer,
+        json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiableCredential", credential],
+            "issuer": issuer.did,
+            "validFrom": "2026-01-01T00:00:00Z",
+            "credentialSubject": subject,
+        }),
+    )
+    .await;
+    let mut vp = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiablePresentation"],
+        "holder": holder.did,
+        "verifiableCredential": [vc],
+    });
+    let proof = DataIntegrityProof::sign(
+        &vp,
+        &holder.secret,
+        SignOptions::new()
+            .with_proof_purpose("authentication")
+            .with_challenge(nonce)
+            .with_domain(aud.to_string()),
+    )
+    .await
+    .unwrap();
+    vp["proof"] = serde_json::to_value(proof).unwrap();
+    vp
+}

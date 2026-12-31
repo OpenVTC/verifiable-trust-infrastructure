@@ -140,14 +140,12 @@ print(sk.sign(bytes.fromhex(CHALLENGE_HEX)).hex())
 
 ### After unsealing
 
-The VTA prints `Re-seal when done: vta bootstrap-admin --did <admin>` as
-a hint. It's not mandatory — `vta bootstrap-admin` will refuse if a
-super-admin already exists, so the literal re-seal command is actually a
-different one (just clear the marker via a sealed/unseal cycle, or run
-`vta bootstrap-admin` only after first running through the rest of the
-admin lifecycle). In most production setups, once the daemon is up and
-running you never touch the offline CLI again, so the seal state stops
-mattering.
+Offline commands work again until the VTA is sealed. To seal it, run
+`vta bootstrap-admin --did <did>` with a `did:key` you hold that has no
+ACL entry on this VTA. A present administrator's DID is refused, and the
+VTA stays unsealed. The new DID becomes one more super administrator; if
+you do not want it, start the VTA and run `pnm acl delete <did>`. The VTA
+stays sealed.
 
 ## Gotchas
 

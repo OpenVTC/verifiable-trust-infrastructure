@@ -82,15 +82,18 @@ import does three things and no more (`vta_support::restore_stage`):
    secret store for a plain or hardened VTA; for an enclave, one KMS-sealed row
    holding the data-key, seed and JWT ciphertexts.
 3. **Reboot** — a re-exec of the binary, since nothing restarts an enclave's
-   process from outside and a soft restart keeps the old storage key.
+   process from outside and a soft restart keeps the old storage key. A
+   soft restart that finds a stage there, also of an import that failed, reboots
+   for the same reason.
 
 Each binary, as soon as it knows its seed and storage key and before anything
 else reads the store, opens the stage under that seed and applies it: wipe every
 keyspace but `bootstrap`, write the rows, write the deployment rows, rebuild the
 persona indexes, drop the stage.
 
-**Crash consistency needs no sentinel.** The stage opens only under the
-restored seed, so it opens only after step 2. Interrupted before the commit: the
+**Crash consistency rests on the seed store.** There is no separate sentinel. The
+stage opens only under the restored seed, so where that seed is a new one it opens
+only after step 2. Interrupted before the commit: the
 next boot cannot open it, discards it, and the VTA is untouched (the running
 store was never written). Interrupted after: the stage opens and is applied;
 applying is wipe-then-write and the stage is dropped last, so an interrupted
@@ -98,6 +101,26 @@ apply simply runs again. The enclave's secrets row is honoured only when the
 stage opened under the seed *inside* that row names the row's digest in its
 authenticated metadata; its adoption rewrites the regular ciphertext rows and is
 repeated until the row is dropped.
+
+Two cases are not covered. A backup that carries the seed in place already opens as
+soon as it is staged, so an import cut off before its commit is applied. And the
+boot has to read the seed the commit wrote: a remote secret store that still
+returns the former one makes it discard a committed stage.
+
+**A failed import is not applied later.** The stage of a backup that carries the
+seed already in place opens without a commit, so an import that fails removes its
+stage. The stage of another seed stays: a seed store can report an error and have
+taken the seed, or take it late, and the store is then readable only once the
+restore is applied. The seed store is read back after an error. If it holds the
+restored seed, the import has succeeded; if not, a boot discards the stage; and
+the error says that the restore is applied should the seed be in place after all.
+An enclave always removes the stage, as its secrets row counts only beside one.
+
+**One restore at a time.** While a committed restore waits for its boot, another
+import is refused: it would replace the stage that boot needs. The same holds
+after an import with another seed that failed, as that seed may be in place; only
+a backup with the same seed can be imported again. A new stage replaces an earlier
+one in a single write, so one of the two is whole at any time.
 
 **A stage is applied only by the kind of deployment it was committed for.** A
 hardened stage booted as plain (config changed in between) refuses, rather than

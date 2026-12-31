@@ -640,6 +640,26 @@ pub(crate) struct TrusteeTarget {
     /// The VTA context that persona lives in.
     #[arg(long)]
     pub(crate) context: String,
+    /// Base URL of the community's Trust Task endpoint, to check what the ballot box says of the
+    /// election — its manifest digest and crowd floor — against the community's own answer. If
+    /// the two differ, or the community cannot be read, nothing is signed. Your VTA signs the
+    /// read, which needs the `pcsVoter` capability.
+    #[arg(long)]
+    pub(crate) vtc: Option<String>,
+    /// The DID the community knows you by, where it is not your trustee DID.
+    #[arg(long, requires = "vtc")]
+    pub(crate) member: Option<String>,
+}
+
+/// The confirmation a small group vote needs (VTI-VOT-067).
+#[derive(clap::Args, Default)]
+pub(crate) struct ConfirmSmallGroup {
+    /// Confirm, for the election with this id alone, that you have read that a small group vote
+    /// is not secret and that others may work out how you voted. Without it you are asked at the
+    /// terminal; with no terminal the ticket is not taken. `--yes` does not confirm it, and
+    /// nothing remembers it.
+    #[arg(long, value_name = "ELECTION_ID")]
+    pub(crate) confirm_small_group_vote: Option<String>,
 }
 
 /// A trustee's commands for a sealed or tallied-encrypted election.
@@ -653,6 +673,9 @@ pub(crate) enum TrusteeCommands {
     },
     /// Take every step the ceremony needs of you now: enrol, deal, confirm or answer a
     /// complaint, keep your key share, and after close decrypt.
+    ///
+    /// Where the election has a crowd floor, nothing is decrypted until the community has stated
+    /// how many tickets it issued, nor ever if that is below the floor (VTI-VOT-066).
     ///
     /// Safe to run again at any time; with `--watch` it keeps going until nothing more is
     /// needed of you.
@@ -686,18 +709,25 @@ pub(crate) enum ElectionCommands {
     ///
     /// Take it early — before voting opens, or well before you vote — so the cast that
     /// follows cannot be paired with it by when each arrived.
+    ///
+    /// A small group vote is not secret: it warns you, and takes the ticket only once you have
+    /// confirmed that for this election (VTI-VOT-067).
     Ticket {
         election_id: String,
         #[command(flatten)]
         target: ElectionTarget,
+        #[command(flatten)]
+        small_group: ConfirmSmallGroup,
         #[command(flatten)]
         presenting: MembershipPresenting,
     },
     /// Vote with the ticket your VTA holds.
     ///
     /// With no ticket held this takes one and stops: run it again later to vote, or pass
-    /// `--now`. A later vote replaces an earlier one where the election allows it. Run the same
-    /// command again if the ballot box did not answer.
+    /// `--now`. A later vote replaces an earlier one where the election allows it.
+    ///
+    /// Your vote is never saved on this machine. If the command stops before the ballot box has
+    /// answered, run it again: the ballot box counts one ballot per voter.
     Vote {
         election_id: String,
         /// An answer to a choice question, as `question=option`. Repeat for each question,
@@ -712,7 +742,10 @@ pub(crate) enum ElectionCommands {
         /// then pair your ticket with your ballot by time.
         #[arg(long)]
         now: bool,
-        /// Send the cast at once rather than after a random pause of up to 20 seconds.
+        /// Send the cast at once rather than after a random pause of up to 20 seconds. The
+        /// ballot box is asked nothing before the pause is over. The pause makes it harder to
+        /// pair you with your ballot by time; it does not prevent it when few people vote at
+        /// that moment.
         #[arg(long)]
         no_delay: bool,
         /// Go on without asking you to confirm your answers at the terminal. Needs
@@ -726,15 +759,26 @@ pub(crate) enum ElectionCommands {
         manifest_digest: Option<String>,
         #[command(flatten)]
         target: ElectionTarget,
+        #[command(flatten)]
+        small_group: ConfirmSmallGroup,
     },
     /// After voting closes, check that each cast you made is in the board the community kept at
     /// close (VTI-VOT-053) — also once the board the election was opened on is deleted.
     ///
+    /// Where the election has a crowd floor this also works while voting is open, once the ballot
+    /// box has published the board your vote is on (at most once an hour) and, once the ballots
+    /// are revealed, checks that the one revealed is the one you cast. It says so where the
+    /// result is withheld for good.
+    ///
     /// Your VTA keeps your receipts; the proof that each is on the board comes from the ballot
-    /// box over this connection, never through your VTA or the community. A missing cast is
-    /// reported and the command fails: your VTA keeps the receipt as evidence.
+    /// box over this connection, never through your VTA or the community. A cast that
+    /// is missing or was revealed as another is reported and the command fails: your VTA keeps the
+    /// receipt as evidence.
     Verify {
         election_id: String,
+        /// Ask the ballot box at once rather than after a random pause of up to 20 seconds.
+        #[arg(long)]
+        no_delay: bool,
         #[command(flatten)]
         target: ElectionTarget,
     },
@@ -4555,6 +4599,14 @@ pub(crate) enum DidMgmtCommands {
         #[command(subcommand)]
         command: DidMgmtAgentNameCommands,
     },
+    /// Add a key to a role, retire one, or revoke one that may have leaked.
+    ///
+    /// To replace a key of a service that holds this DID's keys itself, such as
+    /// a VTC: `add` the new key, let the service take it, `retire` the old one.
+    RoleKeys {
+        #[command(subcommand)]
+        command: crate::commands::role_keys::RoleKeyCommands,
+    },
     /// Rotate a role's key, and follow a rotation that waits for a service.
     ///
     /// A service that uses an identity (a trust registry, did-hosting, a
@@ -5234,6 +5286,9 @@ impl From<DidMgmtCommands> for WebvhCommands {
             // `WebvhCommands` equivalent to bridge into.
             DidMgmtCommands::AgentNames { .. } => {
                 unreachable!("agent-names is dispatched before the legacy bridge")
+            }
+            DidMgmtCommands::RoleKeys { .. } => {
+                unreachable!("role-keys is dispatched before the legacy bridge")
             }
             DidMgmtCommands::KeyChanges { .. } => {
                 unreachable!("key-changes is dispatched before the legacy bridge")
@@ -6377,6 +6432,22 @@ pub(crate) enum AclCommands {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Lift the suspension of an entry whose writer is gone
+    /// (`acl/suspended/re-establish`, VTI-ACL-077). Shows the entry, who wrote
+    /// it and until when this is possible, then asks; without a terminal it
+    /// needs `--yes`. The entry is unchanged, and you become its writer: it is
+    /// suspended again if your own entry is removed.
+    #[command(name = "re-establish")]
+    Reestablish {
+        /// DID of the suspended entry
+        did: String,
+        /// Optional rationale, recorded in the audit log.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Re-establish without asking.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 /// `pnm consent …` — answer a consent request this VTA raised, as an approver.
@@ -7282,7 +7353,7 @@ pub(crate) fn print_banner() {
         banner_color("\x1b[0m"),
     );
 
-    eprintln!(
+    vta_cli_common::render::write_stderr(&format!(
         r#"
 {cyan} ██████╗  {magenta}███╗   ██╗ {yellow}███╗   ███╗{reset}
 {cyan} ██╔══██╗ {magenta}████╗  ██║ {yellow}████╗ ████║{reset}
@@ -7291,9 +7362,10 @@ pub(crate) fn print_banner() {
 {cyan} ██║      {magenta}██║ ╚████║ {yellow}██║ ╚═╝ ██║{reset}
 {cyan} ╚═╝      {magenta}╚═╝  ╚═══╝ {yellow}╚═╝     ╚═╝{reset}
 {dim}  Personal Network Manager v{version}{reset}
+
 "#,
         version = env!("CARGO_PKG_VERSION"),
-    );
+    ));
 }
 
 /// Spawn a Ctrl-C / SIGTERM watcher that lets a second signal force the
@@ -7446,6 +7518,13 @@ mod bootstrap_connect_flag_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn acl_reestablish_names_one_entry() {
+        let args = ["pnm", "acl", "re-establish", "did:key:zService", "--yes"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(&args[..3]).is_err());
     }
 
     #[test]

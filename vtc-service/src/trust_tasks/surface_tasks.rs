@@ -1012,14 +1012,28 @@ async fn handle_accepts_register(
     if let Some(reason) = unsupported_requirement(state, &criterion) {
         return declared(&doc, ACCEPTS_REGISTER_ERR_UNSUPPORTED_REQUIREMENT, reason);
     }
-    // VTI-APV-023: a criterion that differs from the one stored under its id —
-    // a new one, or any requirement changed — takes the requester's bound
-    // gesture and the other `vtc.surface.admin` holders' consent. Last, so a
-    // criterion the checks above refuse asks nobody for anything.
     let stored = match crate::schemas::get_accepts(&state.schemas_ks, &criterion.id).await {
         Ok(c) => c,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
+    // A replacement keeps the hidden vetting of the stored criterion, and with it
+    // the limit of a hidden-vetting proof.
+    let hidden = stored.as_ref().is_some_and(|c| c.hidden_vetting.is_some());
+    if let Some(why) = criterion
+        .vetting
+        .as_ref()
+        .and_then(|v| crate::schemas::accepts::excess_statements(v, hidden))
+    {
+        return declared(
+            &doc,
+            ACCEPTS_REGISTER_ERR_INVALID_VETTING,
+            format!("vetting.minStatements: nobody could meet this criterion: {why}"),
+        );
+    }
+    // VTI-APV-023: a criterion that differs from the one stored under its id —
+    // a new one, or any requirement changed — takes the requester's bound
+    // gesture and the other `vtc.surface.admin` holders' consent. Last, so a
+    // criterion the checks above refuse asks nobody for anything.
     if !criterion.id.is_empty()
         && stored.as_ref().map(stated_requirements) != Some(stated_requirements(&criterion))
     {

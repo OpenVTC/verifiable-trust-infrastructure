@@ -26,6 +26,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use trust_tasks_rs::RequestPayload;
 use vti_specs::did_management as dm;
+use vti_specs::webvh::witness::sign::v0_1 as witness_sign;
 
 use crate::didcomm_bridge::DIDCommBridge;
 use crate::error::{AppError, bad_gateway_error};
@@ -304,6 +305,27 @@ fn read_reply<R: DeserializeOwned>(
     issuer: Option<&str>,
     expected: &str,
 ) -> Result<R, AppError> {
+    match read_answer(reply, request_id, issuer, expected)? {
+        Answer::Done(response) => Ok(response),
+        Answer::Refused { code, message } => Err(host_refusal(&code, &message)),
+    }
+}
+
+/// What a service answered: the response, or its refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Answer<R> {
+    Done(R),
+    Refused { code: String, message: String },
+}
+
+/// [`read_reply`], with a refusal left for the caller to interpret.
+fn read_answer<R: DeserializeOwned>(
+    reply: &Value,
+    request_id: &str,
+    issuer: Option<&str>,
+    expected: &str,
+) -> Result<Answer<R>, AppError> {
     let doc_type = reply
         .get("type")
         .and_then(Value::as_str)
@@ -313,21 +335,17 @@ fn read_reply<R: DeserializeOwned>(
     let thread = reply.get("threadId").and_then(Value::as_str);
     if thread != Some(request_id) {
         return Err(bad_gateway_error(format!(
-            "the DID hosting service answered a different request (threadId {thread:?}, \
-             expected {request_id})"
+            "the service answered a different request (threadId {thread:?}, expected \
+             {request_id})"
         )));
     }
 
     if doc_type.starts_with(TRUST_TASK_ERROR_PREFIX) {
-        let code = payload
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let message = payload
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        return Err(host_refusal(code, message));
+        let text = |member: &str| payload.get(member).and_then(Value::as_str);
+        return Ok(Answer::Refused {
+            code: text("code").unwrap_or("unknown").to_string(),
+            message: text("message").unwrap_or_default().to_string(),
+        });
     }
 
     let recipient = reply.get("recipient").and_then(Value::as_str);
@@ -335,7 +353,7 @@ fn read_reply<R: DeserializeOwned>(
         && recipient != Some(issuer)
     {
         return Err(bad_gateway_error(format!(
-            "the DID hosting service addressed its answer to {recipient:?}, not to this VTA"
+            "the service addressed its answer to {recipient:?}, not to this VTA"
         )));
     }
 
@@ -345,11 +363,13 @@ fn read_reply<R: DeserializeOwned>(
         )));
     }
 
-    serde_json::from_value(payload).map_err(|e| {
-        bad_gateway_error(format!(
-            "the DID hosting service's {expected} does not match its schema: {e}"
-        ))
-    })
+    serde_json::from_value(payload)
+        .map(Answer::Done)
+        .map_err(|e| {
+            bad_gateway_error(format!(
+                "the service's {expected} does not match its schema: {e}"
+            ))
+        })
 }
 
 /// A Trust-Task client to one DID hosting service.
@@ -467,6 +487,24 @@ impl<'a> WebvhHostClient<'a> {
         )
     }
 
+    /// Ask this service, a did:webvh witness, for its proof over one log entry
+    /// (`webvh/witness/sign/0.1`). Its refusal is returned, not mapped: what
+    /// each one means is the witness client's to say
+    /// (`operations::did_webvh::witnesses`).
+    pub(crate) async fn witness_sign(
+        &self,
+        request: &witness_sign::Payload,
+    ) -> Result<Answer<witness_sign::Response>, AppError> {
+        use trust_tasks_rs::Payload as _;
+        let (reply, request_id) = self.send_via(request, Reach::Advertised).await?;
+        read_answer(
+            &reply,
+            &request_id,
+            Some(self.issuer.as_str()),
+            witness_sign::Response::TYPE_URI,
+        )
+    }
+
     /// Send one task and return the host's reply document unread, with the
     /// request's `id` it must answer on.
     async fn send_via<P>(&self, request: &P, reach: Reach) -> Result<(Value, String), AppError>
@@ -493,6 +531,7 @@ impl<'a> WebvhHostClient<'a> {
 
         let mut outbound = crate::operations::outbound::Outbound::from_parts(
             self.resolver,
+            #[cfg(feature = "didcomm")]
             self.bridge,
             #[cfg(feature = "tsp")]
             self.tsp.clone(),
@@ -1156,6 +1195,51 @@ mod tests {
     const SERVER: &str = "did:webvh:scid:host.example";
     const VTA: &str = "did:webvh:scid:vta.example";
     const REQ: &str = "urn:uuid:11111111-1111-4111-8111-111111111111";
+
+    /// A witness's refusal reaches the witness client with its code. An answer to
+    /// another request, or to another VTA, is no answer.
+    #[test]
+    fn a_witness_answer_is_read_only_as_the_answer_to_this_request() {
+        let reply_type = witness_sign::Response::TYPE_URI;
+        let read = |reply: Value| {
+            read_answer::<witness_sign::Response>(&reply, REQ, Some(VTA), reply_type)
+        };
+        let proof = json!({
+            "type": "DataIntegrityProof",
+            "cryptosuite": "eddsa-jcs-2022",
+            "verificationMethod": "did:key:z6MkExample#z6MkExample",
+            "proofPurpose": "assertionMethod",
+            "created": "2026-12-31T11:00:00Z",
+            "proofValue": "z3FXQ",
+        });
+        let answer = |thread: &str, recipient: &str| {
+            json!({
+                "type": reply_type,
+                "threadId": thread,
+                "issuer": SERVER,
+                "recipient": recipient,
+                "payload": {
+                    "witnessId": "z6MkExample",
+                    "versionId": "1-QmExample",
+                    "proof": proof.clone(),
+                },
+            })
+        };
+        assert!(matches!(read(answer(REQ, VTA)), Ok(Answer::Done(_))));
+        assert!(read(answer("urn:uuid:another", VTA)).is_err());
+        assert!(read(answer(REQ, "did:web:another.example")).is_err());
+
+        let refused = read(json!({
+            "type": format!("{TRUST_TASK_ERROR_PREFIX}0.7"),
+            "threadId": REQ,
+            "payload": { "code": "webvh/witness/sign:notListed", "message": "not in force" },
+        }));
+        let Ok(Answer::Refused { code, message }) = refused else {
+            panic!("a refusal");
+        };
+        assert_eq!(code, "webvh/witness/sign:notListed");
+        assert_eq!(message, "not in force");
+    }
 
     /// A slot already deleted is where a delete wanted it: `Gone`, which a
     /// context deletion counts as the host copy removed — not a `Conflict`,

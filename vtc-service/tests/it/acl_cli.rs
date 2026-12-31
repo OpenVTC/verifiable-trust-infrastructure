@@ -121,6 +121,33 @@ async fn add_list_remove_round_trip() {
     assert!(read_entry(&data_dir, DID).await.is_none(), "entry removed");
 }
 
+/// A DID with no entry — here one shortened — is an error, which the command
+/// exits non-zero on, and the entry it was meant for stays.
+#[tokio::test]
+async fn removing_a_did_with_no_entry_is_an_error() {
+    let (_dir, cfg, data_dir) = fixture();
+    run_acl_add(AclAddArgs {
+        config_path: Some(cfg.clone()),
+        did: DID.into(),
+        role: "admin".into(),
+        label: None,
+        contexts: vec![],
+        admin_role: None,
+        capabilities: vec![],
+        expires: None,
+    })
+    .await
+    .expect("add");
+
+    let refused = run_acl_remove(Some(cfg), "did:key:z6MkAclC…tAdmin".into())
+        .await
+        .expect_err("nothing was removed")
+        .to_string();
+    assert!(refused.contains("nothing was removed"), "{refused}");
+    assert!(refused.contains("vtc acl list"), "{refused}");
+    assert!(read_entry(&data_dir, DID).await.is_some(), "entry kept");
+}
+
 #[tokio::test]
 async fn add_is_upsert_and_preserves_created_at() {
     let (_dir, cfg, data_dir) = fixture();
@@ -179,16 +206,6 @@ async fn add_rejects_unknown_role() {
     assert!(result.is_err(), "unknown role must be rejected");
     // Nothing was written.
     assert!(read_entry(&data_dir, DID).await.is_none());
-}
-
-#[tokio::test]
-async fn remove_missing_did_is_ok() {
-    let (_dir, cfg, _data_dir) = fixture();
-    // Removing a DID that was never added is a clean no-op (the store is
-    // created on open), not an error.
-    run_acl_remove(Some(cfg), "did:key:zNeverAdded".into())
-        .await
-        .expect("remove missing is ok");
 }
 
 /// VTI-VTC-010: a community holds no contexts, so `--contexts` is refused

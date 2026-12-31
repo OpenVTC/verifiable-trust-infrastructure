@@ -30,18 +30,26 @@ struct FakeVta {
     acks: StdMutex<Vec<Value>>,
     /// One-way sends fail while this is set (a lost acknowledgement).
     failing_sends: std::sync::atomic::AtomicBool,
+    /// Errors go out without a proof while this is set.
+    unsigned_errors: std::sync::atomic::AtomicBool,
 }
 
 impl FakeVta {
     fn new() -> Arc<Self> {
         let key = did_key();
+        Self::named(key.0.clone(), key)
+    }
+
+    /// A VTA at `did`.
+    fn named(did: String, key: (String, String)) -> Arc<Self> {
         Arc::new(Self {
-            did: key.0.clone(),
+            did,
             key,
             replies: StdMutex::default(),
             sent: StdMutex::default(),
             acks: StdMutex::default(),
             failing_sends: std::sync::atomic::AtomicBool::new(false),
+            unsigned_errors: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -79,6 +87,15 @@ impl HcpWire for FakeVta {
         {
             reply["threadId"] = thread;
         }
+        if let Ok(reply) = answer.as_mut()
+            && reply["type"].as_str().is_some_and(|t| t.starts_with(ERROR))
+            && reply.get("proof").is_none()
+            && !self
+                .unsigned_errors
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            *reply = signed_as(&self.key, reply.clone()).await;
+        }
         answer
     }
     async fn send(&self, document: Value) -> Result<(), VtaError> {
@@ -91,6 +108,17 @@ impl HcpWire for FakeVta {
     async fn next_inbound(&self, _: u64) -> Result<Option<Value>, VtaError> {
         Ok(None)
     }
+}
+
+/// `doc`, signed by `key`.
+async fn signed_as(key: &(String, String), mut doc: Value) -> Value {
+    doc["id"] = json!(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+    doc["issuedAt"] = json!("2026-12-01T00:00:00Z");
+    let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(doc).unwrap();
+    vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &holder(key))
+        .await
+        .unwrap();
+    serde_json::to_value(&doc).unwrap()
 }
 
 /// Records every event.
@@ -1176,6 +1204,80 @@ async fn an_ended_thread_is_not_used_again() {
     assert_eq!(vta.sent().len(), 1, "the second request never left");
 }
 
+/// A refusal the VTA did not sign ends nothing: neither a request the person
+/// is deciding, nor a renewal, nor a grant whose token it calls invalid. The
+/// call fails and says so, without the token, and the VTA's next answer counts.
+#[tokio::test]
+async fn a_refusal_the_vta_did_not_sign_ends_nothing() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    let c = client(&vta);
+    let unsigned = |on: bool| {
+        vta.unsigned_errors
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    };
+    let counts_for_nothing = |err: HcpError| {
+        assert!(matches!(err, HcpError::UnexpectedReply(_)), "{err:?}");
+        assert!(!err.to_string().contains(TOKEN), "{err}");
+    };
+
+    // A held request, asked again.
+    vta.script([held(&v, 1)]);
+    let handle = granted_handle(&c).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    unsigned(true);
+    vta.script([refused(&v, "permissionDenied", "declined")]);
+    counts_for_nothing(c.access_status(&handle).await.unwrap_err());
+    vta.script([granted_persistent(&v, "2000-01-01T00:00:00Z")]);
+    assert!(matches!(
+        c.access_status(&handle).await.unwrap(),
+        GrantStatus::Granted(_)
+    ));
+
+    // The renewal its use needs.
+    vta.script([refused(&v, "hcp/grants/renew:grantRevoked", "revoked")]);
+    counts_for_nothing(c.query(&handle, query_args()).await.unwrap_err());
+    vta.script([
+        reply(
+            &v,
+            &format!("{RENEW}#response"),
+            json!({ "accessToken": TOKEN, "tokenExpiresAt": "2099-01-01T00:00:00Z" }),
+        ),
+        refused(&v, "hcp:invalidToken", &format!("bad {TOKEN}")),
+    ]);
+    // Its token, called invalid.
+    counts_for_nothing(c.query(&handle, query_args()).await.unwrap_err());
+
+    // Nor does one signed by someone else, or for another client.
+    unsigned(false);
+    let stranger = did_key();
+    let mut anothers = refused(&v, "hcp:invalidToken", "no");
+    anothers["issuer"] = json!(stranger.0);
+    let mut anothers = signed_as(&stranger, anothers).await;
+    anothers["issuer"] = json!(v);
+    let mut elsewhere = refused(&v, "hcp:invalidToken", "no");
+    elsewhere["recipient"] = json!(stranger.0);
+    for refusal in [anothers, elsewhere] {
+        vta.script([refusal]);
+        counts_for_nothing(c.query(&handle, query_args()).await.unwrap_err());
+    }
+
+    vta.script([query_answer(&v)]);
+    c.query(&handle, query_args()).await.unwrap();
+
+    // The same refusal, signed, ends the grant.
+    vta.script([refused(&v, "hcp:invalidToken", "revoked")]);
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert!(matches!(err, HcpError::Refused { .. }), "{err:?}");
+    assert!(matches!(
+        c.access_status(&handle).await.unwrap(),
+        GrantStatus::Ended {
+            reason: EndReason::TokenRefused { .. },
+            ..
+        }
+    ));
+}
+
 #[tokio::test]
 async fn a_thread_with_a_control_character_is_refused() {
     let vta = FakeVta::new();
@@ -1928,6 +2030,90 @@ async fn a_fetch_hands_the_request_over_and_the_pushed_grant_is_acknowledged_and
     site.relinquish(&offer.handle).await.unwrap();
     let shown = format!("{status:?}{:?}{:?}", site.grants().await, events.events());
     assert!(!shown.contains(TOKEN), "{shown}");
+}
+
+/// `doc`, signed by `key` in place of whoever signed it.
+async fn signed_again(mut doc: Value, key: &HolderKey) -> Value {
+    doc.as_object_mut().unwrap().remove("proof");
+    let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(doc).unwrap();
+    vta_sdk::trust_task_sign::sign_in_place_with(&mut typed, key)
+        .await
+        .unwrap();
+    serde_json::to_value(&typed).unwrap()
+}
+
+/// A VTA with an Ed25519 and an ML-DSA key signs the grant it pushes with both.
+/// It sends the fetch and the push with both or with the first alone, as the
+/// site needs. Either way the grant is used; with one proof of the grant's set
+/// broken, or under an unknown suite, it is not.
+#[tokio::test]
+async fn a_grant_pushed_by_a_vta_with_two_keys_is_used() {
+    for push_with_both in [false, true] {
+        let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+        let both = vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap();
+        let first = &bundle.secrets[0];
+        assert_eq!(first.key_id, both.verification_method());
+        let one = HolderKey::new(&first.key_id, &first.private_key_multibase).unwrap();
+        let sender = if push_with_both { &both } else { &one };
+
+        let vta = FakeVta::named(bundle.did.clone(), did_key());
+        let (site, _) = site(&vta);
+        let offer = site
+            .offer_by_code(request(), "Test site", Duration::from_secs(600))
+            .await
+            .unwrap();
+        let ask = fetch(&vta, &site, &offer.code.request_id).await;
+        site.handle_inbound(signed_again(ask, sender).await).await;
+        let Some(GrantStatus::Offered {
+            thread_id,
+            fetched: true,
+            ..
+        }) = site.status(&offer.handle).await
+        else {
+            panic!("handed over: {:?}", site.status(&offer.handle).await)
+        };
+
+        let response = async || {
+            let doc = grant_response(&site, &thread_id, &vta.did, &vta.key, &now_text()).await;
+            signed_again(doc, &both).await
+        };
+        let pushed = async |response: Value| {
+            let doc = push(&site, &vta.did, &vta.key, json!({ "response": response })).await;
+            site.handle_inbound(signed_again(doc, sender).await).await;
+        };
+        let good = response().await;
+        assert_eq!(good["proof"].as_array().map(Vec::len), Some(2));
+
+        // A proof of the same key over another document: well formed, and wrong.
+        let elsewhere = response().await;
+        for i in 0..2 {
+            let mut broken = good.clone();
+            broken["proof"][i] = elsewhere["proof"][i].clone();
+            let mut unknown = good.clone();
+            unknown["proof"][i]["cryptosuite"] = json!("made-up-2099");
+            for bad in [broken, unknown] {
+                pushed(bad).await;
+                let answer = acks(&vta).pop().unwrap();
+                assert_eq!(
+                    answer["payload"]["code"],
+                    "hcp/grants/issued:unknownRequest"
+                );
+                assert!(matches!(
+                    site.status(&offer.handle).await,
+                    Some(GrantStatus::Offered { fetched: true, .. })
+                ));
+            }
+        }
+
+        pushed(good).await;
+        let answer = acks(&vta).pop().unwrap();
+        assert_eq!(answer["type"], format!("{ISSUED}#response"));
+        assert_eq!(answer["payload"], json!({ "grantId": GRANT_ID }));
+        assert!(matches!(
+            site.status(&offer.handle).await,
+            Some(GrantStatus::Granted(_))
+        ));
+    }
 }
 
 /// From `a_push_for_no_request_of_ours_is_refused_and_not_used`: a push

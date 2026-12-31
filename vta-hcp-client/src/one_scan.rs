@@ -398,9 +398,23 @@ pub(crate) fn minus(t: SystemTime, d: Duration) -> Option<SystemTime> {
     t.checked_sub(d)
 }
 
-/// Whether `doc` carries an `authentication` proof that verifies as `signer`.
+/// Whether `doc` is proven to be `signer`'s for `authentication`, by one proof
+/// or by a proof set (framework SPEC §4.7.4), as a VTA with a second key signs.
+///
+/// Each member of a set must be for `authentication`, and
+/// [`verify_trust_task_issuer`](vta_sdk::trust_task_proof::verify_trust_task_issuer)
+/// refuses the document unless every member verifies and names one signer; a
+/// member under an unknown cryptosuite is not set aside.
 pub(crate) async fn proven_by(doc: &Value, signer: &str, resolver: &TrustTaskVmResolver) -> bool {
-    if doc.pointer("/proof/proofPurpose").and_then(Value::as_str) != Some("authentication") {
+    let authenticates =
+        |p: &Value| p.get("proofPurpose").and_then(Value::as_str) == Some("authentication");
+    // Read before the verifier resolves anything. An empty set is no proof.
+    let for_authentication = match doc.get("proof") {
+        Some(Value::Array(set)) => !set.is_empty() && set.iter().all(authenticates),
+        Some(proof) => authenticates(proof),
+        None => false,
+    };
+    if !for_authentication {
         return false;
     }
     matches!(

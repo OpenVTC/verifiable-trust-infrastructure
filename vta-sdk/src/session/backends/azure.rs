@@ -47,7 +47,7 @@ where
 }
 
 impl SessionBackend for AzureBackend {
-    fn load(&self, key: &str) -> Option<String> {
+    fn load(&self, key: &str) -> Option<zeroize::Zeroizing<String>> {
         let vault_url = self.vault_url.clone();
         let secret_name = self.secret_name(key);
         block_on_isolated(async move {
@@ -71,7 +71,7 @@ impl SessionBackend for AzureBackend {
 
             match client.get_secret(&secret_name, None).await {
                 Ok(response) => match response.into_model() {
-                    Ok(model) => model.value,
+                    Ok(model) => model.value.map(Into::into),
                     Err(e) => {
                         tracing::warn!("Azure Key Vault response parsing failed: {e}");
                         None

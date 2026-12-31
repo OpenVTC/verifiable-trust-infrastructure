@@ -9,7 +9,9 @@ use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
 use crate::keys::seed_store::create_seed_store;
 use crate::operations;
+use vta_cli_common::render::shown;
 use vta_cli_common::time_fmt::{Layout, format_local};
+use vta_cli_common::{tell, tell_err};
 
 /// Create a synthetic super-admin AuthClaims for CLI operations.
 ///
@@ -27,7 +29,7 @@ pub(crate) fn cli_super_admin() -> AuthClaims {
 /// A signing key that will not load is a warning, not an error, so that a
 /// local-only delete, which signs nothing, still works as a break-glass.
 /// Anything that does sign then fails as it did before.
-async fn offline_signing_bridge(
+pub(crate) async fn offline_signing_bridge(
     config: &AppConfig,
     keys_ks: &crate::store::KeyspaceHandle,
     imported_ks: &crate::store::KeyspaceHandle,
@@ -90,10 +92,10 @@ pub async fn run_add_server(
     cs.persist().await?;
 
     eprintln!("WebVH server added:");
-    eprintln!("  ID:  {}", result.id);
-    eprintln!("  DID: {}", result.did);
+    eprintln!("  ID:  {}", shown(&result.id));
+    eprintln!("  DID: {}", shown(&result.did));
     if let Some(label) = &result.label {
-        eprintln!("  Label: {label}");
+        eprintln!("  Label: {label}", label = shown(label));
     }
     Ok(())
 }
@@ -141,10 +143,10 @@ pub async fn run_list_servers(
 
     eprintln!("{} WebVH server(s):\n", result.servers.len());
     for server in &result.servers {
-        eprintln!("  ID:      {}", server.id);
-        eprintln!("  DID:     {}", server.did);
+        eprintln!("  ID:      {}", shown(&server.id));
+        eprintln!("  DID:     {}", shown(&server.did));
         if let Some(label) = &server.label {
-            eprintln!("  Label:   {label}");
+            eprintln!("  Label:   {label}", label = shown(label));
         }
         eprintln!(
             "  Created: {}",
@@ -174,10 +176,10 @@ pub async fn run_update_server(
     cs.persist().await?;
 
     eprintln!("WebVH server updated:");
-    eprintln!("  ID:  {}", result.id);
-    eprintln!("  DID: {}", result.did);
+    eprintln!("  ID:  {}", shown(&result.id));
+    eprintln!("  DID: {}", shown(&result.did));
     if let Some(label) = &result.label {
-        eprintln!("  Label: {label}");
+        eprintln!("  Label: {label}", label = shown(label));
     }
     Ok(())
 }
@@ -209,15 +211,16 @@ pub async fn run_remove_server(
     operations::did_webvh::remove_webvh_server(&webvh_ks, &auth, &id, "cli").await?;
     cs.persist().await?;
 
-    eprintln!("WebVH server deleted: {id}");
+    eprintln!("WebVH server deleted: {id}", id = shown(&id));
     if !dependents.is_empty() {
         eprintln!(
             "Warning: only the registry entry was deleted. {} DID(s) are still registered \
              against server '{id}', and their logs are still hosted on it:",
-            dependents.len()
+            dependents.len(),
+            id = shown(&id)
         );
         for did in &dependents {
-            eprintln!("    {did}");
+            eprintln!("    {did}", did = shown(did));
         }
         eprintln!(
             "  While the id is unregistered, `vta did-mgmt dids delete` removes only the local \
@@ -225,7 +228,8 @@ pub async fn run_remove_server(
              the server and delete them first:\n    \
              vta did-mgmt servers add --id {id} --did {}\n    \
              vta did-mgmt dids delete <did>",
-            server_did.as_deref().unwrap_or("<server-did>")
+            shown(server_did.as_deref().unwrap_or("<server-did>")),
+            id = shown(&id)
         );
     }
     Ok(())
@@ -332,25 +336,25 @@ pub async fn run_create_did(
     let result = operations::did_webvh::create_did_webvh(&deps, &auth, params, "cli").await?;
     cs.persist().await?;
 
-    eprintln!("\x1b[1;32mCreated DID:\x1b[0m {}", result.did);
-    eprintln!("  Context:    {}", result.context_id);
+    eprintln!("\x1b[1;32mCreated DID:\x1b[0m {}", shown(&result.did));
+    eprintln!("  Context:    {}", shown(&result.context_id));
     if let Some(ref server_id) = result.server_id {
-        eprintln!("  Server:     {}", server_id);
+        eprintln!("  Server:     {}", shown(server_id));
     }
-    eprintln!("  SCID:       {}", result.scid);
+    eprintln!("  SCID:       {}", shown(&result.scid));
     if let Some(ref webvh_did) = result.webvh_did
         && *webvh_did != result.did
     {
-        eprintln!("  Log:        {webvh_did}");
+        eprintln!("  Log:        {webvh_did}", webvh_did = shown(webvh_did));
     }
     if result.scid_also_known_as == Some(true)
         && let Some(ref url) = result.scid_did_url
     {
-        eprintln!("  did:scid:   {url}");
+        eprintln!("  did:scid:   {url}", url = shown(url));
     }
     if let Some(ref mnemonic) = result.mnemonic {
         if print_mnemonic {
-            eprintln!("  Mnemonic:   {mnemonic}");
+            eprintln!("  Mnemonic:   {mnemonic}", mnemonic = shown(mnemonic));
         } else {
             eprintln!(
                 "  Mnemonic:   <redacted — re-run with `--print-mnemonic` if you really need it on stderr>"
@@ -358,8 +362,8 @@ pub async fn run_create_did(
         }
     }
     eprintln!("  Portable:   {}", result.portable);
-    eprintln!("  Signing:    {}", result.signing_key_id);
-    eprintln!("  KA:         {}", result.ka_key_id);
+    eprintln!("  Signing:    {}", shown(&result.signing_key_id));
+    eprintln!("  KA:         {}", shown(&result.ka_key_id));
     if result.pre_rotation_key_count > 0 {
         eprintln!("  Pre-rot:    {} keys", result.pre_rotation_key_count);
     }
@@ -392,15 +396,47 @@ pub async fn run_list_dids(
 
     eprintln!("{} WebVH DID(s):\n", result.dids.len());
     for d in &result.dids {
-        eprintln!("  DID:      {}", d.did);
-        eprintln!("  Context:  {}", d.context_id);
-        eprintln!("  Server:   {}", d.server_id);
-        eprintln!("  SCID:     {}", d.scid);
+        eprintln!("  DID:      {}", shown(&d.did));
+        eprintln!("  Context:  {}", shown(&d.context_id));
+        eprintln!("  Server:   {}", shown(&d.server_id));
+        eprintln!("  SCID:     {}", shown(&d.scid));
         eprintln!("  Portable: {}", d.portable);
         eprintln!("  Created:  {}", format_local(d.created_at, Layout::Full));
         eprintln!();
     }
     Ok(())
+}
+
+/// What an edit of a DID document is confirmed on. The document names the members that change.
+fn show_update_plan<'a>(
+    did: &str,
+    (prior, new): (&str, &str),
+    effects: impl Iterator<Item = &'a str>,
+) {
+    only_tell!();
+    tell_err!();
+    tell_err!("Planned changes to {}:", shown(did));
+    tell_err!("  Version: {} → {}", shown(prior), shown(new));
+    tell_err!();
+    let mut any = false;
+    for summary in effects {
+        any = true;
+        tell_err!("  • {}", shown(summary));
+    }
+    if !any {
+        tell_err!("  (no effects — this update would change nothing)");
+    }
+    tell_err!();
+}
+
+/// What a deletion did. The spec's partial success: the record is gone but the host copy was not
+/// confirmed deleted, so the DID may still resolve. Said, never swallowed.
+fn show_deleted(did: &str, left: Option<&str>) {
+    only_tell!();
+    tell_err!("WebVH DID deleted: {}", shown(did));
+    if let Some(reason) = left {
+        tell_err!("warning: {}", shown(reason));
+    }
 }
 
 /// Print what deleting a DID would destroy and revoke.
@@ -414,52 +450,58 @@ fn render_did_deletion_plan(
     plan: &operations::did_webvh::DidDeletionPlan,
     local_only: bool,
 ) {
+    only_tell!();
     if let Some(owner) = &plan.other_owner {
-        println!("The key changes of {did} belong to {owner}, not to this VTA.");
+        tell!(
+            "The key changes of {} belong to {}, not to this VTA.",
+            shown(did),
+            shown(&owner.to_string())
+        );
     }
-    println!("Deleting {did} would:");
+    tell!("Deleting {} would:", shown(did));
     if plan.has_acl_entry {
-        println!("  - remove its ACL entry (its authorization at this VTA)");
+        tell!("  - remove its ACL entry (its authorization at this VTA)");
     }
     if plan.sessions_to_revoke > 0 {
-        println!("  - end {} live session(s)", plan.sessions_to_revoke);
+        tell!("  - end {} live session(s)", plan.sessions_to_revoke);
     }
     if plan.credentials_to_revoke.is_empty() {
-        println!("  - revoke no credentials");
+        tell!("  - revoke no credentials");
     } else {
-        println!(
+        tell!(
             "  - REVOKE {} credential(s) issued to it — copies held by others stop being \
              valid, and this cannot be undone:",
             plan.credentials_to_revoke.len()
         );
         for id in &plan.credentials_to_revoke {
-            println!("      {id}");
+            tell!("      {}", shown(id));
         }
     }
     if !plan.unreadable_credential_rows.is_empty() {
         // VTI-B077: rows the deletion cannot read cannot be revoked by it.
-        println!(
+        tell!(
             "  - SKIP {} issued-credential row(s) it cannot read; any issued to this DID will \
              NOT be revoked. Inspect them first:",
             plan.unreadable_credential_rows.len()
         );
         for row in &plan.unreadable_credential_rows {
-            println!("      {row}");
+            tell!("      {}", shown(row));
         }
     }
     if local_only {
-        println!("  - delete its keys and its local record");
-        println!("  - LEAVE its published log on the hosting server, where it may still resolve");
+        tell!("  - delete its keys and its local record");
+        tell!("  - LEAVE its published log on the hosting server, where it may still resolve");
     } else {
-        println!("  - delete its keys, its local record and its published log");
+        tell!("  - delete its keys, its local record and its published log");
     }
     if !plan.blockers.is_empty() {
-        println!("\nIt will be refused until these are resolved:");
+        tell!();
+        tell!("It will be refused until these are resolved:");
         for blocker in &plan.blockers {
-            println!("  - {blocker}");
+            tell!("  - {}", shown(blocker));
         }
     }
-    println!();
+    tell!();
 }
 
 pub async fn run_delete_did(
@@ -567,12 +609,7 @@ pub async fn run_delete_did(
     .await?;
     cs.persist().await?;
 
-    eprintln!("WebVH DID deleted: {did}");
-    // The spec's partial success: the record is gone but the host copy was not
-    // confirmed deleted, so the DID may still resolve. Said, never swallowed.
-    if let Some(reason) = &result.daemon_cleanup_error {
-        eprintln!("warning: {reason}");
-    }
+    show_deleted(&did, result.daemon_cleanup_error.as_deref());
     Ok(())
 }
 
@@ -600,13 +637,16 @@ pub async fn run_check_logs(
     );
     for f in &findings {
         println!("  {}", if f.failed() { "FAILS" } else { "To look at" });
-        println!("  DID:      {}", f.did);
+        println!("  DID:      {}", shown(&f.did));
         println!(
             "  Context:  {}",
-            f.context_id.as_deref().unwrap_or("(no record)")
+            shown(f.context_id.as_deref().unwrap_or("(no record)"))
         );
         for problem in &f.problems {
-            println!("  Because:  {problem}");
+            println!(
+                "  Because:  {problem}",
+                problem = shown(&problem.to_string())
+            );
         }
         if f.failed() && log_check::is_own(&webvh_ks, config.vta_did.as_deref(), &f.did).await {
             println!("  {}", log_check::own_did_advice(&f.did));
@@ -654,7 +694,11 @@ pub async fn run_restore_log(
     cs.audit_break_glass(log_check::LOG_RESTORED_ACTION, &did, Some(&context))
         .await?;
     cs.persist().await?;
-    eprintln!("Log of {did} restored; its record is in context {context}.");
+    eprintln!(
+        "Log of {did} restored; its record is in context {context}.",
+        did = shown(&did),
+        context = shown(&context)
+    );
     eprintln!(
         "If the DID is published at a hosting server and `vta did-mgmt dids list` shows it as \
          serverless, register it again with `vta did-mgmt dids register`."
@@ -688,7 +732,7 @@ pub async fn run_did_log(
         None => {
             // Raw to stdout so it can be piped to a webvh server or
             // saved to `.well-known/did.jsonl` directly.
-            print!("{log}");
+            vta_cli_common::render::print_data(&log);
         }
     }
     Ok(())
@@ -789,7 +833,7 @@ pub async fn run_edit_did(
         let prior_id = document_id(&prior)?.to_string();
         let pre_rotation_status =
             vta_cli_common::commands::webvh_edit::extract_pre_rotation_status(&log);
-        eprintln!("Editing DID document for {prior_id}.");
+        tell_err!("Editing DID document for {}.", shown(&prior_id));
         eprintln!("Opening $EDITOR — save and exit to continue, or quit without saving to abort.");
 
         let edited = match launch_editor(&prior)? {
@@ -798,7 +842,7 @@ pub async fn run_edit_did(
                 eprintln!();
                 eprintln!("Document diff:");
                 for line in summary.lines() {
-                    eprintln!("  {line}");
+                    tell_err!("  {line}");
                 }
                 eprintln!();
                 Some(doc)
@@ -883,19 +927,11 @@ pub async fn run_edit_did(
         crate::operations::did_webvh::plan_did_webvh_update(&deps, &auth, &scid, opts.clone())
             .await?;
 
-    eprintln!("\nPlanned changes to {}:", plan.did);
-    eprintln!(
-        "  Version: {} → {}",
-        plan.prior_version_id, plan.new_version_id
+    show_update_plan(
+        &plan.did,
+        (&plan.prior_version_id, &plan.new_version_id),
+        plan.to_effects().iter().map(|e| e.summary.as_str()),
     );
-    eprintln!();
-    for effect in plan.to_effects() {
-        eprintln!("  • {}", effect.summary);
-    }
-    if plan.to_effects().is_empty() {
-        eprintln!("  (no effects — this update would change nothing)");
-    }
-    eprintln!();
 
     confirm_publish(&body_for_confirm, no_confirm)?;
 
@@ -930,9 +966,9 @@ pub async fn run_edit_did(
     cs.persist().await?;
 
     eprintln!("WebVH DID updated.");
-    eprintln!("  DID:             {}", result.did);
-    eprintln!("  New version ID:  {}", result.new_version_id);
-    eprintln!("  New SCID:        {}", result.new_scid);
+    eprintln!("  DID:             {}", shown(&result.did));
+    eprintln!("  New version ID:  {}", shown(&result.new_version_id));
+    eprintln!("  New SCID:        {}", shown(&result.new_scid));
     eprintln!("  Update keys:     {}", result.update_keys_count);
     eprintln!("  Pre-rotation:    {}", result.pre_rotation_key_count);
     Ok(())
@@ -1061,16 +1097,16 @@ pub async fn run_register_did(
     cs.persist().await?;
 
     eprintln!("DID registered with WebVH server.");
-    eprintln!("  DID:         {}", result.did);
-    eprintln!("  Server:      {}", result.server_id);
+    eprintln!("  DID:         {}", shown(&result.did));
+    eprintln!("  Server:      {}", shown(&result.server_id));
     eprintln!("  Log entries: {}", result.log_entry_count);
     for warning in &result.warnings {
-        eprintln!("  Warning: {warning}");
+        eprintln!("  Warning: {warning}", warning = shown(warning));
     }
     eprintln!();
     eprintln!(
         "Future `pnm services …` mutations will auto-publish to `{}`.",
-        result.server_id
+        shown(&result.server_id)
     );
     Ok(())
 }
@@ -1079,8 +1115,56 @@ pub async fn run_register_did(
 mod tests {
     use super::*;
     use operations::did_webvh::UpdateDidWebvhError;
+    use operations::dids::holder_record::Owner;
+    use vta_cli_common::test_support::stays_in_its_place;
     use vta_sdk::protocol::matching::Protocol;
     use vti_common::error::NoMatchingProtocol;
+
+    #[test]
+    fn what_a_document_edit_asks_about_stays_in_its_place() {
+        let answer = serde_json::json!({
+            "did": "did:webvh:QmA:dids.example", "prior": "1-QmA", "new": "2-QmB",
+            "summary": "Changes `service`.",
+        });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap();
+            show_update_plan(
+                is("did"),
+                (is("prior"), is("new")),
+                std::iter::once(is("summary")),
+            );
+        });
+    }
+
+    #[test]
+    fn what_a_did_deletion_asks_about_stays_in_its_place() {
+        let answer = serde_json::json!({
+            "did": "did:webvh:QmA:dids.example", "credential": "urn:uuid:1", "row": "issued:1",
+            "owner": "did:webvh:QmB:vtc.example", "blocker": "on hosting server `main`",
+        });
+        stays_in_its_place(&answer, |v| {
+            let is = |k: &str| v[k].as_str().unwrap().to_string();
+            let plan = operations::did_webvh::DidDeletionPlan {
+                blockers: vec![is("blocker")],
+                credentials_to_revoke: vec![is("credential")],
+                sessions_to_revoke: 1,
+                has_acl_entry: true,
+                unreadable_credential_rows: vec![is("row")],
+                other_owner: Some(Owner::Service(is("owner"))),
+            };
+            render_did_deletion_plan(&is("did"), &plan, false);
+        });
+    }
+
+    #[test]
+    fn what_a_deletion_left_stays_in_its_place() {
+        let answer = serde_json::json!({
+            "did": "did:webvh:QmA:dids.example", "reason": "the host answered 503",
+        });
+        stays_in_its_place(&answer, |v| {
+            show_deleted(v["did"].as_str().unwrap(), v["reason"].as_str());
+        });
+    }
 
     fn no_transport(step: &'static str) -> UpdateDidWebvhError {
         UpdateDidWebvhError::NoMatchingProtocol {

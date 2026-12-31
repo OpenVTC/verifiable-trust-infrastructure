@@ -2515,6 +2515,10 @@ impl AppConfig {
             );
         }
 
+        if let Some(warning) = secrets_readable_by_others(&self.config_path) {
+            tracing::warn!("{warning}");
+        }
+
         let mut errors: Vec<String> = Vec::new();
 
         // A present-but-empty URL is always a mistake (the operator set the
@@ -2677,38 +2681,62 @@ impl AppConfig {
 }
 
 /// Write `contents` to the config file, putting back what it held when that
-/// fails part way (a full disk), so the VTA can still start from it. A file
-/// that was not there before is removed again.
-///
-/// In place rather than by rename: the file may be a single bind mount, which
-/// cannot be renamed over. A process killed during the write can therefore
-/// still leave a short file.
+/// fails part way (a full disk), so the VTA can still start from it. In place,
+/// so a file that is a single bind mount, its mode and its owner all stay
+/// ([`vti_common::secure_file::replace_file`]).
 pub fn write_config_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    replace_file(path, |path| std::fs::write(path, contents))
+    vti_common::secure_file::replace_file(path, contents.as_bytes())
 }
 
-fn replace_file(
-    path: &std::path::Path,
-    write: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let before = match std::fs::read(path) {
-        Ok(before) => Some(before),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    write(path).inspect_err(|_| {
-        let put_back = match before {
-            Some(before) => std::fs::write(path, before),
-            None => match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-        };
-        if let Err(e) = put_back {
-            tracing::error!(path = %path.display(), error = %e,
-                "the config file could not be put back after a failed write");
+/// Every setting whose value is a secret. A table array on the way (`clients`)
+/// stands for each of its tables.
+const SECRET_SETTINGS: [&str; 8] = [
+    "auth.jwt_signing_key",
+    "secrets.seed",
+    "secrets.vault_token",
+    "secrets.vault_approle_secret_id",
+    "calendar.connectors.google.client_secret",
+    "calendar.connectors.google.clients.client_secret",
+    "calendar.connectors.microsoft.client_secret",
+    "calendar.connectors.microsoft.clients.client_secret",
+];
+
+/// Whether `value` holds a non-empty text at the dotted `path`.
+fn holds_text(value: &toml::Value, path: &str) -> bool {
+    match value {
+        toml::Value::Array(all) => all.iter().any(|one| holds_text(one, path)),
+        toml::Value::Table(table) => {
+            let (key, rest) = path.split_once('.').unwrap_or((path, ""));
+            table.get(key).is_some_and(|value| holds_text(value, rest))
         }
-    })
+        toml::Value::String(text) => path.is_empty() && !text.is_empty(),
+        _ => false,
+    }
+}
+
+/// The warning for a config file that holds a secret and that group or others
+/// can read. It names the settings, never a value. The mode is left alone: it
+/// may be deliberate, such as a mounted file read through a group. Read from
+/// the file, not the loaded config, whose secrets may come from the
+/// environment. `None` for a file that cannot be read: loading it reports that.
+fn secrets_readable_by_others(path: &std::path::Path) -> Option<String> {
+    let mode = vti_common::secure_file::mode_readable_by_others(path)?;
+    let file: toml::Table = std::fs::read_to_string(path).ok()?.parse().ok()?;
+    let file = toml::Value::Table(file);
+    let held: Vec<&str> = SECRET_SETTINGS
+        .into_iter()
+        .filter(|setting| holds_text(&file, setting))
+        .collect();
+    if held.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} holds {} and can be read by group or others (mode {mode:o}). Restrict it to the \
+         account the VTA runs as (chmod 600), and replace the secrets if anyone else could have \
+         read it",
+        path.display(),
+        held.join(", "),
+    ))
 }
 
 #[cfg(test)]
@@ -3345,27 +3373,61 @@ mod validate_tests {
         assert!(!written.contains("from-env"), "{written}");
     }
 
-    /// A write that stops part way leaves the file as it was, or absent when
-    /// there was none.
+    /// The file is written in place: a rename could not replace one that is a
+    /// single bind mount, and would lose its mode and owner.
+    #[cfg(unix)]
     #[test]
-    fn a_partial_write_puts_the_old_file_back() {
+    fn a_config_write_keeps_the_file_itself() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
-        let partial = |path: &std::path::Path| {
-            std::fs::write(path, "[mess")?;
-            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
-        };
+        std::fs::write(&path, "vta_name = \"a longer name before\"\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("mode");
+        let before = std::fs::metadata(&path).expect("metadata");
 
-        let err = replace_file(&path, partial).expect_err("the write failed");
-        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
-        assert!(!path.exists());
+        write_config_file(&path, "vta_name = \"after\"\n").expect("write");
 
-        std::fs::write(&path, "vta_name = \"before\"\n").expect("write");
-        replace_file(&path, partial).expect_err("the write failed");
+        let after = std::fs::metadata(&path).expect("metadata");
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(after.mode(), before.mode());
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
-            "vta_name = \"before\"\n"
+            "vta_name = \"after\"\n"
         );
+    }
+
+    /// The start-up warning is for a file that holds a secret and that group or
+    /// others can read; it names the settings, never a value.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_in_a_file_others_can_read_is_named_without_its_value() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let warning = |contents: &str, mode: u32| {
+            std::fs::write(&path, contents).expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("mode");
+            secrets_readable_by_others(&path)
+        };
+
+        for setting in SECRET_SETTINGS {
+            let (table, key) = setting.rsplit_once('.').expect("a table");
+            let header = if table.ends_with(".clients") {
+                format!("[[{table}]]")
+            } else {
+                format!("[{table}]")
+            };
+            let file = format!("{header}\n{key} = \"a-value\"\n");
+            assert_eq!(warning(&file, 0o600), None);
+            for mode in [0o640, 0o604] {
+                let found = warning(&file, mode).expect("a warning");
+                assert!(found.contains(&format!("holds {setting} and")), "{found}");
+                assert!(found.contains(&format!("{mode:o}")), "{found}");
+                assert!(!found.contains("a-value"), "{found}");
+            }
+        }
+        assert_eq!(warning("[secrets]\nseed = \"\"\n", 0o644), None);
+        assert_eq!(warning("vta_name = \"open\"\n", 0o644), None);
     }
 
     #[test]

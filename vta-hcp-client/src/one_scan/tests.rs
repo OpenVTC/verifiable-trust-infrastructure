@@ -239,6 +239,78 @@ async fn a_stale_future_misaddressed_or_unsigned_fetch_is_ignored() {
     assert_eq!(read(sign(extra, &key).await).await, LegB::Malformed);
 }
 
+/// A VTA with an Ed25519 and an ML-DSA key, which signs with a set of both.
+fn hybrid_did() -> (String, HolderKey) {
+    let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+    let key = vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap();
+    (bundle.did, key)
+}
+
+/// A proof set is read as one proof is (framework SPEC §4.7.4): every member
+/// must verify, for `authentication`, under a suite the verifier knows.
+#[tokio::test]
+async fn a_proof_set_counts_only_when_every_member_does() {
+    let now = t(0);
+    let resolver = TrustTaskVmResolver::did_key_only();
+    let (vta, key) = hybrid_did();
+    let read = |doc: Value| {
+        let (resolver, vta) = (&resolver, vta.clone());
+        async move { read_leg_b(&doc, SITE, &vta, now, resolver).await }
+    };
+
+    let ok = sign(leg_b(&vta, SITE, now), &key).await;
+    assert_eq!(ok["proof"].as_array().map(Vec::len), Some(2), "{ok}");
+    assert_eq!(read(ok.clone()).await, LegB::Asks(REQUEST_ID.into()));
+
+    // A proof of the same key over another document: well formed, and wrong.
+    let elsewhere = sign(leg_b(&vta, SITE, now), &key).await;
+    for i in 0..2 {
+        let mut broken = ok.clone();
+        broken["proof"][i] = elsewhere["proof"][i].clone();
+        assert!(matches!(read(broken).await, LegB::Ignore(_)), "broken {i}");
+
+        let mut unknown = ok.clone();
+        unknown["proof"][i]["cryptosuite"] = json!("made-up-2099");
+        assert!(
+            matches!(read(unknown).await, LegB::Ignore(_)),
+            "unknown suite {i}"
+        );
+
+        let mut purpose = ok.clone();
+        purpose["proof"][i]["proofPurpose"] = json!("assertionMethod");
+        assert!(
+            matches!(read(purpose).await, LegB::Ignore(_)),
+            "purpose {i}"
+        );
+    }
+
+    // A good proof beside one of an unknown suite is not enough.
+    let mut beside = ok.clone();
+    let mut third = ok["proof"][0].clone();
+    third["cryptosuite"] = json!("made-up-2099");
+    beside["proof"].as_array_mut().unwrap().push(third);
+    assert!(matches!(read(beside).await, LegB::Ignore(_)));
+
+    // Two signers' proofs are not one party's.
+    let (_, other_key) = hybrid_did();
+    let other = sign(leg_b(&vta, SITE, now), &other_key).await;
+    let mut mixed = ok.clone();
+    mixed["proof"][1] = other["proof"][1].clone();
+    assert!(matches!(read(mixed).await, LegB::Ignore(_)));
+
+    let mut empty = ok;
+    empty["proof"] = json!([]);
+    assert!(matches!(read(empty).await, LegB::Ignore(_)));
+
+    // Good signatures by the VTA, made for another purpose.
+    let mut asserted = leg_b(&vta, SITE, now);
+    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut asserted, &key)
+        .await
+        .unwrap();
+    assert_eq!(asserted["proof"].as_array().map(Vec::len), Some(2));
+    assert!(matches!(read(asserted).await, LegB::Ignore(_)));
+}
+
 async fn verified_by(doc: &Value, did: &str) {
     let resolver = TrustTaskVmResolver::did_key_only();
     let signer = vta_sdk::trust_task_proof::verify_trust_task_issuer(doc, &resolver)

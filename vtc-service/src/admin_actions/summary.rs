@@ -169,7 +169,7 @@ const ACL_REVOKE_V0_2: &str = "https://trusttasks.org/spec/acl/revoke/0.2";
 const ACL_REVOKE_V0_4: &str = crate::trust_tasks::ACL_REVOKE_V0_4_TYPE;
 /// `acl/revoke/0.5` — 0.4 on AclEntry 0.6.
 const ACL_REVOKE_V0_5: &str = crate::trust_tasks::ACL_REVOKE_V0_5_TYPE;
-/// `vtc/operator/offline-write/0.2` — the record type an operator's offline
+/// `vtc/operator/offline-write/0.3` — the record type an operator's offline
 /// write is named by (VTI-VTC-023). Never sent; see
 /// [`super::OPERATOR_OFFLINE_WRITE_URI`].
 const OFFLINE_WRITE: &str = super::OPERATOR_OFFLINE_WRITE_URI;
@@ -1522,7 +1522,7 @@ pub const PINNED: &[(&str, &str, &str)] = &[
     (
         KIND_OPERATOR_WRITE,
         OFFLINE_WRITE,
-        "zQmaFWSdUF1Ais5qw1yGuSM6oxkarq9VQ4ZKd52ikKXiRcR",
+        "zQmW1XdJcCdwM5caRgmG8ACMPNRREm8XF3krrheoCRYAnmD",
     ),
     (
         KIND_OPERATOR_WRITE,
@@ -1856,6 +1856,33 @@ mod tests {
             missing.is_empty(),
             "the console's PINNED_TEMPLATE_DIGESTS lacks:\n{}",
             missing.join("\n")
+        );
+    }
+
+    /// The client library (`cnm`, `vtc-mcp`) refuses an action described by a template it does
+    /// not know. Every template must be in its list, and pass there as an approver's client
+    /// receives it.
+    #[test]
+    fn the_client_knows_every_template() {
+        let payload = json!({});
+        let mut refused = Vec::new();
+        for t in TEMPLATES {
+            let action = json!({
+                "kind": t.kind,
+                "typeUri": t.type_uri,
+                "payload": payload,
+                "payloadDigest": payload_digest(&payload).unwrap(),
+                "summary": render(t.kind, t.type_uri, &payload),
+            });
+            if let Err(e) = vtc_client::actions::verify_action(&action) {
+                let digest = template_digest(t);
+                refused.push(format!("({}, {}) => {digest}: {e}", t.kind, t.type_uri));
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "`vtc-client/src/action_templates.rs` lacks:\n{}",
+            refused.join("\n")
         );
     }
 

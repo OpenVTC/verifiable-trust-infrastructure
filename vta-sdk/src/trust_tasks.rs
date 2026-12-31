@@ -771,6 +771,14 @@ pub const TASK_VTA_DIDS_ATTEST_0_1: &str = spec_uri!(
     "https://trusttasks.org/spec/vta/dids/attest/0.1"
 );
 
+/// `spec/vta/dids/attest/0.2` — 0.1 with a `did` of up to 8,192 characters and
+/// a `verificationMethod` of up to 16,384. Every 0.1 document is a 0.2 one.
+pub const TASK_VTA_DIDS_ATTEST_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::attest::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/attest/0.2"
+);
+
 /// `spec/vta/dids/update/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
 #[allow(deprecated)] // superseded by update 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
@@ -4343,10 +4351,19 @@ pub const TASK_VTA_PCS_VOTER_READ_0_7: &str = spec_uri!(
 
 /// `vta/pcs/voter/read/0.8` — [`TASK_VTA_PCS_VOTER_READ_0_7`] whose `show` is
 /// `vtc/elections/show/0.8`.
+#[allow(deprecated)] // superseded by vta/pcs/voter/read/0.9, and still served
 pub const TASK_VTA_PCS_VOTER_READ_0_8: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::voter::read::v0_8::Payload,
     "https://trusttasks.org/spec/vta/pcs/voter/read/0.8"
+);
+
+/// `vta/pcs/voter/read/0.9` — [`TASK_VTA_PCS_VOTER_READ_0_8`] whose `show` is
+/// `vtc/elections/show/0.9`, the first that can answer a small group vote (VTI-VOT-067).
+pub const TASK_VTA_PCS_VOTER_READ_0_9: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::read::v0_9::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/read/0.9"
 );
 
 /// `vta/pcs/member/enrol-request/0.1` — blinded requests for the community's event classes,
@@ -4499,10 +4516,20 @@ pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_5: &str = spec_uri!(
 
 /// `vta/pcs/vote-encrypted/0.6` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_5`] over the voting/_shared/0.5
 /// manifest or its projection.
+#[allow(deprecated)] // superseded by vta/pcs/vote-encrypted/0.7, and still served: clients that send it keep working
 pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_6: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::vote_encrypted::v0_6::Payload,
     "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.6"
+);
+
+/// `vta/pcs/vote-encrypted/0.7` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_6`] with the whole manifest
+/// only, so that one whose texts were left out is never taken for it (VTI-VOT-014). The task's own
+/// DIDs may have 8,192 characters; those in the manifest still 2,048.
+pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_7: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote_encrypted::v0_7::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.7"
 );
 
 /// `vta/pcs/trustee/enrol/0.2` — the trustee's transport key and its enrolment, signed as it.
@@ -5974,6 +6001,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_CREATE_1_4,
     TASK_VTA_DIDS_KEYS_LIST_1_2,
     TASK_VTA_DIDS_ATTEST_0_1,
+    TASK_VTA_DIDS_ATTEST_0_2,
     TASK_VTA_DIDS_UPDATE_1_3,
     TASK_VTA_DIDS_KEYS_ADD_1_4,
     TASK_VTA_DIDS_KEYS_ROTATE_1_3,
@@ -6330,6 +6358,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTER_READ_0_6,
     TASK_VTA_PCS_VOTER_READ_0_7,
     TASK_VTA_PCS_VOTER_READ_0_8,
+    TASK_VTA_PCS_VOTER_READ_0_9,
     TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
     TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2,
     TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
@@ -6348,6 +6377,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_4,
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_5,
     TASK_VTA_PCS_VOTE_ENCRYPTED_0_6,
+    TASK_VTA_PCS_VOTE_ENCRYPTED_0_7,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_2,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_3,
     TASK_VTA_PCS_TRUSTEE_ENROL_0_4,
