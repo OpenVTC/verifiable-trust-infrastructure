@@ -32,8 +32,8 @@ pub trait SecretCache: Send + Sync {
         &self,
     ) -> impl Future<Output = Result<Option<KeptSecrets>, Box<dyn std::error::Error + Send + Sync>>> + Send;
 
-    /// Destroy the cached secrets: the VTA says that no key of the DID may be
-    /// used any more. No error when there are none.
+    /// Destroy the cached secrets: none of them may be used any more. No error
+    /// when there are none.
     fn clear(
         &self,
     ) -> impl Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send;
@@ -53,6 +53,41 @@ pub struct KeptSecrets {
     /// Keys held beside those in use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub set_aside: Vec<SetAsideKey>,
+    /// Who released all of these keys. `None` when that is not known, or when
+    /// they are not all from one VTA and context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_by: Option<ReleasedBy>,
+    /// Keys that were destroyed and are never taken again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given_up: Vec<GivenUp>,
+}
+
+/// The VTA and the context that keys were released for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedBy {
+    /// The VTA's DID.
+    pub vta: String,
+    /// The context's id.
+    pub context: String,
+}
+
+/// A key that was given up. This record outlives it, and has nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GivenUp {
+    /// Its public key, multibase. The key is refused under any id.
+    pub public: String,
+    /// Why.
+    pub why: WhyGivenUp,
+}
+
+/// Why a key was given up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum WhyGivenUp {
+    /// The DID's document marked it `revoked`, and the DID's log proves it.
+    Revoked,
 }
 
 impl From<DidSecretsBundle> for KeptSecrets {
@@ -61,11 +96,55 @@ impl From<DidSecretsBundle> for KeptSecrets {
             bundle,
             bundle_version: None,
             set_aside: Vec::new(),
+            released_by: None,
+            given_up: Vec::new(),
         }
     }
 }
 
 impl KeptSecrets {
+    /// Remove the key `key_id`, and whether there was one. For an operator who
+    /// knows that a key named in [`StartupResult::missing`] is meant to be gone:
+    /// load the cache, forget the key, store the cache.
+    ///
+    /// [`StartupResult::missing`]: super::StartupResult::missing
+    pub fn forget(&mut self, key_id: &str) -> bool {
+        let before = self.held().count();
+        self.bundle.secrets.retain(|entry| entry.key_id != key_id);
+        self.set_aside.retain(|key| key.entry.key_id != key_id);
+        self.held().count() < before
+    }
+
+    /// Whether there is any key, in use or not.
+    pub(super) fn has_keys(&self) -> bool {
+        self.held().next().is_some()
+    }
+
+    /// Never take the key with this public key again.
+    pub(super) fn give_up(&mut self, public: String) {
+        if !self.gave_up(&public) {
+            let why = WhyGivenUp::Revoked;
+            self.given_up.push(GivenUp { public, why });
+        }
+    }
+
+    pub(super) fn gave_up(&self, public: &str) -> bool {
+        self.given_up.iter().any(|gone| gone.public == public)
+    }
+
+    /// Stop the use of every key until the VTA releases it again.
+    pub(super) fn halt(&mut self) {
+        for entry in self.bundle.secrets.drain(..) {
+            self.set_aside
+                .push(SetAsideKey::new(entry, SetAside::Halted));
+        }
+        for key in &mut self.set_aside {
+            if key.why != SetAside::Revoked {
+                key.why = SetAside::Halted;
+            }
+        }
+    }
+
     /// Every key kept, each in the state the VTA gave it.
     pub fn held(&self) -> impl Iterator<Item = HeldKey<'_>> {
         let in_use = self
@@ -105,7 +184,7 @@ impl SetAsideKey {
         match self.why {
             SetAside::Staged | SetAside::Superseded => true,
             SetAside::Retiring { hold_until } => now < hold_until,
-            SetAside::Revoked => false,
+            SetAside::Revoked | SetAside::Halted => false,
         }
     }
 }
@@ -125,20 +204,24 @@ pub enum SetAside {
     /// The VTA's last release lacked it, while the DID's document still lists
     /// it, and brought another key of its type to use in its place.
     Superseded,
-    /// The DID's document marks it `revoked`, and the DID's method has no log
-    /// that proves who did (`did:web`). Used for nothing, and kept until the
-    /// VTA's release shows it withdrawn.
+    /// The DID's document marks it `revoked`, and nothing proves who did: the
+    /// DID's method has no log (`did:web`). Used for nothing, and kept until
+    /// the VTA's release shows it withdrawn.
     Revoked,
+    /// The VTA said that no key may be used, and it is not known that this key
+    /// was released by that VTA for that context. Used for nothing until a
+    /// release brings it again.
+    Halted,
 }
 
 impl SetAside {
-    /// The state the VTA gave the key. An incomplete release and a mark nobody
-    /// can prove leave it `active`.
+    /// The state the VTA gave the key. An incomplete release, a mark nobody
+    /// can prove and a refusal leave it `active`.
     fn state(self) -> ReleasedKeyState {
         match self {
             Self::Staged => ReleasedKeyState::Staged,
             Self::Retiring { hold_until } => ReleasedKeyState::Retiring { hold_until },
-            Self::Superseded | Self::Revoked => ReleasedKeyState::Active,
+            Self::Superseded | Self::Revoked | Self::Halted => ReleasedKeyState::Active,
         }
     }
 }

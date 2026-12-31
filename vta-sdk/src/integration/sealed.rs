@@ -7,9 +7,9 @@ use std::time::SystemTime;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::cache::{KeptSecrets, SecretCache, SetAside, SetAsideKey};
+use super::cache::{KeptSecrets, ReleasedBy, SecretCache, SetAside, SetAsideKey};
 use super::{
-    CLOSE_BOUND, DEFAULT_STARTUP_TIMEOUT, FallbackReason, LoadedRelease, SecretSource,
+    CLOSE_BOUND, CachedKeys, DEFAULT_STARTUP_TIMEOUT, FallbackReason, LoadedRelease, SecretSource,
     StartupResult, VtaIntegrationError, VtaServiceConfig, auth, fallback_reason,
 };
 use crate::client::{
@@ -43,8 +43,8 @@ pub(super) async fn startup(
     let deadline = started + config.auth.timeout.unwrap_or(DEFAULT_STARTUP_TIMEOUT);
 
     // Read first: what is held decides what the release means.
-    let (held, readable) = match cache.load().await {
-        Ok(held) => (held, true),
+    let (mut held, unreadable) = match cache.load().await {
+        Ok(held) => (held, None),
         Err(e) => {
             tracing::error!(
                 context,
@@ -52,32 +52,46 @@ pub(super) async fn startup(
                 "The cached keys cannot be read. The VTA's release is used and not cached: it \
                  might lack a key that is only in the cache. Repair the cache, or empty it",
             );
-            (None, false)
+            (None, Some(e.to_string()))
         }
     };
 
     let question = SealedSecrets {
         context,
-        did: held.as_ref().map(|h| h.bundle.did.as_str()),
+        did: held
+            .as_ref()
+            .filter(|h| h.has_keys())
+            .map(|h| h.bundle.did.as_str()),
+    };
+    let by = ReleasedBy {
+        vta: config.auth.credential.vta_did.clone(),
+        context: context.to_string(),
     };
     let (live, release) = match auth::first_to_answer(config, &question).await {
         Ok(answer) => answer,
         Err(e) if keys_withdrawn(&e) => {
             // The VTA's proof was verified before this error was made.
-            if held.is_some() || !readable {
-                tracing::error!(
-                    context,
-                    "The VTA says that no key of this service's DID may be used. The cached keys \
-                     are destroyed",
-                );
-                destroy(cache, context).await;
-            }
-            return Err(VtaIntegrationError::KeysWithdrawn(context.to_string()));
+            let e = VtaIntegrationError::KeysWithdrawn {
+                context: context.to_string(),
+                cached: match unreadable {
+                    Some(why) => CachedKeys::Unchanged(why),
+                    None => withdraw(cache, held, &by).await,
+                },
+            };
+            tracing::error!(event = "vta_keys_withdrawn", context, "{e}");
+            return Err(e);
         }
         Err(e) => {
             let e = VtaIntegrationError::from(e);
             let reason = fallback_reason(&e, started, config);
-            return fall_back(held, e, reason, context);
+            let mut cache_error = None;
+            if let Some(held) = held.as_mut().filter(|h| h.has_keys()) {
+                // The document alone ends the use of a key it revokes.
+                let until = deadline.max(Instant::now() + CLOSE_BOUND);
+                let document = current_document(config, &held.bundle.did, until).await;
+                cache_error = follow_document(cache, held, document, context).await;
+            }
+            return fall_back(held, e, reason, context, cache_error);
         }
     };
     let client = live.close(Instant::now() + CLOSE_BOUND).await;
@@ -89,9 +103,9 @@ pub(super) async fn startup(
     let document = current_document(config, release.did(), until).await;
     let (mut result, reason) = install(
         cache,
-        context,
+        &by,
         held,
-        readable,
+        unreadable,
         &release,
         document,
         SystemTime::now(),
@@ -107,34 +121,54 @@ pub(super) async fn startup(
 /// (and whether that is surely the current one).
 async fn install(
     cache: &(impl SecretCache + ?Sized),
-    context: &str,
+    by: &ReleasedBy,
     mut held: Option<KeptSecrets>,
-    readable: bool,
+    unreadable: Option<String>,
     release: &ContextSecretsRelease,
     document: Result<(Value, bool), VtaError>,
     now: SystemTime,
 ) -> Result<(StartupResult, Option<FallbackReason>), VtaIntegrationError> {
+    let context = by.context.as_str();
+    if let Some(held) = &mut held
+        && held.released_by.as_ref().is_some_and(|before| before != by)
+    {
+        // Another VTA's or context's version says nothing about this one's.
+        held.bundle_version = None;
+    }
+    let mut revoked = false;
+    let mut cache_error = unreadable;
     let settled = match document {
         Ok((document, current)) => {
-            let changed = held
+            revoked = held
                 .as_mut()
                 .is_some_and(|held| end_revoked(held, &document));
             let settled = settle(held.as_ref(), release, &document, current, now);
             // A revoked key goes even when the release is not installed.
-            if changed
+            if revoked
                 && settled.is_err()
                 && let Some(held) = &held
             {
-                keep(cache, held).await;
+                cache_error = keep(cache, held, true).await;
             }
             settled
         }
         Err(e) => Err(e),
     };
-    let Settled { kept, incomplete } = match settled {
+    let Settled {
+        mut kept,
+        incomplete,
+    } = match settled {
         Ok(settled) => settled,
-        Err(e) => return fall_back(held, e.into(), FallbackReason::NotInstalled, context),
+        Err(e) => {
+            let reason = FallbackReason::NotInstalled;
+            return fall_back(held, e.into(), reason, context, cache_error);
+        }
     };
+    // Kept keys that this release does not carry are not known to be `by`'s.
+    let known = held.is_none_or(|held| held.released_by.as_ref() == Some(by) || !held.has_keys());
+    if known || kept.held().all(|key| release.carries(&key)) {
+        kept.released_by = Some(by.clone());
+    }
 
     if let Some(incomplete) = &incomplete {
         tracing::error!(
@@ -142,15 +176,14 @@ async fn install(
             context,
             missing = %incomplete.missing.join(", "),
             "{incomplete}. The service keeps these keys; start or refresh again later. If they \
-             are meant to be gone, empty the service's key cache",
+             are meant to be gone, remove them from the service's key cache",
         );
     }
-    if readable {
-        if kept.bundle.secrets.is_empty() && kept.set_aside.is_empty() {
-            destroy(cache, context).await;
-        } else {
-            keep(cache, &kept).await;
-        }
+    if cache_error.is_none() {
+        cache_error = match kept.has_keys() {
+            true => keep(cache, &kept, revoked).await,
+            false => destroy(cache, &kept).await,
+        };
     }
     if kept.bundle.secrets.is_empty() {
         return Err(VtaIntegrationError::EmptySecretsBundle(context.to_string()));
@@ -162,16 +195,13 @@ async fn install(
         bundle_version = release.bundle_version(),
         "Loaded fresh secrets from VTA",
     );
-    let (loaded, missing) = match incomplete {
-        None => (
-            Some(LoadedRelease {
-                bundle_version: release.bundle_version(),
-                bundle_digest: release.bundle_digest().to_string(),
-            }),
-            Vec::new(),
-        ),
-        Some(incomplete) => (None, incomplete.missing),
-    };
+    // While the cache could not be read or written, it may hold keys that this
+    // release ended.
+    let loaded = (incomplete.is_none() && cache_error.is_none()).then(|| LoadedRelease {
+        bundle_version: release.bundle_version(),
+        bundle_digest: release.bundle_digest().to_string(),
+    });
+    let missing = incomplete.map_or_else(Vec::new, |incomplete| incomplete.missing);
     Ok((
         StartupResult {
             did: kept.bundle.did.clone(),
@@ -179,6 +209,7 @@ async fn install(
             set_aside: kept.set_aside,
             missing,
             loaded,
+            cache_error,
             source: SecretSource::Vta,
             client: None,
         },
@@ -186,10 +217,85 @@ async fn install(
     ))
 }
 
-async fn keep(cache: &(impl SecretCache + ?Sized), kept: &KeptSecrets) {
-    if let Err(e) = cache.store(kept).await {
+/// Without a release: end the use of the held keys that `document` revokes, and
+/// why the cache could not be told, if so. A document that cannot be read
+/// changes nothing.
+async fn follow_document(
+    cache: &(impl SecretCache + ?Sized),
+    held: &mut KeptSecrets,
+    document: Result<(Value, bool), VtaError>,
+    context: &str,
+) -> Option<String> {
+    match document {
+        Ok((document, _)) if end_revoked(held, &document) => keep(cache, held, true).await,
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(
+                context,
+                error = %e,
+                "The VTA gave no keys, and it is not known whether the DID's document revokes a \
+                 cached one",
+            );
+            None
+        }
+    }
+}
+
+/// Store `kept`, or say why it could not be. `revoked`: the cache still has a
+/// key that is revoked.
+async fn keep(
+    cache: &(impl SecretCache + ?Sized),
+    kept: &KeptSecrets,
+    revoked: bool,
+) -> Option<String> {
+    let e = cache.store(kept).await.err()?.to_string();
+    if revoked {
+        tracing::error!(
+            error = %e,
+            "The cache could not be written: a revoked key is still in it. Remove it by hand",
+        );
+    } else {
         tracing::warn!("Failed to cache VTA secrets locally: {e}");
     }
+    Some(e)
+}
+
+/// Destroy every cached key, or say why that failed. What `kept` has given up
+/// is remembered.
+async fn destroy(cache: &(impl SecretCache + ?Sized), kept: &KeptSecrets) -> Option<String> {
+    let done = if kept.given_up.is_empty() {
+        cache.clear().await
+    } else {
+        let mut rest = KeptSecrets::from(DidSecretsBundle {
+            did: kept.bundle.did.clone(),
+            secrets: Vec::new(),
+        });
+        rest.given_up = kept.given_up.clone();
+        cache.store(&rest).await
+    };
+    let e = done.err()?.to_string();
+    tracing::error!(error = %e, "The cached keys could not be destroyed; remove them by hand");
+    Some(e)
+}
+
+/// `by` says that no key may be used. The keys it had released are destroyed;
+/// others are kept, unused, since the answer may be about another DID.
+async fn withdraw(
+    cache: &(impl SecretCache + ?Sized),
+    held: Option<KeptSecrets>,
+    by: &ReleasedBy,
+) -> CachedKeys {
+    let Some(mut held) = held.filter(KeptSecrets::has_keys) else {
+        return CachedKeys::None;
+    };
+    let (done, failed) = if held.released_by.as_ref() == Some(by) {
+        (CachedKeys::Destroyed, destroy(cache, &held).await)
+    } else {
+        held.halt();
+        let failed = cache.store(&held).await.err().map(|e| e.to_string());
+        (CachedKeys::KeptUnused, failed)
+    };
+    failed.map_or(done, CachedKeys::Unchanged)
 }
 
 /// Whether the VTA's proven answer is that the DID's keys are withdrawn.
@@ -206,36 +312,29 @@ fn keys_withdrawn(e: &VtaError) -> bool {
     }
 }
 
-async fn destroy(cache: &(impl SecretCache + ?Sized), context: &str) {
-    if let Err(e) = cache.clear().await {
-        tracing::error!(
-            context,
-            error = %e,
-            "The cached keys could not be destroyed; remove them by hand",
-        );
-    }
-}
-
-/// Go on with the keys held, or fail with `cause` when there are none.
+/// Go on with the keys held, or fail with `cause` when none may be used.
 fn fall_back(
     held: Option<KeptSecrets>,
     cause: VtaIntegrationError,
     reason: FallbackReason,
     context: &str,
+    cache_error: Option<String>,
 ) -> Result<(StartupResult, Option<FallbackReason>), VtaIntegrationError> {
     let Some(held) = held else {
         return Err(cause);
     };
+    if held.bundle.secrets.is_empty() {
+        tracing::error!(context, "None of the cached keys may be used");
+        return Err(cause);
+    }
     tracing::warn!(
         context,
         error = %cause,
         reason = ?reason,
         "No new keys from the VTA; starting on the cached ones",
     );
-    let result = StartupResult::from_cache(held);
-    if result.bundle.secrets.is_empty() {
-        return Err(VtaIntegrationError::EmptySecretsBundle(context.to_string()));
-    }
+    let mut result = StartupResult::from_cache(held);
+    result.cache_error = cache_error;
     Ok((result, Some(reason)))
 }
 
@@ -283,14 +382,15 @@ struct Settled {
 /// Stop the use of every held key that `document` marks `revoked`, whatever a
 /// release says of it. Whether there was one.
 ///
-/// The DID's own log proves the mark, and the key is destroyed. A `did:web`
-/// document proves nothing about who made it, so there the key is kept, unused.
+/// Where the DID's own log [proves](proves) the mark, the key is destroyed and
+/// never taken again. Elsewhere it is kept, unused.
 fn end_revoked(held: &mut KeptSecrets, document: &Value) -> bool {
     let did = held.bundle.did.clone();
     if document.get("id").and_then(Value::as_str) != Some(did.as_str()) {
         return false;
     }
-    let provable = !did.starts_with("did:web:");
+    let provable = proves(&did);
+    let mut given_up = Vec::new();
     let revoked = |entry: &SecretEntry| {
         let revoked = as_held(entry, ReleasedKeyState::Active).revoked_in(&did, document);
         if revoked {
@@ -307,22 +407,37 @@ fn end_revoked(held: &mut KeptSecrets, document: &Value) -> bool {
     let mut ended = Vec::new();
     held.bundle.secrets.retain(|entry| {
         let revoked = revoked(entry);
-        if revoked && !provable {
+        if revoked && provable {
+            given_up.extend(as_held(entry, ReleasedKeyState::Active).public());
+        } else if revoked {
             ended.push(SetAsideKey::new(entry.clone(), SetAside::Revoked));
         }
         changed |= revoked;
         !revoked
     });
     held.set_aside.retain_mut(|key| {
-        if key.why == SetAside::Revoked || !revoked(&key.entry) {
+        // One set aside for this already is not named again.
+        if key.why == SetAside::Revoked && !provable || !revoked(&key.entry) {
             return true;
         }
         changed = true;
         key.why = SetAside::Revoked;
+        if provable {
+            given_up.extend(as_held(&key.entry, ReleasedKeyState::Active).public());
+        }
         !provable
     });
     held.set_aside.extend(ended);
+    for public in given_up {
+        held.give_up(public);
+    }
     changed
+}
+
+/// Whether the method of `did` proves who made its document: its log is
+/// verified here, also when a cache server hands it over.
+fn proves(did: &str) -> bool {
+    did.starts_with("did:webvh:") || did.starts_with("did:scid:")
 }
 
 /// Bring `held` and `release` together (2.0 producer items 6 and 7, and "An
@@ -360,14 +475,31 @@ fn settle(
         })
         .unzip();
 
-    // A key marked revoked is never installed, whatever the VTA calls it.
-    let released: Vec<ReleasedKey<'_>> = release
-        .keys()
-        .filter(|key| {
-            entry_of(key)
-                .is_none_or(|entry| !as_held(&entry, key.state()).revoked_in(did, document))
-        })
-        .collect();
+    // A key marked revoked, now or before, is never installed, whatever the VTA
+    // calls it.
+    let mut kept = KeptSecrets::from(DidSecretsBundle {
+        did: did.to_string(),
+        secrets: Vec::new(),
+    });
+    kept.given_up = held.map_or_else(Vec::new, |h| h.given_up.clone());
+    let mut released: Vec<ReleasedKey<'_>> = Vec::new();
+    for key in release.keys() {
+        if let Some(entry) = entry_of(&key) {
+            let brought = as_held(&entry, key.state());
+            let (revoked, public) = (brought.revoked_in(did, document), brought.public());
+            if revoked || public.as_deref().is_some_and(|p| kept.gave_up(p)) {
+                tracing::warn!(
+                    key_id = %key.key_id(),
+                    "A key the VTA released is left out: the DID's document has marked it revoked",
+                );
+                if let Some(public) = public.filter(|_| revoked && proves(did)) {
+                    kept.give_up(public);
+                }
+                continue;
+            }
+        }
+        released.push(key);
+    }
     let active: Vec<SecretEntry> = released
         .iter()
         .filter(|k| matches!(k.state(), ReleasedKeyState::Active))
@@ -427,20 +559,13 @@ fn settle(
     }
     drop_ended(&mut set_aside, now);
 
-    Ok(Settled {
-        kept: KeptSecrets {
-            bundle: DidSecretsBundle {
-                did: did.to_string(),
-                secrets,
-            },
-            bundle_version: match incomplete {
-                None => Some(release.bundle_version()),
-                Some(_) => version,
-            },
-            set_aside,
-        },
-        incomplete,
-    })
+    kept.bundle.secrets = secrets;
+    kept.set_aside = set_aside;
+    kept.bundle_version = match incomplete {
+        None => Some(release.bundle_version()),
+        Some(_) => version,
+    };
+    Ok(Settled { kept, incomplete })
 }
 
 /// Destroy the retiring keys whose hold has passed.

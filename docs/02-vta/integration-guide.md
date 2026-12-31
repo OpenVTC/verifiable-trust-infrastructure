@@ -154,12 +154,34 @@ lacks:
 - `result.missing` names keys the release lacked although the document still
   lists them. They are kept. Alert on it (the log event is
   `vta_release_incomplete`) and start or refresh again later. An operator who
-  knows that they are meant to be gone empties the cache.
-- `VtaIntegrationError::KeysWithdrawn` means: stop operating as the DID. The
-  cache has been emptied.
+  knows that one is meant to be gone removes it from the cache with
+  `KeptSecrets::forget`; the other keys stay.
+- `result.cache_error` says why the cache could not be read or written. It may
+  then hold keys that the release ended, so `result.loaded` is `None`: send no
+  `adopted`.
+- A key that the document marks `revoked` is not used, also when the VTA cannot
+  be reached or refuses. For did:webvh and did:scid the DID's log proves the
+  mark: the key is destroyed, and its public key is remembered, so that neither
+  an older document nor a later release brings it back. For other methods the
+  key is kept and not used. When the document cannot be read either, the service
+  goes on with its cached keys, and a warning is logged.
+- `VtaIntegrationError::KeysWithdrawn` means: stop operating as the DID. Look at
+  `cached`. The cached keys were destroyed if this VTA had released them for this
+  context. Otherwise they are kept and not used until a release brings them
+  again, because a wrong context id gives the same error: **check the id first.**
+  Empty the cache if the service is meant to get another DID.
+  `CachedKeys::Unchanged` means that the cache could not be changed: remove the
+  keys by hand, or a later start without the VTA uses them.
 - `startup_with_reason` gives `FallbackReason::NotInstalled` when the VTA's keys
   were not taken, because they did not match the document, it could not be read,
   or the release is older than the one loaded.
+
+A document older than the one last seen is refused only while the process runs,
+not after a restart. A key once seen as revoked stays out all the same.
+
+`SecretCache::load` must return an error, and not `None`, for an entry it cannot
+read, and must return an entry however old it is: what is held is compared with
+the release.
 
 #### A service that serves its own DID document
 

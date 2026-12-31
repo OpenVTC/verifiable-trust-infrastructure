@@ -26,8 +26,9 @@ use vta_sdk::did_key::ed25519_multibase_pubkey;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::error::VtaError;
 use vta_sdk::integration::{
-    FallbackReason, KeptSecrets, KeyRelease, SecretCache, SecretSource, TransportPreference,
-    VtaIntegrationError, VtaServiceConfig, authenticate, startup, startup_with_reason,
+    CachedKeys, FallbackReason, KeptSecrets, KeyRelease, SecretCache, SecretSource,
+    TransportPreference, VtaIntegrationError, VtaServiceConfig, authenticate, startup,
+    startup_with_reason,
 };
 use vta_sdk::keys::KeyType;
 use vta_sdk::protocols::did_management::update::{RotateDidWebvhKeysBody, UpdateDidWebvhBody};
@@ -534,11 +535,18 @@ async fn a_service_lives_on_sealed_keys() {
 
     // The DID ends, and with it every key the service has.
     let client = authenticate(&s.config).await.expect("connects");
+    client.clear_context_did(CONTEXT).await.expect("cleared");
     client.delete_did_webvh(&did).await.expect("deleted");
     client.shutdown().await;
     let ended = startup(&s.config, &cache).await.map(|_| ()).unwrap_err();
     assert!(
-        matches!(ended, VtaIntegrationError::KeysWithdrawn(_)),
+        matches!(
+            ended,
+            VtaIntegrationError::KeysWithdrawn {
+                cached: CachedKeys::Destroyed,
+                ..
+            }
+        ),
         "{ended:?}"
     );
     assert!(kept().is_none(), "nothing is left to start on");

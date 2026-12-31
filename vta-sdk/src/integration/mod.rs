@@ -38,7 +38,7 @@ pub mod cache;
 mod sealed;
 
 pub use auth::authenticate;
-pub use cache::{KeptSecrets, SecretCache, SetAside, SetAsideKey};
+pub use cache::{GivenUp, KeptSecrets, ReleasedBy, SecretCache, SetAside, SetAsideKey, WhyGivenUp};
 
 #[cfg(feature = "session")]
 use crate::client::VtaClient;
@@ -155,8 +155,11 @@ pub enum KeyRelease {
     /// - A resolver that asks a cache server cannot show that a document is the
     ///   current one, so with one a release that lacks any held key is
     ///   incomplete.
+    /// - A key that the document marks `revoked` is not used, also when the VTA
+    ///   gives no answer. Where the DID's log proves the mark (did:webvh,
+    ///   did:scid) the key is destroyed and never taken again.
     /// - [`VtaIntegrationError::KeysWithdrawn`] ends the service's use of the
-    ///   DID and empties the cache.
+    ///   DID.
     ///
     /// The VTA must serve 2.0. `context-secrets-release` for the one context is
     /// enough to ask; a caller that is not the DID's holder of record gets the
@@ -472,13 +475,16 @@ pub struct StartupResult {
     pub set_aside: Vec<SetAsideKey>,
     /// The ids of the keys the VTA's release lacked although the DID's document
     /// still lists them. They are kept. Tell the operator, and ask again after
-    /// a delay; an operator who knows that they are meant to be gone empties
-    /// the cache.
+    /// a delay; an operator who knows that they are meant to be gone removes
+    /// them from the cache with [`KeptSecrets::forget`].
     pub missing: Vec<String>,
     /// The release that was loaded whole, for a service that answers
     /// `vta/contexts/secrets/adopted`. `None` with [`KeyRelease::UnsealedForSelfServedDid`], from
     /// the cache, and when anything is [`Self::missing`].
     pub loaded: Option<LoadedRelease>,
+    /// Why the cache could not be read or written, if so. What it holds may then
+    /// be older than these keys, and `loaded` is `None`.
+    pub cache_error: Option<String>,
     /// Where the secrets came from.
     pub source: SecretSource,
     /// The authenticated VTA client, if secrets were fetched live.
@@ -505,6 +511,7 @@ impl StartupResult {
             set_aside: kept.set_aside,
             missing: Vec::new(),
             loaded: None,
+            cache_error: None,
             source: SecretSource::Cache,
             client: None,
         }
@@ -538,13 +545,54 @@ pub enum VtaIntegrationError {
     /// The VTA's proven answer is that no key of the context's DID may be used:
     /// every key is withdrawn, or the DID is deactivated or no longer the
     /// context's ([`KeyRelease::Sealed`] only). The service must stop operating
-    /// as the DID. Its cache has been emptied; destroy any other copy.
-    KeysWithdrawn(String),
+    /// as the DID.
+    KeysWithdrawn {
+        /// The context asked for. Check that it is the service's.
+        context: String,
+        /// What became of the cached keys.
+        cached: CachedKeys,
+    },
     /// The local secret cache could not be read or written.
     CacheError(String),
     /// An error from the VTA SDK (authentication or secret fetch), with no
     /// cached secrets to fall back on.
     Vta(VtaError),
+}
+
+/// What became of the cached keys when the VTA withdrew a context's keys
+/// ([`VtaIntegrationError::KeysWithdrawn`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CachedKeys {
+    /// There were none.
+    None,
+    /// This VTA had released them for this context. Destroy any other copy.
+    Destroyed,
+    /// They may be of another context or VTA. They stay in the cache, and are
+    /// not used until a release brings them again.
+    KeptUnused,
+    /// The cache could not be read or changed, for this reason: **the keys may
+    /// still be in it, and a later start without the VTA would use them.**
+    /// Remove them by hand.
+    Unchanged(String),
+}
+
+impl std::fmt::Display for CachedKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => write!(f, "No keys were cached"),
+            Self::Destroyed => write!(f, "The cached keys were destroyed"),
+            Self::KeptUnused => write!(
+                f,
+                "The cached keys may be another context's: they are kept and not used"
+            ),
+            Self::Unchanged(why) => write!(
+                f,
+                "The cache could NOT be changed ({why}): keys may still be in it, remove them \
+                 by hand"
+            ),
+        }
+    }
 }
 
 impl std::fmt::Display for VtaIntegrationError {
@@ -560,10 +608,11 @@ impl std::fmt::Display for VtaIntegrationError {
                 "VTA context '{ctx}' returned zero secrets. \
                  Provision keys via the setup wizard or VTA admin tools."
             ),
-            Self::KeysWithdrawn(ctx) => write!(
+            Self::KeysWithdrawn { context, cached } => write!(
                 f,
-                "the VTA says that no key of context '{ctx}' may be used any more: \
-                 the service must stop operating as its DID"
+                "the VTA says that no key of context '{context}' may be used any more: \
+                 the service must stop operating as its DID. {cached}. If this is not the \
+                 service's context, correct the setting; the VTA can then release its keys again"
             ),
             Self::CacheError(e) => write!(f, "secret cache error: {e}"),
             Self::Vta(e) => write!(f, "VTA error: {e}"),
@@ -664,9 +713,10 @@ pub async fn startup_with_reason(
                 return Err(VtaIntegrationError::EmptySecretsBundle(context_id.clone()));
             }
             let kept = KeptSecrets::from(bundle);
-            if let Err(e) = cache.store(&kept).await {
+            let cache_error = cache.store(&kept).await.err().map(|e| {
                 tracing::warn!("Failed to cache VTA secrets locally: {e}");
-            }
+                e.to_string()
+            });
             let bundle = kept.bundle;
             tracing::info!(
                 context = context_id,
@@ -680,6 +730,7 @@ pub async fn startup_with_reason(
                     set_aside: Vec::new(),
                     missing: Vec::new(),
                     loaded: None,
+                    cache_error,
                     source: SecretSource::Vta,
                     client: Some(client),
                 },

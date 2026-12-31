@@ -109,6 +109,15 @@ fn kept_for(
             .iter()
             .map(|(k, why)| SetAsideKey::new(k.entry.clone(), *why))
             .collect(),
+        released_by: Some(by("ctx")),
+        given_up: Vec::new(),
+    }
+}
+
+fn by(context: &str) -> ReleasedBy {
+    ReleasedBy {
+        vta: "did:example:vta".into(),
+        context: context.into(),
     }
 }
 
@@ -294,11 +303,61 @@ fn a_revoked_key_is_never_used() {
     assert_eq!(in_use(&held), ["a"]);
     assert!(held.set_aside.is_empty(), "the DID's log proves it");
     assert!(!end_revoked(&mut held, &doc));
+    assert_eq!(held.given_up.len(), 1);
+    assert_eq!(held.given_up[0].public, b.public);
 
     // Nor is one installed that the VTA still calls active.
     let release = release(5, &[(&a, "active"), (&b, "active")]);
     let settled = settle(Some(&held), &release, &doc, true, NOW).unwrap();
     assert_eq!(in_use(&settled.kept), ["a"]);
+}
+
+/// Neither an older document nor another id brings it back, also after a
+/// restart.
+#[test]
+fn a_revoked_key_is_barred_for_good() {
+    let (a, b) = (signing("a", 1), signing("b", 2));
+    let mut doc = document(WEBVH, &[(&a, "authentication"), (&b, "authentication")]);
+    let unmarked = doc.clone();
+    revoke(&mut doc, 1);
+    let release = release(5, &[(&a, "active"), (&b, "active")]);
+    // Seen first in a release, or first in what is held.
+    let first = settle(None, &release, &doc, true, NOW).unwrap().kept;
+    let mut second = kept(Some(4), &[&a, &b], &[]);
+    end_revoked(&mut second, &doc);
+    for held in [first, second] {
+        let stored = serde_json::to_string(&held).unwrap();
+        assert!(!stored.contains(&b.entry.private_key_multibase));
+        assert!(stored.contains(&format!(r#"{{"public":"{}","why":"revoked"}}"#, b.public)));
+        let held: KeptSecrets = serde_json::from_str(&stored).unwrap();
+        let settled = settle(Some(&held), &release, &unmarked, true, NOW).unwrap();
+        assert_eq!(in_use(&settled.kept), ["a"]);
+        assert_eq!(settled.kept.given_up.len(), 1);
+
+        let renamed = signing("c", 2);
+        let doc = document(
+            WEBVH,
+            &[(&a, "authentication"), (&renamed, "authentication")],
+        );
+        let again = release_for(WEBVH, 6, &[(&a, "active"), (&renamed, "active")]);
+        let settled = settle(Some(&held), &again, &doc, true, NOW).unwrap();
+        assert_eq!(in_use(&settled.kept), ["a"]);
+    }
+}
+
+#[test]
+fn a_mark_counts_embedded_in_a_relationship_and_under_another_id() {
+    let (a, renamed) = (signing("a", 1), signing("z", 1));
+    let doc = json!({
+        "id": WEBVH,
+        "authentication": [{
+            "id": renamed.entry.key_id, "type": "Multikey", "controller": WEBVH,
+            "publicKeyMultibase": a.public, "revoked": "1969-12-31T00:00:00Z",
+        }],
+    });
+    let mut held = kept(Some(4), &[&a], &[]);
+    assert!(end_revoked(&mut held, &doc));
+    assert!(!held.has_keys());
 }
 
 /// Nobody can show who marked the key, so a `did:web` key is kept, unused,
@@ -313,6 +372,7 @@ fn a_did_web_key_marked_revoked_is_kept_and_not_used() {
     assert!(end_revoked(&mut held, &doc));
     assert_eq!(in_use(&held), ["a"]);
     assert_eq!(aside(&held), [("b", SetAside::Revoked)]);
+    assert!(held.given_up.is_empty(), "not barred for good");
     assert!(!held.set_aside[0].may_decrypt(NOW));
     assert!(!end_revoked(&mut held, &doc), "said once");
 
@@ -351,6 +411,7 @@ fn the_cache_reads_both_ways() {
 
 #[derive(Default)]
 struct Memory {
+    broken: bool,
     stored: Mutex<Option<KeptSecrets>>,
     cleared: Mutex<bool>,
 }
@@ -360,6 +421,9 @@ impl SecretCache for Memory {
         &self,
         secrets: &KeptSecrets,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.broken {
+            return Err("disk full".into());
+        }
         *self.stored.lock().unwrap() = Some(secrets.clone());
         Ok(())
     }
@@ -367,6 +431,9 @@ impl SecretCache for Memory {
         Ok(self.stored.lock().unwrap().clone())
     }
     async fn clear(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.broken {
+            return Err("disk full".into());
+        }
         *self.cleared.lock().unwrap() = true;
         *self.stored.lock().unwrap() = None;
         Ok(())
@@ -378,19 +445,34 @@ async fn a_whole_release_is_stored_and_named() {
     let a = signing("a", 1);
     let doc = document(WEBVH, &[(&a, "authentication")]);
     let release = release(5, &[(&a, "active")]);
-    for readable in [true, false] {
+    for unreadable in [None, Some("locked".to_string())] {
+        let readable = unreadable.is_none();
         let cache = Memory::default();
         let document = Ok((doc.clone(), true));
-        let (result, reason) = install(&cache, "ctx", None, readable, &release, document, NOW)
-            .await
-            .unwrap();
+        let (result, reason) = install(
+            &cache,
+            &by("ctx"),
+            None,
+            unreadable,
+            &release,
+            document,
+            NOW,
+        )
+        .await
+        .unwrap();
         assert_eq!((result.source, reason), (SecretSource::Vta, None));
-        let loaded = result.loaded.unwrap();
-        assert_eq!(loaded.bundle_version, 5);
-        assert_eq!(loaded.bundle_digest, release.bundle_digest());
         assert!(result.missing.is_empty());
-        // A cache that could not be read is left as it is.
-        assert_eq!(cache.stored.lock().unwrap().is_some(), readable);
+        let stored = cache.stored.lock().unwrap().clone();
+        if readable {
+            let loaded = result.loaded.unwrap();
+            assert_eq!(loaded.bundle_version, 5);
+            assert_eq!(loaded.bundle_digest, release.bundle_digest());
+            assert_eq!(stored.unwrap().released_by, Some(by("ctx")));
+        } else {
+            // It is left as it is, and may hold keys the release ended.
+            assert!(stored.is_none() && result.loaded.is_none());
+            assert_eq!(result.cache_error.as_deref(), Some("locked"));
+        }
     }
 }
 
@@ -401,9 +483,17 @@ async fn a_missing_key_is_reported_and_the_release_not_named() {
     let cache = Memory::default();
     let held = Some(kept(Some(4), &[&a, &b], &[]));
     let release = release(5, &[(&a, "active")]);
-    let (result, _) = install(&cache, "ctx", held, true, &release, Ok((doc, true)), NOW)
-        .await
-        .unwrap();
+    let (result, _) = install(
+        &cache,
+        &by("ctx"),
+        held,
+        None,
+        &release,
+        Ok((doc, true)),
+        NOW,
+    )
+    .await
+    .unwrap();
     assert_eq!(result.missing, [b.entry.key_id.as_str()]);
     assert!(result.loaded.is_none());
     assert_eq!(result.bundle.secrets.len(), 2);
@@ -418,7 +508,7 @@ async fn without_the_document_the_service_goes_on_with_what_it_holds() {
     let unread = || Err(VtaError::Protocol("no document".into()));
     let cache = Memory::default();
     let held = Some(kept(Some(4), &[&a], &[]));
-    let (result, reason) = install(&cache, "ctx", held, true, &release, unread(), NOW)
+    let (result, reason) = install(&cache, &by("ctx"), held, None, &release, unread(), NOW)
         .await
         .unwrap();
     assert_eq!(reason, Some(FallbackReason::NotInstalled));
@@ -426,7 +516,7 @@ async fn without_the_document_the_service_goes_on_with_what_it_holds() {
     assert_eq!(fragments(result.bundle.secrets.iter()), ["a"]);
     assert!(cache.stored.lock().unwrap().is_none(), "nothing changed");
 
-    let first = install(&cache, "ctx", None, true, &release, unread(), NOW).await;
+    let first = install(&cache, &by("ctx"), None, None, &release, unread(), NOW).await;
     assert!(matches!(first, Err(VtaIntegrationError::Vta(_))));
 }
 
@@ -439,7 +529,7 @@ async fn a_revoked_key_goes_though_the_release_is_not_installed() {
     let cache = Memory::default();
     let held = Some(kept(Some(6), &[&a, &b], &[]));
     let older = release(5, &[(&a, "active")]);
-    let (result, reason) = install(&cache, "ctx", held, true, &older, Ok((doc, true)), NOW)
+    let (result, reason) = install(&cache, &by("ctx"), held, None, &older, Ok((doc, true)), NOW)
         .await
         .unwrap();
     assert_eq!(reason, Some(FallbackReason::NotInstalled));
@@ -460,7 +550,7 @@ async fn an_empty_release_ends_what_the_document_no_longer_lists() {
         let cache = Memory::default();
         let held = Some(kept(Some(4), &[&a], &aside));
         let document = Ok((doc.clone(), true));
-        let ended = install(&cache, "ctx", held, true, &empty, document, NOW).await;
+        let ended = install(&cache, &by("ctx"), held, None, &empty, document, NOW).await;
         assert!(matches!(
             ended,
             Err(VtaIntegrationError::EmptySecretsBundle(_))
@@ -486,4 +576,170 @@ fn only_the_proven_withdrawal_ends_the_keys() {
     for other in [lost(), after(lost()), VtaError::Forbidden("no".into())] {
         assert!(!keys_withdrawn(&other), "{other}");
     }
+}
+
+/// The VTA refuses or cannot be reached, and the document alone ends a key.
+#[tokio::test]
+async fn a_key_revoked_in_the_document_goes_without_the_vta() {
+    let (a, b) = (signing("a", 1), signing("b", 2));
+    let mut doc = document(WEBVH, &[(&a, "authentication"), (&b, "authentication")]);
+    revoke(&mut doc, 1);
+    for broken in [false, true] {
+        let cache = Memory {
+            broken,
+            ..Memory::default()
+        };
+        let mut held = kept(Some(4), &[&a, &b], &[]);
+        let error = follow_document(&cache, &mut held, Ok((doc.clone(), true)), "ctx").await;
+        assert_eq!(error.is_some(), broken);
+        let refused = VtaIntegrationError::from(VtaError::Forbidden("no".into()));
+        let reason = FallbackReason::AuthDenied;
+        let (result, _) = fall_back(Some(held), refused, reason, "ctx", error).unwrap();
+        assert_eq!(fragments(result.bundle.secrets.iter()), ["a"]);
+        assert_eq!(result.cache_error.is_some(), broken);
+        let stored = cache.stored.lock().unwrap().clone();
+        assert_eq!(stored.is_some(), !broken);
+        assert!(stored.is_none_or(|stored| in_use(&stored) == ["a"]));
+    }
+
+    // Unread, it changes nothing.
+    let cache = Memory::default();
+    let mut held = kept(Some(4), &[&a, &b], &[]);
+    let unread = Err(VtaError::Protocol("no document".into()));
+    assert!(
+        follow_document(&cache, &mut held, unread, "ctx")
+            .await
+            .is_none()
+    );
+    assert_eq!(in_use(&held), ["a", "b"]);
+    assert!(cache.stored.lock().unwrap().is_none());
+
+    // With no key left, the cause is told.
+    let mut held = kept(Some(4), &[&b], &[]);
+    follow_document(&cache, &mut held, Ok((doc, true)), "ctx").await;
+    let refused = VtaIntegrationError::from(VtaError::Forbidden("no".into()));
+    let ended = fall_back(Some(held), refused, FallbackReason::AuthDenied, "ctx", None);
+    assert!(matches!(
+        ended,
+        Err(VtaIntegrationError::Vta(VtaError::Forbidden(_)))
+    ));
+}
+
+#[tokio::test]
+async fn a_withdrawal_destroys_only_what_it_is_about() {
+    let (a, r) = (signing("a", 1), signing("r", 2));
+    let held = || kept(Some(4), &[&a], &[(&r, hold_ends(60))]);
+
+    let cache = Memory::default();
+    assert_eq!(withdraw(&cache, None, &by("ctx")).await, CachedKeys::None);
+    let done = withdraw(&cache, Some(held()), &by("ctx")).await;
+    assert_eq!(done, CachedKeys::Destroyed);
+    assert!(*cache.cleared.lock().unwrap());
+
+    // What was given up is remembered.
+    let mut before = held();
+    before.give_up("z6MkGone".into());
+    withdraw(&cache, Some(before), &by("ctx")).await;
+    let stored = cache.stored.lock().unwrap().clone().unwrap();
+    assert!(!stored.has_keys() && stored.gave_up("z6MkGone"));
+
+    // Another context's keys, or whose is not known, are kept and not used.
+    let mut unknown = held();
+    unknown.released_by = None;
+    for (held, asked) in [(held(), "other"), (unknown, "ctx")] {
+        let done = withdraw(&cache, Some(held), &by(asked)).await;
+        assert_eq!(done, CachedKeys::KeptUnused);
+        let stored = cache.stored.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            aside(&stored),
+            [("r", SetAside::Halted), ("a", SetAside::Halted)]
+        );
+        assert!(stored.set_aside.iter().all(|k| !k.may_decrypt(NOW)));
+        let lost = VtaIntegrationError::from(VtaError::DidcommTransport("lost".into()));
+        let later = fall_back(
+            Some(stored.clone()),
+            lost,
+            FallbackReason::Unreachable,
+            "ctx",
+            None,
+        );
+        assert!(later.is_err(), "nor at a later start without the VTA");
+
+        // The same version, released again, brings the key back.
+        let doc = document(WEBVH, &[(&a, "authentication")]);
+        let again = release(4, &[(&a, "active")]);
+        let settled = settle(Some(&stored), &again, &doc, true, NOW).unwrap();
+        assert_eq!(in_use(&settled.kept), ["a"]);
+        assert_eq!(aside(&settled.kept), [("r", SetAside::Halted)]);
+    }
+
+    let broken = Memory {
+        broken: true,
+        ..Memory::default()
+    };
+    for asked in ["ctx", "other"] {
+        let done = withdraw(&broken, Some(held()), &by(asked)).await;
+        assert_eq!(done, CachedKeys::Unchanged("disk full".into()));
+        assert!(done.to_string().contains("disk full"));
+    }
+}
+
+/// Keys of two contexts are nobody's to withdraw, and a version counts only
+/// against its own context's.
+#[tokio::test]
+async fn keys_are_known_by_who_released_them() {
+    let (a, b) = (signing("a", 1), signing("b", 2));
+    let doc = document(WEBVH, &[(&a, "authentication"), (&b, "assertionMethod")]);
+    for (brought, whose) in [
+        (vec![(&a, "active")], None),
+        (vec![(&a, "active"), (&b, "active")], Some(by("other"))),
+    ] {
+        let cache = Memory::default();
+        let held = Some(kept(Some(9), &[&a, &b], &[]));
+        let lower = release(5, &brought);
+        let document = Ok((doc.clone(), true));
+        let (result, reason) = install(&cache, &by("other"), held, None, &lower, document, NOW)
+            .await
+            .unwrap();
+        assert_eq!(reason, None);
+        assert_eq!(result.bundle.secrets.len(), 2);
+        let stored = cache.stored.lock().unwrap().clone().unwrap();
+        assert_eq!(stored.released_by, whose);
+    }
+}
+
+#[tokio::test]
+async fn a_release_that_could_not_be_stored_is_not_named_as_loaded() {
+    let a = signing("a", 1);
+    let doc = document(WEBVH, &[(&a, "authentication")]);
+    let cache = Memory {
+        broken: true,
+        ..Memory::default()
+    };
+    let release = release(5, &[(&a, "active")]);
+    let (result, _) = install(
+        &cache,
+        &by("ctx"),
+        None,
+        None,
+        &release,
+        Ok((doc, true)),
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert!(result.loaded.is_none());
+    assert_eq!(result.cache_error.as_deref(), Some("disk full"));
+}
+
+/// An operator confirms one missing key without emptying the cache.
+#[test]
+fn one_key_can_be_forgotten() {
+    let (a, b, r) = (signing("a", 1), signing("b", 2), signing("r", 3));
+    let mut held = kept(Some(4), &[&a, &b], &[(&r, hold_ends(60))]);
+    assert!(held.forget(&b.entry.key_id));
+    assert!(!held.forget(&b.entry.key_id));
+    assert_eq!(in_use(&held), ["a"]);
+    assert_eq!(aside(&held), [("r", hold_ends(60))]);
+    assert_eq!(held.bundle_version, Some(4));
 }

@@ -469,6 +469,12 @@ impl HeldKey<'_> {
         key_pair(&wire_name(self.key_type), self.private_key_multibase)
     }
 
+    /// The public key, multibase. `None` when the private one cannot be read.
+    #[cfg(feature = "integration")]
+    pub(crate) fn public(&self) -> Option<String> {
+        self.key_pair().ok()?.get_public_keymultibase().ok()
+    }
+
     /// Whether `method` is this very key: its id, and its public key. A method
     /// or a private key that cannot be read counts by its id alone: listed, the
     /// key is not withdrawn, and marked `revoked`, it is not used.
@@ -513,14 +519,29 @@ impl HeldKey<'_> {
             .collect()
     }
 
-    /// Whether `document` marks this very key `revoked`.
+    /// Whether `document` marks this key `revoked`, in `verificationMethod` or
+    /// embedded in a verification relationship. The key is known by its public
+    /// key, under any id; where that cannot be compared, by its id.
     pub(crate) fn revoked_in(&self, did: &str, document: &serde_json::Value) -> bool {
-        document
-            .get("verificationMethod")
-            .and_then(serde_json::Value::as_array)
+        let pair = self.key_pair();
+        let names_it = |method: &serde_json::Value| {
+            let id = method.get("id").and_then(serde_json::Value::as_str);
+            id.is_some_and(|id| names(did, id, self.key_id))
+        };
+        RELATIONSHIPS
             .into_iter()
+            .chain(["verificationMethod"])
+            .filter_map(|list| document.get(list)?.as_array())
             .flatten()
-            .any(|method| marked_revoked(method) && self.is(did, method))
+            .filter(|method| marked_revoked(method))
+            .any(|method| match &pair {
+                Ok(pair) => match method_carries(method, pair) {
+                    Carries::Yes => true,
+                    Carries::Another(_) => false,
+                    Carries::Unreadable(_) => names_it(method),
+                },
+                Err(_) => names_it(method),
+            })
     }
 }
 
