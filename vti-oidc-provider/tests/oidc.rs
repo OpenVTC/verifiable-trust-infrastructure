@@ -3304,6 +3304,10 @@ async fn a_form_post_refused_on_its_origin_logs_a_warning_without_secrets() {
             .with_max_level(tracing::Level::WARN)
             .finish(),
     );
+    // With one subscriber alive, `tracing` takes a callsite's interest from the thread that
+    // reaches it first: a parallel test without one would switch the warning off for this
+    // one too. A second keeps `tracing` asking every live subscriber instead.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
     let op = op();
     let mut br = Browser::default();
     let alice = op.h.alice.clone();
