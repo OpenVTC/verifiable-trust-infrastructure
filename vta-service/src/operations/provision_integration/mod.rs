@@ -3090,6 +3090,119 @@ mod tests {
         assert_eq!(admin.purposes, listed);
     }
 
+    /// Give `state`'s VTA a key-role did:webs identity, its keys in custody.
+    async fn own_key_role_identity(state: &crate::server::AppState) {
+        use crate::operations::did_webs::{OwnWebsIdentity, WebsDeps, create_own_identity};
+        let mut config = state.config.read().await.clone();
+        config.dids.webs_enabled = true;
+        config.vta_did = None;
+        let resolver = state.did_resolver.as_ref().expect("a resolver");
+        let mut webs = WebsDeps::from_app_state(state, &config, resolver);
+        webs.acl_ks = None;
+        let created = create_own_identity(
+            &webs,
+            OwnWebsIdentity::new(
+                "did:webvh:QmHost:host.example",
+                "did.example.com",
+                "cli:setup",
+            ),
+            "setup",
+        )
+        .await
+        .expect("the VTA's own did:webs");
+        let ids = crate::self_keys::self_keys(&created.did, None, Some(&state.webs_ks)).await;
+        assert_ne!(ids.signing, ids.authentication, "key roles");
+        state.config.write().await.vta_did = Some(created.did);
+    }
+
+    /// The same at a VTA whose own DID has key roles, with a setup key marked for
+    /// hand-off and with one that is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_setup_key_is_given_its_bundle_by_a_key_role_vta() {
+        use crate::acl::{AclEntry, Role, get_acl_entry, store_acl_entry};
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        const CONTEXT: &str = "ctx1";
+        let rotation = signed_admin_rotation_request("vta-admin", CONTEXT).await;
+        let holder = rotation.holder().to_string();
+        let integration = BootstrapAsk::TemplateBootstrap(TemplateBootstrapAsk {
+            context_hint: Some(CONTEXT.into()),
+            template: DidTemplateRef {
+                name: "didcomm-mediator".into(),
+                vars: mediator_template_vars(),
+            },
+            admin_template: Some(DidTemplateRef {
+                name: "vta-admin".into(),
+                vars: BTreeMap::new(),
+            }),
+            note: None,
+        });
+        let ttl = chrono::Duration::minutes(10);
+        let integration = vta_sdk::provision_integration::BootstrapRequest::sign(
+            &[7u8; 32],
+            &holder,
+            [1u8; 16],
+            ttl,
+            None,
+            integration,
+        )
+        .await
+        .unwrap()
+        .verify()
+        .unwrap();
+        let now = vti_common::auth::session::now_epoch();
+        let plain = AclEntry::new(&holder, Role::Admin, "test");
+        let marked = plain
+            .clone()
+            .with_expires_at(Some(now + 3600))
+            .with_handoff(Some(crate::acl::HandOff {
+                granted_by: "did:key:zRoot".into(),
+                granted_at: now,
+                bound: crate::acl::HandOffBound {
+                    role: Role::Admin,
+                    allowed_contexts: vec![],
+                    capabilities: vec![],
+                    approve_scope: Default::default(),
+                    allowed_keys: None,
+                    expires_at: None,
+                },
+            }));
+        for entry in [plain, marked] {
+            for request in [&rotation, &integration] {
+                let (_, ctx) = crate::test_support::build_provisionable_test_app().await;
+                let state = &ctx.state;
+                own_key_role_identity(state).await;
+                store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+                let auth = crate::messaging::auth::auth_from_did(
+                    &holder,
+                    &state.acl_ks,
+                    &state.sessions_ks,
+                )
+                .await
+                .unwrap();
+                let deps = ProvisionIntegrationDeps::from(state);
+                let asked = provision_integration(
+                    &deps,
+                    &auth,
+                    ProvisionIntegrationParams {
+                        request: request.clone(),
+                        context: CONTEXT.into(),
+                        admin_scope: AdminScope::Context,
+                        assertion_mode: AssertionMode::PinnedOnly,
+                        vc_validity: None,
+                    },
+                );
+                let given = with_dispatch(state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+                    .await
+                    .expect("the holder is given its bundle");
+                assert!(!given.armored.is_empty());
+                let mine = get_acl_entry(&state.acl_ks, &holder).await.unwrap();
+                assert!(mine.is_none(), "its entry went to the new administrator");
+                let admin = get_acl_entry(&state.acl_ks, &given.summary.admin_did).await;
+                assert!(admin.unwrap().is_some());
+            }
+        }
+    }
+
     /// The bootstrap holder's own request replaces its entry: it is asked about
     /// before that, and is given what was made for it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
