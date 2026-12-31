@@ -2673,6 +2673,13 @@ mod tests {
                 "{set}"
             );
         }
+        // One of the wrong length counts too: its proof is asked for, and none
+        // can verify.
+        let short = json!({ "kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA" });
+        assert_eq!(
+            ml_dsa_methods_of(json!({ "publicKeyJwk": short })).unwrap(),
+            ["did:web:issuer.example#pq"]
+        );
         let x = "Xx4_L89E6RsyvDTzN9wuN3cDwgifPkXMgFJv_HMIxdk";
         for other in [
             json!({ "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519", "x": x } }),
@@ -2696,7 +2703,6 @@ mod tests {
         for key in [
             json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-87" } }),
             json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-99", "pub": "AAAA" } }),
-            json!({ "publicKeyJwk": { "kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA" } }),
             json!({ "publicKeyJwk": { "alg": "ML-DSA-87", "pub": "AAAA" } }),
             json!({ "publicKeyJwk": { "kty": "akp", "alg": "ML-DSA-87", "pub": "AAAA" } }),
             json!({ "type": "Multikey" }),
