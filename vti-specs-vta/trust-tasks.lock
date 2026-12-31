@@ -639,6 +639,12 @@ type_uri = "https://trusttasks.org/spec/vta/dids/attest/0.1"
 digest = "sha256:5a1383e285b12f525b7f470ea80c22130fa84a1dbc184264f120fee468c68ae8"
 
 [[task]]
+slug = "vta/dids/attest"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/dids/attest/0.2"
+digest = "sha256:98e97ce460b925a69844e7706cf979a4a581b2d5db2e6a0e2e44d1f89efab2d2"
+
+[[task]]
 slug = "vta/dids/changes/abort"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/changes/abort/0.1"
@@ -1536,25 +1542,25 @@ digest = "sha256:6c862241b81c99f236f9e248e3ab664751195abd0e91e74fa4a975f3fc43be4
 slug = "vta/pcs/vote-encrypted"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.3"
-digest = "sha256:8059edb3e07ae9dec8cfe5cbcff94e65859e5b939fecedf71318fd3e83cf2b0d"
+digest = "sha256:d33ae12febb845a6194b7f5bc6682320df030932f32fa0585dbcbffe0eb4141d"
 
 [[task]]
 slug = "vta/pcs/vote-encrypted"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.4"
-digest = "sha256:d239ee2e90ba8bc9af26a535f360f2f45311bdb5990bfb2477412635f80c638b"
+digest = "sha256:e8bb4e2bd877298f80c3b7cc5eb499f63dd8f15718b8b732c0f1e42f831b5b2d"
 
 [[task]]
 slug = "vta/pcs/vote-encrypted"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.5"
-digest = "sha256:ed5a7f1fd9a161521744bf487d8bf69188784b612500554f9f91130c57fba507"
+digest = "sha256:8c53b8b1a384d9c4c187b7b2d79602cbab38ff4e40fa7cd2066635b2ee194baf"
 
 [[task]]
 slug = "vta/pcs/vote-encrypted"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.6"
-digest = "sha256:c2f563a34cca0f190af3469b8166d813c0b102eafdb40eb3f6475e21f70225f2"
+digest = "sha256:2e3c8ba28c6c290c2b5ef91ca03707b5f6e7e00ac18b94a3c84d6528de6f0668"
 
 [[task]]
 slug = "vta/pcs/voter/accept"

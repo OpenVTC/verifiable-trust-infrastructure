@@ -255,7 +255,9 @@ keep it only if that DID is another of your own identifiers. See
 `provision_transport = "tsp" | "didcomm" | "rest"` forces the transport setup
 provisions over; the interactive wizard asks the same when the VTA advertises
 more than one. Omitted, the runner picks TSP > DIDComm > REST and moves on only
-when a transport fails to *connect*. Once the VTA has acted on the request a lost
+when a transport fails to *connect*. A forced transport is the only one tried:
+where the VTA's DID document does not advertise it, setup fails before anything
+is sent, and the setup DID's grant is unspent. Once the VTA has acted on the request a lost
 reply is final: the setup DID's entry has been rotated away, and the VTA holds an
 admin entry whose key was only in that reply. Re-grant the setup DID, delete that
 entry (`pnm acl list --context <context>` shows it), and force a transport the

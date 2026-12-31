@@ -86,7 +86,11 @@ pub(crate) async fn update_member_inner(
 ) -> Result<MemberEnvelope, TaskError> {
     vti_common::identifier::validate_did("did", did)?;
     let role: Option<VtcRole> = crate::wire::read_opt("role", req.role.as_ref())?;
-    let label: Option<String> = req.label.clone().flatten().map(String::from);
+    // `null` clears the label, as an empty one does; absent leaves it alone.
+    let label: Option<String> = req
+        .label
+        .clone()
+        .map(|label| label.map(String::from).unwrap_or_default());
     let publish_consent = req.publish_consent;
     let departure_preference: Option<Disposition> =
         crate::wire::read_opt("departurePreference", req.departure_preference.as_ref())?;

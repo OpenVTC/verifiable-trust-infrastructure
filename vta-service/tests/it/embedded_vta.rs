@@ -107,6 +107,108 @@ async fn an_embedded_vta_serves_its_owner_and_restarts_in_process() {
     }
 }
 
+/// The service as the `vta` binary runs it (or, with a `shutdown` token, as an
+/// embedding application does), over a store that is then poisoned: its tables'
+/// directory goes away and the next flush fails.
+async fn run_until_poisoned(
+    root: &std::path::Path,
+    shutdown: Option<tokio_util::sync::CancellationToken>,
+) -> tokio::task::JoinHandle<Result<(), vta_service::error::AppError>> {
+    use std::time::{Duration, Instant};
+    use vta_service::server::{RunOptions, run_with_poison_exit};
+
+    let (admin, _, _) = vta_sdk::did_key::generate_did_key().expect("admin did:key");
+    let mut config = set_up(root, &admin).await;
+    config.fjall.write_buffer = Some(1024 * 1024);
+    let data = config.store.data_dir.clone();
+    let store = vta_service::store::Store::open_with(&config.store, &config.fjall)
+        .expect("open the store")
+        .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
+    let seeds: std::sync::Arc<dyn vta_service::keys::seed_store::SeedStore> = std::sync::Arc::from(
+        vta_service::keys::seed_store::create_seed_store(&config).expect("seed store"),
+    );
+    let key = vta_service::hardened_bootstrap::load_boot_secrets(&config, &*seeds, &store)
+        .await
+        .expect("boot secrets")
+        .storage_key;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let livez = format!("http://{}/livez", listener.local_addr().unwrap());
+
+    let vta = tokio::spawn(run_with_poison_exit(
+        config,
+        store.clone(),
+        seeds,
+        Some(key),
+        None,
+        RunOptions {
+            shutdown,
+            rest_listener: Some(listener),
+            ..RunOptions::default()
+        },
+        vti_common::health::PoisonExit {
+            check_every: Duration::from_millis(50),
+            grace: Duration::from_secs(1),
+            // Never within the test: it would end the test runner.
+            shutdown_limit: Duration::from_secs(3600),
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !reqwest::get(&livez).await.is_ok_and(|r| r.status() == 200) {
+        assert!(!vta.is_finished(), "the VTA did not start");
+        assert!(Instant::now() < deadline, "no answer on /livez");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let writes = store
+        .keyspace(vta_service::keyspaces::SESSIONS)
+        .expect("keyspace");
+    std::fs::remove_dir_all(&data).expect("remove the data directory");
+    for n in 0..4_096u32 {
+        if writes
+            .insert_raw(format!("session:fill-{n}").into_bytes(), vec![7u8; 1024])
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !writes
+        .probe()
+        .await
+        .is_err_and(|e| e.to_string().to_lowercase().contains("poisoned"))
+    {
+        assert!(Instant::now() < deadline, "the store never poisoned");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    vta
+}
+
+/// `main` exits 1 on this error, and the supervisor starts the VTA again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vta_with_a_poisoned_store_stops_with_an_error() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let vta = run_until_poisoned(root.path(), None).await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(60), vta)
+        .await
+        .expect("the VTA did not stop")
+        .expect("join");
+    let err = ended.expect_err("a poisoned store is not a clean stop");
+    assert!(err.to_string().contains("poisoned"), "{err}");
+}
+
+/// Nothing restarts an embedded VTA, so it stays up for its host to stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedded_vta_with_a_poisoned_store_waits_for_its_host() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let vta = run_until_poisoned(root.path(), Some(shutdown.clone())).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(!vta.is_finished(), "it stopped by itself");
+    shutdown.cancel();
+    vta.await.expect("join").expect("an ordinary stop");
+}
+
 /// An embedded VTA exports a backup of itself in-process — the first step of a
 /// move to a hosted VTA — and the backup decrypts to the same identity.
 #[tokio::test(flavor = "multi_thread")]

@@ -232,7 +232,7 @@ pub(super) async fn handle_keys_rotate(
         }
         Ok(KeyRoleRotate::WaitingForHolder(response)) => {
             // Told at once; the sweep of the push engine is behind it.
-            super::held_changes::send_due(state).await;
+            super::held_changes::send_due_soon(state).await;
             match conform(&doc, response) {
                 Ok(r) => success_response(&doc, r),
                 Err(r) => r,

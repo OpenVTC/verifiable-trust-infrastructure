@@ -124,8 +124,13 @@ are no defaults:
 ```
 
 The route refuses requirements no applicant could satisfy (`minStatements: 0`,
+`minStatements` above 32, the most credentials one application may carry, or
+above 64 with hidden vetting on, the most statements one proof may carry,
 a method floor on a method you do not accept, a month-based duration) and a
-`statementType` that is not registered.
+`statementType` that is not registered. A criterion stored before that limit is
+kept; the console says so where you edit it, and `vtc status` names it, while the
+VTC is stopped. Hidden vetting cannot be turned off for a criterion that asks for
+more than 32: lower the number first.
 
 What documentation a vetter accepts is **the vetter's decision**. Set
 `acceptedDocumentClasses` only if the community needs a floor; a

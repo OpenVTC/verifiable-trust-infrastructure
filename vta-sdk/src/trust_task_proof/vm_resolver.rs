@@ -469,127 +469,27 @@ pub(crate) fn key_of(
 /// `get_public_key_bytes` cannot answer this — it decodes the multikey and
 /// returns the payload, dropping the prefix that names the algorithm — so the
 /// multibase string is read directly.
+///
+/// The reading itself is [`method_key_type`](super::method_key::method_key_type).
+/// Here a well-formed key of a type this build does not implement is refused as
+/// an unreadable one is: neither verifies anything.
 pub(crate) fn declared_key_type(
     entry: &affinidi_did_common::verification_method::VerificationMethod,
     _vm: &str,
 ) -> Result<KeyType, DataIntegrityError> {
-    let Some(multibase) = entry
-        .property_set
-        .get("publicKeyMultibase")
-        .and_then(|v| v.as_str())
-    else {
-        return jwk_key_type(entry);
-    };
-
-    let (_base, bytes) = multibase::decode(multibase).map_err(|e| {
-        DataIntegrityError::Resolver(format!(
-            "the verificationMethod's public key is not valid multibase: {e}"
-        ))
-    })?;
-
-    // Matched against this workspace's own codec table rather than a second
-    // copy of the prefixes. `multicodec_public()` is the one place these bytes
-    // are written down, and `affinidi-tdk-rs#798` pins it against a named
-    // revision of the multicodec registry — so a prefix that is wrong here is
-    // wrong in exactly one place, and a test already says so.
-    for candidate in [
-        crate::keys::KeyType::Ed25519,
-        crate::keys::KeyType::X25519,
-        crate::keys::KeyType::P256,
-        crate::keys::KeyType::MlDsa44,
-        crate::keys::KeyType::MlDsa65,
-        crate::keys::KeyType::MlDsa87,
-        crate::keys::KeyType::MlKem1024,
-        crate::keys::KeyType::MlKem768X25519,
-    ] {
-        let prefix = candidate.multicodec_public();
-        if !prefix.is_empty() && bytes.starts_with(prefix) {
-            return Ok(match candidate {
-                crate::keys::KeyType::Ed25519 => KeyType::Ed25519,
-                crate::keys::KeyType::X25519 => KeyType::X25519,
-                crate::keys::KeyType::P256 => KeyType::P256,
-                crate::keys::KeyType::MlDsa44 => KeyType::MlDsa44,
-                crate::keys::KeyType::MlDsa65 => KeyType::MlDsa65,
-                crate::keys::KeyType::MlDsa87 => KeyType::MlDsa87,
-                // Classified so the verifier refuses it as a key that cannot sign.
-                crate::keys::KeyType::MlKem1024 => KeyType::MlKem1024,
-                // Likewise: a TSP KEM key encapsulates and never signs.
-                crate::keys::KeyType::MlKem768X25519 => KeyType::MlKem768X25519,
-                // No wildcard: `#[non_exhaustive]` binds other crates, not the
-                // one that defines the type, and this module is inside it. So
-                // adding a `KeyType` variant breaks this match on purpose —
-                // whoever adds a key type is made to say how a verifier should
-                // read it, rather than having it silently fall to a default.
-                //
-                // No multicodec, so never read by prefix and unreachable here;
-                // refuse rather than invent a verifier type.
-                crate::keys::KeyType::MlKem1024P384 => {
-                    return Err(DataIntegrityError::Resolver(
-                        "mlkem1024p384 is a key-agreement key and cannot sign".to_string(),
-                    ));
-                }
-            });
-        }
-    }
-
-    // secp256k1 (`secp256k1-pub`, 0xe7) is verified but never minted here, so
-    // it has no entry in the local `KeyType` table above; its registry prefix
-    // is named here instead. ES256K SD-JWT-VC issuers and holders use it
-    // (#1988).
-    if bytes.starts_with(&[0xe7, 0x01]) {
-        return Ok(KeyType::Secp256k1);
-    }
-
-    // Named rather than silently defaulted. A verifier that cannot check a
-    // suite must say so, because the operator's next step is to publish a key
-    // this build understands — and "signature did not verify" does not lead
-    // there.
-    Err(DataIntegrityError::Resolver(
-        "the verificationMethod carries a key whose multicodec prefix this build does not \
-         recognise, so its signature suite cannot be determined"
-            .to_string(),
-    ))
-}
-
-/// The key type of a method published as a `publicKeyJwk` — the form swiyu
-/// and EUDI issuers' DID documents use for P-256 keys (#1988).
-///
-/// Recognises the classical curves — Ed25519, X25519, P-256 and secp256k1 —
-/// and an RFC 9964 `AKP` key, whose `alg` (`ML-DSA-44`, `-65`, `-87`) names
-/// its parameter set, so an ML-DSA key may be published as a JWK as well as a
-/// Multikey. Anything else is refused by name.
-fn jwk_key_type(
-    entry: &affinidi_did_common::verification_method::VerificationMethod,
-) -> Result<KeyType, DataIntegrityError> {
-    let jwk = entry.property_set.get("publicKeyJwk").ok_or_else(|| {
-        DataIntegrityError::Resolver(
-            "the verificationMethod has neither `publicKeyMultibase` nor `publicKeyJwk`, so \
-             its algorithm cannot be read"
-                .to_string(),
-        )
-    })?;
-    let jwk: affinidi_crypto::JWK = serde_json::from_value(jwk.clone()).map_err(|e| {
-        DataIntegrityError::Resolver(format!(
-            "the verificationMethod's publicKeyJwk is malformed: {e}"
-        ))
-    })?;
-    match jwk.key_type() {
-        affinidi_crypto::KeyType::Ed25519 => Ok(KeyType::Ed25519),
-        affinidi_crypto::KeyType::X25519 => Ok(KeyType::X25519),
-        affinidi_crypto::KeyType::P256 => Ok(KeyType::P256),
-        affinidi_crypto::KeyType::Secp256k1 => Ok(KeyType::Secp256k1),
-        // An RFC 9964 AKP key: `alg` names the parameter set, so it fixes the
-        // cryptosuite as a Multikey's prefix does. That `pub` has that set's
-        // length, and that the JWK carries no `priv`, is checked when the key
-        // is decoded.
-        affinidi_crypto::KeyType::MlDsa44 => Ok(KeyType::MlDsa44),
-        affinidi_crypto::KeyType::MlDsa65 => Ok(KeyType::MlDsa65),
-        affinidi_crypto::KeyType::MlDsa87 => Ok(KeyType::MlDsa87),
-        _ => Err(DataIntegrityError::Resolver(
-            "the verificationMethod's publicKeyJwk is a key type this build does not verify \
-             (Ed25519, X25519, P-256, secp256k1 and AKP ML-DSA-44/65/87 are)"
-                .to_string(),
-        )),
+    use super::method_key::{MethodKeyType, method_key_type};
+    match method_key_type(entry) {
+        Ok(MethodKeyType::Known(key_type)) => Ok(key_type),
+        // Named rather than silently defaulted. A verifier that cannot check a
+        // suite must say so, because the operator's next step is to publish a
+        // key this build understands — and "signature did not verify" does not
+        // lead there.
+        Ok(MethodKeyType::Unknown(what)) => Err(DataIntegrityError::Resolver(format!(
+            "the verificationMethod carries {what}, which this build does not recognise, so its \
+             signature suite cannot be determined (Ed25519, X25519, P-256, secp256k1 and \
+             ML-DSA-44/65/87 are recognised)"
+        ))),
+        Err(unreadable) => Err(DataIntegrityError::Resolver(unreadable.reason)),
     }
 }
 
@@ -633,7 +533,7 @@ impl PurposeVmResolver for TrustTaskVmResolver {
         let Some(doc) = self.signer_document(did).await? else {
             return Ok(Vec::new());
         };
-        Ok(super::purpose::published_key_types(&doc, did, purpose))
+        super::purpose::read_published_key_types(&doc, did, purpose)
     }
 }
 

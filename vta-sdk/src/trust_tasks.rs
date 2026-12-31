@@ -771,6 +771,14 @@ pub const TASK_VTA_DIDS_ATTEST_0_1: &str = spec_uri!(
     "https://trusttasks.org/spec/vta/dids/attest/0.1"
 );
 
+/// `spec/vta/dids/attest/0.2` — 0.1 with a `did` of up to 8,192 characters and
+/// a `verificationMethod` of up to 16,384. Every 0.1 document is a 0.2 one.
+pub const TASK_VTA_DIDS_ATTEST_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::attest::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/attest/0.2"
+);
+
 /// `spec/vta/dids/update/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
 #[allow(deprecated)] // superseded by update 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
@@ -4527,6 +4535,7 @@ pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_5: &str = spec_uri!(
 
 /// `vta/pcs/vote-encrypted/0.6` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_5`] over the voting/_shared/0.5
 /// manifest or its projection.
+#[allow(deprecated)] // superseded by vta/pcs/vote-encrypted/0.7, which this VTA does not serve yet
 pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_6: &str = spec_uri!(
     vta,
     vti_specs::vta::pcs::vote_encrypted::v0_6::Payload,
@@ -6002,6 +6011,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_CREATE_1_4,
     TASK_VTA_DIDS_KEYS_LIST_1_2,
     TASK_VTA_DIDS_ATTEST_0_1,
+    TASK_VTA_DIDS_ATTEST_0_2,
     TASK_VTA_DIDS_UPDATE_1_3,
     TASK_VTA_DIDS_KEYS_ADD_1_4,
     TASK_VTA_DIDS_KEYS_ROTATE_1_3,

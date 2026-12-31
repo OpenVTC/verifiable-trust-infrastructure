@@ -189,7 +189,7 @@ derives; and in place of a `did.jsonl` it carries the stream itself as the
 output `webs_keri_cesr` (`ProvisionResult::webs_keri_cesr`). An opener built
 before that output existed refuses such a bundle by name (`unknown variant
 `webs_keri_cesr``); every other bundle is unchanged. The integration signs its
-Trust Tasks with the key its document lists for authentication
+Trust Tasks with the first key its document lists for authentication that it holds
 (`DidSecretsBundle::trust_task_signing_key_for`, VTI-KEY-150), and the bundle
 it stores leads with that key. A context-secrets export of a `did:webs`
 (`build_did_secrets_bundle`, what room-host fetches) holds exactly the keys

@@ -102,6 +102,7 @@ const DIDCOMM_REPLY_TIMEOUT_SECS: u64 = 30;
 /// message typed with the task URI without telling you why. That care is now
 /// structural instead of local; a caller has no way to supply a message type,
 /// so there is nothing to get wrong.
+#[cfg(feature = "didcomm")]
 const DIDCOMM_MESSAGE_TYPE: &str = trust_tasks_didcomm::ENVELOPE_TYPE;
 
 /// The protocols this VTA can **initiate** a Trust-Task request on.

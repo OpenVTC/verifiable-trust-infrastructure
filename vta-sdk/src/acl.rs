@@ -232,10 +232,9 @@ impl std::fmt::Display for ActScope {
 }
 
 /// A DID's authority to **confer** access through an approval — task-consent
-/// delegation (`compute_delegated_contexts`) and delegated step-up ratification
-/// (`delegated_any_approver_covers`) — **without** any authority to act.
+/// delegation (`compute_delegated_contexts`) — **without** any authority to act.
 ///
-/// Read only by those two conferral paths; it never feeds `require_admin` or
+/// Read only by that conferral path; it never feeds `require_admin` or
 /// `has_context_access`, so an approver can bless a change in a context while
 /// being unable to make one. This is the axis that lets an approver be
 /// least-privilege: `role: Reader`, `allowed_contexts: []` (acts nowhere),
