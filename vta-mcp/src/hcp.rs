@@ -93,13 +93,25 @@ impl Unanswered {
 /// Whether `result` leaves a request for access without an answer, so that the
 /// same request has to go on the same thread.
 fn still_unanswered(result: &Result<GrantStatus, HcpError>) -> bool {
-    matches!(
-        result,
-        Err(HcpError::NotChecked { .. }
+    match result {
+        Err(
+            HcpError::NotChecked { .. }
             | HcpError::NoAnswer(_)
             | HcpError::UnexpectedReply(_)
             | HcpError::Connect(_)
-            | HcpError::ThreadInUse { .. })
+            | HcpError::ThreadInUse { .. },
+        ) => true,
+        Err(HcpError::Refused { code, .. }) => could_not_answer(code),
+        _ => false,
+    }
+}
+
+/// Whether a refusal's code says the VTA could not answer for now (the
+/// framework's codes for a failure on its own side), not that it said no.
+fn could_not_answer(code: &str) -> bool {
+    matches!(
+        code.rsplit([':', '/']).next(),
+        Some("unavailable" | "internalError" | "indeterminate")
     )
 }
 
@@ -375,6 +387,18 @@ fn to_tool(e: HcpError) -> ToolError {
         )
         .with_next("correct it against the task's specification and call again."),
         HcpError::Refused {
+            operation: Operation::Request,
+            code,
+            message,
+        } if could_not_answer(&code) => ToolError::new(
+            "hcpTryLater",
+            format!("the VTA could not do it for now ({code}): {message}"),
+        )
+        .with_next(
+            "nobody declined it. Make the same call again shortly with exactly the same \
+             arguments: the person is not asked twice.",
+        ),
+        HcpError::Refused {
             operation,
             code,
             message,
@@ -579,11 +603,17 @@ mod tests {
         ] {
             assert!(still_unanswered(&Err(e)));
         }
-        assert!(!still_unanswered(&Err(HcpError::Refused {
+        let refused = |code: &str| HcpError::Refused {
             operation: Operation::Request,
-            code: "permissionDenied".into(),
-            message: "no".into(),
-        })));
+            code: code.into(),
+            message: "x".into(),
+        };
+        for code in ["unavailable", "internalError", "indeterminate"] {
+            assert!(still_unanswered(&Err(refused(code))), "{code}");
+            assert_eq!(to_tool(refused(code)).kind, "hcpTryLater");
+        }
+        assert!(!still_unanswered(&Err(refused("permissionDenied"))));
+        assert_eq!(to_tool(refused("permissionDenied")).kind, "hcpRefused");
         assert!(!still_unanswered(&Err(put_off(Operation::Request))));
     }
 

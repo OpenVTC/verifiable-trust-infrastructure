@@ -1342,6 +1342,40 @@ async fn a_reply_whose_key_cannot_be_looked_up_can_be_asked_for_again() {
     }
 }
 
+/// A first request the VTA could not answer yet may go on its thread again;
+/// one it refused may not.
+#[tokio::test]
+async fn a_thread_is_free_again_when_the_vta_could_not_answer_yet() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    let refused = |code: &str| {
+        reply(
+            &v,
+            "https://trusttasks.org/spec/trust-task-error/0.5",
+            json!({ "code": code, "message": "x" }),
+        )
+    };
+    let c = client(&vta);
+    for (code, free) in [("unavailable", true), ("permissionDenied", false)] {
+        let thread = format!("urn:uuid:{code}");
+        vta.script([refused(code)]);
+        let e = c
+            .request_access_on(request(), thread.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HcpError::Refused { .. }), "{e:?}");
+        if free {
+            vta.script([held(&v, 1)]);
+        }
+        let again = c.request_access_on(request(), thread).await;
+        match again {
+            Ok(GrantStatus::Pending { .. }) => assert!(free, "{code}"),
+            Err(HcpError::ThreadInUse { .. }) => assert!(!free, "{code}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// A share reported again goes under the same idempotency key on the same
 /// thread, whatever the order of its members, so the VTA records it once. A
 /// share at another time is another report.

@@ -882,9 +882,11 @@ impl HcpClient {
                 return Err(e);
             }
         };
+        let only_for_now = matches!(&reply, Reply::Refused(r) if r.keeps_a_held_request());
         let settled = self.settle(&handle, thread.clone(), payload, reply).await;
-        if matches!(settled, Err(HcpError::UnexpectedReply(_))) {
-            // An answer that could not be used settled nothing either.
+        if only_for_now || matches!(settled, Err(HcpError::UnexpectedReply(_))) {
+            // A VTA that could not answer yet, or whose answer could not be
+            // used, settled nothing: the host may send on the thread again.
             self.state.lock().await.threads.remove(&thread);
         }
         settled
@@ -1742,7 +1744,9 @@ impl HcpClient {
     /// The report goes under an idempotency key made from `request` itself, so
     /// the VTA records one share however often the same report is sent. A
     /// caller that got no answer asks again with the same request, `sharedAt`
-    /// included; another share is another request.
+    /// included; another share is another request. The VTA refuses a repeat
+    /// (`taskFailed`) and records nothing more when the grant's token was
+    /// renewed in between, or the report is sent under another grant.
     pub async fn report_share(
         self: &Arc<Self>,
         handle: &str,
