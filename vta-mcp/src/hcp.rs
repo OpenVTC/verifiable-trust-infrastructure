@@ -535,7 +535,7 @@ mod tests {
                 "type": "https://hcp.example/spec/authorization/context-access",
                 "actions": ["read"],
                 "categories": [category],
-                "purposes": [{ "code": "travel", "description": "Book travel" }],
+                "purposes": [{ "code": "https://hcp.example/purposes/travel", "description": "Book travel" }],
             }],
         })
     }

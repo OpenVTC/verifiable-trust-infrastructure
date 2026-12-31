@@ -1256,7 +1256,7 @@ async fn a_reply_whose_key_cannot_be_looked_up_can_be_asked_for_again() {
     let (key_did, seed) = did_key();
     // A loopback host: refused by the resolver before anything is sent.
     let web = "did:web:127.0.0.1".to_string();
-    let key = HolderKey::new(&format!("{web}#key-1"), &seed).unwrap();
+    let key = HolderKey::new(format!("{web}#key-1"), &seed).unwrap();
     let signed_by_web = |thread: String, doc: Value| {
         let key = key.clone();
         async move {
