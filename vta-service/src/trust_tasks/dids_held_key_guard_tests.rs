@@ -1150,12 +1150,6 @@ mod holder_records {
                 Ok(())
             }
         }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-            type Writer = Self;
-            fn make_writer(&'a self) -> Self {
-                self.clone()
-            }
-        }
         let other = "did:web:other-vta.example";
         for named in [false, true] {
             let h = H::new().await;
@@ -1167,9 +1161,10 @@ mod holder_records {
                     .unwrap();
             }
             let log = Captured::default();
+            let to = log.clone();
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(false)
-                .with_writer(log.clone())
+                .with_writer(move || vti_common::terminal::LogWriter::new(to.clone()))
                 .finish();
             let guard = tracing::subscriber::set_default(subscriber);
             holder_record::record_imported(&h.state.webvh_ks, &did)
