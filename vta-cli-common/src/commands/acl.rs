@@ -690,8 +690,8 @@ async fn warn_if_management_client_unnamed(client: &VtaClient, entry: &AclEntryR
         Ok(Err(_)) => return,
         Err(_) => {
             eprintln!(
-                "{YELLOW}note:{RESET} could not check the HCP Management Client in time; run \
-                 `pnm hcp management-client get`"
+                "{YELLOW}note:{RESET} could not check the HCP Management Client in time; check it with \
+                 the pnm command `hcp management-client get`"
             );
             return;
         }
