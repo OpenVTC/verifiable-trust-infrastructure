@@ -183,6 +183,7 @@ pub fn build_pcs_task(
         PcsTask::VoterRead09 => signed::<pcs::voter::read::v0_9::Payload>(&env, p, s),
         PcsTask::VoterRegister06 => signed::<pcs::voter::register::v0_6::Payload>(&env, p, s),
         PcsTask::Vote06 => signed::<pcs::vote::v0_6::Payload>(&env, p, s),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoteEncrypted06 => signed::<pcs::vote_encrypted::v0_6::Payload>(&env, p, s),
         PcsTask::VoterReceipt02 => signed::<pcs::voter::receipt::v0_2::Payload>(&env, p, s),
     }
@@ -222,6 +223,7 @@ pub fn parse_pcs_response(task: PcsTask, json: String) -> Result<String, FfiErro
         PcsTask::VoterRead09 => response::<pcs::voter::read::v0_9::Response>(j),
         PcsTask::VoterRegister06 => response::<pcs::voter::register::v0_6::Response>(j),
         PcsTask::Vote06 => response::<pcs::vote::v0_6::Response>(j),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoteEncrypted06 => response::<pcs::vote_encrypted::v0_6::Response>(j),
         PcsTask::VoterReceipt02 => response::<pcs::voter::receipt::v0_2::Response>(j),
     }
