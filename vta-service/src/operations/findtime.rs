@@ -9,7 +9,12 @@
 //! **before** anything is sent; [`settle`] is the only sender — a withdrawal when the request
 //! closes — sending each revision not yet sent **as the host** (`operations::send_as`,
 //! VTI-TRN-023), signed with the host's `authentication` key (VTI-NTF-006). The calendar
-//! sweeper runs [`settle_all`] every minute; every change runs [`settle`] at once.
+//! sweeper runs [`settle_all`] every minute; every change begins [`settle`] at once and is
+//! answered without waiting for it. No lock is held while something is sent: a notice records
+//! that its sending began before it begins, and what was sent once it is.
+//!
+//! A deleted request is gone at once. What remains is a [`Removed`]: the host and each
+//! withdrawal still owed, until it is sent or [`WITHDRAWAL_DAYS`] have passed.
 //!
 //! A request past its `closesAt` is closed by [`settle`], and a closed request's answers are
 //! deleted [`ANSWER_RETENTION_DAYS`] after it closed, keeping only the count of each answer for
@@ -31,6 +36,7 @@
 //! | Key | Value |
 //! |---|---|
 //! | `ftreq:<ctx>\0<requestId>` | [`FindTime`] (host) |
+//! | `ftgone:<ctx>\0<requestId>` | [`Removed`] (host) |
 //! | `ftset:<ctx>\0<host>` | [`Setting`] (invitee) |
 //! | `ftrun:<ctx>\0<host>\0<requestId>` | [`Run`] (invitee) |
 //! | `ftout:<ctx>\0<key>` | [`super::invited_events::Outgoing`]: a principal's answer kept for a resend |
@@ -42,15 +48,26 @@ use serde_json::{Value, json};
 use std::time::SystemTime;
 use vta_sdk::notifications::{FIND_TIME_OPEN_WITH, KIND_FIND_TIME, identity};
 use vti_common::error::AppError;
-use vti_common::store::KeyspaceHandle;
+use vti_common::store::{Batch, KeyspaceHandle};
 
 use super::calendar as cal;
 use super::invited_events::{InvitedError, Outgoing};
+use super::passes::Passes;
 use crate::auth::AuthClaims;
 use crate::server::AppState;
 
 /// How long a closed request's answers are kept before only their counts remain (VTI-PEV-057).
 pub const ANSWER_RETENTION_DAYS: i64 = 30;
+
+/// How long the withdrawals of a deleted request are tried.
+pub const WITHDRAWAL_DAYS: i64 = 7;
+
+/// The most deleted requests of one context whose withdrawals are kept: beyond it, the
+/// oldest is given up.
+pub const MAX_REMOVED: usize = 256;
+
+/// The requests [`settle`] is running over.
+static PASSES: Passes = Passes::new();
 
 /// The audit actor of a notification sent for a request: this agent, carrying on a request a
 /// party with standing made.
@@ -81,6 +98,12 @@ fn req_prefix(ctx: &str) -> String {
 fn req_key(ctx: &str, id: &str) -> String {
     format!("ftreq:{ctx}\0{id}")
 }
+fn gone_prefix(ctx: &str) -> String {
+    format!("ftgone:{ctx}\0")
+}
+fn gone_key(ctx: &str, id: &str) -> String {
+    format!("ftgone:{ctx}\0{id}")
+}
 fn set_prefix(ctx: &str) -> String {
     format!("ftset:{ctx}\0")
 }
@@ -99,9 +122,10 @@ fn out_key(ctx: &str, key: &str) -> String {
 
 /// The prefixes this module keeps per context, for the context's purge.
 #[must_use]
-pub fn context_prefixes(ctx: &str) -> [String; 4] {
+pub fn context_prefixes(ctx: &str) -> [String; 5] {
     [
         req_prefix(ctx),
+        gone_prefix(ctx),
         set_prefix(ctx),
         run_prefix(ctx),
         format!("ftout:{ctx}\0"),
@@ -125,6 +149,15 @@ pub struct Notice {
     pub withdrawn: bool,
     /// The highest revision the first hop accepted; 0 for none.
     pub sent_revision: u64,
+    /// The highest revision whose sending began, written before it begins: the invitee may
+    /// have been told of it, whatever became of the sending. 0 for none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub begun_revision: u64,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "the form serde calls")]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Notice {
@@ -134,7 +167,15 @@ impl Notice {
             revision: 1,
             withdrawn: false,
             sent_revision: 0,
+            begun_revision: 0,
         }
+    }
+
+    /// Whether the invitee is still to be told of the latest revision. A withdrawal is owed
+    /// only for a notification they may have been told of.
+    fn owed(&self) -> bool {
+        self.sent_revision < self.revision
+            && !(self.withdrawn && self.sent_revision == 0 && self.begun_revision == 0)
     }
 
     /// Withdraw it (VTI-PEV-051): a new revision, once. `true` when it changed.
@@ -447,12 +488,89 @@ pub async fn put(ks: &KeyspaceHandle, r: &FindTime) -> Result<(), AppError> {
     ks.insert(req_key(&r.context_id, &r.request_id), r).await
 }
 
-/// Remove `r` and everything it holds.
+/// A deleted request: nothing of it but what withdrawing its notifications needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Removed {
+    pub request_id: String,
+    pub context_id: String,
+    pub host: String,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub removed_at: SystemTime,
+    pub owed: Vec<Withdrawal>,
+}
+
+/// One invitee's withdrawal still to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Withdrawal {
+    pub invitee: String,
+    pub notification_id: String,
+    pub revision: u64,
+}
+
+/// The deleted requests of `ctx` that still owe a withdrawal, oldest first.
 ///
 /// # Errors
 /// A store failure.
-pub async fn remove(ks: &KeyspaceHandle, r: &FindTime) -> Result<(), AppError> {
-    ks.remove(req_key(&r.context_id, &r.request_id)).await
+pub async fn removed_in(ks: &KeyspaceHandle, ctx: &str) -> Result<Vec<Removed>, AppError> {
+    let mut out: Vec<Removed> = ks
+        .prefix_iter_raw(gone_prefix(ctx))
+        .await?
+        .into_iter()
+        .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+        .collect();
+    out.sort_by(|a, b| (a.removed_at, &a.request_id).cmp(&(b.removed_at, &b.request_id)));
+    Ok(out)
+}
+
+/// Delete `r` and everything it holds, keeping the withdrawals it owes for [`settle`]. The
+/// caller holds [`lock`].
+///
+/// # Errors
+/// A store failure.
+pub async fn delete(ks: &KeyspaceHandle, r: &FindTime, now: SystemTime) -> Result<(), AppError> {
+    let ctx = &r.context_id;
+    let mut batch = Batch::new();
+    batch.remove(req_key(ctx, &r.request_id));
+    let owed: Vec<Withdrawal> = r
+        .invitees
+        .iter()
+        .filter_map(|i| {
+            let mut notice = i.notice.clone();
+            notice.withdraw();
+            notice.owed().then(|| Withdrawal {
+                invitee: i.invitee.clone(),
+                notification_id: notice.notification_id,
+                revision: notice.revision,
+            })
+        })
+        .collect();
+    if !owed.is_empty() {
+        let kept = removed_in(ks, ctx).await?;
+        for oldest in kept
+            .iter()
+            .take((kept.len() + 1).saturating_sub(MAX_REMOVED))
+        {
+            give_up(oldest, "too many deleted requests owe one");
+            batch.remove(gone_key(ctx, &oldest.request_id));
+        }
+        let gone = Removed {
+            request_id: r.request_id.clone(),
+            context_id: ctx.clone(),
+            host: r.host.clone(),
+            removed_at: now,
+            owed,
+        };
+        batch.insert(gone_key(ctx, &r.request_id), &gone)?;
+    }
+    ks.apply_batch(batch).await?;
+    Ok(())
+}
+
+fn give_up(r: &Removed, why: &str) {
+    tracing::warn!(request = %r.request_id, invitees = r.owed.len(),
+        "the withdrawal of a deleted request's notifications is given up: {why}");
 }
 
 /// Every request held in `ctx`, newest first.
@@ -673,49 +791,94 @@ pub fn retain(r: &mut FindTime, now: SystemTime) -> bool {
 /// and nothing else of the request.
 #[must_use]
 pub fn notify_payload(r: &FindTime, i: &Invitee) -> Value {
-    json!({ "notification": {
-        "notificationId": i.notice.notification_id,
-        "revision": i.notice.revision,
-        "kind": KIND_FIND_TIME,
-        "subject": {
-            "heldBy": r.host,
-            "id": r.request_id,
-            "openWith": FIND_TIME_OPEN_WITH,
-        },
-        "audience": i.invitee,
-        "status": if i.notice.withdrawn { "withdrawn" } else { "available" },
-        "relayable": false,
-    }})
+    Sending::of(r, i).payload()
 }
 
-async fn send_revision(state: &AppState, r: &FindTime, i: &Invitee) -> Result<(), AppError> {
+/// One revision of one invitee's notification, about to be sent.
+#[derive(Debug, Clone)]
+struct Sending {
+    context_id: String,
+    host: String,
+    request_id: String,
+    invitee: String,
+    notification_id: String,
+    revision: u64,
+    withdrawn: bool,
+}
+
+impl Sending {
+    fn of(r: &FindTime, i: &Invitee) -> Self {
+        Self {
+            context_id: r.context_id.clone(),
+            host: r.host.clone(),
+            request_id: r.request_id.clone(),
+            invitee: i.invitee.clone(),
+            notification_id: i.notice.notification_id.clone(),
+            revision: i.notice.revision,
+            withdrawn: i.notice.withdrawn,
+        }
+    }
+
+    fn withdrawal(r: &Removed, w: &Withdrawal) -> Self {
+        Self {
+            context_id: r.context_id.clone(),
+            host: r.host.clone(),
+            request_id: r.request_id.clone(),
+            invitee: w.invitee.clone(),
+            notification_id: w.notification_id.clone(),
+            revision: w.revision,
+            withdrawn: true,
+        }
+    }
+
+    fn payload(&self) -> Value {
+        json!({ "notification": {
+            "notificationId": self.notification_id,
+            "revision": self.revision,
+            "kind": KIND_FIND_TIME,
+            "subject": {
+                "heldBy": self.host,
+                "id": self.request_id,
+                "openWith": FIND_TIME_OPEN_WITH,
+            },
+            "audience": self.invitee,
+            "status": if self.withdrawn { "withdrawn" } else { "available" },
+            "relayable": false,
+        }})
+    }
+}
+
+async fn send_revision(state: &AppState, s: &Sending) -> Result<(), AppError> {
     let doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1,
-        "issuer": r.host,
-        "recipient": i.invitee,
+        "issuer": s.host,
+        "recipient": s.invitee,
         "issuedAt": stamp(crate::clock::now()),
-        "payload": notify_payload(r, i),
+        "payload": s.payload(),
     });
     // VTI-NTF-006 / VTI-NTF-021: signed as the host. The authority is an administrator of
     // exactly the request's context, carrying on a request a party with standing there made.
-    let auth = crate::operations::internal_authority::claims_in(ACTOR, &r.context_id);
-    let doc = super::room_act::sign_as(state, &auth, &r.host, doc).await?;
-    super::send_as::send_as(state, &auth, &r.context_id, &r.host, &i.invitee, &doc).await?;
+    let auth = crate::operations::internal_authority::claims_in(ACTOR, &s.context_id);
+    let doc = super::room_act::sign_as(state, &auth, &s.host, doc).await?;
+    super::send_as::send_as(state, &auth, &s.context_id, &s.host, &s.invitee, &doc).await?;
     Ok(())
 }
 
-/// Bring request `id` in step — closed at `closesAt`, its answers deleted at the end of their
-/// retention — and send every notification revision not yet sent (VTI-PEV-051, 057). A failed
-/// send is left for the next pass. Returns how many revisions were sent.
-///
-/// # Errors
-/// A store failure.
-pub async fn settle(state: &AppState, ctx: &str, id: &str) -> Result<usize, AppError> {
-    let now = crate::clock::now();
-    let _g = lock().await;
-    let Some(mut r) = get(&state.calendar_ks, ctx, id).await? else {
-        return Ok(0);
+/// The revisions a pass has tried: one that failed is left for the next pass.
+type Tried = BTreeSet<(String, u64)>;
+
+/// Bring request `id` in step and take the next revision to send, recording that its sending
+/// begins. The caller holds [`lock`].
+async fn next_owed(
+    ks: &KeyspaceHandle,
+    ctx: &str,
+    id: &str,
+    tried: &Tried,
+    now: SystemTime,
+) -> Result<Option<Sending>, AppError> {
+    let Some(mut r) = get(ks, ctx, id).await? else {
+        return next_withdrawal(ks, ctx, id, tried, now).await;
     };
     let mut changed = false;
     if r.open() && r.closes_at.is_some_and(|t| t <= now) {
@@ -724,34 +887,130 @@ pub async fn settle(state: &AppState, ctx: &str, id: &str) -> Result<usize, AppE
         changed = true;
     }
     changed |= retain(&mut r, now);
+    let next = r.invitees.iter().position(|i| {
+        let n = &i.notice;
+        n.owed() && !tried.contains(&(n.notification_id.clone(), n.revision))
+    });
+    let sending = next.map(|at| {
+        let notice = &mut r.invitees[at].notice;
+        changed |= notice.begun_revision != notice.revision;
+        notice.begun_revision = notice.revision;
+        Sending::of(&r, &r.invitees[at])
+    });
     if changed {
-        put(&state.calendar_ks, &r).await?;
+        put(ks, &r).await?;
     }
+    Ok(sending)
+}
+
+/// As [`next_owed`], for a deleted request.
+async fn next_withdrawal(
+    ks: &KeyspaceHandle,
+    ctx: &str,
+    id: &str,
+    tried: &Tried,
+    now: SystemTime,
+) -> Result<Option<Sending>, AppError> {
+    let Some(r) = ks.get::<Removed>(gone_key(ctx, id)).await? else {
+        return Ok(None);
+    };
+    if now >= crate::clock::add_secs(r.removed_at, WITHDRAWAL_DAYS * 86_400) {
+        give_up(&r, "it could not be sent in time");
+        ks.remove(gone_key(ctx, id)).await?;
+        return Ok(None);
+    }
+    Ok(r.owed
+        .iter()
+        .find(|w| !tried.contains(&(w.notification_id.clone(), w.revision)))
+        .map(|w| Sending::withdrawal(&r, w)))
+}
+
+/// Record that the first hop accepted `s`, on the request as it is now: it may have changed,
+/// or be gone, since the sending began. The caller holds [`lock`].
+async fn record_sent(ks: &KeyspaceHandle, s: &Sending) -> Result<(), AppError> {
+    if let Some(mut r) = get(ks, &s.context_id, &s.request_id).await? {
+        let notice = r
+            .invitees
+            .iter_mut()
+            .map(|i| &mut i.notice)
+            .find(|n| n.notification_id == s.notification_id);
+        if let Some(notice) = notice
+            && notice.sent_revision < s.revision
+        {
+            notice.sent_revision = s.revision;
+            put(ks, &r).await?;
+        }
+        return Ok(());
+    }
+    let key = gone_key(&s.context_id, &s.request_id);
+    if let Some(mut r) = ks.get::<Removed>(key.clone()).await? {
+        r.owed
+            .retain(|w| w.notification_id != s.notification_id || w.revision > s.revision);
+        if r.owed.is_empty() {
+            ks.remove(key).await?;
+        } else {
+            ks.insert(key, &r).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Bring request `id` in step — closed at `closesAt`, its answers deleted at the end of their
+/// retention — and send every notification revision not yet sent (VTI-PEV-051, 057), a deleted
+/// request's withdrawals too. A failed send is left for the next pass. Returns how many
+/// revisions were sent; none where another pass runs, which sends what this one would.
+///
+/// # Errors
+/// A store failure.
+pub async fn settle(state: &AppState, ctx: &str, id: &str) -> Result<usize, AppError> {
+    let ks = &state.calendar_ks;
+    let Some(pass) = PASSES.begin(id) else {
+        return Ok(0);
+    };
+    let mut tried = Tried::new();
     let mut sent = 0;
-    for idx in 0..r.invitees.len() {
-        let i = r.invitees[idx].clone();
-        if i.notice.sent_revision >= i.notice.revision {
-            continue;
-        }
-        // A withdrawal is owed only for a notification that was ever sent.
-        if i.notice.withdrawn && i.notice.sent_revision == 0 {
-            r.invitees[idx].notice.sent_revision = i.notice.revision;
-            put(&state.calendar_ks, &r).await?;
-            continue;
-        }
-        match send_revision(state, &r, &i).await {
+    loop {
+        let sending = {
+            let _g = lock().await;
+            let Some(next) = next_owed(ks, ctx, id, &tried, crate::clock::now()).await? else {
+                // Ended under the lock: see `operations::passes`.
+                drop(pass);
+                return Ok(sent);
+            };
+            next
+        };
+        tried.insert((sending.notification_id.clone(), sending.revision));
+        match send_revision(state, &sending).await {
             Ok(()) => {
-                r.invitees[idx].notice.sent_revision = i.notice.revision;
-                put(&state.calendar_ks, &r).await?;
+                let _g = lock().await;
+                record_sent(ks, &sending).await?;
                 sent += 1;
             }
             Err(e) => {
-                tracing::warn!(request = %r.request_id, error = %e,
+                tracing::warn!(request = %id, error = %e,
                     "a request's notification was not sent; the next pass tries again");
             }
         }
     }
-    Ok(sent)
+}
+
+/// Begin [`settle`] without waiting for it. What it does not get to, a restart included, the
+/// sweeper's next pass does.
+pub fn settle_soon(state: &AppState, ctx: &str, id: &str) {
+    let (state, ctx, id) = (state.clone(), ctx.to_string(), id.to_string());
+    tokio::spawn(async move {
+        if let Err(e) = settle(&state, &ctx, &id).await {
+            tracing::warn!(request = %id, error = %e, "a request's notifications were not settled; the sweeper retries");
+        }
+    });
+}
+
+/// Everything request `id` owes has been tried once. Tests only.
+#[cfg(test)]
+pub(crate) async fn settled(state: &AppState, ctx: &str, id: &str) {
+    PASSES.ended(id).await;
+    settle(state, ctx, id).await.unwrap();
+    PASSES.ended(id).await;
 }
 
 /// [`settle`] every request of every context, and answer every held request the principal let
@@ -762,10 +1021,16 @@ pub async fn settle(state: &AppState, ctx: &str, id: &str) -> Result<usize, AppE
 pub async fn settle_all(state: &AppState) -> Result<usize, AppError> {
     let mut sent = 0;
     for ctx in vta_support::contexts::list_contexts(&state.contexts_ks).await? {
-        for r in in_context(&state.calendar_ks, &ctx.id).await? {
-            match settle(state, &ctx.id, &r.request_id).await {
+        let held = in_context(&state.calendar_ks, &ctx.id).await?;
+        let removed = removed_in(&state.calendar_ks, &ctx.id).await?;
+        let ids = held
+            .into_iter()
+            .map(|r| r.request_id)
+            .chain(removed.into_iter().map(|r| r.request_id));
+        for id in ids {
+            match settle(state, &ctx.id, &id).await {
                 Ok(n) => sent += n,
-                Err(e) => tracing::warn!(request = %r.request_id, error = %e,
+                Err(e) => tracing::warn!(request = %id, error = %e,
                     "a request could not be settled; the next pass tries again"),
             }
         }

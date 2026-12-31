@@ -502,6 +502,35 @@ async fn vti_ntf_055_a_deposited_notification_is_held_as_if_delivered_directly()
     );
 }
 
+/// A sender that lost the answer sends the same revision again, in a new document and perhaps
+/// another way. It stays one record, as first received, and once dismissed stays dismissed.
+#[tokio::test]
+async fn vti_ntf_022_the_same_revision_sent_again_is_not_a_second_notification() {
+    let (state, _dir, member) = state().await;
+    acl(&state, COMMUNITY).await;
+    let again = || notify_doc(COMMUNITY, &member, notification("n", 1, "available", true));
+    let auth = admin_claims_for_context(CTX);
+    ok(&deliver(&state, again()).await);
+    let first = ok(&list(&state, CTX, json!({})).await)["items"].clone();
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    ok(&deliver(&state, again()).await);
+    ok(&deposit(&state, &auth, CTX, again()).await);
+    assert_eq!(ok(&list(&state, CTX, json!({})).await)["items"], first);
+
+    ok(&handle_dismiss(
+        &state,
+        &auth,
+        task(
+            uris::TASK_VTA_NOTIFICATIONS_DISMISS_0_1,
+            json!({ "contextId": CTX, "recordId": first[0]["recordId"] }),
+        ),
+    )
+    .await);
+    ok(&deliver(&state, again()).await);
+    ok(&deposit(&state, &auth, CTX, again()).await);
+    assert_eq!(ok(&list(&state, CTX, json!({})).await)["items"], json!([]));
+}
+
 /// VTI-NTF-055: the acceptance policy counts the party that delivered the document, never the
 /// depositing client — a client with standing cannot make the VTA hold a stranger's
 /// notification — and the receipt does not say it was declined (VTI-NTF-023). A relay is
