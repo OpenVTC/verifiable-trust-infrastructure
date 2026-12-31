@@ -3144,6 +3144,263 @@ mod tests {
         assert_eq!(listing(&h, &f, INFO_V4).await["signalDelay"], "randomised");
     }
 
+    // ─── a lost race: `versionConflict` ───────────────────────────────────
+
+    const PUT_CONFLICT: &str = "rooms/records/put:versionConflict";
+    const CURATE_CONFLICT: &str = "rooms/records/curate:versionConflict";
+
+    /// A put of `cleartext` at `key` stating `expected`, in the version `uri` names.
+    async fn put_expecting(
+        h: &Host,
+        f: &RoomFixture,
+        uri: &str,
+        cleartext: Value,
+        expected: u64,
+    ) -> (StatusCode, Value) {
+        call(
+            &h.app,
+            uri,
+            json!({ "roomId": f.room.room_id, "key": "k", "presentation": f.as_owner(),
+                    "cleartext": cleartext, "expectedVersion": expected }),
+            &f.owner,
+        )
+        .await
+    }
+
+    /// The owner's chain with a leaf for the agent conferring `actions`, stating `purposes`
+    /// where given.
+    async fn agent_with(
+        f: &RoomFixture,
+        actions: &[&str],
+        purposes: Option<dtg_credentials::purposes::PurposeScope>,
+    ) -> vti_rooms::wire::AuthorityPresentation {
+        let owner_vac: dtg_credentials::DTGCredential =
+            serde_json::from_str(&f.owner_chain[0]).unwrap();
+        let at = vti_rooms::clock::now();
+        let mut leaf = owner_vac
+            .attenuate(
+                dtg_credentials::IssuerScope::Directed,
+                f.agent.did.clone(),
+                actions.iter().map(|a| a.to_string()).collect(),
+                at - std::time::Duration::from_mins(1),
+                at + std::time::Duration::from_hours(1),
+                None,
+            )
+            .unwrap()
+            .with_id("urn:uuid:vac-agent-writer");
+        if let Some(p) = purposes {
+            leaf = leaf.with_purposes_under(&owner_vac, p).unwrap();
+        }
+        leaf.sign(&f.owner.secret, None).await.unwrap();
+        let mut presentation = f.as_owner();
+        presentation
+            .authority
+            .insert(0, serde_json::to_string(&leaf).unwrap());
+        presentation
+    }
+
+    /// `rooms/records/put` consumer item 6: a stale `expectedVersion` is `versionConflict`
+    /// with the current version and record, whichever put version carried the write, and
+    /// nothing is written. `details.reason` stays `conflict`, which is what a client that
+    /// predates the code recognises a lost race by.
+    #[tokio::test]
+    async fn a_stale_put_is_a_version_conflict_carrying_the_current_record() {
+        for uri in [PUT_V3_TYPE, PUT_V4_TYPE, PUT_V5_TYPE] {
+            let h = host(eager());
+            let f = room(&h).await;
+            let (status, first) = put_expecting(&h, &f, uri, json!({ "body": "one" }), 0).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {first}");
+            let v1 = first["version"].as_u64().unwrap();
+            let (status, second) = put_expecting(&h, &f, uri, json!({ "body": "two" }), v1).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {second}");
+
+            let (status, out) = put_expecting(&h, &f, uri, json!({ "body": "late" }), v1).await;
+            assert_ne!(status, StatusCode::OK, "{uri}: {out}");
+            assert_eq!(out["code"], PUT_CONFLICT, "{uri}: {out}");
+            assert_eq!(out["details"]["reason"], "conflict", "{uri}: {out}");
+            assert_eq!(
+                out["details"]["currentVersion"], second["version"],
+                "{uri}: {out}"
+            );
+            let held = read(&h, &f, GET_V2_TYPE, Some("k")).await;
+            assert_eq!(held["cleartext"]["body"], "two", "nothing written: {held}");
+            // The record as a read returns it, less what a read adds about the room.
+            for (member, value) in out["details"]["currentRecord"].as_object().unwrap() {
+                assert_eq!(value, &held[member], "{uri}: `{member}` of {out}");
+            }
+            assert_eq!(
+                out["details"]["currentRecord"]["cleartext"]["body"], "two",
+                "{uri}: {out}"
+            );
+        }
+    }
+
+    /// `expectedVersion: 0` is create-only, so an existing record is the same conflict; and a
+    /// version named for a record that is not there is one with no version to report. That is
+    /// said by leaving `currentVersion` out, never by a 0 nothing is stored at.
+    #[tokio::test]
+    async fn create_only_and_an_absent_record_are_version_conflicts_too() {
+        let h = host(eager());
+        let f = room(&h).await;
+        let (_, absent) = put_expecting(&h, &f, PUT_V5_TYPE, json!({ "body": "x" }), 7).await;
+        assert_eq!(absent["code"], PUT_CONFLICT, "{absent}");
+        assert_eq!(
+            absent["details"],
+            json!({ "reason": "conflict" }),
+            "{absent}"
+        );
+
+        let (_, made) = put_expecting(&h, &f, PUT_V5_TYPE, json!({ "body": "x" }), 0).await;
+        let (_, again) = put_expecting(&h, &f, PUT_V5_TYPE, json!({ "body": "y" }), 0).await;
+        assert_eq!(again["code"], PUT_CONFLICT, "{again}");
+        assert_eq!(
+            again["details"]["currentVersion"], made["version"],
+            "{again}"
+        );
+        assert_eq!(
+            again["details"]["currentRecord"]["cleartext"]["body"], "x",
+            "{again}"
+        );
+    }
+
+    /// A record too large for the framework's 4096-byte `details` is left out and said to be;
+    /// the code, the reason and the version still go out.
+    #[tokio::test]
+    async fn a_record_too_large_for_the_details_is_left_out_and_said_to_be() {
+        let h = host(eager());
+        let f = room(&h).await;
+        let large = json!({ "body": "é".repeat(4096) });
+        let (status, made) = put_expecting(&h, &f, PUT_V5_TYPE, large, 0).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        let (_, out) = put_expecting(&h, &f, PUT_V5_TYPE, json!({ "body": "y" }), 99).await;
+        assert_eq!(out["code"], PUT_CONFLICT, "{out}");
+        assert_eq!(
+            out["details"],
+            json!({ "reason": "conflict", "currentVersion": made["version"],
+                    "currentRecordOmitted": true }),
+            "{out}"
+        );
+    }
+
+    /// No action implies another, so a writer whose chain confers no `read` — or grants a read
+    /// only for a purpose a put cannot name — learns the version it lost to and not what is
+    /// written there. One that may read is given the record, and that read is audited.
+    #[tokio::test]
+    async fn a_writer_that_may_not_read_is_told_the_version_and_not_the_record() {
+        use dtg_credentials::purposes::PurposeScope;
+        let h = host(eager());
+        let f = room(&h).await;
+        let (_, made) = put_expecting(&h, &f, PUT_V5_TYPE, json!({ "body": "secret" }), 0).await;
+        let two = PurposeScope::listed(["taskExecution", "personalisation"]);
+        for (actions, purposes, shown) in [
+            (&["write"][..], None, false),
+            (&["read", "write"][..], Some(two), false),
+            (&["read", "write"][..], None, true),
+        ] {
+            let presentation = agent_with(&f, actions, purposes).await;
+            let (_, out) = call(
+                &h.app,
+                PUT_V5_TYPE,
+                json!({ "roomId": f.room.room_id, "key": "k", "presentation": presentation,
+                        "cleartext": { "body": "y" }, "expectedVersion": 0 }),
+                &f.agent,
+            )
+            .await;
+            assert_eq!(out["code"], PUT_CONFLICT, "{actions:?}: {out}");
+            assert_eq!(
+                out["details"]["currentVersion"], made["version"],
+                "{actions:?}: {out}"
+            );
+            assert_eq!(
+                out["details"].get("currentRecord").is_some(),
+                shown,
+                "{actions:?}: {out}"
+            );
+            assert_eq!(
+                out.to_string().contains("secret"),
+                shown,
+                "{actions:?}: {out}"
+            );
+        }
+        let audited = crate::tests_audited();
+        assert!(audited.contains(&"room.records.get"), "{audited:?}");
+    }
+
+    /// On a sealed room the current record is its ciphertext, as a read returns it.
+    #[tokio::test]
+    async fn a_sealed_rooms_conflict_carries_the_ciphertext() {
+        let h = host(eager());
+        let f = RoomFixture::new(Visibility::Attributed).await;
+        let (status, body) = call(
+            &h.app,
+            vti_rooms::wire::ROOMS_CREATE_V2_TYPE,
+            json!({ "roomId": f.room.room_id, "ownerDid": f.room.owner_did,
+                    "visibility": "attributed" }),
+            &f.owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let put = || {
+            json!({ "roomId": f.room.room_id, "key": "k", "presentation": f.as_owner(),
+                    "sealed": { "ciphertext": "AAAA", "nonce": "AAAAAAAAAAAAAAAA", "epoch": 1 },
+                    "expectedVersion": 0 })
+        };
+        let (status, out) = call(&h.app, PUT_V5_TYPE, put(), &f.owner).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let (_, out) = call(&h.app, PUT_V5_TYPE, put(), &f.owner).await;
+        assert_eq!(out["code"], PUT_CONFLICT, "{out}");
+        let held = read(&h, &f, GET_V2_TYPE, Some("k")).await;
+        assert_eq!(
+            out["details"]["currentRecord"]["sealed"], held["sealed"],
+            "{out}"
+        );
+    }
+
+    /// Two writers that read one version: one wins, and the other is told it lost to it.
+    #[tokio::test]
+    async fn of_two_writers_at_one_version_the_loser_is_told_what_won() {
+        let h = host(eager());
+        let f = room(&h).await;
+        let (a, b) = tokio::join!(
+            put_expecting(&h, &f, PUT_V5_TYPE, json!({ "body": "a" }), 0),
+            put_expecting(&h, &f, PUT_V5_TYPE, json!({ "body": "b" }), 0),
+        );
+        let (won, lost) = if a.0 == StatusCode::OK {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_eq!(won.0, StatusCode::OK, "{won:?}");
+        assert_eq!(lost.1["code"], PUT_CONFLICT, "{lost:?}");
+        assert_eq!(
+            lost.1["details"]["currentVersion"], won.1["version"],
+            "{lost:?}"
+        );
+    }
+
+    /// `rooms/records/curate/0.1`: "The response carries the current version" — the version,
+    /// and not the record, which a curation's grant does not open.
+    #[tokio::test]
+    async fn a_stale_curation_is_a_version_conflict_carrying_the_version() {
+        let h = host(eager());
+        let f = room(&h).await;
+        let (_, made) = put_expecting(&h, &f, PUT_V5_TYPE, json!({ "body": "x" }), 0).await;
+        let (_, out) = call(
+            &h.app,
+            vti_rooms::wire::ROOMS_RECORDS_CURATE_TYPE,
+            json!({ "roomId": f.room.room_id, "key": "k", "presentation": f.as_owner(),
+                    "pinned": true, "expectedVersion": 99 }),
+            &f.owner,
+        )
+        .await;
+        assert_eq!(out["code"], CURATE_CONFLICT, "{out}");
+        assert_eq!(
+            out["details"],
+            json!({ "reason": "conflict", "currentVersion": made["version"] }),
+            "{out}"
+        );
+    }
+
     const CREATE_V3: &str = vti_rooms::signal_delay::CREATE_V3_TYPE;
     const INFO_V4: &str = vti_rooms::signal_delay::INFO_V4_TYPE;
     const SIGNAL_DELAY_SET: &str = vti_rooms::signal_delay::SET_TYPE;
