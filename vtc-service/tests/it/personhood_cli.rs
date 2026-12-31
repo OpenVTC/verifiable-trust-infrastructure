@@ -10,6 +10,7 @@ use vti_common::config::StoreConfig;
 const COMMUNITY: &str = "did:key:zCommunity";
 const ALICE: &str = "did:key:zAlice";
 const BOB: &str = "did:key:zBob";
+const FORMER: &str = "did:key:zBobBefore";
 
 async fn audit_rows(vtc: &TestVtc) -> Vec<vtc_audit::BreakGlassAclData> {
     vtc.state
@@ -48,7 +49,12 @@ async fn a_released_binding_frees_the_person_and_is_audited() {
     {
         let store = Store::open(&store_config).unwrap();
         let members = store.keyspace("members").unwrap();
-        for (person, member) in [("a-1", ALICE), ("a-2", ALICE), ("b-1", BOB)] {
+        for (person, member) in [
+            ("a-1", ALICE),
+            ("a-2", ALICE),
+            ("b-1", BOB),
+            ("b-2", FORMER),
+        ] {
             pseudonym::claim(&members, COMMUNITY, person, member)
                 .await
                 .unwrap();
@@ -75,6 +81,8 @@ async fn a_released_binding_frees_the_person_and_is_audited() {
         .await
         .expect_err("holds none");
     release(ALICE, None, true).await.expect("release");
+    // Left with a DID its member moved from, and has no record under now.
+    release(FORMER, None, true).await.expect("release");
 
     let store = Store::open(&store_config).unwrap();
     let members = store.keyspace("members").unwrap();
@@ -83,12 +91,15 @@ async fn a_released_binding_frees_the_person_and_is_audited() {
     pseudonym::claim(&members, COMMUNITY, "a-1", BOB)
         .await
         .expect("free again");
+    pseudonym::claim(&members, COMMUNITY, "b-2", BOB)
+        .await
+        .expect("bound to the DID the member has now");
 
     let queued = InstallTokenStore::new(store.keyspace("install").unwrap())
         .take_break_glass()
         .await
         .unwrap();
-    assert_eq!(queued.len(), 1, "one release, no refusal: {queued:?}");
+    assert_eq!(queued.len(), 2, "two releases, no refusal: {queued:?}");
 
     let vtc = TestVtc::builder().with_audit(true).build().await;
     vtc.state

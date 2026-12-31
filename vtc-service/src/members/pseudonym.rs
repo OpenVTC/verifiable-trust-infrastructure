@@ -41,6 +41,12 @@
 //! they constrain. That coupling is deliberate and matches
 //! `CONSUMED_INVITATIONS`: a claim that did not survive a restore would let a
 //! restored community admit the duplicate it had already refused.
+//!
+//! A claim names the member by DID, and is theirs whatever DID they go by: it
+//! moves in the batch that moves the member record
+//! ([`super::storage::move_member`]). A claim is made and released under
+//! [`super::storage::edit_lock`], and made only once its member is found to be
+//! there still, so none is left with a DID the member is leaving.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -316,6 +322,31 @@ pub async fn is_bound(members_ks: &KeyspaceHandle, member_did: &str) -> Result<b
         .any(|(_, _, c)| c.member_did == member_did))
 }
 
+/// Put into `batch` what makes every binding of `old_did` one of `new_did`, the
+/// DID that member now goes by, and return how many there are. Nothing else of
+/// a binding changes: the statement it came from still releases it. A binding
+/// `new_did` has already stays beside them, under a pseudonym of its own.
+///
+/// The batch applies only while each binding is still as read here.
+pub(super) async fn follow_into_batch(
+    members_ks: &KeyspaceHandle,
+    batch: &mut Batch,
+    old_did: &str,
+    new_did: &str,
+) -> Result<usize, AppError> {
+    let mut moved = 0;
+    for (key, bytes, mut claim) in all_claims(members_ks).await? {
+        if claim.member_did == old_did {
+            claim.member_did = new_did.to_string();
+            batch
+                .require_unchanged(key.clone(), bytes)
+                .insert(key, &claim)?;
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
 /// The `action` the audit log records for a binding an operator released on the
 /// host (`vtc personhood release`).
 pub(crate) const RELEASE_ACTION: &str = "releasePersonhoodBinding";
@@ -362,10 +393,14 @@ pub(crate) async fn release_binding(
 /// recorded no longer stands. Returns how many were freed (0 or 1 in
 /// practice). Claims from an accepted provider's credential are untagged and
 /// never released here.
+///
+/// Under the members edit lock, so that a member moving to another DID
+/// meanwhile does not keep it: the caller must not hold that.
 pub async fn release_for_statement(
     members_ks: &KeyspaceHandle,
     endorsement_id: Uuid,
 ) -> Result<usize, AppError> {
+    let _edit = super::storage::edit_lock().await;
     let mut freed = 0usize;
     for (key, bytes, claim) in all_claims(members_ks).await? {
         if claim.endorsement_id == Some(endorsement_id)
