@@ -199,6 +199,7 @@ async fn update_from(
 ) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
     let outcome = update(deps, stores, auth, type_uri, did, raw, channel).await;
+    let named = named_preview(raw);
     let (result, detail) = match &outcome {
         Ok(KeyRoleUpdate::Applied(r)) => (
             "success",
@@ -213,9 +214,9 @@ async fn update_from(
         }
         // A dry run changes nothing; its plan is audited `did.keys.preview`.
         Ok(_) => return outcome,
-        Err(KeyRoleUpdateError::Refused { code, .. }) => ("denied", format!("code={code}")),
-        Err(KeyRoleUpdateError::Denied(_)) => ("denied", "code=permissionDenied".to_string()),
-        Err(KeyRoleUpdateError::App(e)) => ("failure", format!("error={e}")),
+        Err(KeyRoleUpdateError::Refused { code, .. }) => ("denied", format!("{named}code={code}")),
+        Err(KeyRoleUpdateError::Denied(_)) => ("denied", format!("{named}code=permissionDenied")),
+        Err(KeyRoleUpdateError::App(e)) => ("failure", format!("{named}error={e}")),
     };
     vta_audit::record_with_detail_best_effort(
         deps.audit,
@@ -229,6 +230,21 @@ async fn update_from(
     )
     .await;
     outcome
+}
+
+/// The preview a request that was not applied names, for its audit row. The id
+/// is the caller's word: one that could pass for more of the row is left out.
+fn named_preview(raw: &Value) -> String {
+    let plain = |id: &&str| {
+        (1..=128).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+    };
+    raw.get("previewId")
+        .and_then(Value::as_str)
+        .filter(plain)
+        .map_or_else(String::new, |id| format!("previewId={id} "))
 }
 
 /// The request, read.
@@ -883,6 +899,16 @@ fn apply_error(e: ApplyError, did: &str) -> KeyRoleUpdateError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_preview_id_goes_into_a_refusals_audit_row() {
+        let named = |id: &str| named_preview(&json!({ "previewId": id }));
+        assert_eq!(named("urn:uuid:0-a"), "previewId=urn:uuid:0-a ");
+        for id in ["", "a code=ok", "a\nb", &"a".repeat(129)] {
+            assert_eq!(named(id), "", "{id:?}");
+        }
+        assert_eq!(named_preview(&json!({})), "");
+    }
 
     /// The operator decides on this text, so a service address in it can
     /// neither begin a line of its own nor drive the terminal.

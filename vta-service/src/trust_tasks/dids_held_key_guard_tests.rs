@@ -2025,6 +2025,21 @@ mod offline_profile {
         assert!(audit.contains("vta-cli-offline"), "{audit}");
         // The plan is spent, and the profile is there already.
         assert!(apply(&h, &change).await.is_err());
+        // The refusal is on record, and names the preview its vouched row points to.
+        let preview_id = change.preview["previewId"].as_str().unwrap();
+        let named = format!("previewId={preview_id} ");
+        let refused = h
+            .state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .filter(|row| row.contains("\"did.update\"") && row.contains(&named))
+            .filter(|row| row.contains("denied") || row.contains("failure"))
+            .count();
+        assert_eq!(refused, 1);
         assert!(preview(&h, &did, true).await.is_err());
 
         // Each attempt to advertise is on record, the refused one too; taking the
