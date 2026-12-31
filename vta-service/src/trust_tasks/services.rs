@@ -414,16 +414,19 @@ pub(super) async fn handle_get(
 // carries a mediator handshake and a drain, which is the whole reason the
 // spec's `config` is a discriminated union rather than one flat object.
 
+#[cfg(feature = "didcomm")]
 use crate::operations::protocol::disable_didcomm::{
     DisableDidcommParams, DisableTransport, disable_didcomm,
 };
 use crate::operations::protocol::disable_rest::{DisableRestParams, disable_rest};
 use crate::operations::protocol::disable_tsp::{DisableTspParams, disable_tsp};
 use crate::operations::protocol::disable_webauthn::{DisableWebauthnParams, disable_webauthn};
+#[cfg(feature = "didcomm")]
 use crate::operations::protocol::drain_cancel::{DrainCancelParams, drain_cancel};
 use crate::operations::protocol::enable_rest::{EnableRestParams, enable_rest};
 use crate::operations::protocol::enable_tsp::{EnableTspParams, enable_tsp};
 use crate::operations::protocol::enable_webauthn::{EnableWebauthnParams, enable_webauthn};
+#[cfg(feature = "didcomm")]
 use crate::operations::protocol::list_drain::list_drain;
 use crate::operations::protocol::rollback_rest::{RollbackRestParams, rollback_rest};
 use crate::operations::protocol::rollback_tsp::{RollbackTspParams, rollback_tsp};
@@ -443,11 +446,18 @@ use crate::operations::protocol::update_webauthn::{UpdateWebauthnParams, update_
 /// mediator a request arrived through and discards the reply to the very task
 /// asking for it; over-applying only delays a teardown the operator can repeat.
 /// A bounded delay is the cheaper mistake, so the ambiguous case takes it.
+#[cfg(feature = "didcomm")]
 fn arrival_transport() -> DisableTransport {
     match super::transport::current() {
         super::transport::TransportConfidentiality::EndToEnd => DisableTransport::Didcomm,
         super::transport::TransportConfidentiality::HopByHop => DisableTransport::Rest,
     }
+}
+
+/// What a build without DIDComm answers where a task is about that transport.
+#[cfg(not(feature = "didcomm"))]
+fn no_didcomm() -> AppError {
+    AppError::Validation("this VTA is built without DIDComm".into())
 }
 
 /// `config.url`, or a validation refusal naming the member that is missing.
@@ -461,6 +471,7 @@ fn need_mediator(mediator_did: Option<String>) -> Result<String, AppError> {
     })
 }
 
+#[cfg(feature = "didcomm")]
 fn restarting_ext() -> Result<spec::enable::v1_1::Ext, AppError> {
     let key = "org.openvtc"
         .parse()
@@ -549,6 +560,7 @@ pub(super) async fn handle_enable(
     };
     let deps = ServiceOpDeps::from_app_state(state_, &resolver);
     use spec::enable::v1_1::ServiceKind as K;
+    #[cfg_attr(not(feature = "didcomm"), allow(unused_variables))]
     let setup_acl = match setup_acl_from_ext(req.ext.as_ref()) {
         Ok(value) => value,
         Err(e) => return app_error_to_reject(&doc, e),
@@ -608,6 +620,9 @@ pub(super) async fn handle_enable(
             );
             mutation(r.new_version_id, r.vta_did, r.serverless, None, None)
         }
+        #[cfg(not(feature = "didcomm"))]
+        K::Didcomm => return app_error_to_reject(&doc, no_didcomm()),
+        #[cfg(feature = "didcomm")]
         K::Didcomm => {
             // The transient handshake below proves the candidate before the
             // operation's AlwaysOkProver avoids repeating that work.
@@ -620,7 +635,6 @@ pub(super) async fn handle_enable(
             let handshake_timeout = std::time::Duration::from_secs(
                 req.config.handshake_timeout_seconds.map_or(10, u64::from),
             );
-            #[cfg(feature = "didcomm")]
             if !force
                 && let Err(error) = run_first_enable_handshake(
                     state_,
@@ -725,6 +739,7 @@ pub(super) async fn handle_update(
         Err(e) => return app_error_to_reject(&doc, e),
     };
     let deps = ServiceOpDeps::from_app_state(state_, &resolver);
+    #[cfg_attr(not(feature = "didcomm"), allow(unused_variables))]
     let setup_acl = match setup_acl_from_ext(req.ext.as_ref()) {
         Ok(value) => value,
         Err(e) => return app_error_to_reject(&doc, e),
@@ -783,6 +798,9 @@ pub(super) async fn handle_update(
             );
             mutation(r.new_version_id, r.vta_did, r.serverless, None, None)
         }
+        #[cfg(not(feature = "didcomm"))]
+        K::Didcomm => return app_error_to_reject(&doc, no_didcomm()),
+        #[cfg(feature = "didcomm")]
         K::Didcomm => {
             // Replacing the mediator drains the old one, so this carries the
             // same arrival-transport guard as `disable`: swapping the mediator
@@ -793,11 +811,9 @@ pub(super) async fn handle_update(
                     Err(e) => return app_error_to_reject(&doc, e),
                 };
             let force = req.config.force.unwrap_or(false);
-            #[cfg(feature = "didcomm")]
             let live_prover = live_didcomm_prover(state_).await;
             let always_ok = crate::messaging::handshake::AlwaysOkProver;
             let prover: &(dyn crate::messaging::handshake::ListenerProver + Send + Sync) = {
-                #[cfg(feature = "didcomm")]
                 if force {
                     &always_ok
                 } else if let Some(prover) = live_prover.as_ref() {
@@ -808,19 +824,6 @@ pub(super) async fn handle_update(
                         AppError::ServiceError {
                             status: axum::http::StatusCode::BAD_GATEWAY,
                             message: "DIDComm messaging is not running; cannot prove the candidate mediator"
-                                .into(),
-                        },
-                    );
-                }
-                #[cfg(not(feature = "didcomm"))]
-                if force {
-                    &always_ok
-                } else {
-                    return app_error_to_reject(
-                        &doc,
-                        AppError::ServiceError {
-                            status: axum::http::StatusCode::BAD_GATEWAY,
-                            message: "DIDComm support is not compiled in; cannot prove the candidate mediator"
                                 .into(),
                         },
                     );
@@ -966,6 +969,9 @@ pub(super) async fn handle_disable(
             );
             mutation(r.new_version_id, r.vta_did, r.serverless, None, None)
         }
+        #[cfg(not(feature = "didcomm"))]
+        K::Didcomm => return app_error_to_reject(&doc, no_didcomm()),
+        #[cfg(feature = "didcomm")]
         K::Didcomm => {
             // `drainTtlSeconds` is a REQUEST, not an instruction — the operation
             // raises it to the 1h floor when `transport` says the task arrived
@@ -1137,6 +1143,9 @@ pub(super) async fn handle_rollback(
                 None,
             )
         }
+        #[cfg(not(feature = "didcomm"))]
+        K::Didcomm => return app_error_to_reject(&doc, no_didcomm()),
+        #[cfg(feature = "didcomm")]
         K::Didcomm => {
             // Rolling DIDComm back can leave the superseded mediator draining,
             // so it takes the same arrival guard as disable. `rollback/1.1`'s
@@ -1212,6 +1221,19 @@ pub(super) async fn handle_rollback(
 
 // ── drain ───────────────────────────────────────────────────────────
 
+#[cfg(not(feature = "didcomm"))]
+pub(super) async fn handle_drain_list(
+    _state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    app_error_to_reject(
+        &doc,
+        auth.require_super_admin().err().unwrap_or_else(no_didcomm),
+    )
+}
+
+#[cfg(feature = "didcomm")]
 pub(super) async fn handle_drain_list(
     state_: &AppState,
     auth: &AuthClaims,
@@ -1269,6 +1291,19 @@ pub(super) async fn handle_drain_list(
     }
 }
 
+#[cfg(not(feature = "didcomm"))]
+pub(super) async fn handle_drain_cancel(
+    _state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    app_error_to_reject(
+        &doc,
+        auth.require_super_admin().err().unwrap_or_else(no_didcomm),
+    )
+}
+
+#[cfg(feature = "didcomm")]
 pub(super) async fn handle_drain_cancel(
     state_: &AppState,
     auth: &AuthClaims,
