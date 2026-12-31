@@ -133,6 +133,35 @@ async fn full_state_roundtrip_restores_rows_and_bundle() {
     );
 }
 
+/// The restored keys go to the backend that is named, not to `[secrets] secret` because a value is
+/// still there.
+#[tokio::test]
+async fn restored_keys_go_to_the_backend_in_use() {
+    let a = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    let a_store = PlaintextSecretStore::new(a.data_dir());
+    a_store.set(b"signing-bundle-A").await.unwrap();
+    let envelope = export_backup(&a.state, &a_store, PW, false).await.unwrap();
+
+    let b = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    let path = b.data_dir().join("config.toml");
+    set_config_path(&b.state, path.clone()).await;
+    {
+        let mut config = b.state.config.write().await;
+        config.secrets.backend = Some(vtc_service::config::SecretBackend::Plaintext);
+        config.secrets.secret = Some("aa".into());
+        config.save().unwrap();
+    }
+    let b_store = PlaintextSecretStore::new(b.data_dir());
+    b_store.set(b"signing-bundle-B").await.unwrap();
+
+    import_backup(&b.state, &b_store, &envelope, PW, true)
+        .await
+        .unwrap();
+    assert_eq!(b_store.get().await.unwrap().unwrap(), b"signing-bundle-A");
+    let written: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(written["secrets"]["secret"].as_str(), Some("aa"));
+}
+
 /// An import copies the configuration file before it changes anything, stops when it cannot, and
 /// leaves the file alone when it already says what the backup does.
 #[cfg(unix)]

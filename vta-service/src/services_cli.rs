@@ -30,6 +30,7 @@
 //! we get free protection against split-brain on disk. Operators
 //! should still prefer `pnm services` against the running VTA.
 
+use crate::acl_cli::shown;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -297,19 +298,19 @@ pub async fn run_services_list(config_path: Option<PathBuf>) -> CliResult {
                     println!("    Mediator:     {m}");
                 }
                 if !routing_keys.is_empty() {
-                    println!("    Routing keys: {}", routing_keys.join(", "));
+                    println!("    Routing keys: {}", shown(&routing_keys.join(", ")));
                 }
             }
             vta_sdk::protocol::services::ServiceState::Rest { enabled, url } => {
                 println!("  REST:     {}", if *enabled { "on" } else { "off" });
                 if let Some(u) = url {
-                    println!("    URL:          {u}");
+                    println!("    URL:          {u}", u = shown(u));
                 }
             }
             vta_sdk::protocol::services::ServiceState::Webauthn { enabled, url } => {
                 println!("  WebAuthn: {}", if *enabled { "on" } else { "off" });
                 if let Some(u) = url {
-                    println!("    URL:          {u}");
+                    println!("    URL:          {u}", u = shown(u));
                 }
             }
         }
@@ -332,8 +333,8 @@ pub async fn run_services_rest_enable(config_path: Option<PathBuf>, url: String)
     .await
     .map_err(report_op_error)?;
     println!("REST enabled.");
-    println!("  New version ID: {}", result.new_version_id);
-    println!("  URL:            {}", result.url);
+    println!("  New version ID: {}", shown(&result.new_version_id));
+    println!("  URL:            {}", shown(&result.url));
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
 }
@@ -351,9 +352,9 @@ pub async fn run_services_rest_update(config_path: Option<PathBuf>, url: String)
     .await
     .map_err(report_op_error)?;
     println!("REST URL updated.");
-    println!("  Prior URL:      {}", result.prior_url);
-    println!("  New URL:        {}", result.url);
-    println!("  New version ID: {}", result.new_version_id);
+    println!("  Prior URL:      {}", shown(&result.prior_url));
+    println!("  New URL:        {}", shown(&result.url));
+    println!("  New version ID: {}", shown(&result.new_version_id));
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
 }
@@ -371,8 +372,8 @@ pub async fn run_services_rest_disable(config_path: Option<PathBuf>) -> CliResul
     .await
     .map_err(report_op_error)?;
     println!("REST disabled.");
-    println!("  Prior URL:      {}", result.prior_url);
-    println!("  New version ID: {}", result.new_version_id);
+    println!("  Prior URL:      {}", shown(&result.prior_url));
+    println!("  New version ID: {}", shown(&result.new_version_id));
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
 }
@@ -391,7 +392,7 @@ pub async fn run_services_rest_rollback(config_path: Option<PathBuf>) -> CliResu
     } else {
         println!("REST rolled back.");
         if let Some(version) = result.new_version_id {
-            println!("  New version ID: {version}");
+            println!("  New version ID: {version}", version = shown(&version));
         }
         print_serverless_hint(result.serverless, &result.vta_did);
     }
@@ -420,8 +421,8 @@ pub async fn run_services_tsp_enable(
     .await
     .map_err(report_op_error)?;
     println!("TSP enabled.");
-    println!("  New version ID: {}", result.new_version_id);
-    println!("  Mediator DID:   {}", result.mediator_did);
+    println!("  New version ID: {}", shown(&result.new_version_id));
+    println!("  Mediator DID:   {}", shown(&result.mediator_did));
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
 }
@@ -442,9 +443,9 @@ pub async fn run_services_tsp_update(
     .await
     .map_err(report_op_error)?;
     println!("TSP mediator DID updated.");
-    println!("  Prior mediator: {}", result.prior_mediator_did);
-    println!("  New mediator:   {}", result.mediator_did);
-    println!("  New version ID: {}", result.new_version_id);
+    println!("  Prior mediator: {}", shown(&result.prior_mediator_did));
+    println!("  New mediator:   {}", shown(&result.mediator_did));
+    println!("  New version ID: {}", shown(&result.new_version_id));
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
 }
@@ -462,8 +463,8 @@ pub async fn run_services_tsp_disable(config_path: Option<PathBuf>) -> CliResult
     .await
     .map_err(report_op_error)?;
     println!("TSP disabled.");
-    println!("  Prior mediator: {}", result.prior_mediator_did);
-    println!("  New version ID: {}", result.new_version_id);
+    println!("  Prior mediator: {}", shown(&result.prior_mediator_did));
+    println!("  New version ID: {}", shown(&result.new_version_id));
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
 }
@@ -482,7 +483,7 @@ pub async fn run_services_tsp_rollback(config_path: Option<PathBuf>) -> CliResul
     } else {
         println!("TSP rolled back.");
         if let Some(version) = result.new_version_id {
-            println!("  New version ID: {version}");
+            println!("  New version ID: {version}", version = shown(&version));
         }
         print_serverless_hint(result.serverless, &result.vta_did);
     }
@@ -518,11 +519,11 @@ pub async fn run_services_didcomm_enable(
     .await
     .map_err(report_op_error)?;
     println!("DIDComm enabled.");
-    println!("  Mediator DID:   {}", result.mediator_did);
+    println!("  Mediator DID:   {}", shown(&result.mediator_did));
     if !result.mediator_endpoint.is_empty() {
-        println!("  Mediator URL:   {}", result.mediator_endpoint);
+        println!("  Mediator URL:   {}", shown(&result.mediator_endpoint));
     }
-    println!("  New version ID: {}", result.new_version_id);
+    println!("  New version ID: {}", shown(&result.new_version_id));
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
 }
@@ -557,9 +558,9 @@ pub async fn run_services_didcomm_update(
     .await
     .map_err(report_op_error)?;
     println!("DIDComm mediator updated.");
-    println!("  Prior mediator:  {}", result.prior_mediator_did);
-    println!("  Active mediator: {}", result.active_mediator_did);
-    println!("  New version ID:  {}", result.new_version_id);
+    println!("  Prior mediator:  {}", shown(&result.prior_mediator_did));
+    println!("  Active mediator: {}", shown(&result.active_mediator_did));
+    println!("  New version ID:  {}", shown(&result.new_version_id));
     println!("  Drain deadline:  {}", result.drains_until);
     print_serverless_hint(result.serverless, &result.vta_did);
     Ok(())
@@ -588,8 +589,8 @@ pub async fn run_services_didcomm_disable(
     .await
     .map_err(report_op_error)?;
     println!("DIDComm disabled.");
-    println!("  Prior mediator: {}", result.prior_mediator_did);
-    println!("  New version ID: {}", result.new_version_id);
+    println!("  Prior mediator: {}", shown(&result.prior_mediator_did));
+    println!("  New version ID: {}", shown(&result.new_version_id));
     if let Some(deadline) = result.drains_until {
         println!("  Drain deadline: {deadline}");
     } else {
@@ -632,7 +633,7 @@ pub async fn run_services_didcomm_rollback(
     } else {
         println!("DIDComm rolled back.");
         if let Some(version) = result.new_version_id {
-            println!("  New version ID: {version}");
+            println!("  New version ID: {version}", version = shown(&version));
         }
         if let Some(draining) = result.draining_mediator {
             println!("  Draining:       {draining}");
@@ -660,7 +661,11 @@ pub async fn run_services_didcomm_drain_list(config_path: Option<PathBuf>) -> Cl
     let header_until = "DRAIN UNTIL";
     println!("  {header_did:<60}  {header_until}");
     for e in &response.entries {
-        println!("  {:<60}  {}", e.mediator_did, e.drains_until);
+        println!(
+            "  {:<60}  {}",
+            shown(&e.mediator_did),
+            shown(&e.drains_until)
+        );
     }
     Ok(())
 }
@@ -684,7 +689,7 @@ pub async fn run_services_didcomm_drain_cancel(
     )
     .await
     .map_err(report_op_error)?;
-    println!("Drain cancelled for {}.", result.mediator_did);
+    println!("Drain cancelled for {}.", shown(&result.mediator_did));
     Ok(())
 }
 
@@ -716,7 +721,7 @@ pub async fn run_services_report(
         .map_err(report_op_error)?;
 
     match format.as_str() {
-        "json" => println!("{}", serde_json::to_string_pretty(&report)?),
+        "json" => vta_cli_common::render::print_json(&report)?,
         "table" => {
             println!("Service-management report");
             if let Some(ref s) = report.since {
@@ -738,7 +743,9 @@ pub async fn run_services_report(
                 for m in &report.mediators {
                     println!(
                         "    {}  {:>10}  {}",
-                        m.mediator_did, m.inbound_count, m.last_seen
+                        shown(&m.mediator_did),
+                        m.inbound_count,
+                        m.last_seen
                     );
                 }
             }

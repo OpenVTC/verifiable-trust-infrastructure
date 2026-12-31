@@ -33,9 +33,8 @@ fn emit_json(slug: &str, admin_did: &str, state: &'static str) -> io::Result<()>
         state,
     })
     .expect("SetupOutput serializes");
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{line}")?;
-    stdout.flush()
+    vta_cli_common::render::print_json_text(&line);
+    std::io::Write::flush(&mut std::io::stdout())
 }
 
 // ── Interactive entry point ─────────────────────────────────────────
@@ -119,8 +118,9 @@ async fn start_non_tee_setup_interactive(
             ];
             let choice = Select::new()
                 .with_prompt(format!(
-                    "A pending setup already exists for '{slug}':\n  Admin DID: {existing_did}\n\
-                     Choose"
+                    "A pending setup already exists for '{}':\n  Admin DID: {}\nChoose",
+                    vta_cli_common::render::shown(&slug),
+                    vta_cli_common::render::shown(&existing_did)
                 ))
                 .items(prompt_choices)
                 .default(0)
@@ -451,7 +451,10 @@ async fn confirm_grant(
     non_interactive: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let keyring_key = vta_keyring_key(slug);
-    eprintln!("Checking whether {vta_did} accepts {did}...");
+    eprintln!(
+        "Checking whether {vta_did} accepts {did}...",
+        vta_did = crate::bootstrap::shown(vta_did)
+    );
     let connected = auth::connect(
         vta_url,
         mediator_did,
@@ -496,7 +499,9 @@ fn grant_report(
     let mut out = Vec::new();
     if !non_interactive {
         out.push(String::new());
-        out.push(format!("\x1b[1;32mSession stored for '{slug}'.\x1b[0m"));
+        out.push(format!(
+            "\x1b[1m\x1b[32mSession stored for '{slug}'.\x1b[0m"
+        ));
         out.push(String::new());
         out.push(format!("  VTA slug: {slug}"));
         out.push(format!("  VTA DID:  {vta_did}"));
@@ -530,7 +535,8 @@ fn grant_report(
         }
         GrantCheck::Unchecked(why) => {
             out.push(format!(
-                "Could not reach {vta_did} to check whether it accepts {did}: {why}"
+                "Could not reach {vta_did} to check whether it accepts {did}: {}",
+                crate::bootstrap::shown(why)
             ));
             out.push(
                 "If the VTA has not granted this identity admin access yet, ask your VTA admin \
@@ -705,8 +711,14 @@ async fn setup_tee(config: &mut PnmConfig) -> Result<(), Box<dyn std::error::Err
     eprintln!();
     eprintln!("VTA '{slug}' configured.");
     eprintln!("  Admin DID:    {did}");
-    eprintln!("  VTA DID:      {vta_did}");
-    eprintln!("  Mediator DID: {mediator_did}");
+    eprintln!(
+        "  VTA DID:      {vta_did}",
+        vta_did = crate::bootstrap::shown(&vta_did)
+    );
+    eprintln!(
+        "  Mediator DID: {mediator_did}",
+        mediator_did = crate::bootstrap::shown(&mediator_did)
+    );
     eprintln!("  Credential stored in keyring (key: {keyring_key})");
     if config.default_vta.as_deref() == Some(&slug) {
         eprintln!("  Default: yes");

@@ -157,7 +157,7 @@ pub(super) async fn handle_present(
         Err(e) => return app_error_to_reject(&doc, &e),
     };
 
-    let outcome = match crate::join::ops::present::present_and_decide_join(
+    let outcome = match crate::join::ops::present::present_and_decide_join_from(
         state,
         &body.vp_token,
         &challenge.aud,
@@ -169,6 +169,9 @@ pub(super) async fn handle_present(
         challenge.criterion.as_deref(),
         ctx.transport,
         now,
+        // A proof that names a DID without proving its key counts only for the
+        // DID that signed this document.
+        Some(&sender_did),
     )
     .await
     {

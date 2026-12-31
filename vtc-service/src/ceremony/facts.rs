@@ -314,10 +314,12 @@ pub struct Credential {
     /// Host verdict: did the presenter **cryptographically prove control of
     /// the holder key** (so the presenter *is* the subject), versus mere
     /// possession of the credential? True for SD-JWT-VC (`kb-jwt`), DI VP
-    /// (holder proof), and holder-bound **bbs-2023 pseudonym** proofs; false
-    /// for a basic, possession-based bbs-2023 derived proof. A policy can
-    /// `require` this for sensitive communities (low-assurance flows may accept
-    /// possession-based holdership).
+    /// (holder proof), and a **bbs-2023 pseudonym** proof in a document its
+    /// subject signed; false for a basic, possession-based bbs-2023 derived
+    /// proof. A policy can `require` this for sensitive communities
+    /// (low-assurance flows may accept possession-based holdership). Never
+    /// false here because a presented credential is about somebody else: one
+    /// that is not about its presenter is left out of the facts.
     #[serde(default)]
     pub holder_bound: bool,
     /// The credential's subject claims, verbatim. Free-form; policies

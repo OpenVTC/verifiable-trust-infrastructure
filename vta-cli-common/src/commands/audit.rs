@@ -4,6 +4,7 @@ use ratatui::text::Span;
 use ratatui::widgets::{Cell, Row, Table};
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::audit_management::list::{AuditEnvelope, ListAuditLogsResultBody};
+use vtc_client::election_disclosure::plain as shown;
 
 use crate::display::{NameBook, book_from_acl, named_did_cell};
 use crate::render::{is_full_display, print_full_entry_owned, print_full_list_title, print_widget};
@@ -201,7 +202,8 @@ fn detail_str(entry: &AuditEnvelope, key: &str) -> Option<String> {
 fn print_cursor_footer(result: &ListAuditLogsResultBody) {
     if let Some(cursor) = &result.next_cursor {
         println!(
-            "\n  \x1b[2mMore entries \u{2014} fetch the next page with --cursor {cursor}\x1b[0m"
+            "\n  \x1b[2mMore entries \u{2014} fetch the next page with --cursor {cursor}\x1b[0m",
+            cursor = shown(cursor)
         );
         println!("  \x1b[2m(keep the same filters; changing them invalidates the cursor)\x1b[0m");
     }
@@ -245,7 +247,10 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
     println!("  Entries examined: {}", r.entries_examined);
     println!("  Entries verified: {}", r.entries_verified);
     if let Some(head) = &r.head {
-        println!("  Head:             \x1b[36m{head}\x1b[0m");
+        println!(
+            "  Head:             \x1b[36m{head}\x1b[0m",
+            head = shown(head)
+        );
     }
 
     if ext.resumed_from_prune {
@@ -284,9 +289,9 @@ pub async fn cmd_verify_chain(client: &VtaClient) -> Result<(), Box<dyn std::err
             b.index,
             b.event_id
                 .as_deref()
-                .map(|id| format!(" ({id})"))
+                .map(|id| format!(" ({})", shown(id)))
                 .unwrap_or_default(),
-            b.kind
+            shown(&b.kind)
         );
         match b.kind.as_str() {
             "tamperedEntry" => {

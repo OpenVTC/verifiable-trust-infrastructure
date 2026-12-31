@@ -28,6 +28,7 @@ use serde_json::json;
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::memory::{MemoryItem, MemoryListResponse};
 use vta_sdk::specs::vta::memory::{get::v0_2 as get_spec, list::v0_3 as list_spec};
+use vtc_client::election_disclosure::plain as shown;
 
 /// The page size `recall` and `wipe` ask for while reading a whole context.
 const PAGE: u64 = 500;
@@ -61,7 +62,8 @@ pub async fn cmd_memory_plant(
     }
     let version = resp.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
     println!(
-        "{GREEN}\u{2713}{RESET} Planted {BOLD}{key}{RESET} in context '{context}' (version {version})."
+        "{GREEN}\u{2713}{RESET} Planted {BOLD}{key}{RESET} in context '{context}' (version {version}).",
+        context = shown(context)
     );
     println!("  {DIM}{value}{RESET}");
     Ok(())
@@ -101,17 +103,30 @@ pub async fn cmd_memory_recall(
 
     if items.is_empty() {
         match key {
-            Some(k) => println!("No memory under '{k}' in context '{context}'."),
-            None => println!("Context '{context}' has no memories."),
+            Some(k) => println!(
+                "No memory under '{k}' in context '{context}'.",
+                context = shown(context)
+            ),
+            None => println!(
+                "Context '{context}' has no memories.",
+                context = shown(context)
+            ),
         }
         return Ok(());
     }
 
     println!();
-    println!("{BOLD}Memory for context '{context}'{RESET}");
+    println!(
+        "{BOLD}Memory for context '{context}'{RESET}",
+        context = shown(context)
+    );
     println!();
     for item in &items {
-        println!("  {CYAN}{}{RESET}  {}", item.key, item.value);
+        println!(
+            "  {CYAN}{}{RESET}  {}",
+            shown(&item.key),
+            shown(&item.value)
+        );
     }
     println!();
     Ok(())
@@ -137,7 +152,10 @@ pub async fn cmd_memory_forget(
         print_json(&resp)?;
         return Ok(());
     }
-    println!("{GREEN}\u{2713}{RESET} Deleted memory {BOLD}{key}{RESET} in context '{context}'.");
+    println!(
+        "{GREEN}\u{2713}{RESET} Deleted memory {BOLD}{key}{RESET} in context '{context}'.",
+        context = shown(context)
+    );
     Ok(())
 }
 
@@ -164,7 +182,10 @@ pub async fn cmd_memory_wipe(
         if is_json_output() {
             print_json(&json!({ "wiped": Vec::<String>::new() }))?;
         } else {
-            println!("{DIM}Context '{context}' is already empty — nothing to wipe.{RESET}");
+            println!(
+                "{DIM}Context '{context}' is already empty — nothing to wipe.{RESET}",
+                context = shown(context)
+            );
         }
         return Ok(());
     }
@@ -178,7 +199,8 @@ pub async fn cmd_memory_wipe(
         WipeGuard::Confirm => {
             println!(
                 "{RED}This wipes all {} in context '{context}'.{RESET}",
-                count_memories(items.len())
+                count_memories(items.len()),
+                context = shown(context)
             );
             let go = dialoguer::Confirm::new()
                 .with_prompt("Wipe every memory in this context?")
@@ -218,7 +240,8 @@ pub async fn cmd_memory_wipe(
     }
     println!(
         "{RED}\u{2713}{RESET} Wiped {} from context '{context}'.",
-        count_memories(wiped.len())
+        count_memories(wiped.len()),
+        context = shown(context)
     );
     Ok(())
 }

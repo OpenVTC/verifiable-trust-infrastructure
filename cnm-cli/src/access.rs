@@ -26,6 +26,7 @@ use serde_json::Value;
 use vta_cli_common::render::{DIM, GREEN, RESET, YELLOW, bin_name, is_json_output, print_json};
 use vta_sdk::session::TransportChoice;
 use vtc_client::acl::{AclGrant, AclListFilter, AclUpdate};
+use vtc_client::election_disclosure::plain as shown;
 use vtc_client::{HolderKey, VtcError};
 
 use crate::auth;
@@ -222,7 +223,8 @@ fn confirm_now(subject: &str, action: Option<&str>, given: Option<String>) -> Cl
                     "now, landing the open cooling-off"
                 } else {
                     "now"
-                }
+                },
+                subject = shown(subject)
             );
             dialoguer::Input::<String>::new()
                 .with_prompt(match action {
@@ -289,11 +291,11 @@ pub async fn run(
                     "Authorization for {signing_key_did} to act as {} written to {}.\nHand it to \
                      the key's holder (vtc-mcp: vtc_enrol_signing_key with this file). It is \
                      single-use and only that key can use it.",
-                    key.holder_did(),
+                    shown(key.holder_did()),
                     path.display()
                 );
             }
-            None => println!("{text}"),
+            None => vta_cli_common::render::print_json(&doc)?,
         }
         return Ok(());
     }
@@ -434,12 +436,15 @@ async fn run_command(command: AccessCommands, vtc: &Connected, keyring_key: &str
             }
         }
         AccessCommands::Show { subject } => {
-            let shown = vtc.client.acl_show(&subject, &key).await.map_err(fail)?;
-            let shown = serde_json::to_value(&shown)?;
-            if shown["entry"].is_null() && !is_json_output() {
-                println!("{DIM}{subject} holds no entry{RESET}");
+            let entry = vtc.client.acl_show(&subject, &key).await.map_err(fail)?;
+            let entry = serde_json::to_value(&entry)?;
+            if entry["entry"].is_null() && !is_json_output() {
+                println!(
+                    "{DIM}{subject} holds no entry{RESET}",
+                    subject = shown(&subject)
+                );
             } else {
-                report(&shown, "entry")?;
+                report(&entry, "entry")?;
             }
         }
         AccessCommands::Grant {
@@ -545,7 +550,10 @@ async fn run_command(command: AccessCommands, vtc: &Connected, keyring_key: &str
             if is_json_output() {
                 print_json(&v)?;
             } else {
-                println!("{GREEN}revoked{RESET} {subject} — the entry is removed");
+                println!(
+                    "{GREEN}revoked{RESET} {subject} — the entry is removed",
+                    subject = shown(&subject)
+                );
             }
         }
     }
@@ -600,22 +608,25 @@ fn print_entry(e: &Value) {
     };
     let community = e["ext"]["org.openvtc"]["communityRole"]
         .as_str()
-        .map(|c| format!("  {DIM}community role {c}{RESET}"))
+        .map(|c| format!("  {DIM}community role {}{RESET}", shown(c)))
         .unwrap_or_default();
-    let scopes = holds;
+    let scopes = shown(&holds);
     // A cooling-off reduction is open: the entry authorizes nothing until it
     // lands or is cancelled (`vtc-action-list.md` §8.2).
     let suspended = e["ext"]["org.openvtc"]["suspended"]["landsAt"]
         .as_str()
-        .map(|t| format!("  {YELLOW}suspended — removal lands {t}{RESET}"))
+        .map(|t| format!("  {YELLOW}suspended — removal lands {}{RESET}", shown(t)))
         .unwrap_or_default();
     println!(
         "  {}  {role}  {scopes}{community}{}{}{suspended}",
-        s("subject").unwrap_or("?"),
-        s("label").map(|l| format!("  \"{l}\"")).unwrap_or_default(),
-        s("expiresAt")
-            .map(|t| format!("  {DIM}expires {t}{RESET}"))
+        shown(s("subject").unwrap_or("?")),
+        s("label")
+            .map(|l| format!("  \"{}\"", shown(l)))
             .unwrap_or_default(),
+        s("expiresAt")
+            .map(|t| format!("  {DIM}expires {}{RESET}", shown(t)))
+            .unwrap_or_default(),
+        role = shown(role)
     );
 }
 

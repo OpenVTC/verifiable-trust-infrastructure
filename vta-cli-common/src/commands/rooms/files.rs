@@ -4,7 +4,6 @@
 use super::*;
 // What a host, a community or another member wrote is in what is printed here, so none of
 // it goes to the terminal as it came. JSON goes out through `render::print_json`.
-use crate::terminal_println as println;
 
 // ─── Files ───────────────────────────────────────────────────────────────
 //

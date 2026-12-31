@@ -17,6 +17,11 @@ use crate::auth::session::{self, SessionState};
 use crate::config::AppConfig;
 use crate::keys::seed_store::create_secret_store;
 
+/// A value on one line: line breaks, control and format characters are escaped.
+fn shown(value: &str) -> String {
+    vta_sdk::untrusted_text::sanitize_display_bounded(value, 8192)
+}
+
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
 const GREEN: &str = "\x1b[32m";
@@ -29,7 +34,8 @@ fn section(title: &str) {
     let pad = 46usize.saturating_sub(title.len());
     eprintln!(
         "\n{DIM}──{RESET} {BOLD}{title}{RESET} {DIM}{}{RESET}",
-        "─".repeat(pad)
+        "─".repeat(pad),
+        title = shown(title)
     );
 }
 
@@ -56,7 +62,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         if name == "(not set)" {
             format!("{DIM}{name}{RESET}")
         } else {
-            name.to_string()
+            shown(name)
         }
     );
     eprintln!(
@@ -65,7 +71,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         if desc == "(not set)" {
             format!("{DIM}{desc}{RESET}")
         } else {
-            desc.to_string()
+            shown(desc)
         }
     );
     eprintln!("  {CYAN}{:<13}{RESET} {GREEN}✓{RESET} complete", "Setup");
@@ -84,7 +90,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     // report without resolving twice.
     let mut resolved_caps: Option<vta_sdk::protocol::matching::ServiceCapabilities> = None;
     if let Some(ref did) = config.vtc_did {
-        eprintln!("  {CYAN}{:<13}{RESET} {did}", "VTC DID");
+        eprintln!("  {CYAN}{:<13}{RESET} {did}", "VTC DID", did = shown(did));
         if let Some(ref resolver) = did_resolver {
             match resolver.resolve(did).await {
                 Ok(resolved) => {
@@ -109,13 +115,19 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                             Ok(()) => eprintln!(
                                 "                {GREEN}✓{RESET} lists the member portal (SignInPortal)"
                             ),
-                            Err(why) => eprintln!("                {YELLOW}!{RESET} {why}"),
+                            Err(why) => eprintln!(
+                                "                {YELLOW}!{RESET} {why}",
+                                why = shown(&why)
+                            ),
                         }
                         match crate::member_portal::oob::check_trust_task_https(&doc, did, url) {
                             Ok(()) => eprintln!(
                                 "                {GREEN}✓{RESET} lists its trust-task door (TrustTaskHTTPS)"
                             ),
-                            Err(why) => eprintln!("                {YELLOW}!{RESET} {why}"),
+                            Err(why) => eprintln!(
+                                "                {YELLOW}!{RESET} {why}",
+                                why = shown(&why)
+                            ),
                         }
                     }
 
@@ -133,7 +145,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                         }
                     }
                 }
-                Err(e) => eprintln!("                {RED}✗ resolution failed: {e}{RESET}"),
+                Err(e) => eprintln!(
+                    "                {RED}✗ resolution failed: {e}{RESET}",
+                    e = shown(&e.to_string())
+                ),
             }
         }
     } else {
@@ -148,7 +163,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         if url == "(not set)" {
             format!("{DIM}{url}{RESET}")
         } else {
-            url.to_string()
+            shown(url)
         }
     );
     eprintln!(
@@ -173,11 +188,11 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         .or(config.messaging.as_ref().map(|m| m.mediator_did.as_str()));
 
     if let Some(ref msg) = config.messaging {
-        eprintln!("  {CYAN}{:<13}{RESET} {}", "URL", msg.mediator_url);
+        eprintln!("  {CYAN}{:<13}{RESET} {}", "URL", shown(&msg.mediator_url));
         eprintln!(
             "  {CYAN}{:<13}{RESET} {}",
             "DID",
-            mediator_did.unwrap_or("(unknown)")
+            shown(mediator_did.unwrap_or("(unknown)"))
         );
         if let Some(ref resolver) = did_resolver
             && let Some(did) = mediator_did
@@ -191,7 +206,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                     eprintln!("                {GREEN}✓{RESET} resolves ({method})");
                     print_claimed_names(&resolved.doc.also_known_as);
                 }
-                Err(e) => eprintln!("                {RED}✗ resolution failed: {e}{RESET}"),
+                Err(e) => eprintln!(
+                    "                {RED}✗ resolution failed: {e}{RESET}",
+                    e = shown(&e.to_string())
+                ),
             }
         }
     } else {
@@ -213,7 +231,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         }
         Err(crate::store::offline::OfflineStoreError::Other(e)) => {
             eprintln!();
-            eprintln!("  {YELLOW}Note:{RESET} Could not open the data store: {e}");
+            eprintln!(
+                "  {YELLOW}Note:{RESET} Could not open the data store: {e}",
+                e = shown(&e.to_string())
+            );
             eprintln!();
             return Ok(());
         }
@@ -231,7 +252,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                 eprintln!("                {GREEN}✓{RESET} pong ({latency}ms)");
             }
             Ok(Err(e)) => {
-                eprintln!("                {RED}✗{RESET} trust-ping failed: {e}");
+                eprintln!(
+                    "                {RED}✗{RESET} trust-ping failed: {e}",
+                    e = shown(&e.to_string())
+                );
             }
             Err(_) => {
                 eprintln!("                {RED}✗{RESET} trust-ping timed out");
@@ -391,7 +415,10 @@ async fn send_trust_ping(
 /// `vta_sdk::display_name::agent_name` does.
 fn print_claimed_names(also_known_as: &[String]) {
     for claim in also_known_as {
-        eprintln!("                {DIM}claims (unverified): {claim}{RESET}");
+        eprintln!(
+            "                {DIM}claims (unverified): {claim}{RESET}",
+            claim = shown(claim)
+        );
     }
 }
 
@@ -438,7 +465,11 @@ fn print_transport_section(caps: Option<&vta_sdk::protocol::matching::ServiceCap
             .map(|p| p.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        eprintln!("  {CYAN}{:<13}{RESET} {list}", "Advertised");
+        eprintln!(
+            "  {CYAN}{:<13}{RESET} {list}",
+            "Advertised",
+            list = shown(&list)
+        );
     }
 
     let findings = findings_for_build(caps);
@@ -455,7 +486,7 @@ fn print_transport_section(caps: Option<&vta_sdk::protocol::matching::ServiceCap
             Severity::Warn => ("!", YELLOW),
             Severity::Info => ("·", DIM),
         };
-        eprintln!("  {colour}{mark}{RESET} {}", f.summary);
-        eprintln!("    {DIM}{}{RESET}", f.message);
+        eprintln!("  {colour}{mark}{RESET} {}", shown(&f.summary));
+        eprintln!("    {DIM}{}{RESET}", shown(&f.message));
     }
 }

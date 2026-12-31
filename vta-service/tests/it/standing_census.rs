@@ -8,6 +8,11 @@
 //! line out breaks no other test, so the places that have it are counted here,
 //! and so are the ways round it.
 //!
+//! What a task that only reads answers is asked about once more in one place, the
+//! dispatcher (`answer_for`), whatever its handler waited for. The listing below
+//! holds those handlers to asking too, for work that is not dispatched as such a
+//! task, and because an answer can be written down before it leaves.
+//!
 //! # When it fails
 //!
 //! - A count went **down**: a step lost its check. Put it back, or say in the
@@ -106,8 +111,8 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS,
         "operations/witness.rs",
-        1,
-        "the witness was looked up; the session is signed",
+        4,
+        "the witness was looked up; a step is signed, or its credential stored",
     ),
     (
         ASKS,
@@ -130,8 +135,8 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS,
         "trust_tasks/room_group.rs",
-        1,
-        "an invitation's issuers were looked up; the room is joined",
+        3,
+        "an invitation's issuers were looked up, or the host answered; the room is joined, or the answer used",
     ),
     (
         ASKS,
@@ -175,6 +180,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         1,
         "the room's list was read; the next is signed",
     ),
+    (
+        ASKS,
+        "trust_tasks/room_profile.rs",
+        1,
+        "the host answered; the profile is handed back",
+    ),
     // The seam that asks only when told for whom.
     (
         "Outbound::from_parts(",
@@ -212,6 +223,18 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "trust_tasks/credential_exchange.rs",
         1,
         "an approval, finished if the connection ends",
+    ),
+    (
+        ASKS,
+        "trust_tasks/room_read.rs",
+        2,
+        "the host answered, and a member was brought up to date; the records are handed back",
+    ),
+    (
+        ASKS,
+        "trust_tasks/notifications.rs",
+        1,
+        "who signed the notification was looked up; it is kept",
     ),
 ];
 
@@ -294,12 +317,23 @@ const WAITS: &[&str] = &[
     // Who signed a document that asks for more than its caller's word.
     "verify_trust_task_proof(",
     "verify_approval_proof(",
+    "verify_proof_set(",
+    "verify_trust_task_issuer(",
+    "verify_trust_task_proof_value(",
     // Who a secret is sealed to.
     "authcrypt_to_holder(",
+    // Another party's answer to a request sent as an identifier.
+    "send_as_and_wait(",
     // A room's host.
+    "send_room_task_typed(",
+    "send_signed_room_task_typed(",
     "carry_before_advance(",
     ".fetch_list(",
     ".tier(",
+    // A document sent as this node or one of its identifiers, and its answer.
+    ".send(",
+    // Who signed what is kept for another.
+    "verify_delivery(",
 ];
 
 /// Sources in which no request has a caller to ask about.
@@ -532,8 +566,8 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     (
         "trust_tasks/room_group.rs",
         "compare_anchor",
-        Nothing,
-        "a read; joining a room asks",
+        CallerAsks,
+        "the room's log",
     ),
     (
         "trust_tasks/room_owner_group.rs",
@@ -625,6 +659,240 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
         CallerAsks,
         "the host's document",
     ),
+    (
+        "operations/pcs_voter.rs",
+        "proven_issuer",
+        Nothing,
+        "evidence about a cast that is made already",
+    ),
+    (
+        "operations/pcs_trustee.rs",
+        "authorized",
+        CallerAsks,
+        "the community's document",
+    ),
+    (
+        "operations/room_host.rs",
+        "send_room_task",
+        Nothing,
+        "asks before it sends; no caller in this crate",
+    ),
+    (
+        "operations/room_host.rs",
+        "send_room_task_typed",
+        Nothing,
+        "asks before it sends; each of its callers is listed",
+    ),
+    (
+        "operations/room_profile.rs",
+        "check_statement",
+        Nothing,
+        "part of a profile's reading, which asks before it answers",
+    ),
+    (
+        "operations/witness.rs",
+        "verify_answer",
+        CallerAsks,
+        "the witness's document",
+    ),
+    (
+        "operations/witness.rs",
+        "verify_outcome",
+        CallerAsks,
+        "the document of who issued the credential",
+    ),
+    (
+        "trust_tasks/mod.rs",
+        "verified_issuer",
+        Nothing,
+        "who sent the request; its claims are read after it",
+    ),
+    (
+        "trust_tasks/room_key_watch.rs",
+        "send_watch",
+        Nothing,
+        "a watch the host has armed; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner.rs",
+        "register_at",
+        Nothing,
+        "a room the host has made; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "send",
+        Nothing,
+        "the owner's act, done at the host; what follows records it",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "send",
+        Nothing,
+        "a reading asks before it answers; a writing is done at the host",
+    ),
+    (
+        "operations/outbound.rs",
+        "verify_reply",
+        Nothing,
+        "who signed the reply; what is done with the reply asks",
+    ),
+    (
+        "trust_tasks/auth.rs",
+        "dispatch_authenticate_v3",
+        Nothing,
+        "a sign-in reads the entry after it",
+    ),
+    (
+        "trust_tasks/received.rs",
+        "verify_received",
+        Nothing,
+        "who sent the request; its claims are read after it",
+    ),
+    (
+        "trust_tasks/received.rs",
+        "verify_trust_task_proof",
+        Nothing,
+        "who sent the request; its claims are read after it",
+    ),
+    (
+        "operations/witness.rs",
+        "accepted_again",
+        CallerAsks,
+        "the witness's document",
+    ),
+    (
+        "didcomm_bridge.rs",
+        "send_guaranteed",
+        Nothing,
+        "a notice queued for a device",
+    ),
+    (
+        "operations/room_host.rs",
+        "send_signed_room_task_typed",
+        CallerAsks,
+        "a room host's answer",
+    ),
+    (
+        "trust_tasks/collection.rs",
+        "take_delivery",
+        Nothing,
+        "the sender's own delivery, proven by its signature; no entry stands behind it",
+    ),
+    (
+        "trust_tasks/notifications.rs",
+        "handle_delivery",
+        Nothing,
+        "the sender's own delivery, proven by its signature; no entry stands behind it",
+    ),
+    (
+        "trust_tasks/pending_replies.rs",
+        "complete",
+        Nothing,
+        "hands an answer to who waits for it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "advance",
+        Nothing,
+        "the owner's act, done at the host; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "deliver_list",
+        Nothing,
+        "the owner's act, done at the host; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "epoch",
+        Nothing,
+        "the room's epoch at its host, to settle a change its owner began",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "fetch_list",
+        CallerAsks,
+        "a room host's answer",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "tier",
+        CallerAsks,
+        "a room host's answer",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "clear",
+        Nothing,
+        "a writing, done at the host",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "fetch",
+        Nothing,
+        "a reading asks before it answers; a writing asks before each document it sends",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "head_version",
+        Nothing,
+        "part of a writing, which asks before each document it sends",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "sealed",
+        Nothing,
+        "a reading asks before it answers; a writing asks before each document it sends",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "write",
+        Nothing,
+        "a writing, done at the host",
+    ),
+    (
+        "trust_tasks/room_read.rs",
+        "fetch",
+        Nothing,
+        "part of a reading, which asks before it answers",
+    ),
+    (
+        "webvh_host.rs",
+        "call",
+        Nothing,
+        "the client asks (`asking_for`)",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "verification",
+        CallerAsks,
+        "what a record is compared with, the room's log among it",
+    ),
+    (
+        "trust_tasks/room_read.rs",
+        "checked",
+        CallerAsks,
+        "what a record is compared with, the room's log among it",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "resolve",
+        Nothing,
+        "a reading asks after it; a writing asks before each document it sends",
+    ),
+    (
+        "trust_tasks/room_read.rs",
+        "first_pass",
+        CallerAsks,
+        "a record, and what it is compared with",
+    ),
+    (
+        "trust_tasks/room_read.rs",
+        "read_all",
+        CallerAsks,
+        "records, and what they are compared with",
+    ),
 ];
 
 /// The functions of the production part of `text`: name and body, up to the next
@@ -640,11 +908,10 @@ fn functions(text: &str) -> Vec<(String, String)> {
         let named = words
             .by_ref()
             .find(|w| {
+                // `pub`, and what it is open to: `pub(in crate::a)` is two words.
                 !w.starts_with("pub")
-                    && !matches!(
-                        *w,
-                        "const" | "async" | "unsafe" | "in" | "crate)" | "super)"
-                    )
+                    && !w.ends_with(')')
+                    && !matches!(*w, "const" | "async" | "unsafe")
             })
             .filter(|w| *w == "fn")
             .and_then(|_| words.next());
@@ -742,7 +1009,7 @@ fn a_new_wait_shows() {
     let text = "async fn read(d: &str) {\n    r.resolve(d).await;\n}\n\
                 pub(crate) async fn store() {\n    standing::recheck(a).await?;\n    \
                 read(d).await;\n    put();\n}\n\
-                async fn fine() {\n    read(d).await;\n    standing::recheck(a).await?;\n}\n\
+                pub(in crate::a) async fn fine() {\n    read(d).await;\n    standing::recheck(a).await?;\n}\n\
                 fn spread(d: &str) {\n    // .resolve(\n    proofread(d);\n}\n";
     let files = [("a.rs".to_string(), text.to_string())];
     let names = |callers: &[&str]| -> Vec<String> {

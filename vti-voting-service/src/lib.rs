@@ -44,6 +44,11 @@
 //! The ballot box itself — every rule of every task — is [`vti_voting::service::BallotBox`].
 //! This crate is its host: identity, transport, signing and durability.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 pub mod boxes;
 pub mod config;
 pub mod dispatch;

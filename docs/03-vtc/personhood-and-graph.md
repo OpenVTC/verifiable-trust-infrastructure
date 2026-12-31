@@ -51,7 +51,8 @@ sequenceDiagram
     VTC->>VTC: 1) Load Member row (404 if missing)
     VTC->>VTC: 2) Consume challenge<br/>(400 on missing/expired/wrong-DID)
     VTC->>VTC: 3) Verify VP.holder == path-DID
-    VTC->>VTC: 4) Evaluate personhood.rego<br/>(default: a digest-bound witnessed/1 statement, or this<br/>community's own vetted/1 statement)
+    VTC->>VTC: 4) Verify each credential,<br/>leave out what does not verify
+    VTC->>VTC: 5) Evaluate personhood.rego<br/>(default: a digest-bound witnessed/1 statement, or this<br/>community's own vetted/1 statement)
     alt policy allows
         VTC->>VTC: Set personhood=true<br/>Set asserted_at=now
         VTC->>VTC: Re-mint VMC with new flag
@@ -68,6 +69,52 @@ it — no `personhood_evidence` JSON field, no separate signed-blob
 shape. The verify-then-discard semantics keep PII out of the
 request log.
 
+### What the policy reads
+
+`input.vp_claims.credentials` holds only credentials the VTC has verified, by
+the check a credential in a join request gets:
+
+- its issuer's proof verifies under the issuer's own published key;
+- it is inside its validity window;
+- its `credentialStatus`, where it has one, was read and is clear — a revoked
+  credential does not count, nor does one whose status list cannot be read;
+- its `credentialSubject.id` is the member who asserts.
+
+A credential that fails is left out and logged with the reason; it does not
+spoil the others. If nothing is left that the policy accepts, the assertion is
+refused. So the `issuer` a policy compares is the DID whose key signed, in the
+default policy and in one you upload, and a pseudonym is read only from a
+credential the accepted provider signed. A statement under a predicate the
+community has not registered still refuses the whole assertion.
+
+A credential that arrives as a string (a JWT or an SD-JWT) is not read here.
+
+One assertion carries at most 32 credentials, 16 of them witness statements,
+and 256 KiB. A larger one is refused before anything it names is fetched, and
+its challenge stays good. A presentation in a join carries at most 32 too, on
+every way in (a submission, a supplement, an answered query, a wallet).
+
+**A policy of your own must not rely on something being absent, nor count
+credentials.** What does not verify is left out before the policy runs, so a
+rule such as "no credential says X", "at most one credential" or "every
+credential is from Y" is met by a credential that was left out. Ask for what
+must be there, and for all of it on one credential:
+
+```rego
+allow if {
+	some cred in input.vp_claims.credentials
+	cred.issuer == "did:webvh:…provider"
+	cred.credentialSubject.level == "high"
+}
+```
+
+**The VTC must be able to read its own status list.** The community's identity
+check names the community's status list, and the VTC fetches it like any other:
+over `https`, at a public address. Where internal DNS gives the VTC a private
+address for its own name, the list cannot be read, no check counts, and the
+member sees only that the policy refused. The log then says `this community's
+own status list could not be read`, with the address.
+
 ### Witness credentials
 
 A Verifiable Witness Credential (VWC) is a DTG Verifiable Statement
@@ -79,7 +126,11 @@ multihash over the witnessed relationship credential's JCS canonical form with
 its top-level `proof` removed (DTG Credentials §Digest Encoding), and its
 `credentialSubject.id` must be the **issuer** of that credential (the profile's
 subject–object rule). Before policy runs, the VTC refuses any statement under a
-predicate the community does not accept (the fail-closed accept list). Then,
+predicate the community does not accept (the fail-closed accept list), and
+leaves out any credential that does not verify ([above](#what-the-policy-reads)).
+A VWC is no exception: its subject must be the DID the member asserts with, so
+one about a relationship DID of theirs does not count, as at a join ([what to
+do](trusted-witnesses.md#which-did-the-witness-must-name)). Then,
 for each `witnessed/1` entry, in this order, it checks that the issuer is a
 witness this community [trusts](trusted-witnesses.md), that the outcome
 evidence of the witnessing session travelled with the presentation and pairs
@@ -236,12 +287,13 @@ hint) when the assertion succeeds. A verifier acts on that decision, not on
 the statement.
 
 The member then runs the normal challenge + assert flow, presenting that
-statement. Four bindings have to hold, and each is enforced by the default
-policy:
+statement. The VTC verifies it first ([what the policy
+reads](#what-the-policy-reads)): signed by the community, in force, not revoked.
+Then four bindings have to hold, and each is enforced by the default policy:
 
 | Binding | Why it is there |
 |---|---|
-| `issuer` == this community's DID | Anyone can sign a statement under a public predicate — a member vetter included, whose statement is admission evidence, not this community's check. Without this, any issuer anywhere could unlock personhood here. |
+| `issuer` == this community's DID, by its verified signature | Anyone can sign a statement under a public predicate — a member vetter included, whose statement is admission evidence, not this community's check. Without this, any issuer anywhere could unlock personhood here. |
 | `credentialSubject.id` == the asserting member | The route's holder-match binds the *presenter*; this binds the *statement*, so a member cannot present a check made of someone else. |
 | `object.value.community` == this community's DID | `vetted/1` counts for the one community it names. |
 | `credentialSubject.predicate` is `vetted/1` | A role VAC, a VMC and an `endorses/1` statement are also community-issued and also name the member. Without the predicate check, every member holding one would satisfy the policy — which is every member. |
@@ -403,6 +455,33 @@ If either released the claim, one-membership-per-person would be defeated
 by revoking and rejoining under a fresh DID. The one other release is
 revoking the community's own `vetted/1` statement, which withdraws the check
 the binding was made on.
+
+**A binding follows its member to a new DID** (`vtc/members/rotate`,
+`acl/swap-key`), so the person stays known as one member and the next holder of
+the old DID has nothing of theirs. A statement names the old DID, though: to
+assert again under the new one, the member needs a new one, issued with the same
+pseudonym.
+
+A member who changed their DID under a release that did not do this has the
+binding left with the old DID, and their next assertion is refused as a
+conflict. `vtc personhood list` shows it: the old DID with a binding and no
+mark. Release it there (`vtc personhood release --did <old did> --all`), then
+issue the statement again, or have the member assert again. Do both soon: until
+then nothing keeps the person from being bound to another member.
+
+**An operator can release a binding on the host**, for one that was made in
+error. With the daemon stopped:
+
+```sh
+vtc personhood list                                  # marks, checks and bindings
+vtc personhood release --did <did> --binding <id>    # one of them
+vtc personhood release --did <did> --all             # every one the member holds
+```
+
+The person behind a released binding can join again under another DID, and the
+member needs a new binding for their next assertion. The mark itself stays until
+it is revoked. The daemon audits the release at its next start, as
+`AclBreakGlassWritten` with the command `vtc personhood release`.
 
 #### What this still does not give you
 
@@ -673,6 +752,10 @@ All actor DIDs are HMAC-hashed per the §11.1 PII policy.
 ```sh
 # Personhood — revoke a member's personhood credential (admin)
 cnm member revoke-personhood <did>
+
+# On the host, daemon stopped: what each mark rests on, and its bindings
+vtc personhood list
+vtc personhood release --did <did> --binding <id>
 
 # Relationships (a member, as their own DID)
 cnm member relationships list <did>

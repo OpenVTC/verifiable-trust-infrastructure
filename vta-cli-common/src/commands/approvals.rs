@@ -16,6 +16,7 @@
 //! a lie. Hand-authored Rego belongs to `… policy upsert`.
 
 use std::collections::BTreeMap;
+use vtc_client::election_disclosure::plain as shown;
 
 use vta_sdk::approvals::{
     ApprovalRule, ApproverSets, DECLARATIVE_POLICY_ID, DECLARATIVE_POLICY_NAME,
@@ -123,13 +124,10 @@ pub async fn cmd_list(client: &VtaClient) -> CmdResult {
 /// at exactly the moment that comparison matters most.
 pub fn render_model(rules: &[ApprovalRule], approver_sets: &ApproverSets) -> CmdResult {
     if crate::render::is_json_output() {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "rules": rules,
-                "approverSets": approver_sets,
-            }))?
-        );
+        crate::render::print_json(&serde_json::json!({
+            "rules": rules,
+            "approverSets": approver_sets,
+        }))?;
         return Ok(());
     }
 
@@ -138,7 +136,7 @@ pub fn render_model(rules: &[ApprovalRule], approver_sets: &ApproverSets) -> Cmd
     } else {
         println!("Approval rules:");
         for rule in rules {
-            println!("  {}", rule.task_type);
+            println!("  {}", shown(&rule.task_type));
             match rule.requires {
                 Requires::Reauth => {
                     println!("      requires  re-authentication (AAL2) by the caller");
@@ -147,7 +145,7 @@ pub fn render_model(rules: &[ApprovalRule], approver_sets: &ApproverSets) -> Cmd
                     println!(
                         "      requires  consent — {} approval(s) from set `{}`{}",
                         rule.effective_min_approvals(),
-                        rule.approver_set.as_deref().unwrap_or("?"),
+                        shown(rule.approver_set.as_deref().unwrap_or("?")),
                         if rule.effective_exclude_requester() {
                             ", requester excluded"
                         } else {
@@ -157,7 +155,7 @@ pub fn render_model(rules: &[ApprovalRule], approver_sets: &ApproverSets) -> Cmd
                 }
             }
             if !rule.contexts.is_empty() {
-                println!("      contexts  {}", rule.contexts.join(", "));
+                println!("      contexts  {}", shown(&rule.contexts.join(", ")));
             }
         }
     }
@@ -165,9 +163,9 @@ pub fn render_model(rules: &[ApprovalRule], approver_sets: &ApproverSets) -> Cmd
     if !approver_sets.is_empty() {
         println!("\nApprover sets:");
         for (name, members) in approver_sets {
-            println!("  {name}");
+            println!("  {name}", name = shown(name));
             for did in members {
-                println!("      {did}");
+                println!("      {did}", did = shown(did));
             }
         }
     }
@@ -209,7 +207,10 @@ pub async fn cmd_require(
     model.rules.push(rule);
 
     save(client, model).await?;
-    println!("Approval rule set for {task_type}.");
+    println!(
+        "Approval rule set for {task_type}.",
+        task_type = shown(&task_type)
+    );
     Ok(())
 }
 
@@ -228,7 +229,10 @@ pub async fn cmd_remove(
         return Err(format!("no approval rule for {task_type}").into());
     }
     save(client, model).await?;
-    println!("Approval rule removed for {task_type}.");
+    println!(
+        "Approval rule removed for {task_type}.",
+        task_type = shown(&task_type)
+    );
     Ok(())
 }
 
@@ -237,12 +241,20 @@ pub async fn cmd_approver_add(client: &VtaClient, set: String, did: String) -> C
     let mut model = load(client).await?;
     let members = model.approver_sets.entry(set.clone()).or_default();
     if members.contains(&did) {
-        println!("{did} is already in `{set}`.");
+        println!(
+            "{did} is already in `{set}`.",
+            did = shown(&did),
+            set = shown(&set)
+        );
         return Ok(());
     }
     members.push(did.clone());
     save(client, model).await?;
-    println!("Added {did} to approver set `{set}`.");
+    println!(
+        "Added {did} to approver set `{set}`.",
+        did = shown(&did),
+        set = shown(&set)
+    );
     Ok(())
 }
 
@@ -266,7 +278,11 @@ pub async fn cmd_approver_remove(client: &VtaClient, set: String, did: String) -
         model.approver_sets.remove(&set);
     }
     save(client, model).await?;
-    println!("Removed {did} from approver set `{set}`.");
+    println!(
+        "Removed {did} from approver set `{set}`.",
+        did = shown(&did),
+        set = shown(&set)
+    );
     Ok(())
 }
 
@@ -306,8 +322,8 @@ pub async fn cmd_explain(
         }))?;
         return Ok(());
     }
-    println!("{task_type}");
-    println!("  context: {ctx}");
+    println!("{task_type}", task_type = shown(&task_type));
+    println!("  context: {ctx}", ctx = shown(ctx));
     match matched {
         None => {
             println!("  requires: nothing — no rule names this task");
@@ -322,7 +338,8 @@ pub async fn cmd_explain(
                 println!(
                     "\n  Satisfy it by elevating this session, then re-running the command.\n  \
                      Remove the requirement with:\n    {} approvals remove {task_type}",
-                    crate::render::bin_name()
+                    crate::render::bin_name(),
+                    task_type = shown(&task_type)
                 );
             }
             Requires::Consent => {
@@ -335,11 +352,13 @@ pub async fn cmd_explain(
                         ", requester excluded"
                     } else {
                         ""
-                    }
+                    },
+                    set = shown(set)
                 );
                 match members {
                     None => println!(
-                        "  approvers: set `{set}` is NOT DEFINED — this task can never run"
+                        "  approvers: set `{set}` is NOT DEFINED — this task can never run",
+                        set = shown(set)
                     ),
                     Some(m) if (m.len() as u32) < min => println!(
                         "  approvers: {} member(s) — fewer than the {min} required, so this task \
@@ -349,7 +368,7 @@ pub async fn cmd_explain(
                     Some(m) => {
                         println!("  approvers:");
                         for did in m {
-                            println!("      {did}");
+                            println!("      {did}", did = shown(did));
                         }
                     }
                 }

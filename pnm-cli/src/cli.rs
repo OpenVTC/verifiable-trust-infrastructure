@@ -5452,7 +5452,7 @@ pub(crate) fn print_banner() {
         banner_color("\x1b[0m"),
     );
 
-    eprintln!(
+    ::std::eprintln!(
         r#"
 {cyan} ██████╗  {magenta}███╗   ██╗ {yellow}███╗   ███╗{reset}
 {cyan} ██╔══██╗ {magenta}████╗  ██║ {yellow}████╗ ████║{reset}

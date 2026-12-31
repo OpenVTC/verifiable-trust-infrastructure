@@ -233,8 +233,7 @@ pub fn run_init(command: BoardsCommands) -> CliResult {
     let text = serde_json::to_string_pretty(&board)? + "\n";
     match out {
         // This program's own file, to redirect or copy: as written.
-        #[allow(clippy::print_stdout)]
-        None => print!("{text}"),
+        None => vta_cli_common::render::print_json_text(&text),
         Some(path) => {
             if path.exists() && !force {
                 return Err(

@@ -19,6 +19,9 @@
 // a future hard error). Same limit and cause as `vta-service`.
 #![recursion_limit = "256"]
 
+#[macro_use]
+mod print_macros;
+
 pub mod acl;
 pub mod acl_cli;
 pub mod admin_actions;
@@ -65,8 +68,10 @@ pub mod networks;
 pub mod notifications;
 pub mod oid4vp;
 pub mod oid4vp_cli;
+mod one_word;
 /// The one place this service packs a Trust Task for the wire.
 mod outbound;
+pub mod personhood_cli;
 pub mod policy;
 pub mod recognition;
 pub mod registry;

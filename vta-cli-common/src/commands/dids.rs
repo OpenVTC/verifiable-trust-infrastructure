@@ -15,6 +15,7 @@ use ratatui::{
 };
 use serde_json::Value;
 use vta_sdk::client::{DidListFilter, VtaClient};
+use vtc_client::election_disclosure::plain as shown;
 
 use crate::display::{
     NAME_HEADER, book_from_vta, did_cell, full_display_pairs, name_cell, resolve_agent_names_into,
@@ -74,7 +75,7 @@ fn created(v: &str, full: bool) -> String {
                 })
                 .to_string()
         })
-        .unwrap_or_else(|_| v.to_string())
+        .unwrap_or_else(|_| shown(v))
 }
 
 /// `dids list` — every identity the caller may see, read to the end.
@@ -177,11 +178,11 @@ pub async fn cmd_dids_get(client: &VtaClient, did: &str) -> CmdResult {
         v: serde_json::to_value(&summary)?,
     };
     println!("DID:");
-    println!("  DID:             {}", r.s("did"));
-    println!("  Method:          {}", r.s("method"));
-    println!("  Context:         {}", r.s("contextId"));
+    println!("  DID:             {}", shown(&r.s("did")));
+    println!("  Method:          {}", shown(&r.s("method")));
+    println!("  Context:         {}", shown(&r.s("contextId")));
     if !r.s("class").is_empty() {
-        println!("  Class:           {}", r.s("class"));
+        println!("  Class:           {}", shown(&r.s("class")));
     }
     println!(
         "  Context DID:     {}",
@@ -191,22 +192,22 @@ pub async fn cmd_dids_get(client: &VtaClient, did: &str) -> CmdResult {
         println!("  Deactivated:     yes");
     }
     if !r.s("serverId").is_empty() {
-        println!("  Server:          {}", r.s("serverId"));
+        println!("  Server:          {}", shown(&r.s("serverId")));
     }
     if !r.s("signingKeyId").is_empty() {
-        println!("  Signing key:     {}", r.s("signingKeyId"));
+        println!("  Signing key:     {}", shown(&r.s("signingKeyId")));
     }
     if !r.s("keyAgreementKeyId").is_empty() {
-        println!("  Key agreement:   {}", r.s("keyAgreementKeyId"));
+        println!("  Key agreement:   {}", shown(&r.s("keyAgreementKeyId")));
     }
     for aka in r.v["alsoKnownAs"].as_array().into_iter().flatten() {
-        println!("  Also known as:   {}", aka.as_str().unwrap_or(""));
+        println!("  Also known as:   {}", shown(aka.as_str().unwrap_or("")));
     }
     if let Some(details) = r.v["methodDetails"].as_object() {
         for (method, members) in details {
             for (k, v) in members.as_object().into_iter().flatten() {
                 let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-                println!("  {method}.{k:<12} {v}");
+                println!("  {}.{:<12} {}", shown(method), shown(k), shown(&v));
             }
         }
     }
@@ -233,7 +234,7 @@ pub async fn cmd_dids_methods_list(client: &VtaClient) -> CmdResult {
             .collect();
         println!(
             "{:<8} listed: {:<3}  creatable: {:<3}{}",
-            v["method"].as_str().unwrap_or(""),
+            shown(v["method"].as_str().unwrap_or("")),
             if s("listed") { "yes" } else { "no" },
             if s("creatable") { "yes" } else { "no" },
             if classes.is_empty() {

@@ -251,10 +251,7 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
             let text = format!("{}\n", serde_json::to_string_pretty(&m)?);
             let Some(path) = out else {
                 // This program's own file, to redirect or copy: as written.
-                #[allow(clippy::print_stdout)]
-                {
-                    print!("{text}");
-                }
+                vta_cli_common::render::print_json_text(&text);
                 return Ok(());
             };
             if path.exists() && !force {

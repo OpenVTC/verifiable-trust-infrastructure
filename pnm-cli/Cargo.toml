@@ -74,3 +74,6 @@ unsafe_code = "deny"
 needless_pass_by_value = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
+
+[dev-dependencies]
+vta-cli-common = { path = "../vta-cli-common", features = ["test-support"] }

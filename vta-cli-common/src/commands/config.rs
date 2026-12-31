@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use vtc_client::election_disclosure::plain as shown;
 
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::vta_management::update_config::UpdateConfigBody;
@@ -40,7 +41,7 @@ pub async fn cmd_config_get(
         println!(
             "{label_prefix}{:<width$} {value}  [{}]{restart}",
             format!("{}:", field.key),
-            field.source
+            shown(&field.source)
         );
     }
     Ok(())
@@ -152,20 +153,21 @@ pub async fn cmd_config_patch(
     if !resp.applied.is_empty() {
         println!(
             "{label_prefix}Applied:          {}",
-            resp.applied.join(", ")
+            shown(&resp.applied.join(", "))
         );
     }
     if !resp.pending_restart.is_empty() {
         println!(
             "{label_prefix}Pending restart:  {}",
-            resp.pending_restart.join(", ")
+            shown(&resp.pending_restart.join(", "))
         );
         println!("{label_prefix}  Stored, but not in effect until the VTA restarts.");
     }
     for rejected in &resp.rejected {
         println!(
             "{label_prefix}Rejected {}: {}",
-            rejected.key, rejected.reason
+            shown(&rejected.key),
+            shown(&rejected.reason)
         );
     }
     Ok(())

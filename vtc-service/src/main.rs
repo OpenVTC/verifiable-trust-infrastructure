@@ -1,3 +1,6 @@
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -35,7 +38,12 @@ pub static MALLOC_CONF: &[u8; 63] =
 // `tests/` can pull the same modules the binary uses). Re-import the
 // pieces this binary needs at the top level.
 use vtc_service::store::keyspaces;
-use vtc_service::{acl_cli, config, did_key, keys, server, status, store, sync_jobs_cli};
+use vtc_service::{
+    acl_cli, config, did_key, keys, personhood_cli, server, status, store, sync_jobs_cli,
+};
+#[cfg(feature = "setup")]
+mod one_word;
+
 #[cfg(feature = "setup")]
 use vtc_service::{emergency, setup};
 
@@ -122,6 +130,16 @@ enum Commands {
     Acl {
         #[command(subcommand)]
         command: AclCommands,
+    },
+    /// Personhood marks and pseudonym bindings (offline — run on a
+    /// **stopped** daemon).
+    ///
+    /// `list` shows what each mark rests on; `release` removes a binding, so
+    /// that its member needs a new one to assert personhood where the
+    /// community admits a person once.
+    Personhood {
+        #[command(subcommand)]
+        command: PersonhoodCommands,
     },
     /// Triage the trust-registry membership-sync queue (offline — run on
     /// a **stopped** daemon).
@@ -499,6 +517,26 @@ enum AdminCommands {
 }
 
 #[derive(Subcommand)]
+enum PersonhoodCommands {
+    /// List every member with a personhood mark or a pseudonym binding, and
+    /// the community's own identity checks of them.
+    List,
+    /// Release a member's pseudonym binding. Audited when the daemon next
+    /// starts. The person behind it can then join under another DID.
+    Release {
+        /// The member's DID.
+        #[arg(long)]
+        did: String,
+        /// The binding, from `personhood list`.
+        #[arg(long, conflicts_with = "all")]
+        binding: Option<String>,
+        /// Release every binding the member holds.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum SyncJobCommands {
     /// List failed sync jobs — job id, kind, member DID, and the
     /// registry's verbatim error.
@@ -562,7 +600,7 @@ async fn main() {
                     (None, None) => setup::run_setup_wizard(cli.config, single_admin).await,
                 };
                 if let Err(e) = result {
-                    eprintln!("Setup failed: {e}");
+                    vti_common::terminal::report_failure(&format!("Setup failed: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -597,7 +635,9 @@ async fn main() {
                     AdminCommands::EmergencyBootstrap { yes, context } => {
                         if let Err(e) = run_emergency_bootstrap_cli(cli.config, yes, context).await
                         {
-                            eprintln!("Emergency bootstrap failed: {e}");
+                            vti_common::terminal::report_failure(&format!(
+                                "Emergency bootstrap failed: {e}"
+                            ));
                             std::process::exit(1);
                         }
                     }
@@ -621,7 +661,7 @@ async fn main() {
                         let done =
                             run_import_backup_cli(cli.config, &file, password_file.as_deref(), yes);
                         if let Err(e) = done.await {
-                            eprintln!("Import failed: {e}");
+                            eprintln!("{}", import_failed(e.as_ref()));
                             std::process::exit(1);
                         }
                     }
@@ -665,6 +705,18 @@ async fn main() {
                     .await
                 }
                 AclCommands::Remove { did } => acl_cli::run_acl_remove(cli.config, did).await,
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Personhood { command }) => {
+            let result = match command {
+                PersonhoodCommands::List => personhood_cli::run_list(cli.config).await,
+                PersonhoodCommands::Release { did, binding, all } => {
+                    personhood_cli::run_release(cli.config, did, binding, all).await
+                }
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");
@@ -829,7 +881,7 @@ async fn main() {
             let (config, unknown_keys) = match AppConfig::load_with_unknown_keys(cli.config) {
                 Ok(loaded) => loaded,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     eprintln!();
                     eprintln!("To set up a new VTC instance, run:");
                     eprintln!("  vtc setup");
@@ -1260,7 +1312,10 @@ async fn run_import_backup_cli(
         .map_err(|e| e.to_string())?;
     println!(
         "Community: {}",
-        preview.source_did.as_deref().unwrap_or("(none named)")
+        preview
+            .source_did
+            .as_deref()
+            .map_or("(none named)".into(), one_word::one_word)
     );
     println!("Taken:     {}", envelope.created_at.to_rfc3339());
     println!("Rows:      {}", preview.counts.values().sum::<usize>());
@@ -1277,8 +1332,21 @@ async fn run_import_backup_cli(
     let secret_store = create_secret_store(&config)?;
     let done =
         server::import_backup_offline(config, store, secret_store, &envelope, &password).await?;
-    println!("{}", done.message);
+    // It may name entries of the backup.
+    println!(
+        "{}",
+        vta_sdk::untrusted_text::sanitize_display_bounded(&done.message, 64 * 1024)
+    );
     Ok(())
+}
+
+/// The refusal of an import, on one line: it may name what the backup file says.
+#[cfg(feature = "setup")]
+fn import_failed(e: &dyn std::error::Error) -> String {
+    format!(
+        "Import failed: {}",
+        vta_sdk::untrusted_text::sanitize_display_bounded(&e.to_string(), 8192)
+    )
 }
 
 /// The backup password: from `file` (`-` for standard input), else asked for. Never an argument,
@@ -1399,7 +1467,24 @@ fn init_tracing(config: &AppConfig) {
     let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
 
     match config.log.format {
-        LogFormat::Json => subscriber.json().init(),
-        LogFormat::Text => subscriber.init(),
+        LogFormat::Json => subscriber
+            .json()
+            .with_writer(|| vti_common::terminal::LogWriter::json(std::io::stdout()))
+            .init(),
+        LogFormat::Text => subscriber
+            .with_ansi(false)
+            .with_writer(|| vti_common::terminal::LogWriter::new(std::io::stdout()))
+            .init(),
+    }
+}
+
+#[cfg(all(test, feature = "setup"))]
+mod shown_tests {
+    #[test]
+    fn a_refused_import_is_one_line() {
+        let e = vtc_service::error::AppError::Conflict("backup claims 'a\u{1b}[2J\nb'".into());
+        let said = super::import_failed(&e);
+        assert!(said.starts_with("Import failed: "), "{said}");
+        assert!(said.ends_with("backup claims 'a\\u{1b}[2J\\nb'"), "{said}");
     }
 }

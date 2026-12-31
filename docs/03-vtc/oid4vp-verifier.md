@@ -396,6 +396,48 @@ Wallet evidence counts toward the criterion its session was opened for, and no
 other. It is bound to the applicant by the session, not by a key: the wallet's
 holder key is recorded beside the applicant DID, never as it.
 
+A credential in a wallet's answer must be bound to the one who presents it: an
+SD-JWT VC by its confirmation key, a Data Integrity credential by naming the
+holder's DID as its `credentialSubject.id`. This holds also where the criterion's
+query sets `require_cryptographic_holder_binding` to `false`. A bbs-2023 proof,
+basic or pseudonym, shows no key of the DID its credential names, so a wallet's
+answer with one is refused. This release does
+not read a bare Data Integrity presentation from a wallet, only one under a name
+of its own inside the answer's entry.
+
+In a build with the `bbs` feature, `credential-exchange/present` accepts a
+bbs-2023 proof only when the DID that signed the document is the credential's
+subject. Any other is refused and leaves no request, so nobody can carry such a
+proof for its subject. A basic proof still shows possession alone, and answers
+no criterion's query. Recognition (`auth/recognise`), a
+directory card and a wallet session accept no bbs-2023 proof.
+
+A credential of any type that shows a `predicate` counts only if the community
+has registered that predicate (`vtc/endorsement-types/register`), and a
+`StatementCredential` counts only if it shows one. This is the same on the
+credential-exchange path, for a credential embedded in a join request or its
+supplement, and in a personhood assertion. In a wallet's answer, a credential
+that fails this answers no query, and the log names the predicate; the session
+then usually ends `queryNotSatisfied`. If your issuers make `predicate`
+selectively disclosable, let the criterion's query ask for it, or a wallet may
+leave it out. A `witnessed/1` statement answers no query here, because a wallet
+session carries no evidence that the witnessing completed.
+
+The VTC warns at start, and whenever a criterion is registered or replaced,
+about each criterion whose query or vetting names a predicate that is not
+registered, whatever credential type it asks for. Register the predicate, or
+change the criterion. It also warns about a criterion that asks for a statement
+and can be met without one of the predicate's values it names, or names none: a
+statement under any registered predicate meets it.
+
+**Upgrading:** check your join criteria against these rules. Evidence recorded
+earlier is read by them at the next decision. In a build with the `bbs` feature,
+a Data Integrity or bbs-2023 credential recorded in a wallet session before the
+upgrade does not count, and the applicant presents it again. Such a build also
+accepts fewer bbs-2023 proofs than before, as described above. A request already
+waiting for a reviewer is not decided again: check what it rests on before you
+approve it. Members admitted earlier are not affected.
+
 - **With `requestId`**, the evidence is recorded on that request. A `deferred`
   request — typically one waiting for exactly this credential — is decided
   again at once, on its own presentation plus the wallet evidence, under the

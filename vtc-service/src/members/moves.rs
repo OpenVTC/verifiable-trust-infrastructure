@@ -91,6 +91,15 @@ impl Moves {
         Ok(out)
     }
 
+    /// What is recorded here alone, for a reader that has the members store and
+    /// nothing else.
+    pub(crate) async fn of_members(ks: &KeyspaceHandle) -> Result<Self, AppError> {
+        Ok(Self {
+            made: Self::recorded(ks).await?,
+            now: HashMap::new(),
+        })
+    }
+
     async fn recorded(ks: &KeyspaceHandle) -> Result<HashMap<String, Vec<Move>>, AppError> {
         let mut out = HashMap::new();
         for (k, raw) in ks.prefix_iter_raw(PREFIX.as_bytes().to_vec()).await? {

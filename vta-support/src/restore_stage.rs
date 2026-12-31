@@ -24,9 +24,10 @@
 //!
 //! # Crash consistency
 //!
-//! The stage is sealed under the restored seed, so it opens only once step 2
-//! has happened. That makes every interruption safe without a separate
-//! sentinel:
+//! The stage is sealed under the restored seed, so for a seed that is not in
+//! place yet it opens only once step 2 has happened. That makes these
+//! interruptions safe without a separate sentinel, provided that a boot reads
+//! the seed the last write put there:
 //!
 //! - Interrupted before the commit: the next boot finds a stage it cannot open
 //!   under the seed it has, discards it, and boots the unchanged VTA.
@@ -34,6 +35,11 @@
 //!   Applying is wipe-then-write, so a boot interrupted *while* applying just
 //!   applies again. The stage is removed only after the restored state is
 //!   complete.
+//!
+//! Two cases are outside that. A backup that carries the seed in place already
+//! opens as soon as it is staged, so an import cut off before its commit is
+//! applied. And a remote secret store that still returns the former seed after a
+//! commit makes the boot discard a committed stage.
 //!
 //! # What is authenticated
 //!
@@ -178,8 +184,9 @@ fn chunk_key(restore_id: &str, index: u32) -> String {
 }
 
 /// Seal `payload` under the restored `seed` and write it as the staged restore,
-/// replacing any stage already present. The header is written last, so a
-/// crash mid-write leaves no header pointing at a partial body.
+/// replacing any stage already present. The header is written last and in one
+/// write, and what it replaces is removed after that: until then the earlier
+/// stage is whole, and a failure or a crash leaves one of the two.
 ///
 /// `bootstrap_ks` must be the **unencrypted** `bootstrap` handle: boot opens the
 /// stage before it knows which storage key applies.
@@ -211,8 +218,6 @@ async fn write(
     payload: BackupPayload,
     ties: Option<Vec<CarriedRow>>,
 ) -> Result<(), AppError> {
-    clear_stage(bootstrap_ks).await?;
-
     let restore_id = meta.restore_id.clone();
     let body = StagedBody {
         meta,
@@ -253,6 +258,7 @@ async fn write(
             .insert_raw(chunk_key(&restore_id, i as u32), chunk.to_vec())
             .await?;
     }
+    let mine = format!("{STAGE_CHUNK_PREFIX}{restore_id}:");
     let header = StageHeader {
         restore_id,
         chunks,
@@ -265,6 +271,20 @@ async fn write(
                 .map_err(|e| AppError::Internal(format!("serialize stage header: {e}")))?,
         )
         .await?;
+    bootstrap_ks.persist().await?;
+    if let Err(e) = remove_chunks(bootstrap_ks, Some(&mine)).await {
+        tracing::warn!(error = %e, "chunks of an earlier staged restore are left behind");
+    }
+    Ok(())
+}
+
+/// Remove the sealed chunks no header points at: all but those under `keep`.
+async fn remove_chunks(bootstrap_ks: &KeyspaceHandle, keep: Option<&str>) -> Result<(), AppError> {
+    for key in bootstrap_ks.prefix_keys(STAGE_CHUNK_PREFIX).await? {
+        if !keep.is_some_and(|keep| key.starts_with(keep.as_bytes())) {
+            bootstrap_ks.remove(key).await?;
+        }
+    }
     bootstrap_ks.persist().await
 }
 
@@ -358,10 +378,7 @@ pub async fn open_stage_with_ties(
 /// chunks no header points at — which the next [`clear_stage`] also removes).
 pub async fn clear_stage(bootstrap_ks: &KeyspaceHandle) -> Result<(), AppError> {
     bootstrap_ks.remove(STAGE_HEADER_KEY).await?;
-    for key in bootstrap_ks.prefix_keys(STAGE_CHUNK_PREFIX).await? {
-        bootstrap_ks.remove(key).await?;
-    }
-    bootstrap_ks.persist().await
+    remove_chunks(bootstrap_ks, None).await
 }
 
 #[cfg(test)]
@@ -430,6 +447,46 @@ mod tests {
                 did: "did:example:vta".into(),
                 version: 7,
             }),
+        }
+    }
+
+    /// Wherever the write of a stage is cut off, the stage it replaces or its own
+    /// opens; once it is done, nothing of the other is left.
+    #[tokio::test]
+    async fn a_stage_is_replaced_whole() {
+        let (store, _dir) = store();
+        let bs = store.keyspace(vta_keyspaces::BOOTSTRAP).unwrap();
+        let seed = [1u8; 32];
+        write_stage(&bs, &seed, meta("r0"), payload(3000))
+            .await
+            .unwrap();
+        for steps in 1.. {
+            let id = format!("r{steps}");
+            let mut left = steps;
+            let mut writing = Box::pin(write_stage(&bs, &seed, meta(&id), payload(3000)));
+            let done = std::future::poll_fn(|cx| {
+                use std::task::Poll;
+                left -= 1;
+                match writing.as_mut().poll(cx) {
+                    Poll::Ready(written) => Poll::Ready(Some(written)),
+                    Poll::Pending if left == 0 => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await;
+            drop(writing);
+            let StageState::Committed(stage) = open_stage(&bs, &seed).await.unwrap() else {
+                panic!("cut off after {steps} steps: no stage opens");
+            };
+            if let Some(written) = done {
+                written.unwrap();
+                assert!(steps > 4, "cut off at every step before");
+                assert_eq!(stage.meta.restore_id, id);
+                let mine = format!("{STAGE_CHUNK_PREFIX}{id}:");
+                let chunks = bs.prefix_keys(STAGE_CHUNK_PREFIX).await.unwrap();
+                assert!(chunks.iter().all(|c| c.starts_with(mine.as_bytes())));
+                break;
+            }
         }
     }
 

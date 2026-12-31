@@ -44,6 +44,8 @@ mod auth_forged_plaintext;
 mod backup;
 mod backup_didcomm;
 mod badges;
+#[cfg(feature = "bbs")]
+mod bbs_present;
 mod board_tasks;
 mod ceremonies_list;
 mod ceremony_execute;
@@ -98,6 +100,7 @@ mod openapi_snapshot;
 mod passkey_state;
 mod passkey_step_up;
 mod personhood;
+mod personhood_cli;
 mod policies;
 mod policy_canonical;
 mod policy_spine;

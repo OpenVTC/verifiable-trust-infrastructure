@@ -492,6 +492,8 @@ vta-sdk = { path = "../vta-sdk", version = "0.94.5", features = [
 # out of `test_support` into its own crate (#2570); path-only, so publishing
 # strips it.
 vta-test-support = { path = "../vta-test-support" }
+# `test_support`: what a screen of the offline CLI shows of a stored value.
+vta-cli-common = { path = "../vta-cli-common", features = ["test-support"] }
 # Mock HTTP server for the did-hosting-daemon REST auth flow tests. Each
 # test spins up a real local server bound to a random port, validates
 # the JWS-signed request bodies the daemon would see, and serves

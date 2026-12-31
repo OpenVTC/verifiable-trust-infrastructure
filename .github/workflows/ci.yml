@@ -703,15 +703,17 @@ jobs:
       - uses: ./.github/actions/add-swap
       - name: Install system dependencies
         run: bash scripts/install-build-deps.sh libtss2-dev
-      # Stable, deliberately, not rust-toolchain.toml's pin: cargo-semver-checks
-      # (installed below at its latest release) reads rustdoc JSON, whose format
-      # changes with every Rust release, and supports a window of recent
-      # formats rather than whatever the pin is. RUSTUP_TOOLCHAIN overrides the
-      # toolchain file for every later step.
-      - name: Install the Rust toolchain (stable, for cargo-semver-checks)
+      # A fixed release, not `stable` and not rust-toolchain.toml's pin:
+      # cargo-semver-checks reads rustdoc JSON, whose content changes with Rust
+      # releases. From 1.101.0 it lists private `use crate::a_macro as b`
+      # imports, which cargo-semver-checks 0.51.0 (what install-action below
+      # installs) takes for public paths: it then reports macros as removed that
+      # are still there. Raise this together with install-action.
+      # RUSTUP_TOOLCHAIN overrides the toolchain file for every later step.
+      - name: Install the Rust toolchain (for cargo-semver-checks)
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-semver-checks
@@ -796,15 +798,17 @@ jobs:
       - uses: ./.github/actions/add-swap
       - name: Install system dependencies
         run: bash scripts/install-build-deps.sh libtss2-dev
-      # Stable, deliberately, not rust-toolchain.toml's pin: cargo-semver-checks
-      # (installed below at its latest release) reads rustdoc JSON, whose format
-      # changes with every Rust release, and supports a window of recent
-      # formats rather than whatever the pin is. RUSTUP_TOOLCHAIN overrides the
-      # toolchain file for every later step.
-      - name: Install the Rust toolchain (stable, for cargo-semver-checks)
+      # A fixed release, not `stable` and not rust-toolchain.toml's pin:
+      # cargo-semver-checks reads rustdoc JSON, whose content changes with Rust
+      # releases. From 1.101.0 it lists private `use crate::a_macro as b`
+      # imports, which cargo-semver-checks 0.51.0 (what install-action below
+      # installs) takes for public paths: it then reports macros as removed that
+      # are still there. Raise this together with install-action.
+      # RUSTUP_TOOLCHAIN overrides the toolchain file for every later step.
+      - name: Install the Rust toolchain (for cargo-semver-checks)
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
           tool: cargo-semver-checks

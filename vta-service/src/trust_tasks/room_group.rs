@@ -778,7 +778,8 @@ pub(super) async fn send_as_member(
 
 /// Why [`send_as_member_typed`] got no answer: something here, or the host.
 pub(super) enum MemberSendError {
-    /// Building or signing the request failed before anything was sent.
+    /// This agent's: the request was not built or signed, and nothing was sent; or the
+    /// caller no longer stands, which is asked again once the host has answered.
     Local(vti_common::error::AppError),
     /// The host refused, could not be reached, or answered unusably.
     Host(crate::operations::room_host::RoomTaskError),
@@ -794,7 +795,9 @@ impl MemberSendError {
 }
 
 /// [`send_as_member`], keeping the host's failures apart from this agent's, so a task that
-/// declares `hostUnreachable` / `hostRefused` can say which.
+/// declares `hostUnreachable` / `hostRefused` can say which. The caller is asked about again
+/// once the host has answered: what is done with the answer (opened, stored, handed back)
+/// is done for them.
 pub(super) async fn send_as_member_typed(
     state: &AppState,
     auth: &AuthClaims,
@@ -810,7 +813,7 @@ pub(super) async fn send_as_member_typed(
     let document = crate::operations::room_act::sign_as(state, auth, &member.did, document)
         .await
         .map_err(MemberSendError::Local)?;
-    crate::operations::room_host::send_signed_room_task_typed(
+    let answer = crate::operations::room_host::send_signed_room_task_typed(
         &state.room_groups_ks,
         &member.member,
         &crate::operations::outbound::Outbound::for_caller(state, resolver, auth),
@@ -819,7 +822,11 @@ pub(super) async fn send_as_member_typed(
         &format!("{task}#response"),
     )
     .await
-    .map_err(MemberSendError::Host)
+    .map_err(MemberSendError::Host)?;
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(MemberSendError::Local)?;
+    Ok(answer)
 }
 
 /// A failed send as the task's declared `hostUnreachable` / `hostRefused` (`rooms/keys/read`
@@ -1593,6 +1600,10 @@ async fn browse_at(
         verification["head"] = h;
     }
 
+    // The room was looked up last: before the listing is recorded as read.
+    if let Err(e) = crate::auth::standing::recheck(auth).await {
+        return app_error_to_reject(&doc, e);
+    }
     record(state, "rooms.keys.browse", auth, &req.room_id).await;
     let mut body = serde_json::json!({
         "roomId": req.room_id,

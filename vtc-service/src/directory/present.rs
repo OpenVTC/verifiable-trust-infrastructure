@@ -213,9 +213,13 @@ pub async fn verify(
     }
 
     let fetcher = crate::join::ops::present::credential_status_fetcher(state);
+    // A Data Integrity presentation always carries its holder's proof, whoever
+    // its credentials name.
+    let di_vp = presentation.is_object()
+        && !crate::credentials::exchange::is_bbs_2023_presentation(presentation);
     let mut out = Vec::with_capacity(set.presentations.len());
     for p in set.presentations {
-        out.push(presented(p, &set.holder, &fetcher).await?);
+        out.push(presented(p, &set.holder, di_vp, &fetcher).await?);
     }
     Ok(out)
 }
@@ -223,10 +227,14 @@ pub async fn verify(
 async fn presented(
     p: VerifiedPresentation,
     holder: &str,
+    di_vp: bool,
     fetcher: &dyn crate::recognition::verify::StatusListFetcher,
 ) -> Result<Presented, PresentError> {
     let invalid = |why: &str| PresentError::PresentationInvalid(why.to_string());
-    if !p.holder_bound {
+    // `holder_bound` also says the credential is about the holder. A card's need
+    // not name anyone, so for a Data Integrity presentation the proof is enough
+    // here and the subject is read below.
+    if !p.holder_bound && !di_vp {
         return Err(invalid("the presentation does not prove its holder"));
     }
     // A credential about someone else is not the member's, whoever holds it.

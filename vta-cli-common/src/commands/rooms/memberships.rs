@@ -4,7 +4,6 @@
 use super::*;
 // What a host, a community or another member wrote is in what is printed here, so none of
 // it goes to the terminal as it came. JSON goes out through `render::print_json`.
-use crate::terminal_println as println;
 
 /// `vtc/rooms/memberships/list/0.2`, signed as the member through `rooms/keys/act/0.10`:
 /// the community's whole record of their admissions, with each room's own state (one page at
@@ -157,7 +156,7 @@ pub async fn cmd_rooms_memberships(
         let condition = room_condition(&room_state, room_access.as_deref(), purge_at.as_deref());
         println!(
             "{room_id}  {}  [{}]  {}  {}{}",
-            inert(r.label.as_str()),
+            inert_line(r.label.as_str()),
             r.visibility,
             actions.join(","),
             standing.label(),

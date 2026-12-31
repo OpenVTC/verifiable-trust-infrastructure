@@ -100,7 +100,11 @@ async fn main() {
 
     // Initialize tracing
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(|| channels::CleanLog(std::io::stdout()))
+        .init();
 
     let mut cli = Cli::parse();
 

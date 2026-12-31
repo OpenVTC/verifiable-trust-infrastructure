@@ -125,9 +125,8 @@ pub(crate) fn check(config: &Path) -> Result<(), AppError> {
     }
     Err(AppError::Config(format!(
         "{} is damaged: a backup import stopped while it wrote the file. The settings from before \
-         the import are in {}. Put them back, as the user the service runs as:\n\
-         cp {} {}\n\
-         Then import the backup again with `vtc admin import-backup <FILE>`. (If you changed the \
+         the import are in {}. Put them back, as the user the service runs as, with \
+         `cp {} {}`. Then import the backup again with `vtc admin import-backup <FILE>`. (If you changed the \
          file yourself since, and it is as it should be, delete the copy instead.)",
         config.display(),
         copy.display(),
@@ -188,10 +187,11 @@ mod tests {
         for cut in 0..=new.len() {
             std::fs::write(&path, &new[..cut]).unwrap();
             let said = check(&path).expect_err("damaged").to_string();
-            let command = said
-                .lines()
-                .find(|l| l.starts_with("cp "))
-                .expect("a command");
+            // On one line: a printed error marks every further one, and a marked
+            // command cannot be copied.
+            assert!(!said.contains('\n'), "{said}");
+            let at = said.find("`cp ").expect("a command") + 1;
+            let command = said[at..].split('`').next().unwrap();
             let done = std::process::Command::new("sh")
                 .args(["-c", command])
                 .status()

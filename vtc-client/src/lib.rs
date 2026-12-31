@@ -102,6 +102,7 @@ pub use vta_sdk::trust_task_sign::HolderKey;
 const SESSION_TIMEOUT_SECS: u64 = 60;
 
 pub mod acl;
+mod action_templates;
 pub mod actions;
 pub mod boards;
 mod connect;

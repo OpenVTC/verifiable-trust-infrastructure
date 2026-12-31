@@ -884,6 +884,8 @@ pub async fn present(
         response,
     )
     .await?;
+    // The witness was looked up meanwhile.
+    crate::auth::standing::recheck(auth).await?;
     let binding: session::v0_2::Response = serde_json::from_value(answer.payload().clone())
         .map_err(|e| {
             WitnessError::ResponseInvalid(format!(
@@ -1182,7 +1184,9 @@ pub async fn accept(
             return Err(WitnessError::SessionUnknown);
         }
         SessionEntry::Accepted(stub) => {
-            return accepted_again(state, &resolver, stub, response).await;
+            let again = accepted_again(state, &resolver, stub, response).await?;
+            crate::auth::standing::recheck(auth).await?;
+            return Ok(again);
         }
     };
 
@@ -1198,6 +1202,8 @@ pub async fn accept(
     .await?;
     // 4. The VWC against the session.
     let verified = verify_outcome(&resolver, &record, answer).await?;
+    // The witness, and who issued the VWC, were looked up meanwhile.
+    crate::auth::standing::recheck(auth).await?;
 
     // 5. Stored with its evidence, under `storeAs` or a handle derived from the VWC.
     let credential_id = record

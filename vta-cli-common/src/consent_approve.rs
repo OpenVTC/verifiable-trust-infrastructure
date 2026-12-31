@@ -20,8 +20,10 @@ use std::path::Path;
 use serde_json::Value;
 use vta_sdk::task_consent::{
     ConsentRequest, VerifiedConsentRequest, decision::Response, decision::ResponseStatus,
-    extract_requests,
+    extract_requests, request,
 };
+
+use vtc_client::election_disclosure::plain;
 
 use crate::render::{BOLD, DIM, GREEN, RED, RESET, YELLOW};
 
@@ -86,37 +88,40 @@ pub async fn load(
 
 /// Show what the request asks, and the code to compare.
 pub fn render(req: &VerifiedConsentRequest) {
-    let p = req.payload();
-    println!();
-    println!("  {BOLD}Consent requested by {}{RESET}", req.issuer());
-    println!("  {DIM}requester:{RESET} {}", p.requester);
+    show(req.issuer(), req.payload(), req.match_code());
+}
+
+fn show(issuer: &str, p: &request::Payload, code: &str) {
+    crate::tell!();
+    crate::tell!("  {BOLD}Consent requested by {}{RESET}", plain(issuer));
+    crate::tell!("  {DIM}requester:{RESET} {}", plain(&p.requester));
     if let Some(subject) = &p.subject {
-        println!("  {DIM}subject:  {RESET} {subject}");
+        crate::tell!("  {DIM}subject:  {RESET} {}", plain(subject));
     }
-    println!("  {DIM}task:     {RESET} {}", p.task_type);
+    crate::tell!("  {DIM}task:     {RESET} {}", plain(&p.task_type));
     if !p.effects.is_empty() {
-        println!("  {DIM}effects:{RESET}");
+        crate::tell!("  {DIM}effects:{RESET}");
         for effect in &p.effects {
-            println!("    - {}", *effect.summary);
+            crate::tell!("    - {}", plain(&effect.summary));
         }
     }
     for consequence in &p.consequences {
-        println!("  {YELLOW}! {}{RESET}", **consequence);
+        crate::tell!("  {YELLOW}! {}{RESET}", plain(consequence));
     }
-    println!(
+    crate::tell!(
         "  {DIM}needs:    {RESET} {} approval(s) from `{}`{}",
         p.min_approvals,
-        p.approver_set,
+        plain(&p.approver_set),
         if p.exclude_requester {
             ", not the requester"
         } else {
             ""
         }
     );
-    println!("  {DIM}expires:  {RESET} {}", p.expires_at.to_rfc3339());
-    println!();
-    println!("      {BOLD}code: {}{RESET}", req.match_code());
-    println!();
+    crate::tell!("  {DIM}expires:  {RESET} {}", p.expires_at.to_rfc3339());
+    crate::tell!();
+    crate::tell!("      {BOLD}code: {code}{RESET}");
+    crate::tell!();
 }
 
 /// Approval proceeds only on a code the operator compared: `given`, or typed
@@ -201,5 +206,35 @@ pub fn refusal_hint(error_text: &str, approver: &str) -> Option<String> {
         ))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An approver decides on this screen, and the requester chose the text in it.
+    #[test]
+    fn a_request_is_shown_as_nothing_but_text() {
+        let said = serde_json::json!({
+            "issuer": "did:web:n.example", "requester": "did:key:z6MkA",
+            "subject": "did:key:z6MkB", "effect": "E", "consequence": "C",
+        });
+        crate::test_support::stays_in_its_place(&said, |s| {
+            let mut p: request::Payload = serde_json::from_value(serde_json::json!({
+                "taskType": "https://trusttasks.org/spec/policy/upsert/0.3",
+                "requester": s["requester"], "subject": s["subject"],
+                "challenge": "c".repeat(64), "payloadDigest": "zQmQX9Dx7cDqLtcoTNuDSWWo5nJTGecB9CqRLKgpd4es1c9",
+                "sideEffects": "mutating",
+                "exposure": { "actsAsSubject": false, "discloses": "none" },
+                "effects": [{ "kind": "k", "summary": "E" }],
+                "consequences": [s["consequence"]],
+                "approverSet": "admins", "minApprovals": 1, "excludeRequester": true,
+                "expiresAt": "2026-12-29T00:00:00Z",
+            }))
+            .unwrap();
+            p.effects[0].summary = s["effect"].as_str().unwrap().parse().unwrap();
+            show(s["issuer"].as_str().unwrap(), &p, "ABC-DEF");
+        });
     }
 }

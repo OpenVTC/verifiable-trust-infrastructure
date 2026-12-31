@@ -286,4 +286,126 @@ mod tests {
             "a key-role identity's sealed transfer is its attestation key"
         );
     }
+
+    /// The holder of a setup key hands its entry on as part of its own
+    /// provisioning. A VTA whose own identity is a key-role did:webs gives it
+    /// its bundle, whether its entry is marked for the hand-off or not, for a
+    /// rotation and for an integration alike.
+    #[tokio::test]
+    async fn a_holder_that_hands_its_entry_on_is_given_the_bundle_by_a_did_webs_vta() {
+        use crate::acl::{Role, get_acl_entry};
+        use crate::auth::standing::{ClaimsSource, with_dispatch};
+        use crate::operations::acl::{CreateAclParams, create_acl};
+        use crate::operations::did_webs::{OwnWebsIdentity, WebsDeps, create_own_identity};
+        use vta_sdk::provision_integration::{
+            AdminRotationAsk, BootstrapAsk, BootstrapRequest, DidTemplateRef, TemplateBootstrapAsk,
+        };
+        const CONTEXT: &str = "ctx1";
+        let seed = [7u8; 32];
+        let key = SigningKey::from_bytes(&seed);
+        let holder =
+            affinidi_crypto::did_key::ed25519_pub_to_did_key(key.verifying_key().as_bytes());
+        let admin_template = DidTemplateRef {
+            name: "vta-admin".into(),
+            vars: Default::default(),
+        };
+        let rotation = BootstrapAsk::AdminRotation(AdminRotationAsk {
+            context_hint: Some(CONTEXT.into()),
+            admin_template: admin_template.clone(),
+            note: None,
+        });
+        let integration = BootstrapAsk::TemplateBootstrap(TemplateBootstrapAsk {
+            context_hint: Some(CONTEXT.into()),
+            template: DidTemplateRef {
+                name: "didcomm-mediator".into(),
+                vars: super::super::tests::mediator_template_vars(),
+            },
+            admin_template: Some(admin_template),
+            note: None,
+        });
+        for handoff in [false, true] {
+            for ask in [&rotation, &integration] {
+                let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+                let deps = ProvisionIntegrationDeps::from(&state);
+                let mut config = deps.config.read().await.clone();
+                config.dids.webs_enabled = true;
+                config.vta_did = None;
+                let own = create_own_identity(
+                    &WebsDeps {
+                        keys_ks: &deps.keys_ks,
+                        contexts_ks: &deps.contexts_ks,
+                        webvh_ks: &deps.webvh_ks,
+                        webs_ks: &deps.webs_ks,
+                        did_templates_ks: None,
+                        acl_ks: None,
+                        audit: &deps.audit,
+                        seed_store: &*deps.seed_store,
+                        config: &config,
+                        did_resolver: deps.did_resolver.as_ref().expect("resolver"),
+                    },
+                    OwnWebsIdentity::new(
+                        "did:webvh:QmHost:host.example",
+                        "did.example.com",
+                        "cli:setup",
+                    ),
+                    "setup",
+                )
+                .await
+                .expect("the VTA's own did:webs");
+                deps.config.write().await.vta_did = Some(own.did);
+                crate::contexts::create_context(&deps.contexts_ks, CONTEXT, CONTEXT)
+                    .await
+                    .unwrap();
+                create_acl(
+                    &deps.acl_ks,
+                    &deps.audit,
+                    &deps.contexts_ks,
+                    &crate::test_support::super_admin_claims(),
+                    CreateAclParams {
+                        did: holder.clone(),
+                        role: Role::Admin,
+                        expires_at: handoff.then(|| vti_common::auth::session::now_epoch() + 3600),
+                        handoff,
+                        ..Default::default()
+                    },
+                    "test",
+                )
+                .await
+                .expect("the setup key's entry");
+                let ttl = chrono::Duration::minutes(10);
+                let request =
+                    BootstrapRequest::sign(&seed, &holder, [3u8; 16], ttl, None, ask.clone())
+                        .await
+                        .unwrap()
+                        .verify()
+                        .unwrap();
+                let auth = crate::messaging::auth::auth_from_did(
+                    &holder,
+                    &state.acl_ks,
+                    &state.sessions_ks,
+                )
+                .await
+                .unwrap();
+                let asked = super::super::provision_integration(
+                    &deps,
+                    &auth,
+                    super::super::ProvisionIntegrationParams {
+                        request,
+                        context: CONTEXT.into(),
+                        admin_scope: vta_sdk::provision_integration::http::AdminScope::Context,
+                        assertion_mode: super::super::AssertionMode::DidSigned,
+                        vc_validity: None,
+                    },
+                );
+                let given = with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), asked)
+                    .await
+                    .expect("the holder is given its bundle");
+                assert!(!given.armored.is_empty());
+                let mine = get_acl_entry(&deps.acl_ks, &holder).await.unwrap();
+                assert!(mine.is_none(), "its entry went to the new administrator");
+                let admin = get_acl_entry(&deps.acl_ks, &given.summary.admin_did).await;
+                assert!(admin.unwrap().is_some());
+            }
+        }
+    }
 }

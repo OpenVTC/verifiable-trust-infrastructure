@@ -52,6 +52,8 @@ use vti_specs::persona::world::put::v1_1::{
     PayloadIcon as WorldPutIcon, PayloadName as WorldPutName, Ulid as WorldUlid, WorldColour,
 };
 
+use vtc_client::election_disclosure::{plain, plain_json};
+
 use crate::render::{BOLD, CYAN, DIM, RED, RESET, YELLOW, is_json_output, print_json};
 
 type CmdResult = Result<(), Box<dyn std::error::Error>>;
@@ -61,7 +63,7 @@ fn print_result(label: &str, value: &Value) -> CmdResult {
         print_json(value)?;
     } else {
         println!("{label}");
-        println!("{}", serde_json::to_string_pretty(value)?);
+        crate::render::print_json(value)?;
     }
     Ok(())
 }
@@ -630,30 +632,30 @@ pub async fn cmd_disclosure_preview(
 /// screen must not tell. Better an ugly payload than a confident wrong
 /// summary.
 fn render_preview(result: &Value, context_id: &str, verifier_did: &str, purpose: Option<&str>) {
+    // What is about to leave is decided on from this screen, and part of it comes from others.
+    let received = result;
+    let result = &plain_json(received);
     let (Some(preview_id), Some(claims)) = (
         result.get("previewId").and_then(Value::as_str),
         result.get("claims").and_then(Value::as_array),
     ) else {
-        println!(
+        crate::tell!(
             "{YELLOW}Preview response was not in the expected shape; showing it as received.{RESET}"
         );
-        println!(
-            "{}",
-            serde_json::to_string_pretty(result).unwrap_or_else(|_| format!("{result:?}"))
-        );
+        crate::render::print_json_or_exit(received, "the preview");
         return;
     };
 
-    println!();
-    println!("{BOLD}Before anything leaves{RESET} — nothing has been sent.");
-    println!();
-    println!("  {DIM}To{RESET}         {verifier_did}");
-    println!("  {DIM}Context{RESET}    {context_id}");
+    crate::tell!();
+    crate::tell!("{BOLD}Before anything leaves{RESET} — nothing has been sent.");
+    crate::tell!();
+    crate::tell!("  {DIM}To{RESET}         {}", plain(verifier_did));
+    crate::tell!("  {DIM}Context{RESET}    {context_id}");
     if let Some(p) = purpose {
-        println!("  {DIM}Purpose{RESET}    {p}");
+        crate::tell!("  {DIM}Purpose{RESET}    {p}");
     }
     if let Some(subject) = result.get("subject").and_then(Value::as_str) {
-        println!("  {DIM}As{RESET}         {subject}");
+        crate::tell!("  {DIM}As{RESET}         {subject}");
     }
 
     // What the chosen renderer cannot carry. Declared, not discovered.
@@ -665,9 +667,9 @@ fn render_preview(result: &Value, context_id: &str, verifier_did: &str, purpose:
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         if drops.is_empty() {
-            println!("  {DIM}Format{RESET}     {id} {DIM}(carries everything){RESET}");
+            crate::tell!("  {DIM}Format{RESET}     {id} {DIM}(carries everything){RESET}");
         } else {
-            println!(
+            crate::tell!(
                 "  {DIM}Format{RESET}     {id} {YELLOW}— discards: {}{RESET}",
                 drops.join(", ")
             );
@@ -684,7 +686,7 @@ fn render_preview(result: &Value, context_id: &str, verifier_did: &str, purpose:
             _ => DIM,
         };
         let reason = c.get("reason").and_then(Value::as_str).unwrap_or("");
-        println!(
+        crate::tell!(
             "  {DIM}Linked{RESET}     {colour}{}{RESET} {reason}",
             severity.to_uppercase()
         );
@@ -696,9 +698,9 @@ fn render_preview(result: &Value, context_id: &str, verifier_did: &str, purpose:
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
-    println!();
+    crate::tell!();
     if claims.is_empty() {
-        println!("  {DIM}No attributes would leave.{RESET}");
+        crate::tell!("  {DIM}No attributes would leave.{RESET}");
     }
     for claim in claims {
         let ty = claim.get("type").and_then(Value::as_str).unwrap_or("?");
@@ -731,8 +733,8 @@ fn render_preview(result: &Value, context_id: &str, verifier_did: &str, purpose:
         } else {
             " ".into()
         };
-        println!("  {mark} {CYAN}{ty}{RESET}");
-        println!("      {shown}");
+        crate::tell!("  {mark} {CYAN}{ty}{RESET}");
+        crate::tell!("      {shown}");
         let mut notes: Vec<String> = Vec::new();
         if !provenance.is_empty() {
             notes.push(provenance.to_string());
@@ -747,19 +749,25 @@ fn render_preview(result: &Value, context_id: &str, verifier_did: &str, purpose:
             notes.push("unusual for the stated purpose".into());
         }
         if !notes.is_empty() {
-            println!("      {DIM}{}{RESET}", notes.join(" · "));
+            crate::tell!("      {DIM}{}{RESET}", notes.join(" · "));
         }
     }
 
-    println!();
+    crate::tell!();
     if let Some(expiry) = result.get("expiresAt").and_then(Value::as_str) {
-        println!("  {DIM}This preview expires at {expiry} and can be used once.{RESET}");
+        crate::tell!("  {DIM}This preview expires at {expiry} and can be used once.{RESET}");
     }
-    println!(
+    let command = format!(
         "  Disclose with: {BOLD}persona disclosure present --context {context_id} \
          --preview-id {preview_id}{RESET}"
     );
-    println!();
+    // One word is left whole, to be copied.
+    if preview_id.contains(' ') {
+        crate::tell!("{command}");
+    } else {
+        crate::render::tell_whole(&command);
+    }
+    crate::tell!();
 }
 
 /// Render a JSON scalar the way a person reads it — a string without its
@@ -1057,5 +1065,28 @@ mod world_tests {
         ])
         .unwrap_err();
         assert!(err.to_string().contains("not-an-id"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::render_preview;
+
+    /// The holder decides on this screen what leaves.
+    #[test]
+    fn a_preview_is_shown_as_nothing_but_text() {
+        let preview = serde_json::json!({
+            "previewId": "p1", "subject": "did:key:z6MkA", "expiresAt": "2026-12-29T00:00:00Z",
+            "renderer": { "id": "r", "drops": ["d"] },
+            "correlation": { "severity": "high", "reason": "seen before" },
+            "anomalous": ["email"],
+            "claims": [
+                { "type": "email", "value": "a@b.example", "provenance": "self", "rung": "value" },
+                { "type": "age", "predicate": { "op": ">=", "arg": "18" } },
+            ],
+        });
+        crate::test_support::stays_in_its_place(&preview, |p| {
+            render_preview(p, "ctx", "did:web:v.example", None);
+        });
     }
 }

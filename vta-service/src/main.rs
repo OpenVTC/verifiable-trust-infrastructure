@@ -1,3 +1,6 @@
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -1851,7 +1854,7 @@ async fn main() {
                     None => setup::run_setup_wizard(cli.config).await,
                 };
                 if let Err(e) = result {
-                    eprintln!("Setup failed: {e}");
+                    vti_common::terminal::report_failure(&format!("Setup failed: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2027,7 +2030,7 @@ async fn main() {
                     scid_also_known_as,
                 };
                 if let Err(e) = did_webvh::run_create_did_webvh(args).await {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2060,7 +2063,7 @@ async fn main() {
                     admin,
                 };
                 if let Err(e) = did_peer::run_create_did_peer(args).await {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     std::process::exit(1);
                 }
             }
@@ -2591,7 +2594,7 @@ async fn main() {
             let mut config = match AppConfig::load(cli.config) {
                 Ok(config) => config,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    vti_common::terminal::report_failure(&format!("Error: {e}"));
                     eprintln!();
                     eprintln!("To set up a new VTA instance, run:");
                     eprintln!("  vta setup");
@@ -2865,7 +2868,7 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
         }
     };
     if let Err(e) = result {
-        eprintln!("Error: {e}");
+        vti_common::terminal::report_failure(&format!("Error: {e}"));
         std::process::exit(1);
     }
 }
@@ -3043,18 +3046,7 @@ async fn run_bootstrap_admin(
     let existing_super_admins: Vec<_> = entries.iter().filter(|e| e.is_super_admin()).collect();
 
     if !existing_super_admins.is_empty() {
-        eprintln!(
-            "WARNING: {} existing super admin(s) found:",
-            existing_super_admins.len()
-        );
-        for admin in &existing_super_admins {
-            eprintln!(
-                "  - {} ({})",
-                admin.did,
-                admin.label.as_deref().unwrap_or("no label")
-            );
-        }
-        eprintln!();
+        acl_cli::show_super_admins(&existing_super_admins);
         eprintln!("Proceeding will add another super admin and seal the VTA.");
         eprintln!("Press Ctrl+C to cancel, or Enter to continue...");
         let mut buf = String::new();
@@ -3281,9 +3273,9 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
     eprintln!();
 
     for admin in &admins {
-        eprintln!("Admin DID: {}", admin.did);
+        eprintln!("Admin DID: {}", acl_cli::shown(&admin.did));
         if let Some(label) = &admin.label {
-            eprintln!("  Label: {label}");
+            eprintln!("  Label: {}", acl_cli::shown(label));
         }
 
         // For did:key admins, reconstruct the credential
@@ -3295,7 +3287,10 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
                     eprintln!("  {credential}");
                 }
                 Err(e) => {
-                    eprintln!("  Could not reconstruct credential: {e}");
+                    eprintln!(
+                        "  Could not reconstruct credential: {e}",
+                        e = crate::acl_cli::shown(&e.to_string())
+                    );
                 }
             }
         }

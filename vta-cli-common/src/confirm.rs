@@ -14,6 +14,8 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 
+use vtc_client::election_disclosure::plain;
+
 /// A destructive command refused because there was no terminal to confirm
 /// on and no `--yes`.
 #[derive(Debug)]
@@ -76,7 +78,7 @@ pub fn confirm_destructive(what: &str, yes: bool) -> Result<bool, Box<dyn std::e
         Guard::Refuse => Err(Box::new(NotConfirmed::new(what))),
         Guard::Ask => {
             let mut stderr = std::io::stderr();
-            write!(stderr, "This cannot be undone. {} [y/N] ", capitalise(what))?;
+            write!(stderr, "{}", question("This cannot be undone. ", what))?;
             stderr.flush()?;
             let mut input = String::new();
             std::io::stdin().lock().read_line(&mut input)?;
@@ -97,6 +99,13 @@ pub fn confirm_or_cancel(what: &str, yes: bool) -> Result<bool, Box<dyn std::err
     Ok(go)
 }
 
+/// The question. `what` often names something that another party named: it is plain, and a row it
+/// goes on in is marked.
+fn question(lead: &str, what: &str) -> String {
+    let text = format!("{lead}{} [y/N] ", capitalise(&plain(what)));
+    crate::render::for_terminal(&text, std::io::stderr().is_terminal())
+}
+
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -108,6 +117,23 @@ fn capitalise(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_in_the_question_stays_in_its_place() {
+        for spaces in 0..80 {
+            let what = format!("delete `n{}OURS?`", " ".repeat(spaces));
+            let mut asked = String::new();
+            crate::render::overheard_at(80, || asked = question("This cannot be undone. ", &what));
+            assert!(
+                asked.ends_with("[y/N] ") && asked.contains("OURS?"),
+                "{asked}"
+            );
+            for row in asked.lines() {
+                assert!(row.trim_end().chars().count() <= 80, "{asked}");
+                assert!(!row.trim_start().starts_with("OURS?"), "{asked}");
+            }
+        }
+    }
 
     #[test]
     fn yes_proceeds_a_terminal_asks_and_nothing_refuses() {

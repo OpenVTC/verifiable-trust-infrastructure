@@ -36,6 +36,7 @@
 //! what lets the tests drive them against an in-memory store.
 
 use serde::Serialize;
+use vta_cli_common::render::{OwnText, own_text};
 use vta_sdk::client::{ClientIdentity, CreateAclRequest, VtaClient};
 use vta_sdk::error::VtaError;
 use vta_sdk::session::{SessionInfo, SessionStore, TransportChoice};
@@ -63,16 +64,14 @@ pub struct SetupOutput<'a> {
 }
 
 pub fn emit_json(slug: &str, admin_did: &str, state: &'static str) -> std::io::Result<()> {
-    use std::io::Write;
     let line = serde_json::to_string(&SetupOutput {
         slug,
         admin_did,
         state,
     })
     .expect("SetupOutput serializes");
-    let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{line}")?;
-    stdout.flush()
+    vta_cli_common::render::print_json_text(&line);
+    std::io::Write::flush(&mut std::io::stdout())
 }
 
 fn mint() -> (String, String) {
@@ -229,8 +228,8 @@ pub fn bind_personal(
 }
 
 /// The grant routes for a pending personal-VTA identity, ready to print.
-pub fn personal_grant_commands(admin_did: &str) -> String {
-    format!(
+pub fn personal_grant_commands(admin_did: &str) -> OwnText {
+    own_text!(
         "Grant {admin_did} admin on the personal VTA — any one of:\n\
          \x20 a. A VTA not set up yet: in `vta setup --from setup.toml` set\n\
          \x20      admin_did = \"{admin_did}\"\n\
@@ -386,8 +385,8 @@ fn personal_auth_guidance(
 // ── Communities ─────────────────────────────────────────────────────
 
 /// The grant routes for a community identity, ready to print.
-pub fn community_grant_commands(slug: &str, admin_did: &str) -> String {
-    format!(
+pub fn community_grant_commands(slug: &str, admin_did: &str) -> OwnText {
+    own_text!(
         "Grant {admin_did} the admin role at the community's VTC — any one of:\n\
          \x20 a. A community not set up yet: in the `vtc setup --from <toml>` file set\n\
          \x20      co_admin_did = \"{admin_did}\"\n\
@@ -793,6 +792,17 @@ pub fn short_did(did: &str) -> String {
 mod tests {
     use super::*;
     use vta_sdk::session::testing::InMemorySessionBackend;
+
+    #[test]
+    fn the_commands_that_grant_can_be_copied() {
+        let did = "did:key:z6MkNew";
+        for text in [
+            super::personal_grant_commands(did),
+            super::community_grant_commands("agm", did),
+        ] {
+            vta_cli_common::test_support::commands_can_be_copied(&text.to_print(true));
+        }
+    }
 
     fn store() -> SessionStore {
         SessionStore::with_backend(Box::new(InMemorySessionBackend::new()))

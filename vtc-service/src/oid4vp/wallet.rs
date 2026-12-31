@@ -17,7 +17,8 @@
 //!    (VTI-CRD-020…022); all of them bind one holder;
 //! 4. each credential's status is valid — never assumed (VTI-CRD-014);
 //! 5. each issuer is one the criterion's `credentialIssuers` admits;
-//! 6. the presentations satisfy the criterion's DCQL query;
+//! 6. the presentations satisfy the criterion's DCQL query, a statement counting
+//!    only under a predicate the community has registered;
 //!
 //! and then records the evidence on the session.
 
@@ -493,6 +494,19 @@ async fn verify_answer(
         return Err(invalid("state", &"does not echo the session's"));
     }
 
+    // 2a. No more credentials than a submitted presentation may carry, counted
+    //     before anything one of them names is fetched.
+    //     Unpacked as the verifier unpacks them: a presentation may be a map of
+    //     several.
+    let mut carried = Vec::new();
+    for presentation in response.vp_token.values().flatten() {
+        carried.extend(
+            crate::credentials::exchange::flatten_vp_token(presentation)
+                .map_err(|e| invalid("vp_token", &e))?,
+        );
+    }
+    crate::join::refuse_excess_credentials(carried).map_err(|e| invalid("vp_token", &e))?;
+
     // 3. Each presentation, bound to this session's nonce and client_id.
     let mut verified = Vec::new();
     for (query_id, presentations) in &response.vp_token {
@@ -525,6 +539,14 @@ async fn verify_answer(
         return Err(invalid(
             "vp_token",
             &"its presentations bind different holders",
+        ));
+    }
+    // Whatever the query's `require_cryptographic_holder_binding` says: a
+    // credential about someone else is never the applicant's evidence.
+    if verified.iter().any(|(_, _, p)| !p.holder_bound) {
+        return Err(invalid(
+            "vp_token",
+            &"a credential is not bound to the key that presented it",
         ));
     }
 
@@ -563,7 +585,10 @@ async fn verify_answer(
 
     // 6. The criterion's query, satisfied by what verified — each credential
     //    certified by an authority its query's `trusted_authorities` names,
-    //    which the matcher does not read.
+    //    which the matcher does not read. A VWC answers no query here: nothing
+    //    a wallet session carries could give it the host's verdict, so
+    //    `join::criteria::presented_from_wallet` would not count it either. Nor
+    //    does a statement that `credential-exchange/present` refuses.
     let query =
         DcqlQuery::from_json(&session.dcql_query).map_err(|e| invalid("stored query", &e))?;
     for (query_id, _, p) in &verified {
@@ -583,15 +608,32 @@ async fn verify_answer(
             return Err(RefusalReason::IssuerNotTrusted);
         }
     }
+    let statements = crate::credentials::statement_rule::StatementRule::load(state)
+        .await
+        .map_err(|e| invalid("statement rule", &e))?;
     let mut answered: BTreeMap<String, Vec<CandidateCredential>> = BTreeMap::new();
     for (n, (query_id, format, p)) in verified.iter().enumerate() {
+        if crate::credentials::witness::claims_state_witnessed(&p.claims) {
+            warn!(session = %session.id, witness = %p.issuer_did,
+                "presented witness credential does not count here — it answers no query");
+            continue;
+        }
+        if let Some(refusal) = statements.refusal(p.vct.as_deref(), &p.types, &p.claims) {
+            warn!(session = %session.id, issuer = %p.issuer_did, %refusal,
+                "presented credential does not count here — it answers no query");
+            continue;
+        }
         answered
             .entry(query_id.clone())
             .or_default()
             .push(CandidateCredential {
                 id: n.to_string(),
                 format: (*format).to_string(),
-                claims: p.claims.clone(),
+                claims: if *format == LDP_VC_FORMAT {
+                    crate::join::criteria::with_subject_path(&p.claims)
+                } else {
+                    p.claims.clone()
+                },
                 vct: p.vct.clone(),
                 doctype: None,
                 supports_holder_binding: p.holder_bound,

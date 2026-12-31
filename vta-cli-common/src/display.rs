@@ -28,6 +28,8 @@ use ratatui::{
 
 pub use vta_sdk::display_name::{DisplayName, NameBook, NameSource, shorten_did};
 
+use vtc_client::election_disclosure::plain;
+
 use crate::render::{DIM, RESET, YELLOW};
 
 /// Column heading for the name column. One constant so every table agrees.
@@ -92,16 +94,16 @@ pub fn name_or_did(book: &NameBook, did: &str) -> String {
 /// otherwise. Falls back to the shortened DID alone.
 #[must_use]
 pub fn inline(book: &NameBook, did: &str) -> String {
-    match book.name_of(did) {
+    match book.name_of(did).map(|n| plain(&n)) {
         Some(name) => {
-            let short = shorten_did(did);
+            let short = plain(&shorten_did(did));
             if book.get(did).is_some_and(DisplayName::is_trusted) {
                 format!("{name} {DIM}({short}){RESET}")
             } else {
                 format!("{YELLOW}{name}{RESET} {DIM}({short}){RESET}")
             }
         }
-        None => shorten_did(did),
+        None => plain(&shorten_did(did)),
     }
 }
 

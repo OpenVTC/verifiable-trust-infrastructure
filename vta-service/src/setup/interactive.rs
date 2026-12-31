@@ -83,7 +83,7 @@ impl Prompter for DialoguerPrompter {
         allow_empty: bool,
         validate: Option<&dyn Fn(&str) -> Result<(), String>>,
     ) -> Result<String, DynErr> {
-        let mut input = Input::<String>::new().with_prompt(prompt);
+        let mut input = Input::<String>::new().with_prompt(vti_common::terminal::shown(prompt));
         if let Some(d) = default {
             input = input.default(d.to_owned());
         }
@@ -101,15 +101,15 @@ impl Prompter for DialoguerPrompter {
 
     fn confirm(&self, prompt: &str, default: bool) -> Result<bool, DynErr> {
         Ok(Confirm::new()
-            .with_prompt(prompt)
+            .with_prompt(vti_common::terminal::shown(prompt))
             .default(default)
             .interact()?)
     }
 
     fn select(&self, prompt: &str, items: &[&str], default: usize) -> Result<usize, DynErr> {
         Ok(Select::new()
-            .with_prompt(prompt)
-            .items(items)
+            .with_prompt(vti_common::terminal::shown(prompt))
+            .items(items.iter().map(|item| vti_common::terminal::shown(item)))
             .default(default)
             .interact()?)
     }
@@ -121,8 +121,8 @@ impl Prompter for DialoguerPrompter {
         defaults: &[bool],
     ) -> Result<Vec<usize>, DynErr> {
         Ok(MultiSelect::new()
-            .with_prompt(prompt)
-            .items(items)
+            .with_prompt(vti_common::terminal::shown(prompt))
+            .items(items.iter().map(|item| vti_common::terminal::shown(item)))
             .defaults(defaults)
             .interact()?)
     }
@@ -306,7 +306,10 @@ fn keep_tsp_after_mediator_check(
 ) -> Result<bool, DynErr> {
     match verdict {
         super::MediatorTsp::Carried => {
-            eprintln!("  \x1b[2mMediator {did} advertises TSP.\x1b[0m");
+            eprintln!(
+                "  \x1b[2mMediator {did} advertises TSP.\x1b[0m",
+                did = crate::acl_cli::shown(did)
+            );
             Ok(true)
         }
         super::MediatorTsp::NotCarried if !another_transport => {
@@ -316,7 +319,8 @@ fn keep_tsp_after_mediator_check(
             eprintln!(
                 "  \x1b[33mMediator {did} advertises no TSPTransport service, so it does not \
                  route TSP. TSP will not be advertised; add it later with `pnm services tsp \
-                 enable` once the mediator carries it.\x1b[0m"
+                 enable` once the mediator carries it.\x1b[0m",
+                did = crate::acl_cli::shown(did)
             );
             Ok(false)
         }
@@ -324,7 +328,9 @@ fn keep_tsp_after_mediator_check(
             eprintln!(
                 "  \x1b[33mWarning: {why}. Could not confirm that mediator {did} carries TSP; \
                  `#tsp` will be advertised through it regardless. If it does not route TSP, \
-                 run `pnm services tsp disable` once the VTA is up.\x1b[0m"
+                 run `pnm services tsp disable` once the VTA is up.\x1b[0m",
+                why = crate::acl_cli::shown(&why.to_string()),
+                did = crate::acl_cli::shown(did)
             );
             Ok(true)
         }
@@ -616,7 +622,10 @@ async fn pick_or_enter_secret(
             p.text("Secret name", Some("vta-master-seed"), false, None)
         }
         Err(e) => {
-            eprintln!("  Warning: could not list secrets: {e}");
+            eprintln!(
+                "  Warning: could not list secrets: {e}",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             p.text("Secret name", Some("vta-master-seed"), false, None)
         }
     }

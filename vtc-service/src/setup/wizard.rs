@@ -55,12 +55,16 @@ use vti_common::setup::secrets_prompt::{
 };
 use vti_common::store::Store;
 
+use crate::one_word::one_word;
+use vti_common::own_text;
+use vti_common::terminal::{OwnText, print_own, shown_short};
+
 use crate::config::{AppConfig, AuthConfig, LogConfig, MessagingConfig, SecretsConfig};
 use crate::install::{
     INSTALL_TOKEN_DEFAULT_TTL_SECS, InstallTokenSigner, InstallTokenStore,
     mint_passkey_install_token,
 };
-use crate::keys::seed_store::create_secret_store;
+use crate::keys::seed_store::{create_secret_store, secret_is_in_config, variable_supplies_keys};
 use crate::setup::VtcKeyBundle;
 
 /// Entry point bound to `Commands::Setup` in `main.rs`.
@@ -209,11 +213,31 @@ pub(crate) async fn apply(plan: WizardPlan) -> Result<SetupOutcome, AppError> {
         setup_key,
     } = plan;
 
+    // Before the VTA is asked: its answer spends the setup key.
+    check_keys_last(
+        &secrets,
+        crate::config::SecretVar::KeyBundle.value().as_deref(),
+    )?;
+
     // Drive the provision-integration round-trip. Capture and discard
     // event traffic so the setup UX stays terse — long-form progress UX
     // is for `pnm`, not the daemon setup flow.
     let provision = run_provision_quietly(&inputs, &webvh, messaging.as_ref(), &setup_key).await?;
     persist_provisioned(config_path, inputs, secrets, messaging, provision).await
+}
+
+/// Refuse where the service would not start with the keys setup is about to
+/// get: `variable`, the value of [`crate::config::SecretVar::KeyBundle`], would
+/// supply others.
+fn check_keys_last(secrets: &SecretsConfig, variable: Option<&str>) -> Result<(), AppError> {
+    if !variable_supplies_keys(secrets, variable) {
+        return Ok(());
+    }
+    Err(AppError::Config(format!(
+        "{name} is set, and this VTC would take its keys from it and not use those that setup \
+         creates. Nothing was changed. Unset {name} and run setup again",
+        name = crate::config::SecretVar::KeyBundle.name()
+    )))
 }
 
 /// Everything [`apply`] does once the VTA has answered: the VTC's DID log (a
@@ -310,20 +334,14 @@ pub(crate) async fn persist_provisioned(
     //    `ConfigSecretStore::set` deliberately errors. For that backend we
     //    hex-encode the bundle into the config and let the config write
     //    carry it to disk instead of calling `.set()`.
+    //    Which one it is, `secret_is_in_config` says as the factory does:
     //    `secrets_choice_to_config` seeds `secret = Some("")` when the
-    //    interactive operator picks the inline backend, so an `is_some()`
-    //    secret is one signal we took that path; an explicit
-    //    `backend = "config"` (the non-interactive selector, where the
-    //    operator leaves `secret` empty because the bundle is minted here)
-    //    is the other. Mirrors the VTA wizard's config-seed handling in
-    //    `vta-service/src/setup/interactive.rs`.
+    //    interactive operator picks the inline backend, and a setup file names
+    //    `backend = "config"` and leaves `secret` empty. A `secret` beside
+    //    another backend is not read, and gets no keys. Mirrors the VTA
+    //    wizard's config-seed handling in `vta-service/src/setup/interactive.rs`.
     let bundle_bytes = bundle.to_secret_store_bytes()?;
-    let inline_config_backend = app_config.secrets.secret.is_some()
-        || matches!(
-            app_config.secrets.backend,
-            Some(crate::config::SecretBackend::Config)
-        );
-    if inline_config_backend {
+    if secret_is_in_config(&app_config.secrets) {
         app_config.secrets.secret = Some(hex::encode(&bundle_bytes));
         write_config_toml(&config_path, &app_config)?;
     } else {
@@ -404,8 +422,11 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
     println!();
     println!("\x1b[1;32m✅ VTC setup complete.\x1b[0m");
     println!();
-    println!("VTC DID:       {}", outcome.vtc_did);
-    println!("Admin DID:     {}", outcome.admin_did);
+    println!("VTC DID:       {}", crate::acl_cli::shown(&outcome.vtc_did));
+    println!(
+        "Admin DID:     {}",
+        crate::acl_cli::shown(&outcome.admin_did)
+    );
     println!("Config:        {}", outcome.config_path.display());
     println!("Data dir:      {}", outcome.data_dir.display());
     if outcome.single_admin_mode {
@@ -1014,7 +1035,7 @@ fn prompt_messaging(
     if let Some(med) = vta_mediator.as_ref() {
         labels.push(format!(
             "Use the VTA's mediator ({}, {})",
-            med.did,
+            one_word(&med.did),
             transport_names(&med.transports)
         ));
         tags.push("vta-mediator");
@@ -1101,7 +1122,10 @@ fn prompt_transports(mediator_did: &str) -> Result<Vec<Transport>, AppError> {
     println!("  Which transports should this community advertise in its DID document?");
     println!();
     println!("  Both entries point at your mediator:");
-    println!("    {mediator_did}");
+    println!(
+        "    {mediator_did}",
+        mediator_did = crate::acl_cli::shown(mediator_did)
+    );
     println!();
     println!("  ⚠ Advertising a transport your mediator does not route makes this");
     println!("    community unreachable on it — clients will prefer it and fail.");
@@ -1218,7 +1242,8 @@ async fn select_webvh_target(
                 warn!(error = %e, "could not connect to the VTA to list did-hosting servers");
                 println!(
                     "  Could not reach the VTA to list did-hosting servers ({e}); for a \
-                     did:webvh the VTA will auto-select one (or self-host)."
+                     did:webvh the VTA will auto-select one (or self-host).",
+                    e = crate::acl_cli::shown(&e.to_string())
                 );
                 None
             }
@@ -1418,7 +1443,10 @@ async fn prompt_webvh_server(
             )));
         }
         Err(e) => {
-            println!("  Could not list did-hosting servers ({e}); defaulting to serverless.");
+            println!(
+                "  Could not list did-hosting servers ({e}); defaulting to serverless.",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             return Ok(None);
         }
     };
@@ -1436,10 +1464,7 @@ async fn prompt_webvh_server(
 
     let mut labels: Vec<String> = servers
         .iter()
-        .map(|s| match s.label.as_deref() {
-            Some(label) if !label.is_empty() => format!("{} — {label}  ({})", s.id, s.did),
-            _ => format!("{}  ({})", s.id, s.did),
-        })
+        .map(|s| hosting_choice(&s.id, s.label.as_deref(), &s.did))
         .collect();
     if method == IdentityMethod::Webvh {
         labels.push("Serverless — self-host did.jsonl at the VTC base URL".to_string());
@@ -1459,6 +1484,26 @@ async fn prompt_webvh_server(
     }
 }
 
+/// A hosting server as the operator chooses it. The VTA's administrators wrote its name and label.
+fn hosting_choice(id: &str, label: Option<&str>, did: &str) -> String {
+    let (id, did) = (shown_short(id), one_word(did));
+    match label.map(shown_short).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{id} — {label}  ({did})"),
+        None => format!("{id}  ({did})"),
+    }
+}
+
+/// A hosting server's domain as the operator chooses it. The server wrote its name and label.
+fn domain_choice(name: &str, default: bool, disabled: bool, label: Option<&str>) -> String {
+    let name = one_word(name);
+    let default = if default { " (default)" } else { "" };
+    let disabled = if disabled { " [disabled]" } else { "" };
+    match label.map(shown_short).filter(|l| !l.is_empty()) {
+        Some(label) => format!("{name}{default}{disabled} — {label}"),
+        None => format!("{name}{default}{disabled}"),
+    }
+}
+
 /// On a multi-domain hosting server, let the operator pick the tenant
 /// domain the DID is allocated under. A 0-or-1-domain server (or a
 /// listing error) returns `None` so the server resolves its own default.
@@ -1475,7 +1520,9 @@ async fn prompt_webvh_domain(
             warn!(error = %e, server_id, "could not list hosting domains");
             println!(
                 "  Could not list hosting domains on `{server_id}` ({e}); using the \
-                 server's default domain."
+                 server's default domain.",
+                server_id = crate::acl_cli::shown(server_id),
+                e = crate::acl_cli::shown(&e.to_string())
             );
             return Ok(None);
         }
@@ -1491,16 +1538,12 @@ async fn prompt_webvh_domain(
         .domains
         .iter()
         .map(|d| {
-            let default = if d.default_domain { " (default)" } else { "" };
-            let disabled = if d.status == "disabled" {
-                " [disabled]"
-            } else {
-                ""
-            };
-            match d.label.as_deref() {
-                Some(l) if !l.is_empty() => format!("{}{default}{disabled} — {l}", d.name),
-                _ => format!("{}{default}{disabled}", d.name),
-            }
+            domain_choice(
+                &d.name,
+                d.default_domain,
+                d.status == "disabled",
+                d.label.as_deref(),
+            )
         })
         .collect();
     labels.push("Use the server's default domain".to_string());
@@ -1514,7 +1557,7 @@ async fn prompt_webvh_domain(
         .unwrap_or(domains.domains.len());
 
     let idx = Select::new()
-        .with_prompt(format!("Tenant domain on `{server_id}`"))
+        .with_prompt(format!("Tenant domain on `{}`", shown_short(server_id)))
         .items(&labels)
         .default(default_idx)
         .interact()
@@ -1532,11 +1575,13 @@ async fn prompt_webvh_domain(
 /// hosted mode: serverless self-hosting always resolves at
 /// `<host>/.well-known/did.jsonl`, so it has no path to pick.
 fn prompt_hosted_path(method: IdentityMethod, server_id: &str) -> Result<Option<String>, AppError> {
-    let (explanation, prompt) = hosted_path_text(method, server_id);
+    let (explanation, prompt) = hosted_path_text(method, &shown_short(server_id));
     println!();
-    println!("{explanation}");
+    for line in explanation.lines() {
+        println!("{line}");
+    }
     let raw: String = Input::new()
-        .with_prompt(prompt)
+        .with_prompt(vti_common::terminal::shown(prompt))
         .default(String::new())
         .allow_empty(true)
         .validate_with(|s: &String| check_hosted_path(method, s))
@@ -1647,7 +1692,7 @@ fn aws_resolver() -> Result<(String, Option<String>), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -1668,7 +1713,10 @@ fn aws_resolver() -> Result<(String, Option<String>), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list AWS secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("AWS Secrets Manager secret name")
                 .default(default_name.into())
@@ -1700,7 +1748,7 @@ fn gcp_resolver() -> Result<(String, String), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -1721,7 +1769,10 @@ fn gcp_resolver() -> Result<(String, String), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list GCP secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("GCP Secret Manager secret name")
                 .default(default_name.into())
@@ -1760,7 +1811,7 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -1781,7 +1832,10 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
         }
         Err(e) => {
             warn!(error = %e, "could not list Azure secrets");
-            eprintln!("  Warning: could not list secrets ({e}).");
+            eprintln!(
+                "  Warning: could not list secrets ({e}).",
+                e = crate::acl_cli::shown(&e.to_string())
+            );
             dialoguer::Input::new()
                 .with_prompt("Azure Key Vault secret name")
                 .default(default_name.into())
@@ -2117,6 +2171,29 @@ fn provision_failed(msg: &str) -> AppError {
 mod provision_failed_tests {
     use super::provision_failed;
 
+    #[test]
+    fn a_hosting_choice_is_one_plain_line() {
+        assert_eq!(
+            super::hosting_choice("main", Some("Our host"), "did:web:host.example"),
+            "main — Our host  (did:web:host.example)"
+        );
+        assert_eq!(
+            super::domain_choice("dids.example", true, true, None),
+            "dids.example (default) [disabled]"
+        );
+        let said = "x\u{1b}[2J\r\n\u{202e}          y";
+        for choice in [
+            super::hosting_choice(said, Some(said), said),
+            super::domain_choice(said, false, false, Some(said)),
+        ] {
+            assert!(!choice.chars().any(char::is_control), "{choice:?}");
+            assert!(
+                !choice.contains('\u{202e}') && !choice.contains("   "),
+                "{choice:?}"
+            );
+        }
+    }
+
     /// The exact message that shipped the misleading hint: a 30s DIDComm
     /// timeout between the VTA and its DID-hosting host. It must NOT tell the
     /// operator to go fix an ACL.
@@ -2181,11 +2258,16 @@ impl OperatorMessages for VtcHostMessages {
         // form failed against a fresh VTA where the target context
         // hadn't been created yet — the VTA returned "context not
         // found" and the wizard hung.
-        format!(
-            "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
-             --admin-did {setup_did} --admin-expires 1h --admin-handoff"
-        )
+        context_command(context_id, setup_did).to_string()
     }
+}
+
+/// [`OperatorMessages::pnm_admin_command_hint`] of the VTC, as text of this program.
+fn context_command(context_id: &str, setup_did: &str) -> OwnText {
+    own_text!(
+        "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
+         --admin-did {setup_did} --admin-expires 1h --admin-handoff"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2398,10 +2480,9 @@ fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey) {
         inputs.vta_did
     );
     println!();
-    println!(
-        "  {}",
-        VtcHostMessages.pnm_admin_command_hint(&inputs.context, &setup_key.did)
-    );
+    let mut command = own_text!("  ");
+    command.add(&context_command(&inputs.context, &setup_key.did));
+    print_own(&command);
     println!();
     println!("  If the context already exists, grant admin access to the ephemeral DID instead:");
     println!();
@@ -2716,6 +2797,53 @@ mod tests {
         crate::server::offline_storage_key(&config)
             .await
             .expect("the at-rest storage key derives as at boot");
+    }
+
+    /// Setup stops where a variable would supply other keys: with the config
+    /// backend, and where no backend is named.
+    #[test]
+    fn setup_stops_where_a_variable_supplies_the_keys() {
+        let keyring = secrets_choice_to_config(SecretsBackendChoice::Keyring {
+            service: "vtc".into(),
+        });
+        for read in [inline_secrets(), keyring] {
+            let said = check_keys_last(&read, Some("aabb"))
+                .unwrap_err()
+                .to_string();
+            assert!(said.contains("VTC_SECRETS_SECRET"), "{said}");
+            assert!(!said.contains("aabb"), "{said}");
+            assert!(check_keys_last(&read, None).is_ok());
+        }
+        let mut unread = inline_secrets();
+        unread.backend = Some(crate::config::SecretBackend::EncryptedFile);
+        assert!(check_keys_last(&unread, Some("aabb")).is_ok());
+    }
+
+    /// The minted keys go to the backend that is named, not into the file because
+    /// it also holds a `secret`.
+    #[tokio::test]
+    async fn setup_keeps_the_keys_in_the_backend_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let (provision, document) = webs_provision_result();
+        let did = document["id"].as_str().unwrap().to_string();
+        let mut secrets: SecretsConfig = toml::from_str("").unwrap();
+        secrets.backend = Some(crate::config::SecretBackend::Plaintext);
+        secrets.secret = Some("aa".into());
+        persist_provisioned(
+            config_path.clone(),
+            webs_inputs(IdentityMethod::Webs),
+            secrets,
+            Some(mediator()),
+            provision,
+        )
+        .await
+        .expect("setup completes");
+        let config = AppConfig::load(Some(config_path)).unwrap();
+        assert_eq!(config.secrets.secret.as_deref(), Some("aa"));
+        let store = create_secret_store(&config).unwrap();
+        let stored = store.get().await.unwrap().expect("the bundle was written");
+        crate::setup::bundle::own_key_material(&did, &stored).expect("it is this VTC's bundle");
     }
 
     /// A VTA that ignores `DID_METHOD=webs` and mints a did:webvh is refused,
@@ -3091,5 +3219,18 @@ mod tests {
         assert_ne!(second, first, "an existing admin key is never overwritten");
         assert_eq!(std::fs::read(&first).unwrap(), before);
         assert!(second.exists());
+    }
+}
+
+#[cfg(test)]
+mod copied_command_tests {
+    #[test]
+    fn the_commands_of_the_setup_can_be_copied() {
+        let command = super::context_command("vtc", "did:key:z6MkSetup");
+        assert!(
+            command.contains("\\\n  --admin-did did:key:z6MkSetup"),
+            "{command}"
+        );
+        vti_common::terminal::commands_can_be_copied(&command.to_print(true));
     }
 }

@@ -46,6 +46,35 @@ pub const CLOSED_RECORD_RETENTION: Duration = Duration::hours(1);
 
 const KEY_PREFIX: &str = "session:";
 
+/// When this community began to refuse a W3C credential that is not bound to the
+/// key that presented it, in seconds. Beside the sessions, not one of them.
+#[cfg(feature = "bbs")]
+const BOUND_SINCE_KEY: &str = "meta:evidence-bound-since";
+
+/// Record [`BOUND_SINCE_KEY`] once, at boot.
+#[cfg(feature = "bbs")]
+pub(crate) async fn mark_bound_since(
+    ks: &KeyspaceHandle,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    if ks.get::<i64>(BOUND_SINCE_KEY).await?.is_none() {
+        ks.insert(BOUND_SINCE_KEY, &now.timestamp()).await?;
+    }
+    Ok(())
+}
+
+/// Whether evidence presented at `at` was recorded before then. A basic bbs-2023
+/// proof was recorded like any other W3C credential, and nothing in the record
+/// tells the two apart.
+#[cfg(feature = "bbs")]
+pub(crate) async fn recorded_before_bound(
+    ks: &KeyspaceHandle,
+    at: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    let since = ks.get::<i64>(BOUND_SINCE_KEY).await?;
+    Ok(since.is_some_and(|since| at.timestamp() < since))
+}
+
 /// Serialises every session state change in this process.
 static SESSION_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));

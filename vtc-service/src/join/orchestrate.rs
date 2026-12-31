@@ -248,6 +248,9 @@ pub async fn submit_inner(
     if let Err(reason) = check_presentation_holder(&applicant_did, &vp) {
         return Err(SubmitRefusal::PresentationInvalid(reason));
     }
+    //     Nor may it carry more credentials than are looked at, counted before
+    //     anything one of them names is fetched.
+    super::refuse_excess_credentials([&vp]).map_err(SubmitRefusal::PresentationInvalid)?;
 
     // 1a'. A current member has nothing to apply for. Refused here, before the
     //     request is stored, rather than by the admit effect's duplicate-ACL
@@ -398,14 +401,15 @@ pub async fn submit_inner(
         crate::oid4vp::session::held_for(&state.oid4vp_sessions_ks, &applicant_did, now).await?;
     let mut credentials =
         criteria::verify_embedded_credentials(state, &applicant_did, &vp, now).await?;
-    for session in &held {
-        if let Some(evidence) = &session.evidence {
-            credentials.extend(criteria::presented_from_wallet(
-                &session.requirements_digest,
-                &evidence.credentials,
-            ));
-        }
-    }
+    credentials.extend(
+        presented_wallet_evidence(
+            state,
+            super::storage::StoredWalletEvidence {
+                items: held.iter().filter_map(|s| s.evidence_item()).collect(),
+            },
+        )
+        .await?,
+    );
     let presented = Presented {
         credentials,
         invitation: invitation.clone(),
@@ -1315,7 +1319,46 @@ pub async fn supplement_inner(
         }
     }
 
+    // As on submit; the request stays as it was.
+    super::refuse_excess_credentials([&vp]).map_err(AppError::Validation)?;
+
     redecide(state, request, applicant_did, vp, extensions, transport).await
+}
+
+/// The recorded wallet evidence a decision reads. A statement counts by the rule
+/// a session answered today is held to, whatever it was recorded under. In a
+/// build that reads bbs-2023 proofs, a W3C credential recorded before those had
+/// to be bound does not count, since the record does not say whether it was.
+async fn presented_wallet_evidence(
+    state: &AppState,
+    mut evidence: super::storage::StoredWalletEvidence,
+) -> Result<Vec<criteria::PresentedCredential>, AppError> {
+    if evidence.items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let statements = crate::credentials::statement_rule::StatementRule::load(state).await?;
+    for item in &mut evidence.items {
+        #[cfg(feature = "bbs")]
+        if crate::oid4vp::session::recorded_before_bound(
+            &state.oid4vp_sessions_ks,
+            item.presented_at,
+        )
+        .await?
+        {
+            item.credentials
+                .retain(|c| c.format != criteria::LDP_VC_FORMAT);
+        }
+        let session = &item.session_id;
+        item.credentials.retain(|c| {
+            let refusal = statements.refusal(c.vct.as_deref(), &[], &c.claims);
+            if let Some(refusal) = &refusal {
+                warn!(%session, issuer = %c.issuer, %refusal,
+                    "recorded wallet credential does not count");
+            }
+            refusal.is_none()
+        });
+    }
+    Ok(evidence.presented())
 }
 
 /// Re-decide a `Deferred` request on `vp` and `extensions`, which become its
@@ -1372,11 +1415,8 @@ async fn redecide(
     // the presentation a supplement replaces.
     let mut credentials =
         criteria::verify_embedded_credentials(state, applicant_did, &vp, now).await?;
-    credentials.extend(
-        super::storage::get_wallet_evidence(ks, id)
-            .await?
-            .presented(),
-    );
+    let recorded_evidence = super::storage::get_wallet_evidence(ks, id).await?;
+    credentials.extend(presented_wallet_evidence(state, recorded_evidence).await?);
     let presented = Presented {
         credentials,
         invitation: invitation.clone(),

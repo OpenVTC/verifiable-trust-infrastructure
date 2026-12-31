@@ -41,6 +41,12 @@
 //! they constrain. That coupling is deliberate and matches
 //! `CONSUMED_INVITATIONS`: a claim that did not survive a restore would let a
 //! restored community admit the duplicate it had already refused.
+//!
+//! A claim names the member by DID, and is theirs whatever DID they go by: it
+//! moves in the batch that moves the member record
+//! ([`super::storage::move_member`]). A claim is made and released under
+//! [`super::storage::edit_lock`], and made only once its member is found to be
+//! there still, so none is left with a DID the member is leaving.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -315,15 +321,85 @@ pub async fn is_bound(members_ks: &KeyspaceHandle, member_did: &str) -> Result<b
         .any(|(_, _, c)| c.member_did == member_did))
 }
 
+/// Put into `batch` what makes every binding of `old_did` one of `new_did`, the
+/// DID that member now goes by, and return how many there are. Nothing else of
+/// a binding changes: the statement it came from still releases it. A binding
+/// `new_did` has already stays beside them, under a pseudonym of its own.
+///
+/// The batch applies only while each binding is still as read here.
+pub(super) async fn follow_into_batch(
+    members_ks: &KeyspaceHandle,
+    batch: &mut Batch,
+    old_did: &str,
+    new_did: &str,
+) -> Result<usize, AppError> {
+    let mut moved = 0;
+    for (key, bytes, mut claim) in all_claims(members_ks).await? {
+        if claim.member_did == old_did {
+            claim.member_did = new_did.to_string();
+            batch
+                .require_unchanged(key.clone(), bytes)
+                .insert(key, &claim)?;
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+/// The `action` the audit log records for a binding an operator released on the
+/// host (`vtc personhood release`).
+pub(crate) const RELEASE_ACTION: &str = "releasePersonhoodBinding";
+
+/// A claim as an operator is shown it.
+pub(crate) struct Binding {
+    /// The first digits of its storage key: enough to name it, and no more of
+    /// the digest than that.
+    pub id: String,
+    pub claim: PseudonymClaim,
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+/// Every readable claim, oldest first.
+pub(crate) async fn bindings(members_ks: &KeyspaceHandle) -> Result<Vec<Binding>, AppError> {
+    let mut out: Vec<Binding> = all_claims(members_ks)
+        .await?
+        .into_iter()
+        .map(|(key, bytes, claim)| {
+            let digest = key.get(PSEUDONYM_PREFIX.len()..).unwrap_or_default();
+            Binding {
+                id: String::from_utf8_lossy(&digest[..digest.len().min(12)]).into_owned(),
+                claim,
+                key,
+                bytes,
+            }
+        })
+        .collect();
+    out.sort_by_key(|b| b.claim.claimed_at);
+    Ok(out)
+}
+
+/// Release one binding, while it is still the one that was read.
+pub(crate) async fn release_binding(
+    members_ks: &KeyspaceHandle,
+    binding: Binding,
+) -> Result<bool, AppError> {
+    remove_if_unchanged(members_ks, binding.key, binding.bytes).await
+}
+
 /// Release the binding the community made when it issued the `vetted/1`
 /// statement `endorsement_id` — the statement was revoked, so the check it
 /// recorded no longer stands. Returns how many were freed (0 or 1 in
 /// practice). Claims from an accepted provider's credential are untagged and
 /// never released here.
+///
+/// Under the members edit lock, so that a member moving to another DID
+/// meanwhile does not keep it: the caller must not hold that.
 pub async fn release_for_statement(
     members_ks: &KeyspaceHandle,
     endorsement_id: Uuid,
 ) -> Result<usize, AppError> {
+    let _edit = super::storage::edit_lock().await;
     let mut freed = 0usize;
     for (key, bytes, claim) in all_claims(members_ks).await? {
         if claim.endorsement_id == Some(endorsement_id)
@@ -409,7 +485,8 @@ pub async fn release_for_member(
 /// mint a credential carrying whatever pseudonym they liked — including one
 /// they knew to be unclaimed — and uniqueness would mean nothing. `vp_claims`
 /// is the projection `extract_vp_claims` produces, so `issuer` may be a string
-/// or an object with an `id`.
+/// or an object with an `id`. It must be a projection of verified credentials
+/// only: this compares the issuer's name and checks no signature.
 pub fn extract(vp_claims: &JsonValue, accepted_idvps: &[String]) -> Vec<String> {
     let Some(credentials) = vp_claims.get("credentials").and_then(|c| c.as_array()) else {
         return Vec::new();

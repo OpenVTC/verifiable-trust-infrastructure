@@ -170,6 +170,13 @@ pub(crate) async fn register_accepts_inner(
         }
     }
     let criterion = store_accepts(&state.schemas_ks, &criterion).await?;
+    match crate::credentials::statement_rule::StatementRule::load(state).await {
+        Ok(rule) => {
+            crate::schemas::warn_about_criterion(&criterion, &rule);
+        }
+        Err(e) => tracing::warn!(id = %id, error = %e,
+            "could not check what an accepts criterion asks for"),
+    }
     if let Some(writer) = state.audit_writer.as_ref() {
         writer
             .write(
@@ -219,4 +226,44 @@ pub(crate) async fn delete_accepts_inner(
     }
     info!(id = %id, by = %actor, "accepts criterion deleted");
     Ok(id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schemas::{Admission, CredentialIssuers};
+    use crate::test_support::{CapturedWarnings, build_test_vtc};
+    use serde_json::json;
+
+    /// Registering a criterion, and replacing it, says what it asks for that the
+    /// community has not registered.
+    #[tokio::test]
+    async fn registering_a_criterion_warns_about_an_unregistered_predicate() {
+        let vtc = build_test_vtc().await;
+        let own = "https://community.example/predicates/at-registration/1";
+        crate::endorsement_types::seed_defaults(&vtc.state.endorsement_types_ks)
+            .await
+            .unwrap();
+        crate::schemas::seed_default_issues(&vtc.state.schemas_ks)
+            .await
+            .unwrap();
+        for (asked, warned) in [
+            (own, true),
+            (dtg_credentials::ENDORSES_V1, false),
+            (own, true),
+        ] {
+            let mut c = AcceptsCriterion::new("residents", Admission::Automatic, "did:key:zAdmin");
+            c.query = Some(json!({ "credentials": [{
+                "id": "s", "format": "dc+sd-jwt", "meta": { "vct_values": ["MembershipCredential"] },
+                "claims": [{ "path": ["predicate"], "values": [asked] }]
+            }] }));
+            c.credential_issuers = Some(CredentialIssuers::Any);
+            let logs = CapturedWarnings::start();
+            register_accepts_inner(&vtc.state, "did:key:zAdmin", c)
+                .await
+                .unwrap();
+            let logs = logs.text();
+            assert_eq!(logs.contains(own), warned, "{asked}: {logs}");
+        }
+    }
 }

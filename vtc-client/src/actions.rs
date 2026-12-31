@@ -3,9 +3,10 @@
 //!
 //! An action carries the exact payload that will execute, its digest, and a
 //! summary whose every field is a JSON Pointer into that payload. Before an
-//! approver decides, [`verify_action`] recomputes the digest and re-derives
-//! each field, refusing on any mismatch (VTI-APV-011 / -013): what the approver
-//! reads is derived from what will run, not asserted beside it.
+//! approver decides, [`verify_action`] recomputes the digest, checks that the
+//! words around the fields are the ones released with this client, and
+//! re-derives each field, refusing on any mismatch (VTI-APV-011 / -013): what
+//! the approver reads is derived from what will run, not asserted beside it.
 //! [`decision_for`] builds the decision over this approver's own challenge.
 
 use serde_json::{Value, json};
@@ -53,11 +54,13 @@ pub fn wire_digest(type_uri: &str, payload: &Value, challenge: &str) -> Result<S
 /// An action whose summary was re-derived from its payload.
 #[derive(Debug, Clone)]
 pub struct VerifiedAction {
-    /// The title, its placeholders filled from the re-derived fields.
+    /// The title, its placeholders filled from the re-derived fields. One line of plain text:
+    /// no control, line-break or format character is in it, nor in the effect.
     pub title: String,
     /// The effect, likewise.
     pub effect: Option<String>,
-    /// Each field's name and re-derived value, in name order.
+    /// Each field's name and re-derived value, in name order. As they are in the payload: escape
+    /// them before showing them.
     pub fields: Vec<(String, Value)>,
     /// The action as the VTC sent it.
     pub action: Value,
@@ -73,14 +76,51 @@ fn display(v: &Value) -> String {
     }
 }
 
+/// `template` with each `{name}` replaced by that field's value, as one line of plain text. In one
+/// pass: a value that itself reads `{name}` stays as it is.
+fn fill(template: &str, fields: &[(String, Value)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let named = rest.find('}').and_then(|close| {
+            let (_, value) = fields.iter().find(|(name, _)| *name == rest[1..close])?;
+            Some((value, close + 1))
+        });
+        let len = match named {
+            Some((value, len)) => {
+                out.push_str(&display(value));
+                len
+            }
+            None => {
+                out.push('{');
+                1
+            }
+        };
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    crate::election_disclosure::plain(&out)
+}
+
 /// Recompute `payloadDigest` and re-derive every summary field from
 /// `payload`. Refused on any mismatch: an action whose summary does not
 /// follow from its payload must not be decided.
+///
+/// Refused too when the words are not ones this client was released with
+/// ([`unknown_template`] tells that case apart).
 pub fn verify_action(action: &Value) -> Result<VerifiedAction, String> {
     let payload = &action["payload"];
     let claimed = action["payloadDigest"].as_str().unwrap_or_default();
     if payload_digest(payload)? != claimed {
         return Err("the action's payloadDigest does not match its payload".into());
+    }
+    if let Some(unknown) = unknown_template(action) {
+        return Err(unknown.to_string());
+    }
+    if action["summary"]["templateDigest"] != template_digest(action)? {
+        return Err("the action's description is not the one its templateDigest names".into());
     }
     let summary = &action["summary"];
     let mut fields = Vec::new();
@@ -96,18 +136,73 @@ pub fn verify_action(action: &Value) -> Result<VerifiedAction, String> {
             fields.push((name.clone(), derived));
         }
     }
-    let fill = |prose: &str| {
-        let mut out = prose.to_string();
-        for (name, value) in &fields {
-            out = out.replace(&format!("{{{name}}}"), &display(value));
-        }
-        out
-    };
     Ok(VerifiedAction {
-        title: fill(summary["title"].as_str().unwrap_or_default()),
-        effect: summary["effect"].as_str().map(fill),
+        title: fill(summary["title"].as_str().unwrap_or_default(), &fields),
+        effect: summary["effect"].as_str().map(|e| fill(e, &fields)),
         fields,
         action: action.clone(),
+    })
+}
+
+/// The digest of the template `action` is described with, over what a renderer takes from it:
+/// kind, task type, title, effect, and each field's name, pointer and format.
+fn template_digest(action: &Value) -> Result<String, String> {
+    let summary = &action["summary"];
+    let fields: serde_json::Map<String, Value> = summary["fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, f)| {
+            let def = json!({ "pointer": f["pointer"], "format": f["format"] });
+            (name.clone(), def)
+        })
+        .collect();
+    payload_digest(&json!({
+        "kind": action["kind"],
+        "typeUri": action["typeUri"],
+        "title": summary["title"],
+        "effect": summary.get("effect").cloned().unwrap_or_else(|| json!("")),
+        "fields": fields,
+    }))
+}
+
+/// A description this client was not released with, so it cannot vouch that the words say what
+/// the payload does.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "this program does not know the description that the community sent for `{kind}` \
+     ({type_uri}), so it cannot check that the description says what would run. A community on a \
+     newer release can have descriptions that this program lacks: upgrade this program and look \
+     again"
+)]
+pub struct UnknownTemplate {
+    /// The action's `kind`, as the community sent it.
+    pub kind: String,
+    /// The task the payload would run as.
+    pub type_uri: String,
+}
+
+/// `Some` when all that stands in the way of [`verify_action`] is a description this client does
+/// not know: the payload is the one its digest names, and can be shown as it is. Such an action
+/// must not be approved from here; declining it is safe.
+#[doc(hidden)]
+#[must_use]
+pub fn unknown_template(action: &Value) -> Option<UnknownTemplate> {
+    let digest = payload_digest(&action["payload"]).ok()?;
+    if action["payloadDigest"] != digest {
+        return None;
+    }
+    let template = template_digest(action).ok()?;
+    if action["summary"]["templateDigest"] != template
+        || crate::action_templates::is_known(&template)
+    {
+        return None;
+    }
+    let text = |k: &str| action[k].as_str().unwrap_or("?").to_string();
+    Some(UnknownTemplate {
+        kind: text("kind"),
+        type_uri: text("typeUri"),
     })
 }
 
@@ -146,16 +241,20 @@ mod tests {
             json!({ "subject": "did:key:z6MkSubject", "fromRole": "member", "toRole": "admin" });
         json!({
             "actionId": "act-0123456789abcdef",
-            "typeUri": "https://trusttasks.org/spec/acl/change-role/0.2",
+            "kind": "acl.grant.authority",
+            "typeUri": concat!("https://trusttasks.org/spec/", "acl/change-role/0.1"),
             "payload": payload,
             "payloadDigest": payload_digest(&payload).unwrap(),
             "challenge": "c".repeat(64),
             "summary": {
                 "title": "Promote {subject} from {fromRole} to unrestricted administrator",
+                "effect": "{subject} will be able to grant and remove any authority in this \
+                           community, including yours.",
                 "templateDigest": "zQmQX9Dx7cDqLtcoTNuDSWWo5nJTGecB9CqRLKgpd4es1c9",
                 "fields": {
                     "subject": { "pointer": "/subject", "format": "did", "value": "did:key:z6MkSubject" },
                     "fromRole": { "pointer": "/fromRole", "format": "text", "value": "member" },
+                    "toRole": { "pointer": "/toRole", "format": "text", "value": "admin" },
                 },
             },
         })
@@ -171,6 +270,21 @@ mod tests {
     }
 
     #[test]
+    fn a_title_is_one_line_of_plain_text_and_filled_once() {
+        let fields = [
+            (
+                "name".to_string(),
+                json!("join\n\u{1b}[2J\u{202e}\u{2028} {reason}"),
+            ),
+            ("reason".to_string(), json!("tidy up")),
+        ];
+        assert_eq!(
+            fill("Replace {name} {other}: {reason}", &fields),
+            "Replace join [2J {reason} {other}: tidy up"
+        );
+    }
+
+    #[test]
     fn a_summary_that_does_not_is_refused() {
         let mut a = action();
         a["summary"]["fields"]["subject"]["value"] = json!("did:key:z6MkSomeoneElse");
@@ -178,6 +292,69 @@ mod tests {
         let mut a = action();
         a["payload"]["toRole"] = json!("moderator");
         assert!(verify_action(&a).is_err(), "digest no longer matches");
+    }
+
+    /// `action`, its `templateDigest` the one its own words give: what a community that made up
+    /// the words would send.
+    fn restated(change: impl FnOnce(&mut Value)) -> Value {
+        let mut a = action();
+        change(&mut a);
+        a["summary"]["templateDigest"] = json!(template_digest(&a).unwrap());
+        a
+    }
+
+    #[test]
+    fn words_other_than_the_released_ones_are_refused_under_the_released_digest() {
+        type Change = fn(&mut Value);
+        let changes: [Change; 7] = [
+            |a| a["summary"]["title"] = json!("Rename {subject}"),
+            |a| a["summary"]["effect"] = json!("Nothing changes."),
+            |a| drop(a["summary"].as_object_mut().unwrap().remove("effect")),
+            // The new role is left out, or goes by another name.
+            |a| {
+                drop(
+                    a["summary"]["fields"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("toRole"),
+                )
+            },
+            |a| {
+                let fields = a["summary"]["fields"].as_object_mut().unwrap();
+                let role = fields.remove("toRole").unwrap();
+                fields.insert("formerRole".into(), role);
+            },
+            |a| a["summary"]["fields"]["subject"]["format"] = json!("text"),
+            |a| a["kind"] = json!("acl.reduce.authority"),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let mut a = action();
+            change(&mut a);
+            let e = verify_action(&a).unwrap_err();
+            assert!(e.contains("templateDigest"), "{n}: {e}");
+            assert_eq!(unknown_template(&a), None, "{n}");
+            // With the digest of its own words, it is a description nobody released.
+            let a = restated(change);
+            let e = verify_action(&a).unwrap_err();
+            assert!(e.contains("upgrade this program"), "{n}: {e}");
+            assert!(unknown_template(&a).is_some(), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_action_without_a_description_is_refused() {
+        let mut a = action();
+        a.as_object_mut().unwrap().remove("summary");
+        assert!(verify_action(&a).is_err());
+    }
+
+    #[test]
+    fn a_payload_that_its_digest_does_not_name_is_not_only_an_unknown_description() {
+        let mut a = restated(|a| a["summary"]["title"] = json!("Do something new"));
+        assert!(unknown_template(&a).is_some());
+        a["payload"]["toRole"] = json!("moderator");
+        assert_eq!(unknown_template(&a), None);
+        assert!(verify_action(&a).unwrap_err().contains("payloadDigest"));
     }
 
     #[test]

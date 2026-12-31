@@ -48,6 +48,8 @@ pub mod slip10;
 pub mod store;
 pub mod task_consent;
 pub mod telemetry;
+#[doc(hidden)] // For the programs of this workspace.
+pub mod terminal;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod trust_task;

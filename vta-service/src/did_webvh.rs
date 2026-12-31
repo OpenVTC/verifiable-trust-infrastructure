@@ -330,14 +330,13 @@ pub async fn run_create_did_webvh(
         // filesystem (for redirected output) or terminal scrollback is the
         // only protection here. Pretty-printed JSON is easier to audit
         // and indexes cleanly into secure storage.
-        let json = serde_json::to_string_pretty(&bundle)?;
         eprintln!();
         eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════╗");
         eprintln!("║  WARNING: The secrets bundle contains private keys.      ║");
         eprintln!("║  Redirect to a file with restrictive permissions.        ║");
         eprintln!("╚══════════════════════════════════════════════════════════╝\x1b[0m");
         eprintln!();
-        println!("{json}");
+        vta_cli_common::render::print_json(&bundle)?;
         eprintln!();
     }
 

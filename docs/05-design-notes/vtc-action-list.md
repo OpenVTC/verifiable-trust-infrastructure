@@ -370,6 +370,16 @@ field a JSON Pointer into the digested payload:
 - Templates are published in the action's `list` response, and pinned per
   `kind` by a hash in the VTC build. A list response whose template doesn't
   match its pin is refused by every client.
+- A client takes the digest of the title, effect, field names, pointers and
+  formats it received, together with the action's `kind` and `typeUri`; it does
+  not rely on the `templateDigest` sent with them. The pins are the console's
+  `PINNED_TEMPLATE_DIGESTS` and `vtc-client/src/action_templates.rs`, which
+  `cnm` and `vtc-mcp` use.
+- A community on a newer release can send a template that a client does not
+  know. The client says so, asks for an upgrade, gives the payload as it is and
+  does not approve. `cnm` can still decline such an action.
+- `cnm` prints the whole payload under every summary, so a member that no field
+  names is seen too.
 - Formats are a closed set (`did`, `capabilityList`, `duration`, `datetime`,
   `text`). A `did` format shows both ends of a long DID. A `text` field is
   rendered as text, never as markup.

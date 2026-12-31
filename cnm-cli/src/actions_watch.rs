@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use vta_cli_common::render::{BOLD, DIM, GREEN, RESET, YELLOW};
+use vta_cli_common::render::{BOLD, DIM, GREEN, RESET, YELLOW, shown};
 use vta_sdk::trust_task_sign::{HolderKey, build_unsigned, sign_in_place_with};
 
 use crate::vtc::VtcTarget;
@@ -260,9 +260,9 @@ async fn once(
                     Duration::from_secs(p["heartbeatSeconds"].as_u64().unwrap_or(60).clamp(5, 60));
                 *since = p["resumeToken"].as_str().map(str::to_string);
                 if as_json {
-                    println!(
-                        "{}",
-                        json!({ "live": true, "topics": p["topics"], "resumed": p["resumed"] })
+                    vta_cli_common::render::print_json_text(
+                        &json!({ "live": true, "topics": p["topics"], "resumed": p["resumed"] })
+                            .to_string(),
                     );
                 } else {
                     let names: Vec<&str> = p["topics"]
@@ -291,10 +291,7 @@ async fn once(
                 .map(str::to_string)
                 .or(since.take());
             if as_json {
-                println!(
-                    "{}",
-                    json!({ "topic": p["topic"], "observedAt": p["observedAt"], "count": p.get("count") })
-                );
+                vta_cli_common::render::print_json_text(&json!({ "topic": p["topic"], "observedAt": p["observedAt"], "count": p.get("count") }).to_string());
             } else {
                 let count = p
                     .get("count")
@@ -303,8 +300,8 @@ async fn once(
                     .unwrap_or_default();
                 println!(
                     "{DIM}{}{RESET}  {}{count}",
-                    p["observedAt"].as_str().unwrap_or_default(),
-                    p["topic"].as_str().unwrap_or_default()
+                    shown(p["observedAt"].as_str().unwrap_or_default()),
+                    shown(p["topic"].as_str().unwrap_or_default())
                 );
             }
         }

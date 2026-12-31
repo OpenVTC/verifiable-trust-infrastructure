@@ -20,6 +20,7 @@ use clap::Subcommand;
 use vta_cli_common::render::{DIM, GREEN, RESET, bin_name, is_json_output, print_json};
 use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
+use vtc_client::election_disclosure::plain as shown;
 use vtc_client::members::{AdmitRequest, admit, make_membership};
 
 use crate::vtc::{self as vtc_target, Connected, VtcTarget};
@@ -148,7 +149,11 @@ fn report(
         admit::Approval::Approved => " after approval",
         _ => "",
     };
-    println!("{GREEN}admitted{RESET} {subject} as {role}{how}");
+    println!(
+        "{GREEN}admitted{RESET} {subject} as {role}{how}",
+        subject = shown(subject),
+        role = shown(role)
+    );
     println!("  {DIM}the membership credential and role credential were issued{RESET}");
     Ok(())
 }

@@ -303,6 +303,38 @@ async fn present_refuses_what_its_specification_declares() {
     assert!(fix.card().await["values"].get(FIELD).is_none());
 }
 
+/// A credential usually names its subject, and need not: one that names none, or
+/// names it by something other than a DID, still answers a field for the member
+/// who presents it.
+#[tokio::test]
+async fn a_credential_that_names_no_did_answers_a_field() {
+    let fix = fixture().await;
+    for (n, subject) in [json!({}), json!({ "id": "urn:registrant:7" })]
+        .into_iter()
+        .enumerate()
+    {
+        let value = format!("REG-{n}");
+        let mut subject = subject;
+        subject["registration"] = json!(value);
+        let vc = sign_as(
+            &fix.issuer,
+            json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": ["VerifiableCredential", TYPE],
+                "issuer": fix.issuer.did,
+                "validFrom": (Utc::now() - Duration::days(1)).to_rfc3339(),
+                "credentialSubject": subject,
+            }),
+        )
+        .await;
+        let (status, doc) = fix
+            .present(&fix.member, &[FIELD], vec![vc], Holder::Signer, false)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        assert_eq!(doc["payload"]["verified"][FIELD]["value"], value, "{doc}");
+    }
+}
+
 #[tokio::test]
 async fn clear_withdraws_a_field_the_presentation_does_not_answer() {
     let fix = fixture().await;
@@ -387,4 +419,57 @@ async fn a_lapsed_verified_value_is_withdrawn() {
         .unwrap()
         .unwrap();
     assert!(!after.values.contains_key(FIELD));
+}
+
+/// A card's field takes a presentation its member signed. A bbs-2023 proof about
+/// the member proves no key of theirs, so it fills none.
+#[cfg(feature = "bbs")]
+#[tokio::test]
+async fn a_bbs_proof_fills_no_field() {
+    use crate::common::bbs::{Issuer, KINDS};
+    const LEVEL: &str = "org.example.level";
+    let f = fixture().await;
+    let issuer = Issuer::new();
+    let (status, body) = GatedAdmin::new(&f.vtc)
+        .await
+        .call(
+            &f.vtc,
+            &task("fields/define"),
+            json!({ "field": {
+                "key": LEVEL, "label": "Level", "type": "claim", "source": "credential",
+                "ceiling": "members", "defaultVisibility": "members",
+                "constraints": { "claim": {
+                    "credentialType": "MembershipCredential", "claimPath": "/memberLevel",
+                    "issuers": [issuer.did],
+                } },
+            } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for kind in KINDS {
+        let mut doc = vta_sdk::trust_task_sign::build_unsigned(
+            &task("card/present"),
+            json!({}),
+            &f.member.did,
+            &f.community,
+        )
+        .unwrap();
+        let proof = issuer.membership(kind, &f.member.did, &doc.id, &f.community);
+        doc.payload = json!({ "fields": [LEVEL], "presentation": proof, "clear": false });
+        let key = vta_sdk::trust_task_sign::HolderKey::from_did_key(
+            &f.member.did,
+            &f.member.secret_multibase,
+        )
+        .unwrap();
+        vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &key)
+            .await
+            .unwrap();
+        let (_, reply) = post(&f.vtc, &serde_json::to_value(doc).unwrap()).await;
+        assert_eq!(
+            tt_error_code(&reply),
+            PRESENT_ERR_PRESENTATION_INVALID,
+            "{kind:?}: {reply}"
+        );
+        assert!(!f.card().await.to_string().contains("gold"), "{kind:?}");
+    }
 }
