@@ -118,7 +118,14 @@ host (an agent memory plugin, say) uses the same way:
    disclosed entries, each with `useUntil`, and the person's directives. Under a
    persistent grant whose token has under a minute left, the bridge first
    renews it (`hcp/grants/renew/0.1`, signed by the client's key, no token
-   presented); a refused renewal ends the handle.
+   presented). A refusal that says the grant is gone (revoked, expired, past its
+   renewal horizon, or no grant of this client) ends the handle. Any other
+   refusal keeps it, and the tool fails with `hcpTryLater`: nothing was done,
+   the person's approval still stands, and `details.retryAfterSeconds` says when
+   to make the same call again. `hcp_access_status` fails the same way when
+   the VTA cannot answer for a held request now (`unavailable`, an internal
+   failure, or a refusal marked `retryable`): the request stays open. Any other
+   refusal ends it.
 4. The rest of the context plane, each by handle with the task's own payload
    in `request`, **without** `accessToken` (the bridge adds the grant's, and
    refuses a request that names one): `hcp_get_entry` (`entryId` or `ref`,

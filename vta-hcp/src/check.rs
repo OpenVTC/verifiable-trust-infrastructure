@@ -40,7 +40,7 @@ use std::collections::BTreeSet;
 
 use std::time::SystemTime;
 
-use crate::ctx::{HcpCtx, Vid};
+use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
 use crate::error::{HcpError, InvalidTokenCause, OutsideGrantCause};
 use crate::events::{HcpEvent, HcpEventKind};
 use crate::model::{GrantId, GrantRecord, TokenRecord};
@@ -235,6 +235,7 @@ impl Denial {
 ///         purpose: None,
 ///         denial: vta_hcp::check::Denial::none(),
 ///         checked_at: std::time::SystemTime::now(),
+///         ends_at: std::time::SystemTime::now(),
 ///     }
 /// }
 /// ```
@@ -246,6 +247,8 @@ pub struct VerifiedGrant {
     purpose: Option<String>,
     denial: Denial,
     checked_at: SystemTime,
+    /// When the token it was found by stops being honoured.
+    ends_at: SystemTime,
 }
 
 impl VerifiedGrant {
@@ -343,7 +346,8 @@ pub async fn verify_grant(
     }
 
     // 6. Expiry.
-    if now >= token_ends_at(&record, &row) {
+    let ends_at = token_ends_at(&record, &row);
+    if now >= ends_at {
         return Err(HcpError::InvalidToken(InvalidTokenCause::Expired));
     }
 
@@ -372,7 +376,49 @@ pub async fn verify_grant(
         purpose: demand.purpose.clone(),
         denial,
         checked_at: now,
+        ends_at,
     })
+}
+
+/// Ask again, after a wait on another party and before anything is recorded or
+/// stored, what a request was admitted on: that its sender still stands
+/// ([`crate::ctx::Standing`]), and, under `grant`, that the grant is held as it was, has
+/// not ended, and that no standing rule denies any of `categories`, those of the
+/// entry about to be written.
+pub(crate) async fn recheck(
+    ctx: &HcpCtx<'_>,
+    grant: Option<&VerifiedGrant>,
+    by: Option<&ManagementAuthority>,
+    categories: &[String],
+) -> Result<(), HcpError> {
+    ctx.recheck_sender(by).await?;
+    let Some(grant) = grant else {
+        return Ok(());
+    };
+    let stores = ctx.stores();
+    let Some(record) = stores.grant(&grant.grant_id()).await? else {
+        return Err(HcpError::InvalidToken(InvalidTokenCause::GrantMissing));
+    };
+    if revoked(stores, &record).await? {
+        return Err(HcpError::InvalidToken(InvalidTokenCause::Revoked));
+    }
+    if ctx.time() >= grant.ends_at {
+        return Err(HcpError::InvalidToken(InvalidTokenCause::Expired));
+    }
+    let access = |r: &GrantRecord| {
+        serde_json::to_value(&r.grant.access)
+            .map_err(|e| HcpError::Internal(format!("a grant's access: {e}")))
+    };
+    if access(&record)? != access(&grant.record)? {
+        return Err(HcpError::OutsideGrant(OutsideGrantCause::Category));
+    }
+    let denial =
+        crate::rules::denial_for_operator(ctx, &record.grant.client.operator.id.to_string())
+            .await?;
+    if denial.withholds(categories.iter().map(String::as_str)) {
+        return Err(HcpError::OutsideGrant(OutsideGrantCause::StandingRule));
+    }
+    Ok(())
 }
 
 /// The audit event for refusing an act of `kind` under `token` with `error`:

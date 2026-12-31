@@ -1250,20 +1250,17 @@ pub(crate) mod tests {
             return;
         }
         if is_ws {
-            // Hold the upgrade while held, unless the client leaves.
-            let mut probe = [0u8; 1];
+            // Hold the upgrade while held, unless the client leaves. The request
+            // stays unread, so a read would not show that.
             while hold.load(std::sync::atomic::Ordering::SeqCst) {
-                let gone = tokio::time::timeout(
-                    std::time::Duration::from_millis(20),
-                    socket.peek(&mut probe),
-                )
-                .await;
-                if matches!(gone, Ok(Ok(0)) | Ok(Err(_))) {
+                let gone = socket
+                    .ready(tokio::io::Interest::READABLE)
+                    .await
+                    .is_ok_and(|ready| ready.is_read_closed());
+                if gone {
                     return;
                 }
-                if gone.is_ok() {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             if let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await {
                 let kicked = kick.notified();
@@ -1341,6 +1338,9 @@ pub(crate) mod tests {
 
     /// The client's close reaching the mediator, once its transport is gone.
     const CLOSE_SEEN: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// The messaging SDK's login timeout (10 s), and a margin.
+    const LOGIN_GIVEN_UP: std::time::Duration = std::time::Duration::from_secs(15);
 
     fn didcomm_connect<'a>(
         hub: &'a Arc<SessionHub>,
@@ -1430,8 +1430,8 @@ pub(crate) mod tests {
     }
 
     /// A DIDComm connect cancelled while its dial sits in `/authenticate`: the
-    /// transport exits only when that dial gives up, and the teardown waits
-    /// for it, so nothing of the dial is still open once `settle` returns.
+    /// transport exits at once, so no websocket is opened. The login itself runs
+    /// in a task of the messaging SDK, which ends it at its own timeout.
     #[tokio::test]
     async fn a_didcomm_connect_cancelled_in_authenticate_leaves_nothing_open() {
         let mediator = TestMediator::start(Answer::Never).await;
@@ -1448,9 +1448,11 @@ pub(crate) mod tests {
         crate::connect_teardown::settle(&did, None).await;
 
         mediator
-            .until("the authentication connection to close", CLOSE_SEEN, |m| {
-                m.open() == 0
-            })
+            .until(
+                "the authentication connection to close",
+                LOGIN_GIVEN_UP,
+                |m| m.open() == 0,
+            )
             .await;
         assert_eq!(mediator.ws_dials(), 0, "it never reached the upgrade");
         assert!(hub.identities().await.is_empty(), "the claim is released");

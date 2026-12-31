@@ -35,10 +35,10 @@ fn auth_for(did: &str, contexts: &[&str]) -> AuthClaims {
         did: did.to_string(),
         role: crate::acl::Role::Admin,
         allowed_contexts: contexts.iter().map(|c| c.to_string()).collect(),
-        session_id: "sess-admin".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: vec![],
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }
@@ -516,6 +516,55 @@ async fn create_1_2_a_template_floor_refuses_a_lower_level() {
     );
 }
 
+/// A controller a template names, other than the DID, needs the rights for a key
+/// of the caller's.
+#[tokio::test]
+async fn a_template_with_another_controller_needs_the_rights_for_a_key() {
+    use crate::auth::standing;
+    use vti_common::acl::{AclEntry, Capability, Role};
+    let h = H::new(103).await;
+    for (name, controller) in [("vtc-own", "{DID}"), ("vtc-other", "{URL}")] {
+        store_variant(&h, name, |t| {
+            t["document"]["controller"] = json!(controller)
+        })
+        .await;
+    }
+    let auth = AuthClaims {
+        session_id: "session".into(),
+        amr: vec!["did".into()],
+        ..h.auth()
+    };
+    let mint = vec![Capability::KeyMint];
+    let both = vec![Capability::KeyMint, Capability::KeyExport];
+    for (template, rights, refused) in [
+        ("vtc-own", &mint, false),
+        ("vtc-other", &mint, true),
+        ("vtc-other", &both, false),
+    ] {
+        let entry = AclEntry::new(h.caller.clone(), Role::Admin, "test")
+            .with_contexts(vec![CONTEXT.into()])
+            .with_capabilities(rights.clone());
+        vti_common::acl::store_acl_entry(&h.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let mut p = payload();
+        p["dryRun"] = json!(true);
+        p["template"] = json!(template);
+        let ask = h.send_as(&auth, p);
+        let (status, b) = standing::with_dispatch(
+            &h.state,
+            standing::ClaimsSource::Entry,
+            &auth,
+            Vec::new(),
+            ask,
+        )
+        .await;
+        let text = b.to_string();
+        assert_eq!(text.contains("key-export"), refused, "{template}: {b}");
+        assert_eq!(!status.is_success(), refused, "{template}: {b}");
+    }
+}
+
 /// CONVENTIONS §4 item 2: `authenticator` keys are enrolled, never created.
 #[tokio::test]
 async fn create_1_2_an_authenticator_layout_is_not_applicable() {
@@ -838,4 +887,394 @@ async fn a_pq_messaging_template_publishes_x25519_and_ml_kem_1024_key_agreement(
             .unwrap_or_else(|| panic!("no key record for {id}"));
         assert_eq!(record.key_type.to_string(), k["keyType"].as_str().unwrap());
     }
+}
+
+/// `h`'s caller as a service entry on [`CONTEXT`] holding `caps`.
+async fn service(h: &H, caps: Vec<vti_common::acl::Capability>) -> AuthClaims {
+    let entry = crate::acl::AclEntry::new(&h.caller, crate::acl::Role::Initiator, "did:key:zRoot")
+        .with_contexts(vec![CONTEXT.into()])
+        .with_capabilities(caps);
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &entry)
+        .await
+        .unwrap();
+    AuthClaims {
+        role: crate::acl::Role::Initiator,
+        ..h.auth()
+    }
+}
+
+async fn primary_did(h: &H) -> Option<String> {
+    crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap()
+        .did
+}
+
+/// Preview, then apply, as `auth`: the apply's answer.
+async fn preview_and_apply(h: &H, auth: &AuthClaims) -> (axum::http::StatusCode, Value) {
+    let (status, b) = h.send_as(auth, payload()).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let mut p = payload();
+    p["previewId"] = b["payload"]["preview"]["previewId"].clone();
+    h.send_as(auth, p).await
+}
+
+/// VTI-CTX-043, VTI-KEY-180: a service owner holding `context-did-create`
+/// creates a level-2 identity without a step-up, and it becomes the primary DID
+/// of a context that had none. The next creation there names nothing, and waits
+/// for a step-up as any other.
+#[tokio::test]
+async fn vti_ctx_043_a_service_creates_a_level_2_primary_did_without_a_step_up() {
+    use vti_common::acl::Capability;
+    let h = H::new(120).await;
+    let auth = service(
+        &h,
+        vec![Capability::ServiceOwner, Capability::ContextDidCreate],
+    )
+    .await;
+
+    let (status, b) = preview_and_apply(&h, &auth).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let r = &b["payload"];
+    assert_eq!(r["outcome"], "applied", "{r}");
+    conforms(r);
+    let did = r["did"].as_str().unwrap().to_string();
+    assert_eq!(primary_did(&h).await.as_deref(), Some(did.as_str()));
+
+    let (status, b) = h.send_as(&auth, payload()).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    assert_eq!(primary_did(&h).await, Some(did));
+}
+
+/// VTI-KEY-180: without the capability a service owner's creation waits for a
+/// step-up and names nothing; and a grant withdrawn between the preview and the
+/// apply no longer stands in for one.
+#[tokio::test]
+async fn vti_key_180_a_service_without_context_did_create_waits_for_a_step_up() {
+    use vti_common::acl::Capability;
+    let h = H::new(121).await;
+    let auth = service(&h, vec![Capability::ServiceOwner]).await;
+    let (status, b) = h.send_as(&auth, payload()).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+
+    let auth = service(
+        &h,
+        vec![Capability::ServiceOwner, Capability::ContextDidCreate],
+    )
+    .await;
+    let (_, b) = h.send_as(&auth, payload()).await;
+    let mut p = payload();
+    p["previewId"] = b["payload"]["preview"]["previewId"].clone();
+    service(&h, vec![Capability::ServiceOwner]).await;
+    let (status, b) = h.send_as(&auth, p).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    assert_eq!(primary_did(&h).await, None);
+}
+
+/// VTI-CTX-043 item 1: on an entry outside any service the capability confers
+/// nothing, and the creation is refused.
+#[tokio::test]
+async fn vti_ctx_043_context_did_create_outside_a_service_creates_nothing() {
+    use vti_common::acl::Capability;
+    let h = H::new(122).await;
+    let auth = service(&h, vec![Capability::ContextDidCreate]).await;
+    let (status, b) = h.send_as(&auth, payload()).await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{b}");
+    assert!(b.to_string().contains("item 1"), "{b}");
+    assert_eq!(primary_did(&h).await, None);
+}
+
+/// VTI-CTX-028: an administrator's creation names no primary DID, and is
+/// approved as before.
+#[tokio::test]
+async fn vti_key_180_an_administrators_creation_still_names_nothing() {
+    let h = H::new(123).await;
+    let id = h.approved_preview().await;
+    let (status, b) = h.apply(&id).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    assert_eq!(primary_did(&h).await, None);
+}
+
+/// A service's preview on a context with no primary DID, its plan claimed under
+/// the grant a lease ago by an apply that stopped: the apply request, the DID.
+async fn interrupted_service_create(h: &H, auth: &AuthClaims) -> (Value, String) {
+    interrupted_create_of(h, auth, payload()).await
+}
+
+/// [`interrupted_service_create`] of the creation `p` asks for.
+async fn interrupted_create_of(h: &H, auth: &AuthClaims, mut p: Value) -> (Value, String) {
+    let (status, b) = h.send_as(auth, p.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let id = b["payload"]["preview"]["previewId"].as_str().unwrap();
+    p["previewId"] = json!(id);
+    let plans = PlanStore::new(&h.state.dids_plans_ks);
+    let plan = plans.get(id).await.unwrap().unwrap();
+    let did = plan.preview["document"]["id"].as_str().unwrap().to_string();
+    let digest = vta_key_roles::plan::request_digest(CREATE, &p).unwrap();
+    let request = vta_key_roles::plan::ApplyRequest {
+        type_uri: CREATE,
+        caller: &h.caller,
+        request_digest: &digest,
+        current_version_id: None,
+    };
+    let past = affinidi_time::unix_seconds(crate::clock::now()) - APPLY_LEASE_SECS - 1;
+    let _claimed = plans
+        .claim_under(id, &request, Some("entry-1"), past)
+        .await
+        .unwrap();
+    (p, did)
+}
+
+fn opener() -> Vec<vti_common::acl::Capability> {
+    use vti_common::acl::Capability;
+    vec![Capability::ServiceOwner, Capability::ContextDidCreate]
+}
+
+/// R2.1: an apply that stopped after setting the primary DID is finished by the
+/// same request, though the context now has one and the grant is gone. Held for
+/// a step-up instead, its plan would lapse and its keys be destroyed.
+#[tokio::test]
+async fn r2_1_a_service_create_stopped_after_setting_the_primary_did_resumes() {
+    let h = H::new(124).await;
+    let auth = service(&h, opener()).await;
+    let (request, did) = interrupted_service_create(&h, &auth).await;
+    let mut ctx = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap();
+    // As the commit left it: the record, then the primary DID.
+    let now = crate::clock::now();
+    crate::webvh_store::store_did(
+        &h.state.webvh_ks,
+        &vta_sdk::webvh::WebvhDidRecord {
+            did: did.clone(),
+            server_id: "serverless".into(),
+            mnemonic: String::new(),
+            scid: did.split(':').nth(2).unwrap().into(),
+            context_id: CONTEXT.into(),
+            portable: false,
+            log_entry_count: 1,
+            pre_rotation_count: 1,
+            next_fragment_id: 0,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    ctx.did = Some(did.clone());
+    crate::contexts::store_context(&h.state.contexts_ks, &ctx)
+        .await
+        .unwrap();
+    service(&h, vec![vti_common::acl::Capability::ServiceOwner]).await;
+
+    let (status, b) = h.send_as(&auth, request).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    assert_eq!(b["payload"]["did"], json!(did));
+    assert_eq!(primary_did(&h).await, Some(did));
+}
+
+/// A grant withdrawn while an apply was stopped before publishing no longer
+/// stands in for the step-up: the same request waits for one.
+#[tokio::test]
+async fn vti_key_180_a_grant_withdrawn_before_publishing_is_not_resumed() {
+    let h = H::new(128).await;
+    let auth = service(&h, opener()).await;
+    let (request, did) = interrupted_service_create(&h, &auth).await;
+    service(&h, vec![vti_common::acl::Capability::ServiceOwner]).await;
+    let (status, b) = h.send_as(&auth, request).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    assert_eq!(primary_did(&h).await, None);
+    assert!(
+        crate::webvh_store::get_did(&h.state.webvh_ks, &did)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// R2.1: a sub-service's creation that stopped once its publishing had started
+/// is finished by the same request, though the service owner above it has lost
+/// `context-did-create` since. Not yet published, it is refused.
+#[tokio::test]
+async fn r2_1_a_sub_service_create_resumes_after_its_owner_loses_the_grant() {
+    use vti_common::acl::Capability;
+    const OWNER: &str = "did:key:zOwner";
+    const CHILD: &str = "vtc-example/agent";
+    let h = H::new(129).await;
+    crate::operations::contexts::create_context(
+        &h.state.contexts_ks,
+        &h.state.acl_ks,
+        &h.auth(),
+        "agent",
+        "Agent".into(),
+        None,
+        Some(CONTEXT.into()),
+        "test",
+    )
+    .await
+    .unwrap();
+    let owner = |caps: Vec<Capability>| {
+        let mut e = crate::acl::AclEntry::new(OWNER, crate::acl::Role::Initiator, "did:key:zRoot")
+            .with_contexts(vec![CONTEXT.into()])
+            .with_capabilities(caps);
+        e.entry_id = Some("owner-entry".into());
+        e
+    };
+    let writer = owner(opener());
+    let mut sub = crate::acl::AclEntry::new(&h.caller, crate::acl::Role::Initiator, OWNER)
+        .with_contexts(vec![CHILD.into()])
+        .with_capabilities(vec![Capability::ContextDidCreate])
+        .written_by(&writer);
+    sub.sub_service = true;
+    for entry in [&writer, &sub] {
+        vti_common::acl::store_acl_entry(&h.state.acl_ks, entry)
+            .await
+            .unwrap();
+    }
+    let auth = AuthClaims {
+        role: crate::acl::Role::Initiator,
+        allowed_contexts: vec![CHILD.into()],
+        ..h.auth()
+    };
+    let mut create = payload();
+    create["contextId"] = json!(CHILD);
+    let (request, did) = interrupted_create_of(&h, &auth, create).await;
+    let child_did = || async {
+        crate::contexts::get_context(&h.state.contexts_ks, CHILD)
+            .await
+            .unwrap()
+            .unwrap()
+            .did
+    };
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &owner(vec![Capability::ServiceOwner]))
+        .await
+        .unwrap();
+
+    let (status, b) = h.send_as(&auth, request.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{b}");
+    assert_eq!(child_did().await, None);
+
+    PlanStore::new(&h.state.dids_plans_ks)
+        .record_publish_attempt(
+            request["previewId"].as_str().unwrap(),
+            affinidi_time::unix_seconds(crate::clock::now()),
+        )
+        .await
+        .unwrap();
+    // Another request under the same plan is still judged by the grant.
+    let mut other = request.clone();
+    other["label"] = json!("another");
+    let (status, b) = h.send_as(&auth, other).await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{b}");
+
+    let (status, b) = h.send_as(&auth, request).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    assert_eq!(b["payload"]["did"], json!(did));
+    assert_eq!(child_did().await, Some(did));
+}
+
+/// R2.1: the reconciler finishing a service's stopped creation sets the primary
+/// DID too, under the grant the claim recorded.
+#[tokio::test]
+async fn r2_1_the_reconciler_sets_the_primary_did_of_a_service_create() {
+    let h = H::new(125).await;
+    let auth = service(&h, opener()).await;
+    let (request, did) = interrupted_service_create(&h, &auth).await;
+    let plans = PlanStore::new(&h.state.dids_plans_ks);
+    let claimed = plans
+        .take_over(
+            request["previewId"].as_str().unwrap(),
+            affinidi_time::unix_seconds(crate::clock::now()),
+            APPLY_LEASE_SECS,
+        )
+        .await
+        .unwrap()
+        .expect("stalled");
+    crate::operations::did_webvh::key_roles::finish_creation(
+        &h.state.webvh_ks,
+        &h.state.contexts_ks,
+        &h.state.audit_sink,
+        &h.state.keys_ks,
+        &plans,
+        claimed,
+    )
+    .await
+    .unwrap();
+    assert_eq!(primary_did(&h).await, Some(did));
+}
+
+/// VTI-CTX-043: a service owner and its sub-service race for one context: one
+/// creation becomes its primary DID, and the other waits for a step-up, creating
+/// nothing.
+#[tokio::test]
+async fn vti_ctx_043_of_two_racing_creations_one_is_created() {
+    const CHILD: &str = "vtc-example/agent";
+    let h = H::new(126).await;
+    let owner = service(&h, opener()).await;
+    crate::operations::contexts::create_context(
+        &h.state.contexts_ks,
+        &h.state.acl_ks,
+        &owner,
+        "agent",
+        "Agent".into(),
+        None,
+        Some(CONTEXT.into()),
+        "test",
+    )
+    .await
+    .unwrap();
+    let writer = vti_common::acl::get_acl_entry(&h.state.acl_ks, &h.caller)
+        .await
+        .unwrap()
+        .unwrap();
+    let sub = AuthClaims {
+        did: "did:key:zSubService".into(),
+        allowed_contexts: vec![CHILD.into()],
+        ..owner.clone()
+    };
+    let mut entry = crate::acl::AclEntry::new(&sub.did, crate::acl::Role::Initiator, &h.caller)
+        .with_contexts(vec![CHILD.into()])
+        .with_capabilities(vec![vti_common::acl::Capability::ContextDidCreate])
+        .written_by(&writer);
+    entry.sub_service = true;
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &entry)
+        .await
+        .unwrap();
+
+    let mut request = payload();
+    request["contextId"] = json!(CHILD);
+    let preview = |auth: AuthClaims| {
+        let (h, mut p) = (&h, request.clone());
+        async move {
+            let (status, b) = h.send_as(&auth, p.clone()).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+            p["previewId"] = b["payload"]["preview"]["previewId"].clone();
+            (auth, p)
+        }
+    };
+    let (one, two) = (preview(owner).await, preview(sub).await);
+    let (a, b) = tokio::join!(h.send_as(&one.0, one.1), h.send_as(&two.0, two.1));
+    let mut statuses = [a.0.as_u16(), b.0.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 202], "{} {}", a.1, b.1);
+    let created = if a.0.as_u16() == 200 { a.1 } else { b.1 };
+    let child = crate::contexts::get_context(&h.state.contexts_ks, CHILD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child.did.as_deref(), created["payload"]["did"].as_str());
+}
+
+/// A dry run changes nothing, so it is not judged, or alerted on, as a use of
+/// the capability.
+#[tokio::test]
+async fn vti_ctx_043_a_dry_run_is_not_refused() {
+    let h = H::new(127).await;
+    let auth = service(&h, vec![vti_common::acl::Capability::ContextDidCreate]).await;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    let (status, b) = h.send_as(&auth, p).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
 }

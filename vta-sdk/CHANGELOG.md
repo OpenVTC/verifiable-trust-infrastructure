@@ -2,6 +2,67 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.123.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.122.0...vta-sdk-v0.123.0) — 2026-12-30
+
+
+### Added
+
+- **vta-service**: Do not retire slots newer than the restored backup ([#3600](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3600))
+
+* feat(vta-service): keep a record of who holds and who owns each DID's keys
+
+  A key change can only wait for a service if the VTA knows which service holds the keys. The VTA recorded that a DID's keys had left it, not to whom.
+
+  - Record the credential each release went to, beside the ACL's own rows, which now also keep when keys were first released and what the holder last proved.
+  - Record which party changes a DID's keys. While that is another VTA or a service, every change here is refused with vta/dids:notOwner.
+  - Add 'vta holders list', 'clear' and 'set-owner', offline and audited, to look at the record and correct it.
+
+  A build from before this one ignores a recorded owner. did:webs identities are not covered yet.
+
+- **vta-service**: Rotate a key a service holds without a restart ([#3588](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3588))
+
+* feat(vta-service): keep a record of who holds and who owns each DID's keys
+
+  A key change can only wait for a service if the VTA knows which service holds the keys. The VTA recorded that a DID's keys had left it, not to whom.
+
+  - Record the credential each release went to, beside the ACL's own rows, which now also keep when keys were first released and what the holder last proved.
+  - Record which party changes a DID's keys. While that is another VTA or a service, every change here is refused with vta/dids:notOwner.
+  - Add 'vta holders list', 'clear' and 'set-owner', offline and audited, to look at the record and correct it.
+
+  A build from before this one ignores a recorded owner. did:webs identities are not covered yet.
+
+
+
+### Fixed
+
+- Hold DID and key changes, passkeys and rooms to the rights of the entry ([#3606](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3606))
+
+* fix(vta-sdk): refuse a key its DID document marks as revoked or expired
+
+  A key that a DID document marks as `revoked`, or gives an `expires` that has
+  passed, verifies no proof (VTI-KEY-127), whatever `created` the proof states
+  (VTI-KEY-135). `authorised_method` refuses it although the document lists it
+  under the proof's purpose. This is a security fix.
+
+  Any `revoked` counts, one still to come or not a time included, and so does
+  an `expires` that is not a time. Such a key does not count among
+  the algorithms an identity publishes either (VTI-KEY-222).
+
+- **vta-service**: The sign-in page can enrol a passkey and sign in with it ([#3594](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3594))
+
+`/auth/portal` cut the public key short when enrolling. At sign-in it sent no
+  verification method, signed the bytes the challenge's hex digits stand for
+  instead of its characters, and read a reply shape the VTA no longer sends. It
+  now names the method the enrolment made for the credential, and asks for the
+  user verification the VTA requires.
+
+  The demo had copies of the same code, and ran the ceremony on its own origin,
+  which the VTA refuses. It opens the VTA's page in a popup instead.
+
+  A test runs the page's script and checks what it sends.
+
+
+
 ## [0.122.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.121.0...vta-sdk-v0.122.0) — 2026-12-29
 
 

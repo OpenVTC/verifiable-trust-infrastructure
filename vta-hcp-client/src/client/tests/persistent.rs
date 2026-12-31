@@ -329,3 +329,241 @@ async fn a_grant_past_the_renewal_horizon_reads_as_ended() {
         }
     ));
 }
+
+/// The wait a `PutOff` names, rounded up to seconds; anything else fails.
+fn wait_of(err: &HcpError) -> u64 {
+    match err {
+        HcpError::PutOff { retry_after, .. } => retry_after.as_secs_f64().ceil() as u64,
+        other => panic!("put off: {other:?}"),
+    }
+}
+
+fn renewals(vta: &FakeVta) -> usize {
+    vta.sent().iter().filter(|d| d["type"] == RENEW).count()
+}
+
+/// A renewal refused only for now fails the call and nothing else: the handle
+/// and its record stay, nothing is served, and the next call after the wait
+/// renews and reads.
+#[tokio::test]
+async fn a_renewal_refused_for_now_keeps_the_connection() {
+    let next_step = |v: &str| {
+        reply(
+            v,
+            "https://trusttasks.org/spec/trust-task-next-step/0.1",
+            json!({ "continuation": "resubmit", "expects": [{ "typeUri": format!("{RENEW}#request") }] }),
+        )
+    };
+    let retryable = |v: &str, code: &str| {
+        let mut doc = refused(v, code, "not now");
+        doc["payload"]["retryable"] = json!(true);
+        doc
+    };
+    let answers: [fn(&str) -> Value; 5] = [
+        |v| refused(v, "unavailable", "busy"),
+        |v| refused(v, "internalError", "oops"),
+        |v| refused(v, "malformedRequest", "what?"),
+        |v| {
+            refused(
+                v,
+                "hcp/grants/renew:somethingNew",
+                "a code of a later version",
+            )
+        },
+        |v| refused(v, "unsupportedVersion", "not here"),
+    ];
+    let mut cases: Vec<Box<dyn Fn(&str) -> Value>> = Vec::new();
+    for answer in answers {
+        cases.push(Box::new(answer));
+    }
+    cases.push(Box::new(move |v| retryable(v, "permissionDenied")));
+    cases.push(Box::new(next_step));
+
+    for case in cases {
+        let dir = tmp("put-off");
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        let me = did_key();
+        let answer = case(&v);
+        let shown = answer.to_string();
+        vta.script([granted_persistent(&v, "2000-01-01T00:00:00Z"), answer]);
+        let (c, events) = client_over(&vta, &me, store(dir.path(), &vta));
+        let handle = persistent_handle(&c).await;
+
+        let err = c.query(&handle, query_args()).await.unwrap_err();
+        assert!(
+            matches!(&err, HcpError::PutOff { handle: h, operation: Operation::Renew, .. } if *h == handle),
+            "{shown}: {err:?}"
+        );
+        assert!(vta.sent().iter().all(|d| d["type"] != QUERY), "{shown}");
+        assert!(
+            matches!(c.status(&handle).await, Some(GrantStatus::Granted(_))),
+            "{shown}"
+        );
+        assert_eq!(store(dir.path(), &vta).load_all().len(), 1, "{shown}");
+        assert!(
+            !events
+                .events()
+                .iter()
+                .any(|e| matches!(e, HcpEvent::Ended { .. })),
+            "{shown}"
+        );
+
+        c.ready_now(&handle).await;
+        vta.script([renewed(&v, RENEWED, FAR), query_answer_echoing(&v, RENEWED)]);
+        c.query(&handle, query_args()).await.unwrap();
+        assert_eq!(renewals(&vta), 2, "{shown}");
+    }
+}
+
+/// The refusals that say the grant is gone end it, whatever task or profile
+/// declares the code.
+#[tokio::test]
+async fn a_final_renewal_refusal_ends_the_connection() {
+    for code in [
+        "hcp/grants/renew:grantRevoked",
+        "hcp/grants/renew:grantExpired",
+        "hcp/grants/renew:renewalLapsed",
+        "hcp:invalidToken",
+        "permissionDenied",
+    ] {
+        let dir = tmp("final");
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        vta.script([
+            granted_persistent(&v, "2000-01-01T00:00:00Z"),
+            refused(&v, code, "no"),
+        ]);
+        let (c, _) = client_over(&vta, &did_key(), store(dir.path(), &vta));
+        let handle = persistent_handle(&c).await;
+        let err = c.query(&handle, query_args()).await.unwrap_err();
+        assert!(
+            matches!(&err, HcpError::Refused { operation: Operation::Renew, code: c, .. } if c == code),
+            "{err:?}"
+        );
+        assert!(
+            matches!(
+                c.status(&handle).await,
+                Some(GrantStatus::Ended { reason: EndReason::RenewalRefused { code: c }, .. }) if c == code
+            ),
+            "{code}"
+        );
+        assert!(store(dir.path(), &vta).load_all().is_empty(), "{code}");
+    }
+}
+
+/// The VTA is not asked again before the wait is over. The wait doubles with
+/// each refusal in a row, to five minutes, and a renewal starts it over.
+#[tokio::test]
+async fn a_put_off_renewal_waits_before_the_vta_is_asked_again() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([granted_persistent(&v, "2000-01-01T00:00:00Z")]);
+    let c = client(&vta);
+    let handle = persistent_handle(&c).await;
+
+    let mut waits = Vec::new();
+    for asked in 1..=11 {
+        vta.script([refused(&v, "unavailable", "busy")]);
+        let err = c.query(&handle, query_args()).await.unwrap_err();
+        waits.push(wait_of(&err));
+        // Asked within the wait: the same failure, and nothing is sent.
+        let again = c.query(&handle, query_args()).await.unwrap_err();
+        assert!(
+            matches!(&again, HcpError::PutOff { code, .. } if code == "unavailable"),
+            "{again:?}"
+        );
+        assert_eq!(renewals(&vta), asked);
+        c.ready_now(&handle).await;
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+
+    // Renewed, with a token that has run out again by the next use.
+    vta.script([
+        renewed(&v, RENEWED, "2000-01-01T00:00:00Z"),
+        query_answer_echoing(&v, RENEWED),
+        refused(&v, "unavailable", "busy"),
+    ]);
+    c.query(&handle, query_args()).await.unwrap();
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert_eq!(wait_of(&err), 1, "a success starts the count over");
+}
+
+/// `retryAfter` is honoured, an hour at most; one that is past or does not
+/// read, or that comes with another code, leaves the client's own wait.
+#[tokio::test]
+async fn a_put_off_renewal_waits_for_the_vtas_retry_after() {
+    let within = |secs: u64| {
+        affinidi_time::format_rfc3339(affinidi_time::now() + Duration::from_secs(secs)).unwrap()
+    };
+    for (code, retry_after, waits) in [
+        ("unavailable", within(30), 29..=30),
+        ("unavailable", within(7 * 24 * 3600), 3600..=3600),
+        ("unavailable", "2000-01-01T00:00:00Z".to_string(), 1..=1),
+        ("unavailable", "soon".to_string(), 1..=1),
+        ("internalError", within(30), 1..=1),
+    ] {
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        let mut busy = refused(&v, code, "busy");
+        busy["payload"]["retryAfter"] = json!(retry_after);
+        vta.script([granted_persistent(&v, "2000-01-01T00:00:00Z"), busy]);
+        let c = client(&vta);
+        let handle = persistent_handle(&c).await;
+        let err = c.query(&handle, query_args()).await.unwrap_err();
+        assert!(
+            waits.contains(&wait_of(&err)),
+            "{code} {retry_after}: {err}"
+        );
+        assert_eq!(renewals(&vta), 1);
+    }
+}
+
+/// A restart while the VTA is busy: the kept connection is reported as not
+/// checked, stays in the store, and is renewed by a later call.
+#[tokio::test]
+async fn a_restart_while_the_vta_is_busy_keeps_the_connection() {
+    let dir = tmp("busy-restart");
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    let me = did_key();
+    vta.script([granted_persistent(&v, FAR)]);
+    let (first, _) = client_over(&vta, &me, store(dir.path(), &vta));
+    let handle = persistent_handle(&first).await;
+    drop(first);
+
+    vta.script([refused(&v, "unavailable", "busy")]);
+    let (second, _) = client_over(&vta, &me, store(dir.path(), &vta));
+    let err = second.restore_grants().await.unwrap_err();
+    assert!(matches!(err, HcpError::PutOff { .. }), "{err:?}");
+    assert_eq!(store(dir.path(), &vta).load_all().len(), 1);
+
+    second.ready_now(&handle).await;
+    vta.script([renewed(&v, RENEWED, FAR), query_answer_echoing(&v, RENEWED)]);
+    second.restore_grants().await.unwrap();
+    second.query(&handle, query_args()).await.unwrap();
+}
+
+/// A revocation that arrives while a renewal is out wins over a refusal that
+/// is only for now.
+#[tokio::test]
+async fn a_handle_that_ended_meanwhile_is_not_put_off() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([granted_persistent(&v, FAR)]);
+    let c = client(&vta);
+    let handle = persistent_handle(&c).await;
+    c.forget(&handle, EndReason::Revoked).await;
+    vta.script([refused(&v, "unavailable", "busy")]);
+    let err = c.renew(&handle, GRANT_ID).await.err().unwrap();
+    assert!(
+        matches!(
+            &err,
+            HcpError::GrantEnded {
+                reason: EndReason::Revoked,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}

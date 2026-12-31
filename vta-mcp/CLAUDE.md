@@ -73,8 +73,10 @@ the model's demand, not through the SDK's waiting loop; a `hcp/grants/revoked` n
 verified as the VTA's, purges the grant, and is acknowledged on every attempt.
 Requests are `hcp/grants/request/0.2`: a persistent grant's token is renewed
 (`hcp/grants/renew/0.1`, signed by the client key, no token presented) by
-`hcp_query` once it has under a minute left, and a refused renewal ends the
-handle — never retried, since every renewal refusal is final. The
+`hcp_query` once it has under a minute left. Only a refusal that says the grant is
+gone ends the handle; any other is `HcpError::PutOff`, which the model reads as
+`hcpTryLater`: the approval stands, do not ask the person again, make the same
+call after `retryAfterSeconds`. The bridge does not ask again by itself. The
 context-plane tools take the task's payload without a token, refuse one that
 names `accessToken`, and go through `HcpClient::under_grant`: the token added
 there (renewed first as for a query), the payload checked against the pinned

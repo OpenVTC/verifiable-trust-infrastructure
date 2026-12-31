@@ -2,7 +2,7 @@
 name = "vta-cli-common"
 description = "Shared CLI command handlers and rendering helpers for VTA CLIs"
 readme = "README.md"
-version = "0.95.0"
+version = "0.96.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -15,7 +15,11 @@ repository.workspace = true
 # Forwarded to `vta-sdk`; off by default because a lookup costs network.
 agent-names = ["vta-sdk/agent-names"]
 # Test helpers shared with the CLIs: what an answer from another party shows as.
-test-support = []
+test-support = [
+  "dep:affinidi-secrets-resolver",
+  "dep:didwebvh-rs",
+  "vti-common/test-support",
+]
 
 [dependencies]
 # The generated Trust Task payloads, for commands that build one from flags
@@ -27,7 +31,7 @@ vti-specs = { path = "../vti-specs", version = "0.39" }
 # `time` for the consent loop's bounded wait between polls; `net` and `io-util` for
 # `pnm calendar connectors`' one-shot loopback redirect listener (RFC 8252 §7.3).
 tokio = { workspace = true, features = ["time", "net", "io-util"] }
-vta-sdk = { path = "../vta-sdk", version = "0.122", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.123", features = [
   "client",
   "session",
   "sealed-transfer",
@@ -37,19 +41,19 @@ vta-sdk = { path = "../vta-sdk", version = "0.122", features = [
   "acl-setup",
 ] }
 # Owner-only file-permission helper (`secure_file`), shared workspace-wide.
-vti-common = { path = "../vti-common", version = "0.98" }
+vti-common = { path = "../vti-common", version = "0.99" }
 # `plan::step_up_binding`: an inline step-up is approved only when its
 # `boundTo` names the plan `pnm` showed (`dids upgrade`, `dids posture`).
-vta-key-roles = { path = "../vta-key-roles", version = "0.15" }
+vta-key-roles = { path = "../vta-key-roles", version = "0.16" }
 # The room client. Named for the VTC, but host-neutral by construction: a room's
 # protocol is the same whether a community or a standalone `room-host` serves it,
 # and `room-host`'s own example drives itself with this crate. Taking a second
 # copy of the `rooms/*` wire types into this crate is what the type duplication
 # in `vtc-client` was deleted to avoid.
-vtc-client = { path = "../vtc-client", version = "0.77" }
+vtc-client = { path = "../vtc-client", version = "0.78" }
 # `pnm rooms file …`: a file's STREAM sealing, without the group layer. The key
 # comes from the operator's VTA (`rooms/keys/file-key/0.2`), so OpenMLS is not needed.
-vti-rooms = { path = "../vti-rooms", version = "0.69", default-features = false, features = [
+vti-rooms = { path = "../vti-rooms", version = "0.70", default-features = false, features = [
   "files",
 ] }
 affinidi-crypto = { workspace = true }
@@ -92,7 +96,15 @@ thiserror = { workspace = true }
 # `image` feature would pull the whole `image` crate in for nothing.
 qrcode = { workspace = true }
 
+# Only for `test_bundles` (feature `test-support`).
+affinidi-secrets-resolver = { workspace = true, optional = true }
+didwebvh-rs = { workspace = true, optional = true }
+
 [dev-dependencies]
+# `terminal::commands_can_be_copied`.
+vti-common = { path = "../vti-common", features = ["test-support"] }
+affinidi-secrets-resolver = { workspace = true }
+didwebvh-rs = { workspace = true }
 # `VtaClient::loopback`: a VTA answered in-process, for the tests of a room client.
 vta-sdk = { path = "../vta-sdk", features = ["test-loopback"] }
 # Signs the fake community's replies; a client refuses an unsigned one.

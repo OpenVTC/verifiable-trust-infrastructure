@@ -186,10 +186,14 @@ pub async fn build_messaging(
     // does not use the keyspace.
     // Frames the SDK cannot unpack are deleted by the SDK itself — the one
     // owner of that decision (see `vti_common::inbox`): at once when the bytes
-    // are bad, after an hour of repeats when the failure looked transient, and
-    // never when the frame was sent to a key the VTA has not loaded. Stated
-    // here rather than left to the default because the VTA relies on it. The
-    // channel only feeds the inbox health count.
+    // are bad, and after an hour of repeats when the failure looked transient or
+    // the frame was sent to a key the VTA has not loaded. Stated here rather
+    // than left to the default because the VTA relies on it. The channel only
+    // feeds the inbox health count.
+    //
+    // Nothing tells the SDK of a key change: one of the VTA's own keys changing
+    // ends the session (`own_identity::replace_own_secrets`), and the next one
+    // comes here for a new ATM, which holds the keys held then.
     //
     // The unpack policy adds `anoncrypt(sign(plaintext))` to the SDK default,
     // the one way a sender authenticates against a quantum adversary

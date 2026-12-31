@@ -41,6 +41,12 @@
 #      }
 #    }
 #
+#    `credentials` holds only what the host has verified, each entry as a
+#    credential in a join request is: the issuer's proof under the issuer's
+#    own published key, the validity window, the revocation status, and that
+#    the subject is the applicant. One that fails is left out and logged. So
+#    `issuer` is the DID whose key signed, here and in a custom policy.
+#
 #    Every `witnessed/1` statement entry also carries the host-computed
 #    `"witness_binding": { "state": "untrustedWitness" |
 #    "noOutcomeEvidence" | "outcomeInvalid" | "bound" | "subjectMismatch" |
@@ -132,11 +138,14 @@ allow if {
 # `https://registry.trustoverip.org/dtg/vsc/vetted/1`. Every identity
 # check in the graph then has one shape, whoever made it. The member
 # later presents it here, over a single-use challenge, and the
-# community's own signature on the statement is the evidence.
+# community's own signature on the statement is the evidence. The host
+# checks that signature, the window and the revocation status before this
+# rule runs; a statement that fails is not in the input.
 #
 # Four conditions, and each one is load-bearing:
 #
-#   1. `issuer == input.community_did` — a vetter's `vetted/1` statement
+#   1. `issuer == input.community_did` — the DID whose key the host
+#      verified the statement against. A vetter's `vetted/1` statement
 #      is evidence for admission, weighed against the community's
 #      vetting criterion, not a personhood decision; and any issuer
 #      anywhere can sign a statement under a public predicate. Only the
@@ -145,7 +154,7 @@ allow if {
 #      names the party asserting, not somebody else. The route's
 #      holder-match already binds the presenter; this binds the
 #      statement, so a member cannot present a check made of another
-#      member.
+#      member. The host requires it of every credential as well.
 #   3. `object.value.community == input.community_did` — the statement
 #      was made *for this community*. `vetted/1` counts for the one
 #      community it names, and a community's statement naming another

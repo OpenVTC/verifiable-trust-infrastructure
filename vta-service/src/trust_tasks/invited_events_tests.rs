@@ -24,10 +24,10 @@ fn claims(ctx: &str) -> AuthClaims {
         did: "did:key:z6MkPrincipalClient".into(),
         role: Role::Admin,
         allowed_contexts: vec![ctx.to_string()],
-        session_id: "test-session".into(),
+        session_id: "internal:test".into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: Vec::new(),
+        amr: vec!["internal".into()],
         acr: String::new(),
     }
 }
@@ -82,6 +82,8 @@ struct Behaviour {
     refuse_show: Vec<String>,
     /// Whether the host refuses `invitee/withdraw`.
     refuse_withdraw: bool,
+    /// Whose entry is removed, once, as the host is asked to register.
+    ends: Arc<Mutex<Option<(vti_common::store::KeyspaceHandle, String)>>>,
 }
 
 /// A host on a loopback port, answering as its own DID.
@@ -147,6 +149,10 @@ async fn start_host(behaviour: Behaviour) -> Host {
                     }
                     json!({ "event": view(event_id, &host_did) })
                 } else if ty == uris::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1 {
+                    let ends = behaviour.ends.lock().unwrap().take();
+                    if let Some((acl_ks, did)) = ends {
+                        vti_common::acl::delete_acl_entry(&acl_ks, &did).await.unwrap();
+                    }
                     let now = stamp(crate::clock::now());
                     json!({
                         "registration": {
@@ -583,4 +589,46 @@ async fn signed(doc: Value, host_did: &str, secret: &str) -> String {
         .await
         .unwrap();
     serde_json::to_string(&doc).unwrap()
+}
+
+/// The host's answer to a response is kept and handed back only for a caller whose access
+/// is as it was once the host answered. The response sent again under the same key, by
+/// then with access, is the same document, and its answer is kept.
+#[tokio::test]
+async fn a_response_is_kept_only_for_a_caller_who_still_stands() {
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use vti_common::acl::{AclEntry, store_acl_entry};
+    let behaviour = Behaviour::default();
+    let host = start_host(behaviour.clone()).await;
+    let (state, _dir, invitee) = invitee_vta(host.did(), &host.doc).await;
+    hold(&state, host.did(), &invitee, EVENT, 1, false).await;
+    let caller = Party::new().did;
+    let entry = AclEntry::new(&caller, Role::Admin, "test").with_contexts(vec![CTX.into()]);
+    *behaviour.ends.lock().unwrap() = Some((state.acl_ks.clone(), caller.clone()));
+
+    let mut going = respond(host.did(), EVENT, "going");
+    going
+        .extra
+        .insert("idempotencyKey".into(), json!("answer-once"));
+    let mut outcomes = Vec::new();
+    for _ in 0..2 {
+        // The entry as it was, given back for the second request.
+        store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+        let auth =
+            crate::messaging::auth::auth_from_did(&caller, &state.acl_ks, &state.sessions_ks)
+                .await
+                .unwrap();
+        going.id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        let ask = handle_respond(&state, &auth, going.clone());
+        outcomes.push(with_dispatch(&state, ClaimsSource::Sender, &auth, Vec::new(), ask).await);
+        let kept = crate::operations::calendar::receipts(&state.calendar_ks, CTX)
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), outcomes.len() - 1, "{:?}", body(&outcomes[0]));
+    }
+    assert_eq!(code(&outcomes[0]), "permissionDenied");
+    assert_eq!(ok(&outcomes[1])["registration"]["status"], "going");
+    let sent = host.of(uris::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["id"], sent[1]["id"], "the same document again");
 }

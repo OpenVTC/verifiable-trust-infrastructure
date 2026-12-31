@@ -23,7 +23,7 @@
 //! [`settle`] runs after each calendar sync pass — the one retry owner — and when the choice is
 //! turned on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -250,13 +250,7 @@ pub fn answers_for(
 /// The authority a background answer acts under: an administrator of exactly the context the
 /// membership identifier's key lives in, as the calendar's background read does.
 pub(crate) fn acting_as(ctx: &str) -> AuthClaims {
-    AuthClaims {
-        did: "internal:calendar-polls".into(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![ctx.to_string()],
-        session_id: "internal:calendar-polls".into(),
-        ..Default::default()
-    }
+    crate::operations::internal_authority::claims_in("internal:calendar-polls", ctx)
 }
 
 /// One Trust Task to `m.community`, signed as `m.identifier`. `Ok(Err(code))`: the community
@@ -271,7 +265,7 @@ async fn ask(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Err("this VTA has no DID resolver".into());
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let doc =
         crate::operations::room_host::build_room_task(ty, &m.community, &m.identifier, payload);
     let signed = crate::operations::room_act::sign_as(state, auth, &m.identifier, doc)
@@ -356,11 +350,11 @@ pub(crate) async fn hosting(
 /// A store failure.
 pub async fn settle(state: &AppState, ctx: &str, now: SystemTime) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
-    let enabled: BTreeMap<String, PollChoice> = choices(ks, ctx)
+    let enabled: BTreeSet<String> = choices(ks, ctx)
         .await?
         .into_iter()
         .filter(|c| c.enabled)
-        .map(|c| (c.community.clone(), c))
+        .map(|c| c.community)
         .collect();
     if enabled.is_empty() {
         return Ok(0);
@@ -377,9 +371,9 @@ pub async fn settle(state: &AppState, ctx: &str, now: SystemTime) -> Result<usiz
     let auth = acting_as(ctx);
     let mut answered = 0;
     for (community, poll_id, addressee) in notified {
-        let Some(choice) = enabled.get(&community) else {
+        if !enabled.contains(&community) {
             continue;
-        };
+        }
         // Only a notification to the identifier the membership is held under (VTI-CAL-063).
         let Some(m) = members
             .iter()
@@ -432,6 +426,13 @@ pub async fn settle(state: &AppState, ctx: &str, now: SystemTime) -> Result<usiz
             put_run(ks, &r).await?;
             continue;
         }
+        // The community was asked; the principal may have chosen otherwise since (VTI-CAL-062).
+        let Some(choice) = self::choice(ks, ctx, &community)
+            .await?
+            .filter(|c| c.enabled)
+        else {
+            continue;
+        };
         let slots = shown
             .pointer("/poll/slots")
             .and_then(Value::as_array)

@@ -711,6 +711,7 @@ async fn depart(
     let _guard = LAST_ADMIN_LOCK.lock().await;
 
     let acl = get_acl_entry(&state.acl_ks, subject_did).await?;
+    crate::acl::move_finish::carry_before_departure(state, subject_did).await?;
     let member = get_member(&state.members_ks, subject_did).await?;
 
     // Nothing left to remove, re-read under the lock. The callers check this
@@ -840,6 +841,7 @@ async fn depart(
             {
                 let _edit = crate::members::storage::edit_lock().await;
                 delete_member(&state.members_ks, subject_did).await?;
+                crate::members::moves::forget(&state.members_ks, subject_did).await?;
             }
             // Free any personhood pseudonym this member held. Purge is the
             // *only* departure that does — tombstone and historical keep the

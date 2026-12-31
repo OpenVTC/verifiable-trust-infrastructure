@@ -52,7 +52,10 @@
 //! refusal rather than a degraded read, and an error reply that carries a proof
 //! is held to the same rule so a forged refusal cannot steer a fallback. An
 //! error reply with no proof (a proxy's page, the VTC's own rate limiter) is
-//! [`VtcError::HttpStatus`]: its status, with a body no refusal reader parses. The DID is resolved through the SDK's resolver
+//! [`VtcError::HttpStatus`]: its status, with a body no refusal reader parses.
+//! A community whose DID document separates its keys by role (key level 2 or 3)
+//! must have answered with its `operational` key (VTI-KEY-087, VTI-KEY-088), not
+//! an `attestation` key. The DID is resolved through the SDK's resolver
 //! ([`VtcClient::with_reply_resolver`] supplies another). Before this check
 //! existed, **HTTPS replies were not verified**; the session transports always
 //! were, by `VtaClient`.
@@ -118,6 +121,7 @@ pub use vta_sdk::trust_task_sign::HolderKey;
 const SESSION_TIMEOUT_SECS: u64 = 60;
 
 pub mod acl;
+mod action_templates;
 pub mod actions;
 pub mod boards;
 mod connect;
@@ -1120,7 +1124,7 @@ impl VtcClient {
     /// `connect_*` variant cannot forget the REST half.
     #[cfg(feature = "didcomm")]
     ///
-    /// `signer` is the session identity's own key, kept for what only the
+    /// `signer` is the identity's HTTPS signing key, kept for what only the
     /// HTTPS door serves — wallet sign-in ([`signin`]) — and never for the
     /// admin verbs, which go over the session while there is one.
     fn over_session(

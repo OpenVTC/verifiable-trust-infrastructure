@@ -204,6 +204,43 @@ async fn upsert_refuses_selection_hints_it_cannot_honour() {
     }
 }
 
+/// Administrators read a policy's name in the title of what they approve, so it has to be one line
+/// of plain text. Letters of any script and emoji are plain text.
+#[tokio::test]
+async fn upsert_refuses_a_name_that_is_not_one_line_of_plain_text() {
+    let fix = build().await;
+    for name in [
+        "join\nrules",
+        "join\u{1b}[2J",
+        "join\u{85}rules",
+        "join\u{2028}rules",
+        "join \u{202e}selur",
+        "join\u{2066}rules",
+        "join\u{200b}rules",
+        "join\u{3164}rules",
+    ] {
+        let mut body = upsert_body("join", JOIN_POLICY);
+        body["name"] = json!(name);
+        let (status, resp) = upsert(&fix, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}: {resp}");
+        assert!(
+            resp["error"].as_str().unwrap_or_default().contains("name"),
+            "the error should say it is the name: {resp}"
+        );
+    }
+    for name in [
+        "Règles d’adhésion",
+        "قواعد العضویت می\u{200c}خواهم",
+        "Family \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{2764}\u{fe0f}",
+    ] {
+        let mut body = upsert_body("join", JOIN_POLICY);
+        body["name"] = json!(name);
+        let (status, resp) = upsert(&fix, body).await;
+        assert!(status.is_success(), "{name:?}: {status} {resp}");
+        assert_eq!(resp["policy"]["name"], name);
+    }
+}
+
 /// `enabled: true` is the schema default, and the generated `policy/upsert`
 /// payload always serialises it — so refusing it would refuse every client
 /// built on the canonical type. It asks for nothing this maintainer lacks.

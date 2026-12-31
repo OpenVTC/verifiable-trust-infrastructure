@@ -159,6 +159,18 @@ fn authenticate<'a>(
     }
 }
 
+/// The answer when admission cannot say: not `invalid_grant`, which tells a
+/// client to throw its grant away.
+fn admission_unavailable() -> Response {
+    json_no_store(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "error": "temporarily_unavailable",
+            "error_description": "the sign-in could not be checked; try again",
+        }),
+    )
+}
+
 /// `POST /token`.
 pub async fn token(State(st): State<Arc<OpState>>, request: Request) -> Response {
     let now = now_epoch();
@@ -254,7 +266,10 @@ async fn code_grant(
     };
     // Admission again, now (VTI-SES-021).
     let admitted = if now < approval.not_after {
-        st.admit(&approval.did).await
+        match st.try_admit(&approval.did).await {
+            Ok(admitted) => admitted,
+            Err(_) => return Ok(admission_unavailable()),
+        }
     } else {
         None
     };
@@ -344,10 +359,16 @@ async fn refresh_grant(
         return Ok(invalid_grant("the refresh token has expired"));
     }
     // Admission again, now (VTI-SES-022): a removed DID gets no refresh, and
-    // its family is revoked so a later re-listing does not revive it.
-    let Some((groups, subject_key)) = st.admit(&record.did).await else {
-        store.revoke_family(&record.family_id, now).await?;
-        return Ok(invalid_grant("this account may not sign in"));
+    // its family is revoked so a later re-listing does not revive it. A source
+    // that cannot answer refuses too, but leaves the token unspent and the
+    // family live: nobody has said this person was removed.
+    let (groups, subject_key) = match st.try_admit(&record.did).await {
+        Ok(Some(admitted)) => admitted,
+        Ok(None) => {
+            store.revoke_family(&record.family_id, now).await?;
+            return Ok(invalid_grant("this account may not sign in"));
+        }
+        Err(_) => return Ok(admission_unavailable()),
     };
     // The claim: exactly one of any number of concurrent uses wins; a second
     // use of a spent token is reuse and revokes the family (RFC 9700 §2.2.2).
@@ -407,7 +428,14 @@ async fn issue(
 ) -> Result<Response, AppError> {
     let store = st.store();
     let person = st.person(client, g.groups, g.subject_key);
-    let mut claims = st.id_token_claims(client, &person, g.approval.auth_time, g.nonce, now);
+    let mut claims = st.id_token_claims(
+        client,
+        &person,
+        g.approval.auth_time,
+        g.nonce,
+        now,
+        g.approval.not_after,
+    );
     // The provider session, for back-channel logout (a row from before step 5
     // has none, and nothing is recorded for it).
     let sid = Some(g.approval.sid.as_str()).filter(|s| !s.is_empty());

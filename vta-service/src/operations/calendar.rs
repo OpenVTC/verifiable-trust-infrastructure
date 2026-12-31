@@ -1193,13 +1193,7 @@ impl SyncResult {
 /// The authority a background read acts under: an administrator of exactly the context the
 /// identifier's key lives in, as room list redelivery acts (`room_list_delivery::acting_as`).
 fn acting_as(ctx: &str) -> AuthClaims {
-    AuthClaims {
-        did: "internal:calendar-sync".into(),
-        role: vti_common::acl::Role::Admin,
-        allowed_contexts: vec![ctx.to_string()],
-        session_id: "internal:calendar-sync".into(),
-        ..Default::default()
-    }
+    crate::operations::internal_authority::claims_in("internal:calendar-sync", ctx)
 }
 
 /// What reading one community answered.
@@ -1245,7 +1239,7 @@ async fn read_community(
             "this VTA has no DID resolver".into(),
         ));
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..50 {
@@ -1328,7 +1322,7 @@ async fn read_actions(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Ok(());
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..20 {
@@ -1448,6 +1442,7 @@ async fn read_hosts(state: &AppState, ctx: &str, now: SystemTime) -> Result<(), 
             };
         let reply = match crate::operations::send_as::send_as_and_wait(
             state,
+            &auth,
             ctx,
             &identifier,
             &host,
@@ -2115,6 +2110,7 @@ fn receipt_type(ty: &str) -> bool {
 /// See [`ReceiptError`].
 pub async fn deposit_receipt(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     document: &Value,
     now: SystemTime,
@@ -2125,7 +2121,7 @@ pub async fn deposit_receipt(
             "`{ty}` is not a community's reply about a registration"
         )));
     }
-    keep_receipt(state, ctx, document, now).await
+    keep_receipt(state, auth, ctx, document, now).await
 }
 
 /// The reply types a host of a person's event answers an invitee's registration with
@@ -2150,6 +2146,7 @@ fn host_receipt_type(ty: &str) -> bool {
 /// See [`ReceiptError`].
 pub async fn deposit_host_receipt(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     document: &Value,
     now: SystemTime,
@@ -2160,11 +2157,12 @@ pub async fn deposit_host_receipt(
             "`{ty}` is not a host's reply about a registration"
         )));
     }
-    keep_receipt(state, ctx, document, now).await
+    keep_receipt(state, auth, ctx, document, now).await
 }
 
 async fn keep_receipt(
     state: &AppState,
+    auth: &AuthClaims,
     ctx: &str,
     document: &Value,
     now: SystemTime,
@@ -2181,13 +2179,7 @@ async fn keep_receipt(
         .ok_or(ReceiptError::NotAddressed)?;
     let holds = crate::operations::persona::persona_signing_key(
         crate::operations::persona::PersonaStores::from_state(state),
-        &AuthClaims {
-            did: "internal:calendar-receipt".into(),
-            role: vti_common::acl::Role::Admin,
-            allowed_contexts: vec![ctx.to_string()],
-            session_id: "internal:calendar-receipt".into(),
-            ..Default::default()
-        },
+        &crate::operations::internal_authority::claims_in("internal:calendar-receipt", ctx),
         recipient,
     )
     .await
@@ -2205,6 +2197,10 @@ async fn keep_receipt(
             "the proof is not the issuer's".into(),
         ));
     }
+    // The issuer was looked up meanwhile.
+    crate::auth::standing::recheck(auth)
+        .await
+        .map_err(ReceiptError::Store)?;
     let bytes = serde_json::to_vec(document).map_err(|e| ReceiptError::Store(e.into()))?;
     let digest = hex_digest(&bytes);
     let ks = &state.calendar_ks;
@@ -2471,7 +2467,7 @@ async fn send_busy(
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Ok(false);
     };
-    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver, auth);
     let payload = json!({
         "pageId": page_id,
         "intervals": intervals

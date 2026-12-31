@@ -30,6 +30,13 @@ const DEFAULT_RETRY_AFTER_SECS: u64 = 30;
 /// A persistent grant's token is renewed when it has less than this left, so a
 /// query never leaves with a token about to lapse.
 const RENEW_MARGIN: Duration = Duration::from_secs(60);
+/// The wait after a first refusal that does not end a handle. It doubles with
+/// each further one in a row, up to [`PUT_OFF_LONGEST`].
+const PUT_OFF_FIRST: Duration = Duration::from_secs(1);
+const PUT_OFF_LONGEST: Duration = Duration::from_secs(5 * 60);
+/// The longest wait taken from a refusal's `retryAfter`: a longer one would
+/// shut the grant out.
+const RETRY_AFTER_LONGEST: Duration = Duration::from_secs(60 * 60);
 /// How long the notice listener waits for one push before checking whether it
 /// should stop.
 const LISTEN_SECS: u64 = 20;
@@ -264,6 +271,79 @@ struct State {
     /// The grants a verified notice revoked. A grant answer naming one, even
     /// one that arrives after the notice, is refused and its token never used.
     revoked: std::collections::HashSet<String>,
+    /// The handles whose renewal, check or held request the VTA refused only
+    /// for now, until it answers one.
+    put_off: HashMap<String, PutOff>,
+}
+
+/// A refusal that says nothing about the grant: the VTA is not asked again
+/// before `until`, and calls that need it fail with the same refusal.
+struct PutOff {
+    until: Instant,
+    /// Refusals in a row.
+    times: u32,
+    operation: Operation,
+    code: String,
+    message: String,
+}
+
+impl PutOff {
+    fn error(&self, handle: &str) -> HcpError {
+        HcpError::PutOff {
+            handle: handle.to_string(),
+            operation: self.operation,
+            code: self.code.clone(),
+            message: self.message.clone(),
+            retry_after: self.until.saturating_duration_since(Instant::now()),
+        }
+    }
+}
+
+impl State {
+    /// Note a refusal that does not end `handle`, and answer the error for
+    /// this call. A handle that ended meanwhile stays ended.
+    fn put_off(
+        &mut self,
+        handle: &str,
+        operation: Operation,
+        refusal: &Refusal,
+        token: Option<&str>,
+    ) -> HcpError {
+        if let Some(Slot::Ended { reason, .. }) = self.slots.get(handle) {
+            return HcpError::GrantEnded {
+                handle: handle.to_string(),
+                reason: reason.clone(),
+            };
+        }
+        let times = self
+            .put_off
+            .get(handle)
+            .map_or(1, |p| p.times.saturating_add(1));
+        let wait = match refusal.retry_after {
+            Some(asked) => asked.min(RETRY_AFTER_LONGEST),
+            None => PUT_OFF_FIRST
+                .saturating_mul(1 << (times - 1).min(16))
+                .min(PUT_OFF_LONGEST),
+        };
+        let put_off = PutOff {
+            until: Instant::now() + wait,
+            times,
+            operation,
+            code: refusal.code.clone(),
+            message: scrub_text(&refusal.message, token),
+        };
+        let error = put_off.error(handle);
+        self.put_off.insert(handle.to_string(), put_off);
+        error
+    }
+
+    /// Fail, without asking the VTA, while it has put `handle` off.
+    fn not_put_off(&self, handle: &str) -> Result<(), HcpError> {
+        match self.put_off.get(handle) {
+            Some(p) if Instant::now() < p.until => Err(p.error(handle)),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// What the VTA answered.
@@ -272,8 +352,62 @@ enum Reply {
     Held { retry_after: u64 },
     /// A `#response`: its payload.
     Response(Value),
-    /// A `trust-task-error`: its code and message.
-    Refused { code: String, message: String },
+    /// A `trust-task-error`.
+    Refused(Refusal),
+}
+
+/// A `trust-task-error`, as far as this client reads it.
+struct Refusal {
+    code: String,
+    message: String,
+    /// The VTA marked it `retryable: true`.
+    retryable: bool,
+    /// How long an `unavailable` asks to wait, from its `retryAfter`.
+    retry_after: Option<Duration>,
+}
+
+impl Refusal {
+    fn read(payload: &Value) -> Self {
+        let text = |name| payload.get(name).and_then(Value::as_str);
+        let code = text("code").unwrap_or("unknown").to_string();
+        let retry_after = text("retryAfter")
+            .filter(|_| code_name(&code) == "unavailable")
+            .and_then(|at| affinidi_time::parse_rfc3339(at).ok())
+            .and_then(|at| at.duration_since(affinidi_time::now()).ok())
+            .filter(|wait| !wait.is_zero());
+        Self {
+            message: text("message").unwrap_or("").to_string(),
+            retryable: payload.get("retryable").and_then(Value::as_bool) == Some(true),
+            retry_after,
+            code,
+        }
+    }
+
+    /// Whether a refusal of a renewal, or of the check of a restored grant, is
+    /// final: the grant is revoked, has run out, or is none of this client's
+    /// (`hcp/grants/renew`, "Errors"). Every other one, a code this client does
+    /// not know among them, is about this attempt only.
+    fn is_final(&self) -> bool {
+        match code_name(&self.code) {
+            "invalidToken" | "grantExpired" | "renewalLapsed" => true,
+            "permissionDenied" => !self.retryable,
+            name => name.to_ascii_lowercase().contains("revoked"),
+        }
+    }
+
+    /// Whether a refusal of a held request asked again leaves it held: the VTA
+    /// could not answer (`unavailable`, `internalError`, `indeterminate`: the
+    /// framework's codes for a failure on its own side), or says to ask again.
+    /// Every other one ends it, a code this client does not know among them:
+    /// no grant exists yet, and a request that can never succeed must not look
+    /// open for good.
+    fn keeps_a_held_request(&self) -> bool {
+        self.retryable
+            || matches!(
+                code_name(&self.code),
+                "unavailable" | "internalError" | "indeterminate"
+            )
+    }
 }
 
 /// The token to present under a handle, and the grant it is for.
@@ -356,13 +490,16 @@ impl HcpClient {
         }))
     }
 
-    /// Let a held request be resubmitted now, whatever its `retryAfter`, for
-    /// tests that cannot wait the VTA's hint out.
+    /// Let a held request be resubmitted now, whatever its `retryAfter`, and
+    /// end the wait of [`HcpError::PutOff`], for tests that cannot wait it out.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn ready_now(&self, handle: &str) {
-        if let Some(Slot::Pending { retry_at, .. }) = self.state.lock().await.slots.get_mut(handle)
-        {
+        let mut state = self.state.lock().await;
+        if let Some(Slot::Pending { retry_at, .. }) = state.slots.get_mut(handle) {
             *retry_at = Instant::now();
+        }
+        if let Some(put_off) = state.put_off.get_mut(handle) {
+            put_off.until = Instant::now();
         }
     }
 
@@ -586,18 +723,7 @@ impl HcpClient {
             return Ok(Reply::Response(payload));
         }
         if typ.starts_with(ERROR) {
-            return Ok(Reply::Refused {
-                code: payload
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string(),
-                message: payload
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            });
+            return Ok(Reply::Refused(Refusal::read(&payload)));
         }
         Err(HcpError::UnexpectedReply(format!(
             "the VTA answered with an unexpected document type `{typ}`"
@@ -700,7 +826,9 @@ impl HcpClient {
     /// the VTA's next step asks; never before.
     ///
     /// Resubmission is not a retry: it answers a reply that arrived and asked
-    /// for the request again. A transport failure is returned at once.
+    /// for the request again. A transport failure is returned at once. So is a
+    /// refusal that is only for now ([`HcpError::PutOff`]); the request stays
+    /// held and may be asked again after the wait it names.
     pub async fn access_status(self: &Arc<Self>, handle: &str) -> Result<GrantStatus, HcpError> {
         let resubmit = {
             let state = self.state.lock().await;
@@ -736,7 +864,8 @@ impl HcpClient {
     /// passed: wait each next step's `retryAfter`, then resubmit
     /// ([`access_status`](Self::access_status)). Answers the grant, or
     /// [`GrantStatus::Pending`] once the next resubmission would fall past
-    /// `max_wait`; a refusal or a transport failure ends it at once.
+    /// `max_wait`; a refusal or a transport failure ends the wait at once
+    /// (after [`HcpError::PutOff`] the request is still held: call again).
     pub async fn wait_for_grant(
         self: &Arc<Self>,
         handle: &str,
@@ -787,6 +916,21 @@ impl HcpClient {
                     _ => Ok(describe(handle, slot)),
                 };
             }
+            if let Reply::Refused(refused) = &reply
+                && refused.keeps_a_held_request()
+                && let Some(Slot::Pending { .. }) = state.slots.get(handle)
+            {
+                // The person may be deciding still: the request stays held.
+                let error = state.put_off(handle, Operation::Request, refused, None);
+                let until = state.put_off.get(handle).map(|p| p.until);
+                if let (Some(Slot::Pending { retry_at, .. }), Some(until)) =
+                    (state.slots.get_mut(handle), until)
+                {
+                    *retry_at = until;
+                }
+                return Err(error);
+            }
+            state.put_off.remove(handle);
             match reply {
                 Reply::Held { retry_after } => {
                     let wait = Duration::from_secs(retry_after.clamp(1, 3600));
@@ -872,7 +1016,7 @@ impl HcpClient {
                     };
                     (Ok(status), event)
                 }
-                Reply::Refused { code, message } => {
+                Reply::Refused(Refusal { code, message, .. }) => {
                     let reason = EndReason::Refused { code: code.clone() };
                     state.slots.insert(
                         handle.to_string(),
@@ -966,9 +1110,10 @@ impl HcpClient {
     ///   key instead). A revocation made while the client was down ends the
     ///   handle, as a notice would have.
     ///
-    /// Answers every restored handle's status. A transport failure is returned
-    /// as an error after the others are tried: the handles that could not be
-    /// checked yet are not served from, and calling this again checks them.
+    /// Answers every restored handle's status. A transport failure, or a
+    /// refusal that is only for now ([`HcpError::PutOff`]), is returned as an
+    /// error after the others are tried: the handles that could not be checked
+    /// yet are kept but not served from, and calling this again checks them.
     /// Idempotent. With no store configured it does nothing.
     pub async fn restore_grants(self: &Arc<Self>) -> Result<Vec<GrantStatus>, HcpError> {
         let Some(store) = self.config.grant_store.as_ref() else {
@@ -1140,15 +1285,29 @@ impl HcpClient {
             }
             Plan::ReadOwn(presented) => {
                 let token = presented.token.expose();
+                self.state.lock().await.not_put_off(handle)?;
                 let payload = json!({ "accessToken": token });
                 let reply = self
                     .send(GRANTS_READ_OWN, payload, None, Some(token))
                     .await?;
+                if let Reply::Refused(refused) = &reply {
+                    if !refused.is_final() {
+                        return Err(self.state.lock().await.put_off(
+                            handle,
+                            Operation::ReadGrant,
+                            refused,
+                            Some(token),
+                        ));
+                    }
+                    let code = refused.code.clone();
+                    self.forget(handle, EndReason::TokenRefused { code }).await;
+                }
                 self.answered(handle, &presented, Operation::ReadGrant, reply)
                     .await?;
             }
         }
         let mut state = self.state.lock().await;
+        state.put_off.remove(handle);
         if let Some(slot @ Slot::Granted { .. }) = state.slots.get_mut(handle) {
             if let Slot::Granted { checked, .. } = slot {
                 *checked = true;
@@ -1286,6 +1445,7 @@ impl HcpClient {
     async fn forget(&self, handle: &str, reason: EndReason) {
         let grant_id = {
             let mut state = self.state.lock().await;
+            state.put_off.remove(handle);
             let Some(Slot::Granted { grant, .. }) = state.slots.get(handle) else {
                 return;
             };
@@ -1367,7 +1527,7 @@ impl HcpClient {
                     payload: response,
                 })
             }
-            Reply::Refused { code, message } => {
+            Reply::Refused(Refusal { code, message, .. }) => {
                 if refuses_the_token(&code) {
                     self.forget(handle, EndReason::TokenRefused { code: code.clone() })
                         .await;
@@ -1584,10 +1744,11 @@ impl HcpClient {
     }
 
     /// Renew a persistent grant's token (`hcp/grants/renew`), keep the new one
-    /// and answer it. A refusal ends the handle: the VTA refuses a renewal only
-    /// for a grant revoked, expired or past its renewal horizon, and none of
-    /// those is retryable.
+    /// and answer it. A final refusal ([`Refusal::is_final`]) ends the handle.
+    /// Any other refusal, or a next step, fails this call and keeps the handle
+    /// and its record; the VTA is asked again on the first use after the wait.
     async fn renew(self: &Arc<Self>, handle: &str, grant_id: &str) -> Result<Token, HcpError> {
+        self.state.lock().await.not_put_off(handle)?;
         let reply = self
             .send(RENEW, json!({ "grantId": grant_id }), None, None)
             .await?;
@@ -1600,6 +1761,7 @@ impl HcpClient {
                             "the VTA renewed the grant but sent no access token".into(),
                         ));
                     };
+                    state.put_off.remove(handle);
                     let expires = response
                         .get("tokenExpiresAt")
                         .and_then(Value::as_str)
@@ -1624,7 +1786,11 @@ impl HcpClient {
                     };
                     (Ok(token), event)
                 }
-                Reply::Refused { code, message } => {
+                Reply::Refused(refused) if !refused.is_final() => {
+                    return Err(state.put_off(handle, Operation::Renew, &refused, None));
+                }
+                Reply::Refused(Refusal { code, message, .. }) => {
+                    state.put_off.remove(handle);
                     let reason = EndReason::RenewalRefused { code: code.clone() };
                     state.slots.insert(
                         handle.to_string(),
@@ -1642,9 +1808,13 @@ impl HcpClient {
                     (Err(refusal(Operation::Renew, &code, &message, None)), event)
                 }
                 Reply::Held { .. } => {
-                    return Err(HcpError::UnexpectedReply(
-                        "the VTA answered a renewal with a next step".into(),
-                    ));
+                    let refused = Refusal {
+                        code: "unavailable".into(),
+                        message: "the VTA answered a renewal with a next step".into(),
+                        retryable: true,
+                        retry_after: None,
+                    };
+                    return Err(state.put_off(handle, Operation::Renew, &refused, None));
                 }
             }
         };
@@ -1981,6 +2151,12 @@ fn describe(handle: &str, slot: &Slot) -> GrantStatus {
 fn is_persistent(response: &Value, grant: &Value) -> bool {
     response.get("election").and_then(Value::as_str) == Some("persistent")
         || grant.get("grantType").and_then(Value::as_str) == Some("persistent")
+}
+
+/// A refusal code's own name: its last segment, after the task or profile
+/// that declares it.
+fn code_name(code: &str) -> &str {
+    code.rsplit([':', '/']).next().unwrap_or(code)
 }
 
 /// Whether a refusal says the token itself is dead: the VTA answers

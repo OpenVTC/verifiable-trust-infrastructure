@@ -210,8 +210,9 @@ uniffi = "0.33"
 # 0.61 went with `affinidi-messaging-sdk` 0.59 (hybrid post-quantum TSP,
 # affinidi-tdk-rs #1266). 0.62 goes with `affinidi-messaging-sdk` 0.60 and
 # `affinidi-messaging-delivery` 0.4 (receipt policy, VTI-TRN-061), the
-# generation mediator 0.72 is built on.
-affinidi-tdk = "0.62"
+# generation mediator 0.72 is built on. 0.64 goes with `affinidi-messaging-sdk`
+# 0.62 and `trust-tasks-rs` 0.49, the generation mediator 0.74 is built on.
+affinidi-tdk = "0.64"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
@@ -417,7 +418,13 @@ affinidi-messaging-core = "0.1.12"
 # Every VTI receiver accepts that wrapping (VTI-KEY-152,
 # `vta_sdk::didcomm_policy`); on 0.60.1 it authenticates no one, so it would
 # be accepted and then refused.
-affinidi-messaging-sdk = { version = "0.60.2", default-features = false }
+# 0.61: a key rotation loses no message. A sender's new key is looked up again,
+# and a message for a key of ours that is not loaded yet waits for it, for an
+# hour at most (affinidi-tdk-rs #1287).
+# 0.61.2: a websocket that is stopped while it connects is not opened, and live
+# delivery is asked for until the mediator confirms it.
+# 0.62 is on `trust-tasks-rs` 0.49, the workspace's copy (affinidi-tdk-rs #1298).
+affinidi-messaging-sdk = { version = "0.62.0", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
@@ -443,8 +450,8 @@ dtg-credentials = "0.19"
 # `idna` is kept: it is the `hostname`/`idn-hostname` format check, pure
 # computation and no I/O. `tls-aws-lc-rs` goes with `resolve-http` — it exists
 # only to fetch over HTTPS.
-# 0.66: the version `trust-tasks-rs` 0.47 validates with, so the graph keeps one.
-jsonschema = { version = "0.66", default-features = false, features = ["idna"] }
+# 0.67: the version `trust-tasks-rs` 0.49 validates with, so the graph keeps one.
+jsonschema = { version = "0.67", default-features = false, features = ["idna"] }
 
 # Async runtime. 1.49 stabilised `runtime::Id`, which
 # `vta_sdk::resolver::shared_did_resolver` keys on.
@@ -493,7 +500,7 @@ rand = "0.10"
 # parsing, certification and cleartext-signature verification. Default features
 # off — the only default is bzip2 compressed-data support, which neither a
 # keyring nor a cleartext-signed message uses.
-pgp = { version = "0.22", default-features = false }
+pgp = { version = "0.23", default-features = false }
 
 # DID Web with Verifiable History
 #
@@ -903,13 +910,13 @@ aws-smithy-types = ">=1.6.1, <1.11"
 # `validate::SchemaValidator`, a compiled schema the caller keeps (#2622).
 # 0.44.1: a handler can keep its response out of the replay record
 # (trust-tasks-tf #1423), which `hcp/grants/request` uses.
-# <0.46: also accepts 0.45, so a consumer that has moved to it (the mediator)
-# resolves one copy. This workspace stays on 0.44 until its own mediator-admin
-# dependency moves; trust-tasks-tsp's range below is the matching pair.
-trust-tasks-rs = { version = "0.48", default-features = false, features = [
+# 0.49: one copy with `affinidi-messaging-sdk` 0.62. The framework writes its
+# errors as `trust-task-error/0.7`, which
+# `vti_trust_task_server::reject::framework_error_type_uri` has to name as well.
+trust-tasks-rs = { version = "0.49.4", default-features = false, features = [
   "validate",
 ] }
-trust-tasks-capability-client = "0.48"
+trust-tasks-capability-client = "0.49"
 # The build-time generator behind the `vti-specs-*` crates: each one's build.rs
 # turns the versions its `trust-tasks.lock` pins into Rust types and a Type URI
 # index (`.index(true)`). 0.1.3 is the floor: the first with the index.
@@ -928,7 +935,7 @@ trust-tasks-capability-client = "0.48"
 # admits null, and a string newtype's field is private (read it through
 # `Deref` / `as_str()`).
 trust-tasks-build = "0.5"
-trust-tasks-https = { version = "0.49", default-features = false, features = ["server", "client", "jwt"] }
+trust-tasks-https = { version = "0.50", default-features = false, features = ["server", "client", "jwt"] }
 # The DIDComm binding. Carries `ENVELOPE_TYPE` — the one `type` every
 # Trust-Task DIDComm message must use, with the `TrustTask<P>` as its body —
 # and the `pack_trust_task`/`unpack_trust_task` pair that enforce it.
@@ -939,7 +946,7 @@ trust-tasks-https = { version = "0.49", default-features = false, features = ["s
 # A conformant peer rejects that, silently, because "not an envelope" is
 # indistinguishable from "not addressed to me". One constant, from the crate
 # that defines it.
-trust-tasks-didcomm = { version = "0.50", default-features = false }
+trust-tasks-didcomm = { version = "0.51", default-features = false }
 # The TSP binding. Carries `ENVELOPE_TYPE` — the payload wrapper every
 # Trust-Task TSP frame must use: `{"type": …, "document": …}`.
 #
@@ -958,7 +965,7 @@ trust-tasks-didcomm = { version = "0.50", default-features = false }
 # keys in that shape; it signs through `operations::keys::sign_payload`, where
 # the context gates live. Using the crate's sealing API needs a signer seam
 # upstream, of the shape `affinidi_data_integrity::Signer` already provides.
-trust-tasks-tsp = { version = "0.50", default-features = false }
+trust-tasks-tsp = { version = "0.51", default-features = false }
 
 # Axum extras (typed headers for Bearer auth)
 axum-extra = { version = "0.12", features = ["typed-header"] }
@@ -1099,7 +1106,9 @@ k8s-openapi = { version = "0.29", features = ["latest"] }
 # client `did:peer:2` (ML-DSA-65 + ML-KEM-1024, ~5 KB) resolves on the default
 # bound. `ml-dsa` adds nothing to the graph (`affinidi-did-common/ml-dsa` is on
 # below, `affinidi-encoding` is already a dependency of it).
-affinidi-did-resolver-cache-sdk = { version = "0.11.4", features = ["network", "did-webs", "ml-dsa"] }
+# 0.11.8: `DIDCacheClient::refresh`, which keeps the cached document while it
+# asks again and when that fails (`vta_sdk::did_refresh`).
+affinidi-did-resolver-cache-sdk = { version = "0.11.8", features = ["network", "did-webs", "ml-dsa"] }
 # The local-only resolvers, for methods that carry their keys in the identifier. Not a
 # second resolver: the cache SDK already depends on this and uses the same types, but does
 # not re-export them, and a verifier promising "no I/O" needs to reach them directly.
@@ -1215,12 +1224,13 @@ affinidi-messaging-didcomm = "0.17.3"
 # holds one didwebvh-rs again.
 # 0.71.1 is the first that signs in a client whose did:peer holds a post-quantum
 # key for DIDComm and one for TSP (`pnm auth upgrade-pq`).
-# 0.72.0 is on `affinidi-messaging-sdk` 0.60 / `affinidi-tdk` 0.62, the
-# workspace's line (affinidi-messaging-mediator #491).
-affinidi-messaging-test-mediator = { version = "0.72.0", features = ["tsp"] }
+# 0.72.0 is on `affinidi-messaging-sdk` 0.60 / `affinidi-tdk` 0.62
+# (affinidi-messaging-mediator #491).
+# 0.74.0 is on 0.62 / 0.64 and `trust-tasks-rs` 0.49, the workspace's line.
+affinidi-messaging-test-mediator = { version = "0.74.0", features = ["tsp"] }
 # The test mediator's store trait, for tests that inspect what it holds
 # (already in the graph through the test mediator, same release line).
-affinidi-messaging-mediator-common = "0.72.0"
+affinidi-messaging-mediator-common = "0.74.0"
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).

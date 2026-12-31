@@ -20,6 +20,7 @@ import {
   humanizeFieldName,
   matchCode,
   payloadDigestOf,
+  payloadText,
   readableValue,
   resolvePointer,
   verifySummary,
@@ -98,6 +99,19 @@ describe("shared template vectors", () => {
     expect(s.fields.find((f) => f.name === "expiresAt")!.text).toBe("—");
   });
 
+  it("shows one line of plain text for a title, and writes out what would not print", async () => {
+    const v = VECTORS.find((x) => x.summary.title === "Remove the join criterion {id}")!;
+    const payload = { ...(v.payload as object), id: "join\n\u202e\u2028\u0007 می\u200cخواهم" };
+    const summary = clone(v.summary);
+    summary.fields.id!.value = payload.id;
+    const s = await verified({ ...v, payload, summary, payloadDigest: await payloadDigestOf(payload) });
+    expect(s.title).toContain("join\\u{a}\\u{202e}\\u{2028}\\u{7} می\u200cخواهم");
+    // A field may have several lines, and nothing else of the kind.
+    expect(s.fields.find((f) => f.name === "id")!.text).toBe(
+      "join\n\\u{202e}\\u{2028}\\u{7} می\u200cخواهم",
+    );
+  });
+
   it("keeps markup in a text field as its own characters", async () => {
     const v = VECTORS.find((x) => x.kind === "admin.invite.create")!;
     const s = await verified({ ...v });
@@ -128,7 +142,7 @@ describe("refusal", () => {
     const summary = clone(base.summary);
     summary.fields.role!.pointer = "/reason";
     const out = await verifySummary({ ...base, summary });
-    expect((out as SummaryRefusal).reason).toBe("fieldMismatch");
+    expect((out as SummaryRefusal).reason).toBe("templateMismatch");
   });
 
   it("refuses a templateDigest that is not pinned for (kind, typeUri)", async () => {
@@ -155,7 +169,33 @@ describe("refusal", () => {
   it("refuses a title naming a field it has not got", async () => {
     const summary = { ...clone(base.summary), title: "Make {nobody} an admin" };
     expect(((await verifySummary({ ...base, summary })) as SummaryRefusal).reason).toBe(
-      "unknownPlaceholder",
+      "templateMismatch",
+    );
+  });
+
+  it("refuses other words, or a field left out or renamed, under the pinned digest", async () => {
+    const changes: ((s: ActionSummaryWire) => void)[] = [
+      (s) => (s.title = "Rename {subject}"),
+      (s) => (s.effect = "Nothing changes."),
+      (s) => delete s.effect,
+      (s) => delete s.fields.role,
+      (s) => {
+        s.fields.formerRole = s.fields.role!;
+        delete s.fields.role;
+      },
+      (s) => (s.fields.role!.format = "did"),
+    ];
+    for (const change of changes) {
+      const summary = clone(base.summary);
+      change(summary);
+      const out = await verifySummary({ ...base, summary });
+      expect((out as SummaryRefusal).reason).toBe("templateMismatch");
+    }
+  });
+
+  it("writes a payload so that nothing in it is hidden", () => {
+    expect(payloadText({ a: "x\u202ey\u200bz\n\u{e0041}", b: ["ü"] })).toBe(
+      '{\n  "a": "x\\u202ey\\u200bz\\n\\udb40\\udc41",\n  "b": [\n    "ü"\n  ]\n}',
     );
   });
 
@@ -168,8 +208,8 @@ describe("refusal", () => {
     expect((out as SummaryRefusal).reason).toBe("badFormat");
   });
 
-  it("pins exactly seventy-two (kind, typeUri) pairs, one per server template", () => {
-    expect(Object.keys(PINNED_TEMPLATE_DIGESTS)).toHaveLength(72);
+  it("pins exactly seventy-three (kind, typeUri) pairs, one per server template", () => {
+    expect(Object.keys(PINNED_TEMPLATE_DIGESTS)).toHaveLength(73);
   });
 });
 
@@ -413,6 +453,17 @@ describe("role-based administration templates", () => {
         statementId: f("/statementId", "text"),
         reason: f("/reason", "text"),
         recordedAt: f("/recordedAt", "datetime"),
+      },
+    },
+    {
+      kind: "vetting.vetter.review",
+      typeUri: "urn:openvtc:vtc:vetting:vetter-review",
+      title: "Name {member} a vetter again or leave the grant revoked",
+      effect:
+        "{member}, a member since {joinedAt}, was named a vetter automatically. Neither a join request nor an administrator's direct admission was found for them, so that grant has been revoked. Look through the join requests first, also for a DID they may have had before: somebody who joined by request is not a founder. Approving names them a vetter again, by your own decision; declining leaves them a member who is not a vetter.",
+      fields: {
+        member: f("/member", "did"),
+        joinedAt: f("/joinedAt", "datetime"),
       },
     },
   ];

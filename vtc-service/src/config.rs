@@ -2701,7 +2701,8 @@ impl AppConfig {
     }
 
     /// Warn about each secret a variable supplies that the file holds as well,
-    /// and about a file that holds any secret and is not its owner's alone.
+    /// about a key bundle in the file that is not read, and about a file that
+    /// holds any secret and is not its owner's alone.
     /// It never prints a value. Call after the tracing subscriber is
     /// installed, like [`Self::warn_unknown_keys`].
     pub fn warn_secrets_also_in_file(&self) {
@@ -2709,6 +2710,9 @@ impl AppConfig {
             Ok(file) => {
                 for warning in secrets_also_in_file(&self.config_path, &file, &SecretVar::values())
                 {
+                    tracing::warn!("{warning}");
+                }
+                if let Some(warning) = unread_key_bundle(&self.config_path, &file, &self.secrets) {
                     tracing::warn!("{warning}");
                 }
                 if let Some(warning) = secrets_readable_by_others(&self.config_path, &file) {
@@ -2808,6 +2812,30 @@ fn secrets_also_in_file(
             ))
         })
         .collect()
+}
+
+/// The warning for a `[secrets] secret` in the file while `secrets` selects
+/// another backend. It does not say to delete the line at once: after an
+/// earlier restore or refresh it may hold the keys that the backend lacks.
+fn unread_key_bundle(
+    path: &std::path::Path,
+    file: &toml::Table,
+    secrets: &SecretsConfig,
+) -> Option<String> {
+    SecretVar::KeyBundle
+        .in_file(file)
+        .filter(|held| !held.is_empty())?;
+    if crate::keys::seed_store::secret_is_in_config(secrets) {
+        return None;
+    }
+    Some(format!(
+        "{path} holds [secrets] secret, but this VTC keeps its keys in another backend and does \
+         not read that line. It may hold signing keys. Once the VTC works with the keys it \
+         should have, delete the line, and replace the keys if anyone else could read the file \
+         or a copy of it (docs/03-vtc/non-interactive-setup.md, \"A key bundle that is not \
+         read\")",
+        path = path.display(),
+    ))
 }
 
 /// Every setting whose value is a secret.
@@ -3310,6 +3338,27 @@ mod tests {
         }
         assert_eq!(warning("[auth]\njwt_signing_key = \"\"\n", 0o644), None);
         assert_eq!(warning("vtc_name = \"open\"\n", 0o644), None);
+    }
+
+    /// A bundle in the file is named, without its value, where another backend
+    /// is in use, and only there.
+    #[test]
+    fn a_key_bundle_in_the_file_that_is_not_read_is_named_without_its_value() {
+        let path = std::path::Path::new("config.toml");
+        let warning = |table: &str| {
+            let file = format!("[secrets]\n{table}");
+            let config: AppConfig = toml::from_str(&file).unwrap();
+            unread_key_bundle(path, &file.parse().unwrap(), &config.secrets)
+        };
+        for unread in ["backend = \"keyring\"", "aws_secret_name = \"vtc\""] {
+            let said = warning(&format!("{unread}\nsecret = \"aabbcc\"\n")).expect("a warning");
+            assert!(said.contains("[secrets] secret"), "{said}");
+            assert!(!said.contains("aabbcc"), "{said}");
+            assert!(warning(&format!("{unread}\nsecret = \"\"\n")).is_none());
+            assert!(warning(&format!("{unread}\n")).is_none());
+        }
+        assert!(warning("secret = \"aabbcc\"\n").is_none());
+        assert!(warning("backend = \"config\"\nsecret = \"aabbcc\"\n").is_none());
     }
 
     /// Write `contents` to a `config.toml` in a fresh tempdir and run it

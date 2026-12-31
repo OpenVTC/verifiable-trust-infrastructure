@@ -67,6 +67,8 @@ use vti_passkey::{
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::did_webvh::{UpdateDidWebvhError, UpdateDidWebvhOptions, update_did_webvh};
+use crate::operations::key_authority::Change;
+use crate::operations::passkey_login::fragment_for_credential;
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 
@@ -189,15 +191,31 @@ fn user_handle_for_did(did: &str) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-/// VM fragment derivation: `passkey-<base64url(sha256(credential_id))>`.
-fn fragment_for_credential(credential_id: &[u8]) -> String {
-    let hash = Sha256::digest(credential_id);
-    format!("passkey-{}", b64u(&hash))
-}
-
 // ---------------------------------------------------------------------------
 // start_enrollment
 // ---------------------------------------------------------------------------
+
+/// Ask for the rights a passkey's change to a DID needs
+/// (`operations::key_authority`).
+async fn require_key_authority(
+    auth: &AuthClaims,
+    record: &vta_sdk::webvh::WebvhDidRecord,
+    change: Change,
+    what: &str,
+) -> Result<(), PasskeyVmError> {
+    crate::operations::key_authority::require(
+        auth,
+        Some(&record.context_id),
+        Some(&record.did),
+        change,
+        what,
+    )
+    .await
+    .map_err(|e| match e {
+        AppError::Forbidden(message) => PasskeyVmError::SubjectAuthority(message),
+        other => PasskeyVmError::Internal(other.to_string()),
+    })
+}
 
 /// Mint a WebAuthn registration challenge tied to `did`. Caller
 /// must have `admin` role on the DID's context, and authority over the DID's
@@ -227,6 +245,7 @@ pub async fn start_enrollment(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
+    require_key_authority(auth, &record, Change::TakesIn, "passkey enrolment").await?;
     // A passkey authenticates as the DID, so enrolling one for an
     // access-control subject takes authority over its entry. The update that
     // publishes the passkey checks again.
@@ -326,6 +345,7 @@ pub async fn finish_enrollment(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
+    require_key_authority(auth, &record, Change::TakesIn, "passkey enrolment").await?;
 
     // 1. Take ceremony state (atomic).
     let taken = take_ceremony(passkey_vms_ks, &body.ceremony_id).await?;
@@ -727,6 +747,7 @@ pub async fn revoke_passkey(
         .map_err(|e| PasskeyVmError::PermissionDenied(format!("admin required: {e}")))?;
     auth.require_context(&record.context_id)
         .map_err(|_| PasskeyVmError::DidNotFound)?;
+    require_key_authority(auth, &record, Change::Other, "a passkey's removal").await?;
 
     if !fragment.starts_with("passkey-") {
         return Err(PasskeyVmError::DidNotFound);

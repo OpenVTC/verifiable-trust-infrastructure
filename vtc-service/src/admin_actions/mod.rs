@@ -2273,6 +2273,10 @@ async fn effect_audited(
 /// cooling-off whose window has ended (VTI-APV-019, §8.2). What the sweeper
 /// runs each minute — and what a test drives directly.
 pub async fn sweep_once(state: &AppState) -> Result<(), AppError> {
+    use crate::acl::move_finish;
+    if let Err(e) = move_finish::finish_moves(state, move_finish::UNDER_WAY).await {
+        warn!(error = %e, "interrupted moves to a new key could not be completed");
+    }
     // Queue items (§8.2): raise any a record should have and has none, then
     // settle everything, then give new holders of each item's capability a
     // slot. A failure here must not stop the rest of the sweep.
@@ -4290,6 +4294,26 @@ pub(crate) async fn refuse_if_reduced_first(
 
 // ─── pushing the request to approvers' devices ───────────────────────────
 
+/// The action's summary for the request an approver's device shows. It can quote a name or a title
+/// stored before those were checked, so what would not print there, or would reorder the rest, is
+/// marked. One mark for one character: the text stays within the member's 500.
+fn effect_text(summary: &str) -> String {
+    let kept = |c| {
+        matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0f}')
+            || !vta_sdk::untrusted_text::is_unsafe_display_char(c)
+    };
+    summary
+        .chars()
+        .map(|c| {
+            if kept(c) {
+                c
+            } else {
+                char::REPLACEMENT_CHARACTER
+            }
+        })
+        .collect()
+}
+
 /// One VTC-signed `task-consent/request/0.1` per approver, carrying that
 /// approver's own challenge, pushed best-effort — and only when the community
 /// turned it on (`acl.consent_request_push`, default off, §11.6). The action list is the source
@@ -4432,6 +4456,11 @@ pub(crate) async fn sign_requests(
             "Approving keeps the member; declining starts their removal, which applies its own \
              rules.",
         ),
+        Act::VetterReview => (
+            "vetterReview",
+            json!({ "member": rec.subject }),
+            "Approving names the member a vetter; declining leaves their automatic grant revoked.",
+        ),
         Act::EventReportReview => (
             "eventReportReview",
             json!({ "eventId": rec.subject }),
@@ -4511,7 +4540,7 @@ pub(crate) async fn sign_requests(
              members are not asked: a party to a removal never decides it.",
         ),
     };
-    let effect = Effect::new(kind, rec.summary_text.clone())
+    let effect = Effect::new(kind, effect_text(&rec.summary_text))
         .detail(detail.as_object().cloned().unwrap_or_default());
     let mut out = Vec::with_capacity(rec.approvers.len());
     for slot in rec
@@ -4666,5 +4695,18 @@ mod tests {
         assert_eq!(Status::Executing.wire(), "open");
         assert!(Status::Executing.is_open());
         assert!(!Status::Completed.is_open());
+    }
+}
+
+#[cfg(test)]
+mod effect_text_tests {
+    #[test]
+    fn a_summary_is_one_line_of_plain_text() {
+        assert_eq!(
+            super::effect_text("Replace the policy a\nb\u{1b}c\u{202e}d\u{2028}e"),
+            "Replace the policy a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e"
+        );
+        let plain = "Règles می\u{200c}خواهم \u{2764}\u{fe0f}";
+        assert_eq!(super::effect_text(plain), plain);
     }
 }

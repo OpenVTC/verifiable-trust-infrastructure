@@ -24,7 +24,10 @@
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use vta_cli_common::duration::parse_duration_secs;
-use vta_cli_common::render::{BOLD, DIM, RESET, bin_name, is_json_output, print_json};
+use vta_cli_common::render::{
+    BOLD, DIM, OwnText, RESET, bin_name, eprint_own, is_json_output, own_text, print_json,
+    print_own, shown,
+};
 use vtc_client::git_ns::{specs, task_error};
 use vtc_client::{HolderKey, VtcClient, VtcError};
 
@@ -747,12 +750,7 @@ pub(crate) fn is_parked(err: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 fn show<T: serde::Serialize>(value: &T) -> CliResult {
-    if is_json_output() {
-        print_json(value)?;
-    } else {
-        println!("{}", serde_json::to_string_pretty(value)?);
-    }
-    Ok(())
+    Ok(print_json(value)?)
 }
 
 /// What binding a namespace makes public.
@@ -822,22 +820,22 @@ fn authorisation_url(v: &Value) -> Result<url::Url, String> {
 /// What the member does next, from a `git-ns/account/link` response. The
 /// device code is shown to the member and nowhere else (the specification's
 /// *Data carried*): it is never logged.
-fn link_instructions(forge: &str, v: &Value) -> Result<String, String> {
+fn link_instructions(forge: &str, v: &Value) -> Result<OwnText, String> {
     let url = authorisation_url(v)?;
     let bin = shell_word(bin_name());
     let link_id = v.get("linkId").and_then(Value::as_str).unwrap_or_default();
-    let mut out = format!(
+    let mut out = own_text!(
         "Authorise the link on {}:\n  {}\n",
         terminal_safe(forge),
         terminal_safe(url.as_str())
     );
     if v.get("userCode").and_then(Value::as_str).is_some() {
-        out.push_str(&format!(
+        out.add(&own_text!(
             "and enter the code {BOLD}{}{RESET}\n",
             field(v, "/userCode")
         ));
     }
-    out.push_str(&format!(
+    out.add(&own_text!(
         "{DIM}The link lapses at {}. Follow it later with:\n  {bin} git link --status {}{RESET}",
         field(v, "/expiresAt"),
         shell_word(&terminal_safe(link_id))
@@ -903,12 +901,12 @@ fn finish_link(
 ) -> CliResult {
     let end = link_end(v, did, link_id);
     if json_mode {
-        writeln!(out, "{}", serde_json::to_string_pretty(v)?)?;
+        writeln!(out, "{}", OwnText::json(v)?)?;
     }
     match end {
         LinkEnd::Linked(line) => {
             if !json_mode {
-                writeln!(out, "{line}")?;
+                writeln!(out, "{}", vta_cli_common::render::finished_line(&line, 0))?;
             }
             Ok(())
         }
@@ -1125,14 +1123,18 @@ pub(crate) async fn ask_step_up(
 ) -> CliResult {
     let reason = terminal_safe(req["reason"].as_str().unwrap_or_default());
     let bound = terminal_safe(req["boundTo"].as_str().unwrap_or_default());
-    eprintln!(
+    vta_cli_common::tell_err!(
         "{BOLD}This needs a passkey gesture bound to this one request.{RESET}\n  \
-         {reason}\n  bound to: {bound}\nOpen this in a browser and confirm with \
+         {reason}\n  bound to: {bound}",
+        reason = shown(&reason)
+    );
+    eprintln!(
+        "Open this in a browser and confirm with \
          your passkey — a console passkey, or the step-up passkey a community \
          administrator invited you to enrol (no sign-in needed):\n  {}\nPaste the \
          answer code the page shows and press Enter; if the page says the gesture \
          is recorded, just press Enter (within five minutes).",
-        step_up_url(base, req)
+        terminal_safe(&step_up_url(base, req))
     );
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -1439,13 +1441,16 @@ async fn run_task(
                 }
                 println!(
                     "{BOLD}{}/{}{RESET} — {} ({})",
-                    v["namespace"]["forge"].as_str().unwrap_or_default(),
-                    v["namespace"]["owner"].as_str().unwrap_or_default(),
-                    v["namespace"]["state"].as_str().unwrap_or_default(),
-                    v["namespace"]["id"].as_str().unwrap_or_default(),
+                    shown(v["namespace"]["forge"].as_str().unwrap_or_default()),
+                    shown(v["namespace"]["owner"].as_str().unwrap_or_default()),
+                    shown(v["namespace"]["state"].as_str().unwrap_or_default()),
+                    shown(v["namespace"]["id"].as_str().unwrap_or_default())
                 );
                 if let Some(url) = v.pointer("/next/url").and_then(Value::as_str) {
-                    println!("Prove control of the owner on the forge to finish binding:\n  {url}");
+                    println!(
+                        "Prove control of the owner on the forge to finish binding:\n  {url}",
+                        url = shown(url)
+                    );
                 }
                 Ok(())
             }
@@ -1475,15 +1480,15 @@ async fn run_task(
                         "{BOLD}{}{RESET}  {}  {} {}  admins: {}  repos: {}{}",
                         terminal_safe(ns["resource"].as_str().unwrap_or_default()),
                         terminal_safe(ns["id"].as_str().unwrap_or_default()),
-                        ns["mode"].as_str().unwrap_or_default(),
-                        ns["state"].as_str().unwrap_or_default(),
+                        shown(ns["mode"].as_str().unwrap_or_default()),
+                        shown(ns["state"].as_str().unwrap_or_default()),
                         ns["admins"].as_array().map_or(0, Vec::len),
                         ns["repoCount"],
                         if ns["headless"] == true {
                             "  [HEADLESS: no admin]"
                         } else {
                             ""
-                        },
+                        }
                     );
                 }
                 Ok(())
@@ -1592,8 +1597,8 @@ async fn run_task(
             }
             println!(
                 "{BOLD}{}{RESET} — {}",
-                v["repo"]["resource"].as_str().unwrap_or_default(),
-                v["repo"]["state"].as_str().unwrap_or_default()
+                shown(v["repo"]["resource"].as_str().unwrap_or_default()),
+                shown(v["repo"]["state"].as_str().unwrap_or_default())
             );
             for (i, step) in v["manualSteps"]
                 .as_array()
@@ -1601,7 +1606,7 @@ async fn run_task(
                 .flatten()
                 .enumerate()
             {
-                println!("  {}. {}", i + 1, step.as_str().unwrap_or_default());
+                println!("  {}. {}", i + 1, shown(step.as_str().unwrap_or_default()));
             }
             Ok(())
         }
@@ -1639,9 +1644,9 @@ async fn run_task(
                 println!(
                     "{BOLD}{}{RESET}  {}  owners: {}  sync: {}",
                     terminal_safe(r["resource"].as_str().unwrap_or_default()),
-                    r["state"].as_str().unwrap_or_default(),
+                    shown(r["state"].as_str().unwrap_or_default()),
                     r["owners"].as_array().map_or(0, Vec::len),
-                    r["syncState"].as_str().unwrap_or_default(),
+                    shown(r["syncState"].as_str().unwrap_or_default())
                 );
             }
             Ok(())
@@ -1754,8 +1759,8 @@ async fn run_task(
                     terminal_safe(ns["forge"].as_str().unwrap_or_default()),
                     terminal_safe(ns["owner"].as_str().unwrap_or_default()),
                     terminal_safe(ns["id"].as_str().unwrap_or_default()),
-                    ns["mode"].as_str().unwrap_or_default(),
-                    ns["state"].as_str().unwrap_or_default(),
+                    shown(ns["mode"].as_str().unwrap_or_default()),
+                    shown(ns["state"].as_str().unwrap_or_default())
                 );
             }
             for r in &rights {
@@ -1812,7 +1817,8 @@ async fn run_task(
                  minutes; the link is for you alone — do not share it):\n  {}\n{DIM}It will \
                  answer only the step-ups this community asks of {did}, and always beside a \
                  document you sign here.{RESET}",
-                enrol_url(&target.base, &started)
+                enrol_url(&target.base, &started),
+                did = shown(&did)
             );
             Ok(())
         }
@@ -1927,9 +1933,9 @@ async fn run_task(
                     }
                     // With JSON output, stdout carries only the final answer.
                     if json_mode {
-                        eprintln!("{text}");
+                        eprint_own(&text);
                     } else {
-                        println!("{text}");
+                        print_own(&text);
                     }
                     if no_wait {
                         return Ok(());
@@ -2066,7 +2072,7 @@ async fn run_task(
                     if resp.repos.len() == 1 { "y" } else { "ies" }
                 );
                 for r in &resp.repos {
-                    println!("  {}", r.as_str());
+                    println!("  {}", shown(r.as_str()));
                 }
             }
             Ok(())

@@ -3,7 +3,7 @@
 use vtc_audit::AuditKey;
 use vti_common::error::AppError;
 use vti_common::pagination::{Cursor, Paginated, paginate};
-use vti_common::store::KeyspaceHandle;
+use vti_common::store::{Batch, BatchOutcome, KeyspaceHandle};
 
 use super::{Disposition, Member};
 
@@ -98,6 +98,61 @@ pub async fn edit_member(
         store_member(ks, &member).await?;
     }
     Ok(Some(member))
+}
+
+/// What [`move_member`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberMove {
+    Moved,
+    /// `old_did` has no member row: an entry of the access list alone. Any
+    /// personhood binding it holds has moved.
+    NoMember,
+    /// `new_did` already has a member row. Nothing was written.
+    TargetExists,
+}
+
+/// Move what `old_did`'s member has to `new_did` (a key rotation) as it is
+/// stored: the member row, and the member's personhood bindings
+/// ([`super::pseudonym`]). One conditional batch under [`edit_lock`]: an edit
+/// made meanwhile moves with the row, and a row or a binding deleted meanwhile
+/// does not come back.
+///
+/// The caller holds the admin set lock from before it moved the ACL entry until
+/// this is done, so that a departure finds both under one DID.
+pub(crate) async fn move_member(
+    ks: &KeyspaceHandle,
+    old_did: &str,
+    new_did: &str,
+) -> Result<MemberMove, AppError> {
+    let _guard = edit_lock().await;
+    let mut batch = Batch::new();
+    let stored = ks.get_raw(member_key(old_did)).await?;
+    let has_member = stored.is_some();
+    if let Some(raw) = stored {
+        let mut member = decode(&raw)?;
+        member.did = new_did.to_string();
+        batch
+            .require_unchanged(member_key(old_did), raw)
+            .require_absent(member_key(new_did))
+            .insert(member_key(new_did), &member)?
+            .remove(member_key(old_did));
+        super::moves::record(ks, &mut batch, old_did, new_did).await?;
+    }
+    let bindings = super::pseudonym::follow_into_batch(ks, &mut batch, old_did, new_did).await?;
+    if !has_member && bindings == 0 {
+        return Ok(MemberMove::NoMember);
+    }
+    match ks.apply_batch(batch).await? {
+        BatchOutcome::Applied if has_member => {
+            crate::admin_events::notify(crate::admin_events::Topic::Members);
+            Ok(MemberMove::Moved)
+        }
+        BatchOutcome::Applied => Ok(MemberMove::NoMember),
+        BatchOutcome::Refused { check: 1 } if has_member => Ok(MemberMove::TargetExists),
+        BatchOutcome::Refused { .. } => Err(AppError::Conflict(format!(
+            "the member record of {old_did} changed while it was being moved"
+        ))),
+    }
 }
 
 /// Delete a member by DID. Idempotent.

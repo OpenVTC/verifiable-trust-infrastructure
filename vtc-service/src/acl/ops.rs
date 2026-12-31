@@ -2166,6 +2166,14 @@ pub(crate) async fn swap_key(
             "{new} gained an ACL entry or a membership concurrently"
         )));
     }
+    if crate::directory::cards::entry_of(state.directory.ks(), new)
+        .await?
+        .is_some()
+    {
+        return Err(SwapError::SubjectAlreadyInUse(format!(
+            "{new} already has a directory entry in this community"
+        )));
+    }
     crate::acl::moves::check_target(&state.acl_ks, current, new).await?;
     // The look-up may have taken long: the time and the entry are read now.
     let now = now_epoch();
@@ -2226,29 +2234,24 @@ pub(crate) async fn swap_key(
     }
 
     // The membership row follows the entry, as a member's own rotation moves it.
-    if let Some(mut m) = get_member(&state.members_ks, current).await? {
-        m.did = new.to_string();
-        if !state
-            .members_ks
-            .swap(
-                format!("members:{current}").into_bytes(),
-                format!("members:{new}").into_bytes(),
-                &m,
-            )
-            .await?
-        {
-            tracing::warn!(
-                current,
-                new,
-                "the member row could not follow the rotated entry"
-            );
-        }
+    if crate::members::storage::move_member(&state.members_ks, current, new).await?
+        == crate::members::storage::MemberMove::TargetExists
+    {
+        tracing::warn!(
+            current,
+            new,
+            "the member row could not follow the rotated entry"
+        );
     }
+    // So does the directory card, keeping its entry identifier: the member's
+    // groups, and what those provision, name the card (VTI-DIR-122).
+    crate::directory::cards::rotate(state.directory.ks(), current, new).await?;
     // Held until here, so nobody is removed under one DID and kept under the other.
     drop(hold);
     let repointed = delegation::repoint(state, current, new).await?;
     // VTI-CLT-031: the previous key has no standing.
     let revoked = crate::routes::auth::revoke_sessions_for_did(&state.sessions_ks, current).await?;
+    crate::acl::moves::settle(&state.acl_ks, current, new).await?;
     info!(
         old = %current,
         new = %new,

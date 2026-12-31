@@ -181,6 +181,15 @@ pub(super) async fn move_entry(
 ) -> Result<MoveOutcome, AppError> {
     let moves = moves_of(acl, old_did).await?;
     require_interval(old_did, &moves, now)?;
+    // Between a replacement's record and the removal of the entry it replaces,
+    // both are there. The one replaced moves nowhere: its successor has the
+    // times of its moves already, and the same entry would go on twice.
+    let replaced = acl.get_raw(moved_to_key(old_did)).await?;
+    if at_the_end_of(acl, old_did).await?.is_some() {
+        return Err(AppError::Conflict(format!(
+            "{old_did}'s entry is being replaced by another already. Nothing was moved"
+        )));
+    }
     let trail = acl.get_raw(moved_to_key(&successor.did)).await?;
     let left = moved_away(acl, &successor.did).await?;
     if left.is_some_and(|entry| entry.did != old_did) {
@@ -191,6 +200,10 @@ pub(super) async fn move_entry(
             Some(raw) => batch.require_unchanged(moved_to_key(&successor.did), raw.clone()),
             None => batch.require_absent(moved_to_key(&successor.did)),
         };
+        match &replaced {
+            Some(raw) => batch.require_unchanged(moved_to_key(old_did), raw.clone()),
+            None => batch.require_absent(moved_to_key(old_did)),
+        };
         record(batch, old_did, &successor.did, &moves, now)
     })
     .await
@@ -199,7 +212,10 @@ pub(super) async fn move_entry(
 /// The entry that was under `did` and moved to another DID, as it stands now.
 /// `None` where `did` has an entry, or the one that left it is gone, also when
 /// the DID it had last was given a new entry since.
-async fn moved_away(acl: &KeyspaceHandle, did: &str) -> Result<Option<AclEntry>, AppError> {
+pub(super) async fn moved_away(
+    acl: &KeyspaceHandle,
+    did: &str,
+) -> Result<Option<AclEntry>, AppError> {
     match get_acl_entry(acl, did).await? {
         Some(_) => Ok(None),
         None => at_the_end_of(acl, did).await,
@@ -409,7 +425,13 @@ mod tests {
                 &self.acl,
                 &self.audit,
                 &self.keys,
-                &claims(&did(from), &["a", "b"]),
+                &AuthClaims {
+                    did: did(from),
+                    allowed_contexts: vec!["a".into(), "b".into()],
+                    // The move asks once more after the look-up, which needs a
+                    // dispatch: these stand on their own.
+                    ..super::super::internal_authority::claims_everywhere("internal:test")
+                },
                 &proof,
                 &self.resolver,
                 VTA,
@@ -788,6 +810,41 @@ mod tests {
         assert_eq!(f.times(3).await, None);
         delete_acl_entry(&f.acl, &did(1)).await.unwrap();
         assert_eq!(f.revoke_entry(1).await, now_is(1, 2));
+    }
+
+    #[tokio::test]
+    async fn an_entry_being_replaced_does_not_move() {
+        // The replacement is recorded and its entry written, the old one not
+        // removed yet: before the move begins, and while it writes.
+        for during in [false, true] {
+            let f = Fixture::new().await;
+            let acl = f.acl.clone();
+            let replacing = async move {
+                record_replacement(&acl, &did(1), &did(2), now_epoch())
+                    .await
+                    .unwrap();
+                let mut entry = get_acl_entry(&acl, &did(1)).await.unwrap().unwrap();
+                entry.did = did(2);
+                store_acl_entry(&acl, &entry).await.unwrap();
+            };
+            let moved = if during {
+                write_hook::BEFORE_WRITE
+                    .scope(f.before_write(replacing), f.swap(1, 3))
+                    .await
+            } else {
+                replacing.await;
+                f.swap(1, 3).await
+            };
+            assert!(
+                matches!(moved, Err(AppError::Conflict(_))),
+                "during {during}: {moved:?}"
+            );
+            assert!(f.entry(3).await.is_none());
+            // The successor goes on with the replacement counted.
+            delete_acl_entry(&f.acl, &did(1)).await.unwrap();
+            f.swap(2, 3).await.unwrap();
+            assert!(f.swap(3, 4).await.is_err());
+        }
     }
 
     /// Both rows are read from what an older version stored: nothing.

@@ -144,6 +144,7 @@ pub async fn issue_credential(
 
     let now = crate::clock::now();
     let entry = vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    crate::auth::standing::require_entry(auth, entry.as_ref())?;
     let now_secs = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

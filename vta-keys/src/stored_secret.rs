@@ -152,7 +152,8 @@ pub async fn store_imported(
 ///
 /// Its own id first, which is where it is unless an earlier version renamed the
 /// key: only then is every other secret of that origin read. One that is also
-/// the key of the record of its name is that record's, not this one's.
+/// the key of the record of its name is that record's, not this one's; so may
+/// be one whose name has a record that cannot be read.
 async fn find(
     imported_ks: &KeyspaceHandle,
     internal_ks: &KeyspaceHandle,
@@ -193,10 +194,11 @@ async fn find(
         if name == record.key_id || !ours(name, &blob) {
             continue;
         }
-        let of_that_name = keys_ks
-            .get::<KeyRecord>(store_key(name))
-            .await?
-            .is_some_and(|r| r.origin == record.origin && r.public_key == record.public_key);
+        let of_that_name = keys_ks.get_raw(store_key(name)).await?.is_some_and(|raw| {
+            serde_json::from_slice::<KeyRecord>(&raw).map_or(true, |r| {
+                r.origin == record.origin && r.public_key == record.public_key
+            })
+        });
         if !of_that_name {
             return Ok(Some((name.to_string(), blob.to_vec())));
         }

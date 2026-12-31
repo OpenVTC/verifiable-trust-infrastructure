@@ -81,6 +81,14 @@ pub async fn register_webvh_server(
     let did_resolver =
         did_resolver.ok_or_else(|| AppError::Internal("DID resolver not available".into()))?;
     validate_server_did(did_resolver, server_did).await?;
+    crate::auth::standing::recheck(auth).await?;
+    // The id may have been registered during the look-up; it is not pointed at
+    // another host, as above.
+    if webvh_store::get_server(webvh_ks, id).await?.is_some() {
+        return Err(AppError::Conflict(format!(
+            "webvh server {id} was registered meanwhile; read it before changing it"
+        )));
+    }
 
     let now = crate::clock::now();
     let record = WebvhServerRecord {
@@ -958,6 +966,8 @@ pub async fn retire_orphan_slot(
             return Ok(Err(RetireOrphanRefusal::AfterBackup(newer)));
         }
     }
+    // The host was read; what it says is acted on for a caller who still may.
+    crate::auth::standing::recheck(auth).await?;
     client
         .delete_did(&body.slot_id, domain.as_deref())
         .await

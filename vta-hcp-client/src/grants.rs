@@ -9,7 +9,7 @@
 //!   restart until it expires. Then the person connects again.
 //! - A **persistent** grant's record holds no token: the client's key renews
 //!   it ([`HcpClient::restore_grants`](crate::HcpClient::restore_grants) does,
-//!   and a renewal refused ends the handle).
+//!   and a renewal refused for good ends the handle).
 //! - The record is written before a grant is reported as granted. After a
 //!   restart each grant is read at the VTA (`hcp/grants/read-own`) before it is
 //!   served from; a revocation that arrived meanwhile ends the handle, and so

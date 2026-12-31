@@ -28,7 +28,7 @@ use ratatui::{
 
 pub use vta_sdk::display_name::{DisplayName, NameBook, NameSource, shorten_did};
 
-use crate::render::{DIM, RESET, YELLOW};
+use crate::render::{DIM, RESET, YELLOW, shown};
 
 /// Column heading for the name column. One constant so every table agrees.
 pub const NAME_HEADER: &str = "Name";
@@ -82,7 +82,7 @@ pub fn named_did_cell(book: &NameBook, did: &str) -> Cell<'static> {
 /// bytes as width and would wreck the alignment.
 #[must_use]
 pub fn name_or_did(book: &NameBook, did: &str) -> String {
-    book.name_of(did).unwrap_or_else(|| shorten_did(did))
+    shown(&book.name_of(did).unwrap_or_else(|| shorten_did(did)))
 }
 
 /// One-line rendering for prose, confirmations and progress messages:
@@ -92,16 +92,16 @@ pub fn name_or_did(book: &NameBook, did: &str) -> String {
 /// otherwise. Falls back to the shortened DID alone.
 #[must_use]
 pub fn inline(book: &NameBook, did: &str) -> String {
-    match book.name_of(did) {
+    match book.name_of(did).map(|n| shown(&n)) {
         Some(name) => {
-            let short = shorten_did(did);
+            let short = shown(&shorten_did(did));
             if book.get(did).is_some_and(DisplayName::is_trusted) {
                 format!("{name} {DIM}({short}){RESET}")
             } else {
                 format!("{YELLOW}{name}{RESET} {DIM}({short}){RESET}")
             }
         }
-        None => shorten_did(did),
+        None => shown(&shorten_did(did)),
     }
 }
 

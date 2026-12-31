@@ -21,6 +21,7 @@ use super::TrustTaskOutcome;
 use super::helpers::{app_error_to_reject, parse_payload, reject_with, success_response};
 use crate::acl::get_acl_entry;
 use crate::auth::AuthClaims;
+use crate::operations::key_authority::{self, Needs};
 use crate::policy::consent;
 use crate::server::AppState;
 
@@ -103,7 +104,13 @@ async fn compute_delegated_contexts(
     let Some(ctx) = pending.subject_context.as_deref() else {
         return Vec::new();
     };
-    if count_conferrers(state, &pending.approvals, ctx, now).await >= pending.min_approvals {
+    let others: Vec<String> = pending
+        .approvals
+        .iter()
+        .filter(|a| **a != pending.requester_did)
+        .cloned()
+        .collect();
+    if count_conferrers(state, &others, ctx, now).await >= pending.min_approvals {
         vec![ctx.to_string()]
     } else {
         Vec::new()
@@ -136,25 +143,52 @@ async fn count_conferrers(state: &AppState, approvers: &[String], ctx: &str, now
 /// [`compute_delegated_contexts`] attenuates at grant time, but the grant is
 /// consumed minutes later: an approver whose admin or approve authority over
 /// the context was removed in between must not still widen the requester's
-/// authority. Each context is re-counted against live ACL state, over the
-/// approvers still valid for the current policy, and kept only if at least
-/// `min_approvals` of them can still confer it. A context dropped here is not a
-/// refusal of the task: execution then runs on the requester's own authority,
-/// which is what fails it.
+/// authority. Each context is judged again against live ACL state, over the
+/// approvers still valid for the current policy, and against what the change
+/// `needs` as it is planned now ([`count_able_to_confer`]). A context dropped
+/// here is not a refusal of the task: execution then runs on the requester's own
+/// authority, which is what fails it.
 pub(super) async fn reconfirm_delegated_contexts(
     state: &AppState,
+    requester: &AuthClaims,
     approvers: &[String],
     delegated: Vec<String>,
+    needs: Needs,
     min_approvals: u32,
-    now: u64,
 ) -> Vec<String> {
     let mut kept = Vec::with_capacity(delegated.len());
     for ctx in delegated {
-        if count_conferrers(state, approvers, &ctx, now).await >= min_approvals.max(1) {
+        if count_able_to_confer(state, requester, approvers, &ctx, needs).await
+            >= min_approvals.max(1)
+        {
             kept.push(ctx);
         }
     }
     kept
+}
+
+/// How many of `approvers` may confer on `requester` what a change `needs` over
+/// `ctx`, now ([`key_authority::may_confer`]). One whose entry is missing or
+/// cannot be read does not count.
+pub(super) async fn count_able_to_confer(
+    state: &AppState,
+    requester: &AuthClaims,
+    approvers: &[String],
+    ctx: &str,
+    needs: Needs,
+) -> u32 {
+    let mut able = 0u32;
+    for approver in approvers {
+        if let Ok(Some(entry)) = get_acl_entry(&state.acl_ks, approver).await
+            && matches!(
+                key_authority::may_confer(state, requester, &entry, ctx, needs).await,
+                Ok(true)
+            )
+        {
+            able += 1;
+        }
+    }
+    able
 }
 
 /// The pending was read but is gone by the time the decision is recorded — it
