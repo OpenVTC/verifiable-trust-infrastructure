@@ -2092,11 +2092,15 @@ pub async fn run(
             info!("server shut down");
             return Ok(());
         }
+        // Whatever became of a staged restore, only a boot applies or discards it.
+        if crate::restore::stage_is_there(&store).await {
+            crate::restore::request_reboot();
+        }
         if crate::restore::reboot_requested() {
-            // A committed restore: a soft restart would keep this process's
+            // A staged restore: a soft restart would keep this process's
             // storage key, which the restore may have changed. Return, and let
             // the binary boot again from the top (`restore::reexec`).
-            info!("server stopped for a reboot to apply a committed restore");
+            info!("server stopped for a reboot to settle a staged restore");
             return Ok(());
         }
 

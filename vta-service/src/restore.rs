@@ -170,6 +170,23 @@ pub fn reboot_requested() -> bool {
     REBOOT_REQUESTED.load(Ordering::SeqCst)
 }
 
+/// Whether a restore is staged, committed or not. One whose import failed keeps
+/// other imports out until a boot applies or discards it, so a restart that finds
+/// one has to be a boot.
+pub(crate) async fn stage_is_there(store: &Store) -> bool {
+    let header = async {
+        let bootstrap = store.keyspace(crate::keyspaces::BOOTSTRAP)?;
+        vta_support::restore_stage::read_stage_header(&bootstrap).await
+    };
+    match header.await {
+        Ok(stage) => stage.is_some(),
+        Err(e) => {
+            tracing::warn!(error = %e, "whether a restore is staged could not be read");
+            false
+        }
+    }
+}
+
 /// Replace this process with a fresh copy of itself, same arguments and
 /// environment. A fresh process is the point: every piece of state derived from
 /// the old seed — keyspace handles, the integrity sealer, caches — goes with
@@ -479,6 +496,29 @@ pub async fn build_anchor_counter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A restart sees a staged restore, whichever way its import ended.
+    #[tokio::test]
+    async fn a_staged_restore_is_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap();
+        assert!(!stage_is_there(&store).await);
+        let header = vta_support::restore_stage::StageHeader {
+            restore_id: "of-a-failed-import".into(),
+            chunks: 1,
+            nonce: String::new(),
+        };
+        let row = serde_json::to_vec(&header).unwrap();
+        let bootstrap = store.keyspace(crate::keyspaces::BOOTSTRAP).unwrap();
+        bootstrap
+            .insert_raw(vta_support::restore_stage::STAGE_HEADER_KEY, row)
+            .await
+            .unwrap();
+        assert!(stage_is_there(&store).await);
+    }
 
     #[test]
     fn the_environment_follows_the_storage_key_and_the_enclave() {
