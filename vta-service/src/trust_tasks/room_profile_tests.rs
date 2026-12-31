@@ -30,8 +30,13 @@ struct Host {
     doc: Value,
     /// The type of every document the host received, in order.
     seen: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Whose entry is removed, once, as the host is asked for a task named like this.
+    ends: Ends,
     _dir: tempfile::TempDir,
 }
+
+type Ends =
+    Arc<std::sync::Mutex<Option<(&'static str, vti_common::store::KeyspaceHandle, String)>>>;
 
 impl Host {
     /// How many documents of `task` the host received.
@@ -84,6 +89,8 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
     let secret = party.secret_multibase.clone();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = seen.clone();
+    let ends = Ends::default();
+    let removes = ends.clone();
     let app = axum::Router::new().route(
         "/trust-tasks",
         axum::routing::post(move |body: axum::body::Bytes| {
@@ -91,10 +98,23 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
             let host_did = host_did.clone();
             let secret = secret.clone();
             let log = log.clone();
+            let removes = removes.clone();
             async move {
                 let received: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let task = received["type"].as_str().unwrap_or_default().to_string();
                 log.lock().unwrap().push(task.clone());
+                let now = {
+                    let mut ends = removes.lock().unwrap();
+                    let due = ends
+                        .as_ref()
+                        .is_some_and(|(named, ..)| task.contains(named));
+                    if due { ends.take() } else { None }
+                };
+                if let Some((_, acl_ks, did)) = now {
+                    vti_common::acl::delete_acl_entry(&acl_ks, &did)
+                        .await
+                        .unwrap();
+                }
                 if refused.contains(&task.as_str()) {
                     let doc: TrustTask<Value> = serde_json::from_value(received).unwrap();
                     let refused = doc.reject_with(
@@ -191,6 +211,7 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
         state,
         doc,
         seen,
+        ends,
         _dir: dir,
     }
 }
@@ -2656,4 +2677,92 @@ async fn an_admin_client_still_writes_as_its_persona() {
     let auth = entry_for(&s.owner, &client.did, Role::Admin, None).await;
     let out = write_as(&s, &auth, Some(&community)).await;
     assert_eq!(out["payload"]["outcome"], "written", "{out}");
+}
+
+/// What a room's host answers is handed back only to a caller whose access is as it was
+/// once the last answer is in: a record alone or among others, also one that needed the
+/// member brought up to date first, and the room's profile.
+#[tokio::test]
+async fn a_rooms_records_and_profile_are_read_only_by_a_caller_who_still_stands() {
+    use super::super::room_group as rooms;
+    use crate::auth::standing::{ClaimsSource, with_dispatch};
+    use vti_common::acl::{AclEntry, store_acl_entry};
+    for ends in [false, true] {
+        for what in ["record", "records", "commits", "profile"] {
+            let s = sealed_room().await;
+            let a = admit(&s, &["read", "write"]).await;
+            write_profile(
+                &s.owner,
+                &s.room.did,
+                &s.host,
+                json!({ "name": "Allotments" }),
+            )
+            .await;
+            if what == "commits" {
+                // The member misses this one's commit, and fetches it to open what follows.
+                admit_at(&s, SECOND_MEMBER_KEY_PATH, &["read"]).await;
+            }
+            owner_writes(&s, "rec-1", "first").await;
+
+            let caller = Party::new().did;
+            store_acl_entry(
+                &a.state.acl_ks,
+                &AclEntry::new(&caller, Role::Admin, "test"),
+            )
+            .await
+            .unwrap();
+            let auth = crate::messaging::auth::auth_from_did(
+                &caller,
+                &a.state.acl_ks,
+                &a.state.sessions_ks,
+            )
+            .await
+            .unwrap();
+            let at = match what {
+                "commits" => "rooms/epoch/commits/",
+                _ => "rooms/records/get/",
+            };
+            if ends {
+                *s.host.ends.lock().unwrap() = Some((at, a.state.acl_ks.clone(), caller));
+            }
+            let mut about = json!({ "roomId": s.room.did, "host": s.host.did });
+            let ask = async {
+                match what {
+                    "records" => {
+                        about["keys"] = json!(["rec-1"]);
+                        let doc = request(READ_0_2, about);
+                        super::super::room_read::handle_read_v0_2(&a.state, &auth, doc).await
+                    }
+                    "profile" => handle_read(&a.state, &auth, request(READ, about)).await,
+                    _ => {
+                        about["key"] = json!("rec-1");
+                        let doc = request(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_0_1, about);
+                        rooms::handle_read(&a.state, &auth, doc).await
+                    }
+                }
+            };
+            let out = with_dispatch(&a.state, ClaimsSource::Sender, &auth, Vec::new(), ask).await;
+            let out = body(out);
+            assert!(
+                s.host.ends.lock().unwrap().is_none(),
+                "{what}: the host was asked"
+            );
+            assert_eq!(
+                out["payload"]["code"] == "permissionDenied",
+                ends,
+                "{what}: {out}"
+            );
+            if ends {
+                continue;
+            }
+            match what {
+                "profile" => assert_eq!(out["payload"]["profile"]["name"], "Allotments", "{out}"),
+                "records" => {
+                    let plaintext = &out["payload"]["results"][0]["plaintext"];
+                    assert_eq!(decoded(plaintext), "first", "{out}");
+                }
+                _ => assert_eq!(plaintext_of(&out), "first", "{what}"),
+            }
+        }
+    }
 }

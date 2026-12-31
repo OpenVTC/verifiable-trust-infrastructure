@@ -8,6 +8,9 @@
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
+use vti_common::own_text;
+use vti_common::terminal::{OwnText, print_own};
+
 use crate::cli_store::{BREAK_GLASS_ACTOR, BREAK_GLASS_CHANNEL, CliStore};
 use crate::config::AppConfig;
 use crate::operations::room_groups::{self, Member, StrandingFloor};
@@ -17,34 +20,37 @@ type CliResult = Result<(), Box<dyn std::error::Error>>;
 /// The audit action of a repair: `pending` before it, then what became of it.
 const REPAIRED_ACTION: &str = "rooms.keys.floorRepaired";
 
-fn describe(f: &StrandingFloor) -> String {
+fn describe(f: &StrandingFloor) -> OwnText {
     let more = match f.removed_at {
-        Some(epoch) if f.may_be_the_rooms() => format!(
+        Some(epoch) if f.may_be_the_rooms() => own_text!(
             "\n  removed: at epoch {epoch}; the floor may be the room administrator's and is not \
              repaired"
         ),
-        Some(epoch) => format!(
+        Some(epoch) => own_text!(
             "\n  removed: at epoch {epoch}; no room reaches such a floor, but that of a removed \
              member is not repaired"
         ),
-        None if f.may_be_behind() => format!(
+        None if f.may_be_behind() => own_text!(
             "\n  The member may only be behind its room. Catch up first, with the VTA running, \
              and look again:\n    pnm rooms keys commit --room {} --host <host URL> \
              --host-did <host DID>\n  If the host refuses it under its right DID, the member may have been removed: ask the room's administrator before a \
              repair.",
             f.member.room_id().escape_debug()
         ),
-        None => "\n  No room reaches such a floor. If the member may have been removed from the \
-                 room, ask the room's administrator before a repair."
-            .to_string(),
+        None => own_text!(
+            "\n  No room reaches such a floor. If the member may have been removed from the \
+             room, ask the room's administrator before a repair."
+        ),
     };
-    format!(
-        "room:    {}\n  member:  {}\n  floor:   {}\n  epoch:   {} (the member's group){more}",
+    let mut out = own_text!(
+        "room:    {}\n  member:  {}\n  floor:   {}\n  epoch:   {} (the member's group)",
         f.member.room_id().escape_debug(),
         f.member.persona().escape_debug(),
         f.floor,
         f.epoch
-    )
+    );
+    out.add(&more);
+    out
 }
 
 /// `vta room-floors list`.
@@ -54,7 +60,7 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
     let groups = cs.keyspace(crate::keyspaces::ROOM_GROUPS)?;
     let (found, unread) = room_groups::stranding_floors(&groups).await?;
     for f in &found {
-        println!("{}", describe(f));
+        print_own(&describe(f));
     }
     if found.is_empty() {
         println!("No member's epoch floor is above the epoch its group is at.");
@@ -73,7 +79,7 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
     Ok(())
 }
 
-fn warning(found: &StrandingFloor, to: u32) -> String {
+fn warning(found: &StrandingFloor, to: u32) -> OwnText {
     let forgets = if to == 0 {
         "This VTA forgets the floor. If the room's administrator did prune the room, the VTA \
          does not know it until it hears so from the host again, and until then it keeps and \
@@ -93,10 +99,21 @@ fn warning(found: &StrandingFloor, to: u32) -> String {
         "If the member may have been removed from the room, ask the room's administrator first: \
          this VTA does not know of a removal it has not heard of."
     };
-    format!(
+    own_text!(
         "Warning: a floor is what makes this VTA forget old room keys, and lowering it gives that \
          up.\n- {forgets}\n- The key links the floor discarded are not restored: only a host that \
          still has them can serve them. Earlier memberships it discarded are lost for good.\n- {whose}"
+    )
+}
+
+/// What to do once the floor is lowered.
+fn done(found: &StrandingFloor) -> OwnText {
+    own_text!(
+        "\nDone. The member reads from epoch {} on. Start the VTA, then fetch the older key \
+         links, and the room's own floor if it has one, from the room's host:\n  \
+         pnm rooms keys backfill --room {} --host-did <host DID>",
+        found.epoch,
+        found.member.room_id().escape_debug()
     )
 }
 
@@ -161,7 +178,9 @@ pub async fn run_repair(
     let cs = CliStore::open(&config).await?;
     let groups = cs.keyspace(crate::keyspaces::ROOM_GROUPS)?;
     let found = room_groups::check_floor_repair(&groups, &member, to).await?;
-    println!("{}\n\n{}", describe(&found), warning(&found, to));
+    print_own(&describe(&found));
+    println!();
+    print_own(&warning(&found, to));
     if !yes {
         if !std::io::stdin().is_terminal() {
             return Err("nothing was changed: no terminal to ask at; add --yes".into());
@@ -175,13 +194,7 @@ pub async fn run_repair(
     }
 
     repair(&cs, &found, to, &reason).await?;
-    println!(
-        "\nDone. The member reads from epoch {} on. Start the VTA, then fetch the older key \
-         links, and the room's own floor if it has one, from the room's host:\n  \
-         pnm rooms keys backfill --room {} --host-did <host DID>",
-        found.epoch,
-        member.room_id().escape_debug()
-    );
+    print_own(&done(&found));
     Ok(())
 }
 
@@ -219,6 +232,40 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// On a terminal every line is ours, so none has the mark of a value's further line, and the
+    /// commands can be copied. A line break in a DID starts no line.
+    #[test]
+    fn what_is_printed_has_no_marked_line() {
+        let floor = |member, floor, removed_at| StrandingFloor {
+            member,
+            floor,
+            epoch: 3,
+            removed_at,
+        };
+        let alice = || Member::new(ROOM, ALICE).unwrap();
+        let behind = floor(alice(), 5, None);
+        assert!(behind.may_be_behind());
+        for text in [describe(&behind), done(&behind)] {
+            vti_common::terminal::commands_can_be_copied(&text.to_print(true));
+        }
+        for found in [
+            behind,
+            floor(alice(), u32::MAX, None),
+            floor(alice(), 5, Some(3)),
+            floor(alice(), u32::MAX, Some(3)),
+        ] {
+            for text in [
+                describe(&found),
+                warning(&found, 0),
+                warning(&found, 4),
+                done(&found),
+            ] {
+                let text = text.to_print(true);
+                assert!(!text.contains("  | "), "{text}");
+            }
+        }
     }
 
     /// A stop after the repair was announced and before the floor was written: the attempt is

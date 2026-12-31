@@ -1,3 +1,4 @@
+use vta_cli_common::render::shown;
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::session::{SessionStore, TokenStatus};
 
@@ -39,10 +40,10 @@ pub async fn login(
     let result = store().login(credential, base_url, keyring_key).await?;
 
     println!("Credential imported:");
-    println!("  Client DID: {}", result.client_did);
+    println!("  Client DID: {}", shown(&result.client_did));
     println!(
         "  VTA DID:    {}",
-        result.vta_did.as_deref().unwrap_or("(unset)")
+        shown(result.vta_did.as_deref().unwrap_or("(unset)"))
     );
     println!("\nAuthentication successful.");
     Ok(())
@@ -81,10 +82,10 @@ pub fn loaded_session(keyring_key: &str) -> Option<SessionInfo> {
 pub fn status(keyring_key: &str) {
     match store().session_status(keyring_key) {
         Some(status) => {
-            println!("Client DID: {}", status.client_did);
+            println!("Client DID: {}", shown(&status.client_did));
             println!(
                 "VTA DID:    {}",
-                status.vta_did.as_deref().unwrap_or("(pending setup)")
+                shown(status.vta_did.as_deref().unwrap_or("(pending setup)"))
             );
             match status.token_status {
                 TokenStatus::Valid { expires_in_secs } => {

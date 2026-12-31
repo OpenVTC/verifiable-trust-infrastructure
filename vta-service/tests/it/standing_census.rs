@@ -8,6 +8,11 @@
 //! line out breaks no other test, so the places that have it are counted here,
 //! and so are the ways round it.
 //!
+//! What a task that only reads answers is asked about once more in one place, the
+//! dispatcher (`answer_for`), whatever its handler waited for. The listing below
+//! holds those handlers to asking too, for work that is not dispatched as such a
+//! task, and because an answer can be written down before it leaves.
+//!
 //! # When it fails
 //!
 //! - A count went **down**: a step lost its check. Put it back, or say in the
@@ -37,6 +42,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const ASKS: &str = "standing::recheck(";
+/// As [`ASKS`], in `vta-hcp`, which asks this crate, and about the grant as well.
+const ASKS_HCP: &str = "check::recheck(";
 
 /// `(what is named, the file under src, how often, why)`.
 const PLACES: &[(&str, &str, usize, &str)] = &[
@@ -123,8 +130,8 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS,
         "operations/witness.rs",
-        1,
-        "the witness was looked up; the session is signed",
+        4,
+        "the witness was looked up; a step is signed, or its credential stored",
     ),
     (
         ASKS,
@@ -171,8 +178,8 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS,
         "trust_tasks/room_group.rs",
-        1,
-        "an invitation's issuers were looked up; the room is joined",
+        5,
+        "an invitation's issuers were looked up, or the host answered; the room is joined, or the answer used",
     ),
     (
         ASKS,
@@ -215,6 +222,24 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "trust_tasks/room_owner_revoke.rs",
         1,
         "the room's list was read; the next is signed",
+    ),
+    (
+        ASKS,
+        "trust_tasks/room_profile.rs",
+        1,
+        "the host answered; the profile is handed back",
+    ),
+    (
+        ASKS,
+        "operations/calendar.rs",
+        1,
+        "the issuer was looked up; the receipt is kept",
+    ),
+    (
+        ASKS,
+        "operations/invited_events.rs",
+        1,
+        "the host answered; its answer is kept or handed back",
     ),
     // The seam that asks only when told for whom.
     (
@@ -272,6 +297,60 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         1,
         "a rotation, finished if the connection ends",
     ),
+    (
+        ASKS,
+        "trust_tasks/room_catch_up.rs",
+        1,
+        "the room's authorities were looked up; its floor and links are stored",
+    ),
+    (
+        ASKS,
+        "trust_tasks/room_read.rs",
+        2,
+        "the host answered, and a member was brought up to date; the records are handed back",
+    ),
+    (
+        ASKS,
+        "trust_tasks/hcp.rs",
+        1,
+        "who vouches for an entry was asked; it is recorded and stored",
+    ),
+    (
+        ASKS,
+        "trust_tasks/calendar_agenda.rs",
+        2,
+        "the community answered; a seat is asked for, or an item removed",
+    ),
+    (
+        ASKS,
+        "trust_tasks/notifications.rs",
+        1,
+        "who signed the notification was looked up; it is kept",
+    ),
+    (
+        ASKS,
+        "operations/findtime.rs",
+        1,
+        "the host was looked up; an answer is signed, recorded and sent",
+    ),
+    (
+        ASKS_HCP,
+        "vta-hcp/entries.rs",
+        1,
+        "who vouches for the entry was asked; it is recorded and stored",
+    ),
+    (
+        ASKS_HCP,
+        "vta-hcp/entry_ops.rs",
+        2,
+        "who vouches for the entry was asked; it is recorded and revised",
+    ),
+    (
+        ASKS_HCP,
+        "vta-hcp/import.rs",
+        1,
+        "who vouches for the entries was asked; they are recorded and stored",
+    ),
 ];
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -285,25 +364,40 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The sources of this crate and of `vta-hcp`, without the tests: the file, named
+/// under its `src`, and its text.
+fn sources() -> Vec<(String, String)> {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = Vec::new();
+    for (src, prefix) in [
+        (here.join("src"), ""),
+        (here.join("../vta-hcp/src"), "vta-hcp/"),
+    ] {
+        let mut paths = Vec::new();
+        walk(&src, &mut paths);
+        assert!(paths.len() > 15, "the scan found the sources");
+        for path in paths {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if name.ends_with("_tests.rs") || name == "tests.rs" || name == "test_support.rs" {
+                continue;
+            }
+            let rel = path.strip_prefix(&src).unwrap().to_string_lossy();
+            out.push((
+                format!("{prefix}{}", rel.replace('\\', "/")),
+                std::fs::read_to_string(&path).unwrap(),
+            ));
+        }
+    }
+    out
+}
+
 #[test]
 fn a_caller_is_asked_about_again_where_listed() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    walk(&src, &mut files);
-    assert!(files.len() > 100, "the scan found the sources");
+    let files = sources();
     let needles: std::collections::BTreeSet<_> = PLACES.iter().map(|p| p.0).collect();
     let mut found: BTreeMap<(&str, String), usize> = BTreeMap::new();
-    for file in files {
-        let name = file.file_name().unwrap().to_string_lossy().to_string();
-        if name.ends_with("_tests.rs") || name == "tests.rs" || name == "test_support.rs" {
-            continue;
-        }
-        let rel = file
-            .strip_prefix(&src)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let text = production_part(&std::fs::read_to_string(&file).unwrap());
+    for (rel, text) in files {
+        let text = production_part(&text);
         for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
             for needle in &needles {
                 if line.contains(needle) {
@@ -355,12 +449,30 @@ const WAITS: &[&str] = &[
     // Who signed a document that asks for more than its caller's word.
     "verify_trust_task_proof(",
     "verify_approval_proof(",
+    "verify_proof_set(",
+    "verify_trust_task_issuer(",
+    "verify_trust_task_proof_value(",
     // Who a secret is sealed to.
     "authcrypt_to_holder(",
+    // Another party's answer to a request sent as an identifier.
+    "send_as_and_wait(",
     // A room's host.
+    "send_room_task_typed(",
+    "send_signed_room_task_typed(",
     "carry_before_advance(",
     ".fetch_list(",
     ".tier(",
+    // A document sent as this node or one of its identifiers, and its answer.
+    ".send(",
+    // Who signed what is kept for another.
+    "verify_delivery(",
+    // Who vouches for a credential, and who serves its status.
+    ".resolve_vm_for_purpose(",
+    "status.fetch(",
+    // A community asked for its calendar.
+    "ag::ask(",
+    "ag::ask_for(",
+    "ag::anonymous_event(",
 ];
 
 /// Sources in which no request has a caller to ask about.
@@ -550,6 +662,12 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/did_webvh/key_role_append.rs",
+        "apply_for",
+        Nothing,
+        "an entry sent for publication already, recorded as its host has it",
+    ),
+    (
+        "operations/did_webvh/key_role_append.rs",
         "host_client",
         CallerAsks,
         "the host's document",
@@ -585,6 +703,12 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
         "a read; the append asks before it commits",
     ),
     (
+        "operations/did_webvh/key_role_reconcile.rs",
+        "settle",
+        Nothing,
+        "the node's own pass finishes a change that was sent already",
+    ),
+    (
         "operations/did_webvh/key_roles.rs",
         "preview",
         Nothing,
@@ -610,9 +734,33 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/did_webvh/own_raise.rs",
+        "host_serves_log",
+        CallerAsks,
+        "a public log",
+    ),
+    (
+        "operations/did_webvh/own_raise.rs",
         "public_log",
+        CallerAsks,
+        "a public log",
+    ),
+    (
+        "operations/did_webvh/own_raise.rs",
+        "read_host_log",
+        CallerAsks,
+        "a public log",
+    ),
+    (
+        "operations/did_webvh/own_raise.rs",
+        "settle",
         Nothing,
-        "the node's own log, read for its own upgrade",
+        "the node's own upgrade, finished as its host has it",
+    ),
+    (
+        "operations/did_webvh/own_raise.rs",
+        "settle_withdrawn",
+        Nothing,
+        "the node's own upgrade, finished as its host has it",
     ),
     (
         "operations/did_webvh/servers.rs",
@@ -803,8 +951,8 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     (
         "trust_tasks/room_group.rs",
         "compare_anchor",
-        Nothing,
-        "a read; joining a room asks",
+        CallerAsks,
+        "the room's log",
     ),
     (
         "trust_tasks/room_owner_group.rs",
@@ -920,6 +1068,396 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
         Nothing,
         "a read; the update asks before it commits",
     ),
+    (
+        "operations/pcs_voter.rs",
+        "proven_issuer",
+        Nothing,
+        "evidence about a cast that is made already",
+    ),
+    (
+        "operations/pcs_trustee.rs",
+        "authorized",
+        CallerAsks,
+        "the community's document",
+    ),
+    (
+        "operations/room_host.rs",
+        "send_room_task",
+        Nothing,
+        "asks before it sends; no caller in this crate",
+    ),
+    (
+        "operations/room_host.rs",
+        "send_room_task_typed",
+        Nothing,
+        "asks before it sends; each of its callers is listed",
+    ),
+    (
+        "operations/room_profile.rs",
+        "check_statement",
+        Nothing,
+        "part of a profile's reading, which asks before it answers",
+    ),
+    (
+        "operations/witness.rs",
+        "verify_answer",
+        CallerAsks,
+        "the witness's document",
+    ),
+    (
+        "operations/witness.rs",
+        "verify_outcome",
+        CallerAsks,
+        "the document of who issued the credential",
+    ),
+    (
+        "trust_tasks/mod.rs",
+        "verified_issuer",
+        Nothing,
+        "who sent the request; its claims are read after it",
+    ),
+    (
+        "trust_tasks/room_key_watch.rs",
+        "send_watch",
+        Nothing,
+        "a watch the host has armed; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner.rs",
+        "register_at",
+        Nothing,
+        "a room the host has made; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "send",
+        Nothing,
+        "the owner's act, done at the host; what follows records it",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "send",
+        Nothing,
+        "a reading asks before it answers; a writing is done at the host",
+    ),
+    (
+        "operations/pcs_trustee.rs",
+        "crowd_reached",
+        CallerAsks,
+        "the ballot box's document",
+    ),
+    (
+        "operations/calendar.rs",
+        "read_hosts",
+        Nothing,
+        "the hosts' answers, kept for the node's own calendar",
+    ),
+    (
+        "trust_tasks/auth.rs",
+        "dispatch_authenticate",
+        Nothing,
+        "a sign-in reads the entry after it",
+    ),
+    (
+        "trust_tasks/hcp_fetch.rs",
+        "proven_by",
+        CallerAsks,
+        "the site's document",
+    ),
+    (
+        "trust_tasks/received.rs",
+        "pq_protected",
+        Nothing,
+        "how the request itself is signed; the change it gates asks",
+    ),
+    (
+        "trust_tasks/room_group.rs",
+        "verify_floor_authority",
+        CallerAsks,
+        "the documents of a room's authorities",
+    ),
+    (
+        "operations/witness.rs",
+        "accepted_again",
+        CallerAsks,
+        "the witness's document",
+    ),
+    (
+        "trust_tasks/hcp_fetch.rs",
+        "verify_answer",
+        CallerAsks,
+        "the site's document",
+    ),
+    (
+        "trust_tasks/hcp_fetch.rs",
+        "verify_fetched",
+        CallerAsks,
+        "the site's document",
+    ),
+    (
+        "didcomm_bridge.rs",
+        "send_guaranteed",
+        Nothing,
+        "a notice queued for a device",
+    ),
+    (
+        "operations/room_host.rs",
+        "send_signed_room_task_typed",
+        CallerAsks,
+        "a room host's answer",
+    ),
+    (
+        "trust_tasks/collection.rs",
+        "take_delivery",
+        Nothing,
+        "the sender's own delivery, proven by its signature; no entry stands behind it",
+    ),
+    (
+        "trust_tasks/notifications.rs",
+        "handle_delivery",
+        Nothing,
+        "the sender's own delivery, proven by its signature; no entry stands behind it",
+    ),
+    (
+        "trust_tasks/pending_replies.rs",
+        "complete",
+        Nothing,
+        "hands an answer to who waits for it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "advance",
+        Nothing,
+        "the owner's act, done at the host; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "deliver_list",
+        Nothing,
+        "the owner's act, done at the host; what follows records it",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "epoch",
+        Nothing,
+        "the room's epoch at its host, to settle a change its owner began",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "fetch_list",
+        CallerAsks,
+        "a room host's answer",
+    ),
+    (
+        "trust_tasks/room_owner_group.rs",
+        "tier",
+        CallerAsks,
+        "a room host's answer",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "clear",
+        Nothing,
+        "a writing, done at the host",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "fetch",
+        Nothing,
+        "a reading asks before it answers; a writing asks before each document it sends",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "head_version",
+        Nothing,
+        "part of a writing, which asks before each document it sends",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "sealed",
+        Nothing,
+        "a reading asks before it answers; a writing asks before each document it sends",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "write",
+        Nothing,
+        "a writing, done at the host",
+    ),
+    (
+        "trust_tasks/room_read.rs",
+        "fetch",
+        Nothing,
+        "part of a reading, which asks before it answers",
+    ),
+    (
+        "operations/agenda.rs",
+        "ask_for",
+        Nothing,
+        "each of its callers is held to asking (`ag::ask(`, `ag::ask_for(`)",
+    ),
+    (
+        "operations/calendar.rs",
+        "read_actions",
+        Nothing,
+        "the node's own reading of a community",
+    ),
+    (
+        "operations/calendar.rs",
+        "read_community",
+        Nothing,
+        "the node's own reading of a community",
+    ),
+    (
+        "operations/calendar.rs",
+        "send_busy",
+        Nothing,
+        "the node's own pass",
+    ),
+    (
+        "operations/own_identity.rs",
+        "serve_gated_sdk_resolver",
+        Nothing,
+        "a channel within the node",
+    ),
+    (
+        "operations/poll_answering.rs",
+        "ask",
+        Nothing,
+        "the node's own pass, on what its principal set",
+    ),
+    (
+        "trust_tasks/calendar_agenda.rs",
+        "handle_agenda_add",
+        Nothing,
+        "asks before the seat is reserved; what follows records it",
+    ),
+    (
+        "trust_tasks/hcp_fetch.rs",
+        "ask_site",
+        CallerAsks,
+        "the site's answer",
+    ),
+    (
+        "webvh_host.rs",
+        "send_via",
+        Nothing,
+        "the client asks (`asking_for`)",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "verification",
+        CallerAsks,
+        "what a record is compared with, the room's log among it",
+    ),
+    (
+        "trust_tasks/room_read.rs",
+        "checked",
+        CallerAsks,
+        "what a record is compared with, the room's log among it",
+    ),
+    (
+        "trust_tasks/room_group.rs",
+        "verified_floor",
+        CallerAsks,
+        "the documents of a room's authorities",
+    ),
+    (
+        "trust_tasks/room_profile.rs",
+        "resolve",
+        Nothing,
+        "a reading asks after it; a writing asks before each document it sends",
+    ),
+    (
+        "trust_tasks/room_read.rs",
+        "first_pass",
+        CallerAsks,
+        "a record, and what it is compared with",
+    ),
+    (
+        "trust_tasks/room_read.rs",
+        "read_all",
+        CallerAsks,
+        "records, and what they are compared with",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "list",
+        Nothing,
+        "a status list, counted against its write's bound",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "verify_proof_within",
+        CallerAsks,
+        "an issuer's document",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "credential_state_within",
+        CallerAsks,
+        "a status list",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "check_status",
+        CallerAsks,
+        "a status list",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "credential_state",
+        CallerAsks,
+        "a status list",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "verify_credential_within",
+        CallerAsks,
+        "an issuer's document, and a status list",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "verify_proof",
+        CallerAsks,
+        "an issuer's document",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "reverify_imported",
+        CallerAsks,
+        "who vouches for an imported entry",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "verify_credential",
+        CallerAsks,
+        "an issuer's document, and a status list",
+    ),
+    (
+        "vta-hcp/vc_evidence.rs",
+        "verify_evidence",
+        CallerAsks,
+        "who vouches for an entry",
+    ),
+    (
+        "vta-hcp/vc_status.rs",
+        "refresh_statuses",
+        Nothing,
+        "the node's own pass",
+    ),
+    (
+        "vta-hcp/entry_ops.rs",
+        "vet_evidence",
+        CallerAsks,
+        "who vouches for an entry",
+    ),
+    (
+        "vta-hcp/import.rs",
+        "plan_entry",
+        CallerAsks,
+        "who vouches for an imported entry",
+    ),
 ];
 
 /// The functions of the production part of `text`: name and body, up to the next
@@ -935,11 +1473,10 @@ fn functions(text: &str) -> Vec<(String, String)> {
         let named = words
             .by_ref()
             .find(|w| {
+                // `pub`, and what it is open to: `pub(in crate::a)` is two words.
                 !w.starts_with("pub")
-                    && !matches!(
-                        *w,
-                        "const" | "async" | "unsafe" | "in" | "crate)" | "super)"
-                    )
+                    && !w.ends_with(')')
+                    && !matches!(*w, "const" | "async" | "unsafe")
             })
             .filter(|w| *w == "fn")
             .and_then(|_| words.next());
@@ -974,7 +1511,8 @@ fn unasked(files: &[(String, String)], callers_ask: &[&str]) -> Vec<(String, Str
             let Some(last) = waits.chain(calls).max() else {
                 continue;
             };
-            if body.rfind(ASKS).is_none_or(|asked| asked < last) {
+            let asked = body.rfind(ASKS).max(body.rfind(ASKS_HCP));
+            if asked.is_none_or(|asked| asked < last) {
                 out.push((file.clone(), name));
             }
         }
@@ -986,22 +1524,8 @@ fn unasked(files: &[(String, String)], callers_ask: &[&str]) -> Vec<(String, Str
 /// is listed with what makes that needless.
 #[test]
 fn a_wait_is_followed_by_asking_or_listed() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths = Vec::new();
-    walk(&src, &mut paths);
-    let mut files = Vec::new();
-    for path in paths {
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let rel = path
-            .strip_prefix(&src)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let test = name.ends_with("_tests.rs") || name == "tests.rs" || name == "test_support.rs";
-        if !test && !NO_CALLER.iter().any(|(p, _)| rel.starts_with(p)) {
-            files.push((rel, std::fs::read_to_string(&path).unwrap()));
-        }
-    }
+    let mut files = sources();
+    files.retain(|(rel, _)| !NO_CALLER.iter().any(|(p, _)| rel.starts_with(p)));
     let callers_ask: Vec<&str> = LISTED
         .iter()
         .filter(|l| l.2 == CallerAsks)
@@ -1033,7 +1557,7 @@ fn a_new_wait_shows() {
     let text = "async fn read(d: &str) {\n    r.resolve(d).await;\n}\n\
                 pub(crate) async fn store() {\n    standing::recheck(a).await?;\n    \
                 read(d).await;\n    put();\n}\n\
-                async fn fine() {\n    read(d).await;\n    standing::recheck(a).await?;\n}\n\
+                pub(in crate::a) async fn fine() {\n    read(d).await;\n    standing::recheck(a).await?;\n}\n\
                 fn spread(d: &str) {\n    // .resolve(\n    proofread(d);\n}\n";
     let files = [("a.rs".to_string(), text.to_string())];
     let names = |callers: &[&str]| -> Vec<String> {

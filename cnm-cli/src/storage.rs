@@ -12,6 +12,7 @@
 //! gesture and is parked for another administrator's approval.
 
 use std::io::Read;
+use vta_cli_common::render::shown;
 
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -213,7 +214,8 @@ async fn community_recipient(
         Err(e) if is_unsupported_type(&e) => {
             eprintln!(
                 "{DIM}{did} does not publish a post-quantum key yet \
-                 (vtc/storage/credentials/recipient/0.2): sealing under version 1{RESET}"
+                 (vtc/storage/credentials/recipient/0.2): sealing under version 1{RESET}",
+                did = shown(did)
             );
             return Ok(Recipient::X25519(
                 vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub(&published)?,

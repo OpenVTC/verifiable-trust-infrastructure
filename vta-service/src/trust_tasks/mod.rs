@@ -3365,14 +3365,16 @@ async fn dispatch_claimed(
             Ok(now) => {
                 let auth = &now.with_delegated_authority(&delegated_contexts);
                 standing::with_dispatch(state, source, auth, delegated_contexts, async {
-                    if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
-                        let mut doc = doc;
+                    let mut doc = doc;
+                    let head = head_of(&mut doc);
+                    let outcome = if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
                         wire_v0_2::downconvert_request(&mut doc.payload, spec);
                         let outcome = dispatch_typed(state, auth, doc).await;
                         wire_v0_2::upconvert_response(outcome, spec)
                     } else {
                         dispatch_typed(state, auth, doc).await
-                    }
+                    };
+                    answer_for(auth, &head, &type_uri, outcome).await
                 })
                 .await
             }
@@ -3388,6 +3390,60 @@ async fn dispatch_claimed(
     }
 
     outcome
+}
+
+/// `doc` without its payload, to answer it with once the handler has taken it.
+fn head_of(doc: &mut TrustTask<Value>) -> TrustTask<Value> {
+    let payload = std::mem::take(&mut doc.payload);
+    let head = doc.clone();
+    doc.payload = payload;
+    head
+}
+
+/// `outcome`, the handler's answer to `head`, as `auth` gets it now
+/// ([`standing::before_answer`]).
+///
+/// The one question that covers every task that only reads: whatever its handler
+/// waited for, nothing is handed to a caller whose access ended meanwhile, so
+/// such a handler needs no question of its own before it answers. A task that
+/// acts is not covered, and asks before it acts: refused here it would hide what
+/// it did. Where one failed because a question inside it was refused, that is
+/// what it says, with what its handler reported kept.
+async fn answer_for(
+    auth: &AuthClaims,
+    head: &TrustTask<Value>,
+    type_uri: &str,
+    outcome: TrustTaskOutcome,
+) -> TrustTaskOutcome {
+    use crate::policy::{Discloses, SideEffectLevel};
+    use trust_tasks_rs::{StandardCode, TrustTaskCode};
+    let reads = class_for(type_uri).is_some_and(|class| {
+        class.side_effects == SideEffectLevel::None && class.exposure.discloses != Discloses::None
+    });
+    let failed = !outcome.status.is_success();
+    let Err(e) = standing::before_answer(auth, reads, failed).await else {
+        return outcome;
+    };
+    if reads {
+        return no_longer_admitted(head, e);
+    }
+    let reported: Value = serde_json::from_slice(&outcome.body).unwrap_or(Value::Null);
+    let reported = &reported["payload"];
+    let refused = no_longer_admitted(head, e);
+    let denied = StandardCode::PermissionDenied;
+    if reported["code"].as_str() == Some(&TrustTaskCode::Standard(denied).to_string()) {
+        return outcome;
+    }
+    let message = format!(
+        "the caller's access changed while this request was under way; it had reported: {}: {}",
+        reported["code"].as_str().unwrap_or("taskFailed"),
+        reported["message"].as_str().unwrap_or_default(),
+    );
+    let details = reported.get("details").filter(|d| d.is_object()).cloned();
+    let mut answer =
+        helpers::reject_with_code(head, TrustTaskCode::Standard(denied), message, details);
+    answer.status = refused.status;
+    answer
 }
 
 /// The answer to a caller that lost its access while its request was under way.
@@ -4069,11 +4125,10 @@ dispatch_table! {
         [ Destructive None false ],
     // A read. `None` side-effect and no step-up: gated on `require_manage`
     // like `acl/list`, because "what has my agent issued" is the same category
-    // of question as "who may act at it". What it discloses is the issuer's
-    // holder set rather than any one credential's claims — bodies are never
-    // returned — so the exposure class stays `None` too.
+    // of question as "who may act at it". It discloses who holds what this agent
+    // issued, never a credential's body: metadata.
     vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_LIST_0_2 => credentials::handle_list
-        [ None None false ],
+        [ None Metadata false ],
     // ─── Agent-memory slice (spec/vta/memory/*) ──────────────────
     // Per-context key/value store; gated on context access (require_context),
     // NOT operator step-up.
@@ -5948,6 +6003,12 @@ mod tests {
             proxy.exposure.acts_as_subject,
             "proxy-login acts as the subject"
         );
+
+        // Who holds what this agent issued, never a credential's body.
+        let list = class_for(vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_LIST_0_2)
+            .expect("credentials/list is classified");
+        assert_eq!(list.side_effects, SideEffectLevel::None);
+        assert_eq!(list.exposure.discloses, Discloses::Metadata);
 
         let export = class_for(vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1)
             .expect("key export is classified");

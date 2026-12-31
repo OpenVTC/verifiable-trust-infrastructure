@@ -28,8 +28,9 @@
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use vta_cli_common::duration::parse_duration_secs;
-use vta_cli_common::render::{BOLD, DIM, RESET, bin_name, is_json_output, print_json};
-use vta_cli_common::{terminal_eprintln as eprintln, terminal_println as println};
+use vta_cli_common::render::{
+    BOLD, DIM, OwnText, RESET, bin_name, eprint_own, is_json_output, own_text, print_json,
+};
 use vtc_client::community_rooms as spec;
 use vtc_client::git_ns::task_error;
 use vtc_client::{HolderKey, VtcClient, VtcError};
@@ -855,7 +856,7 @@ async fn vta_fix(client: &VtcClient, key: &HolderKey, code: &str, message: &str)
     let payload = typed::<spec::list::v0_5::Payload>(json!({ "limit": 1 })).ok()?;
     let listed = read(client, type_uri, payload, key).await.ok()?;
     let access = listed.pointer("/ext/org.openvtc/communityRooms/vtaAccess")?;
-    pick_fix(access, code, message).map(render_fix)
+    pick_fix(access, code, message).map(|fix| format!("\n\n{}", render_fix(fix)))
 }
 
 /// The first fix on the listing whose `when` names the refusal's code and, if it lists
@@ -878,17 +879,21 @@ fn pick_fix<'a>(access: &'a Value, code: &str, message: &str) -> Option<&'a Valu
 
 /// A fix as the terminal shows it: what is wrong, each command on its own line under what
 /// it is for, the check, and who runs them.
-fn render_fix(fix: &Value) -> String {
+fn render_fix(fix: &Value) -> OwnText {
     let s = |k: &str| terminal_safe(fix[k].as_str().unwrap_or_default());
-    let mut out = format!("\n\n{}\n", s("summary"));
+    let mut out = own_text!("{}\n", s("summary"));
     for c in fix["commands"].as_array().into_iter().flatten() {
-        out.push_str(&format!(
+        out.add(&own_text!(
             "\n  {DIM}# {}{RESET}\n  {}\n",
             terminal_safe(c["purpose"].as_str().unwrap_or_default()),
             terminal_safe(c["command"].as_str().unwrap_or_default()),
         ));
     }
-    out.push_str(&format!("\nthen check:\n  {}\n\n{}", s("check"), s("note")));
+    out.add(&own_text!(
+        "\nthen check:\n  {}\n\n{}",
+        s("check"),
+        s("note")
+    ));
     out
 }
 
@@ -1322,7 +1327,7 @@ async fn run_task(
                     .flatten()
                     .find(|f| f["id"] == "scope")
                 {
-                    eprintln!("{}", render_fix(scope).trim_start());
+                    eprint_own(&render_fix(scope));
                 }
             }
             let items = v["items"].as_array().cloned().unwrap_or_default();

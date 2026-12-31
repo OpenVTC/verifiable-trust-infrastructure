@@ -1218,12 +1218,16 @@ pub(crate) async fn reverify_imported(
 ///   `malformedRequest`;
 /// - a supporting credential is verified the same way and kept whatever the
 ///   outcome, `verified` or `failed` (HCP 14.8).
+///
+/// Answers whether another party was asked: who issued a credential, or who
+/// serves its status. A caller that was made to wait for one is asked about
+/// again before anything is written ([`crate::check::recheck`]).
 pub(crate) async fn verify_evidence(
     ctx: &HcpCtx<'_>,
     write: &mut Value,
     shape: &Shape,
     writer: Writer<'_>,
-) -> Result<(), HcpError> {
+) -> Result<bool, HcpError> {
     let now = ctx.now();
     let sources = ctx.credentials();
     let mut budget = Budget::new();
@@ -1274,5 +1278,5 @@ pub(crate) async fn verify_evidence(
         };
         write["evidence"][*i]["verification"] = stamp(result);
     }
-    Ok(())
+    Ok(shape.content.is_some() || !shape.supports.is_empty())
 }

@@ -31,6 +31,7 @@
 //! Not for TEE deployments, as every offline surface.
 
 use std::path::PathBuf;
+use vti_common::terminal::shown;
 
 use vta_key_roles::plan::{PlanState, PlanSubject};
 
@@ -65,16 +66,17 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
                     "{} (creation)\n  context:    {context_id}\n  did:        {}\n  task:       \
                      {}\n  caller:     {}\n  claimed:    {since}\n  published:  {}\n  host \
                      serves: {}",
-                    plan.preview_id,
-                    target.as_ref().map_or("unreadable", |t| t.did.as_str()),
-                    plan.type_uri,
-                    plan.caller,
+                    shown(&plan.preview_id),
+                    shown(target.as_ref().map_or("unreadable", |t| t.did.as_str())),
+                    shown(&plan.type_uri),
+                    shown(&plan.caller),
                     match target.as_ref().map(|t| t.host.as_ref()) {
                         None => "unknown",
                         Some(None) => "by the caller (selfPublish)",
                         Some(Some(_)) => "through a hosting service",
                     },
-                    obs.host_version_id.as_deref().unwrap_or("unknown"),
+                    shown(obs.host_version_id.as_deref().unwrap_or("unknown")),
+                    context_id = shown(context_id)
                 );
                 continue;
             }
@@ -90,12 +92,13 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
         println!(
             "{}\n  identity:   {did}\n  task:       {}\n  caller:     {}\n  claimed:    {since}\n  \
              base:       {}\n  entry:      {entry}\n  attempts:   {}\n  host serves: {}",
-            plan.preview_id,
-            plan.type_uri,
-            plan.caller,
-            plan.base_version_id.as_deref().unwrap_or("?"),
+            shown(&plan.preview_id),
+            shown(&plan.type_uri),
+            shown(&plan.caller),
+            shown(plan.base_version_id.as_deref().unwrap_or("?")),
             obs.publish_attempts,
-            obs.host_version_id.as_deref().unwrap_or("unknown"),
+            shown(obs.host_version_id.as_deref().unwrap_or("unknown")),
+            did = shown(did)
         );
     }
     if !any {
@@ -114,8 +117,9 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
         };
         println!(
             "{} (quarantined: {why})\n  identity:   {did}\n  base:       {}",
-            plan.preview_id,
-            plan.base_version_id.as_deref().unwrap_or("?"),
+            shown(&plan.preview_id),
+            shown(plan.base_version_id.as_deref().unwrap_or("?")),
+            did = shown(did)
         );
     }
     Ok(())
@@ -210,15 +214,15 @@ pub async fn run_marks_list(config_path: Option<PathBuf>) -> CliResult {
         match mark {
             Some(m) => {
                 // Every plan that holds the key (#3279 third review, S1).
-                println!("{key_id}");
+                println!("{key_id}", key_id = shown(&key_id));
                 let mut live = false;
                 for owner in m.owners() {
                     let exists = plan_exists(&plans, &owner.preview_id).await?;
                     live |= exists;
                     println!(
                         "  identity:   {}\n  plan:       {} ({})",
-                        owner.did,
-                        owner.preview_id,
+                        shown(&owner.did),
+                        shown(&owner.preview_id),
                         if exists { "exists" } else { "gone" }
                     );
                 }
@@ -229,7 +233,10 @@ pub async fn run_marks_list(config_path: Option<PathBuf>) -> CliResult {
                     );
                 }
             }
-            None => println!("{key_id}\n  unreadable by this build"),
+            None => println!(
+                "{key_id}\n  unreadable by this build",
+                key_id = shown(&key_id)
+            ),
         }
     }
     Ok(())
@@ -306,6 +313,9 @@ pub async fn run_marks_lift(
     tracing::warn!(security_alert = true, key_id = %key_id, detail = %detail,
         "a pending retirement was lifted offline");
     cs.persist().await?;
-    println!("Lifted the pending retirement of {key_id}: the key is usable again.");
+    println!(
+        "Lifted the pending retirement of {key_id}: the key is usable again.",
+        key_id = shown(&key_id)
+    );
     Ok(())
 }
