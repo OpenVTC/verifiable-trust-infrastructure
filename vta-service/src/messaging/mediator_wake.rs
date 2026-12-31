@@ -24,7 +24,9 @@
 //!   answers with a `trust-task-error`. That refusal is recognised by its
 //!   sender (a mediator this VTA just asked) and consumed quietly, and the
 //!   mediator is not asked again for [`REFUSED_FOR`] — the device collects on
-//!   its next connection, exactly as before.
+//!   its next connection, exactly as before. Only a refusal the mediator signed
+//!   counts ([`refused_by`]); after any other it is asked again for the next
+//!   push, once, as for every push.
 //!
 //! The record is in memory: after a restart every mediator is asked again, and
 //! a stored id from before the restart can no longer be queued (the push it
@@ -112,6 +114,16 @@ impl MediatorWake {
         true
     }
 
+    /// Whether `sender` is a mediator this VTA asked to wake a device within
+    /// [`REFUSAL_WINDOW`] of `now`. Changes nothing.
+    pub fn awaits_answer(&self, sender: &str, now: u64) -> bool {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(sender)
+            .is_some_and(|at| within(*at, now, REFUSAL_WINDOW))
+    }
+
     /// A `trust-task-error` arrived from `sender` at `now`. `true` when
     /// `sender` is a mediator this VTA asked to wake a device within
     /// [`REFUSAL_WINDOW`]: the error is that request's refusal, and the
@@ -135,6 +147,21 @@ impl MediatorWake {
 /// [`MediatorWake::note_refusal`] on the process's record, now.
 pub fn note_refusal(sender: &str) -> bool {
     WAKE.note_refusal(sender, now_ms())
+}
+
+/// Take the `trust-task-error` in `body`, from `sender`, as the refusal of a
+/// wake request, if this VTA asked `sender` for one just now and `sender`
+/// signed the error ([`crate::trust_tasks::error_is_proven`]). `false`, with
+/// nothing changed, for any other.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+pub(crate) async fn refused_by(state: &crate::server::AppState, sender: &str, body: &[u8]) -> bool {
+    if !WAKE.awaits_answer(sender, now_ms()) {
+        return false;
+    }
+    let Ok(error) = serde_json::from_slice(body) else {
+        return false;
+    };
+    crate::trust_tasks::error_is_proven(state, sender, &error).await && note_refusal(sender)
 }
 
 /// How often the stored id of a just-queued push is looked for.

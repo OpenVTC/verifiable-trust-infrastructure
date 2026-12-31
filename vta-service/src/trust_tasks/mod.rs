@@ -2094,13 +2094,15 @@ async fn accept_proven(
             // collects on its next connection) is today's behaviour, so it is
             // consumed quietly and the mediator is not asked again for a while
             // (`messaging::mediator_wake`, #2663).
+            //
+            // Both act only on an error its sender signed ([`error_is_proven`]).
             // A client refusing an HCP revocation notice: a non-retryable
             // error ends its delivery as abandoned (hcp.md §8).
             #[cfg(feature = "hcp")]
             if boxed_task(|| hcp::notice_error(state, sender_vid, body)).await {
                 return silent();
             }
-            if crate::messaging::mediator_wake::note_refusal(sender_vid) {
+            if crate::messaging::mediator_wake::refused_by(state, sender_vid, body).await {
                 tracing::debug!(
                     sender = %sender_vid,
                     %reason,
@@ -2314,6 +2316,31 @@ pub(crate) async fn verified_issuer(
 fn issuer_if_signer(doc: &TrustTask<Value>, signer: &str) -> Option<String> {
     let signer = signer.split('#').next().unwrap_or(signer);
     (doc.issuer.as_deref() == Some(signer)).then(|| signer.to_string())
+}
+
+/// Whether `error`, received from `sender`, is `sender`'s own word: its proof
+/// verifies as its `issuer`, and that is `sender`. The same as is asked of an
+/// acknowledgement ([`bind_document_to_sender`]).
+///
+/// Only such an error may end or change anything. One without a proof, or whose
+/// proof does not verify, is logged and no more: what it answers stays open, and
+/// ends by its own time limit. Asked only of an error that would change
+/// something, as the check may read `sender`'s DID document.
+#[cfg(any(feature = "didcomm", feature = "tsp", feature = "hcp"))]
+pub(crate) async fn error_is_proven(state: &AppState, sender: &str, error: &Value) -> bool {
+    let sender = sender.split('#').next().unwrap_or(sender);
+    let proven = match TrustTask::<Value>::deserialize(error) {
+        Ok(doc) => verified_issuer(state, error, &doc).await.as_deref() == Some(sender),
+        Err(_) => false,
+    };
+    if !proven {
+        tracing::warn!(
+            sender = %sender,
+            signed = error.get("proof").is_some_and(|p| !p.is_null()),
+            "an error without a proof that verifies as its sender's changes nothing"
+        );
+    }
+    proven
 }
 
 /// Hand a reply to its waiter, if the peer the request went to signed it.
@@ -9426,40 +9453,67 @@ mod didcomm_sender_binding {
     }
 
     /// #2663: a mediator that predates `messaging/wake/request` refuses it with
-    /// a `trust-task-error`. That refusal is consumed quietly and answered with
-    /// nothing; the device collects on its next connection, as before.
+    /// a `trust-task-error`. That refusal, signed by the mediator, is consumed
+    /// quietly and answered with nothing; the device collects on its next
+    /// connection, as before.
     #[cfg(feature = "didcomm")]
     #[tokio::test]
     async fn an_older_mediators_wake_refusal_is_consumed_quietly() {
-        let (state, _dir, victim, _attacker, _vta_did) = setup().await;
-        // This VTA just asked `victim` (standing in for a mediator) to wake a
-        // device.
-        let _ = crate::messaging::mediator_wake::send_once(
-            &state,
-            "did:example:addressee",
-            &victim.did,
-            "urn:example:stored-id-for-refusal-test",
-        )
-        .await;
-        let body = serde_json::to_vec(&serde_json::json!({
-            "id": "urn:uuid:wake-refusal",
-            "type": framework_error_type_uri().to_string(),
-            "threadId": "urn:uuid:wake-request",
-            "payload": { "code": "unsupportedType", "message": "not served" },
-        }))
-        .unwrap();
-        let outcome = accept_from_proven_sender(
-            &state,
-            &victim.did,
-            &body,
-            transport::TransportConfidentiality::EndToEnd,
-        )
-        .await;
-        assert!(outcome.body.is_empty());
-        assert!(
-            !crate::messaging::mediator_wake::note_refusal(&victim.did),
-            "the refusal was already taken by the spine"
-        );
+        use crate::messaging::mediator_wake::{WakeSend, send_once};
+        let (state, _dir, _victim, attacker, vta_did) = setup().await;
+        // A mediator no other test asks: the record is the process's.
+        let mediator = party(0x7A);
+        let ask = |id: &'static str| send_once(&state, "did:example:addressee", &mediator.did, id);
+        // Claimed; no session in a unit test, so nothing is sent.
+        assert_eq!(ask("stored-id-refusal-1").await, WakeSend::NoMessaging);
+
+        let refusal = |issuer: &str| {
+            serde_json::json!({
+                "id": "urn:uuid:wake-refusal",
+                "type": framework_error_type_uri().to_string(),
+                "issuer": issuer,
+                "recipient": vta_did,
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "threadId": "urn:uuid:wake-request",
+                "payload": { "code": "unsupportedType", "message": "not served" },
+            })
+        };
+        let signed_by = |mut doc: Value, signer: Party| async move {
+            let proof = affinidi_data_integrity::DataIntegrityProof::sign(
+                &doc,
+                &signer.secret,
+                affinidi_data_integrity::SignOptions::new(),
+            )
+            .await
+            .unwrap();
+            doc["proof"] = serde_json::to_value(proof).unwrap();
+            doc
+        };
+        let receive = |doc: Value| {
+            let (state, sender) = (&state, &mediator.did);
+            async move {
+                accept_from_proven_sender(
+                    state,
+                    sender,
+                    &serde_json::to_vec(&doc).unwrap(),
+                    transport::TransportConfidentiality::EndToEnd,
+                )
+                .await
+                .body
+            }
+        };
+
+        // A refusal the mediator did not sign is not answered, and changes
+        // nothing: the mediator is asked for the next message.
+        assert!(receive(refusal(&mediator.did)).await.is_empty());
+        assert_eq!(ask("stored-id-refusal-2").await, WakeSend::NoMessaging);
+        let anothers = signed_by(refusal(&attacker.did), attacker).await;
+        assert!(receive(anothers).await.is_empty());
+        assert_eq!(ask("stored-id-refusal-3").await, WakeSend::NoMessaging);
+
+        let signed = signed_by(refusal(&mediator.did), party(0x7A)).await;
+        assert!(receive(signed).await.is_empty());
+        assert_eq!(ask("stored-id-refusal-4").await, WakeSend::NotAsked);
     }
 
     fn public_task(issuer: &str, vta_did: &str) -> Vec<u8> {

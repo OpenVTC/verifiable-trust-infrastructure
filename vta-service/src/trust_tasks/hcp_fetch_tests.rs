@@ -236,7 +236,8 @@ async fn hcp_question_78_a_declined_fetched_request_pushes_nothing() {
 
 /// `hcp/grants/issued`, Errors: a retryable error from the site leaves the
 /// push to be retried; `unknownRequest` ends it. Another VID's error counts
-/// for nothing.
+/// for nothing, and so does one the site did not sign: the push goes on and the
+/// grant is not revoked.
 #[tokio::test]
 async fn hcp_question_78_the_sites_non_retryable_error_ends_the_push() {
     const SITE: u8 = 0xD3;
@@ -263,6 +264,18 @@ async fn hcp_question_78_the_sites_non_retryable_error_ends_the_push() {
     .await;
     assert_eq!(fetch::still_owed(&vta.state, &push).await, Some(true));
     assert!(tombstone().await.is_none(), "neither error revokes");
+    for (what, error) in unproven_errors(&vta, SITE, OTHER_AGENT, &push, &refuse) {
+        assert!(
+            receive_from(&vta, SITE, &error).await.is_empty(),
+            "an error is not answered: {what}"
+        );
+        assert_eq!(
+            fetch::still_owed(&vta.state, &push).await,
+            Some(true),
+            "{what}"
+        );
+        assert!(tombstone().await.is_none(), "{what}");
+    }
     answer_notice(&vta, SITE, &push, ERROR_TYPE, refuse).await;
     assert_eq!(fetch::still_owed(&vta.state, &push).await, Some(false));
     fetch::deliver_due(&vta.state).await;
