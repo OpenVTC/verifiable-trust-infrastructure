@@ -41,7 +41,8 @@ A VWC's subject is the DID that side of the relationship was held under, and it
 counts only when that is the DID the member is known by here. A member who used
 a **relationship DID** of its own for the relationship, which `openvtc` does
 unless told otherwise, holds a VWC about that DID. The VTC keeps no
-record of whose it is.
+record of whose it is, so the VWC alone doesn't show that it is about this
+member:
 
 - **For personhood** it counts if the member proves in the same assertion that it
   controls the relationship DID: `relationshipProofs` of
@@ -50,10 +51,11 @@ record of whose it is.
   The member's client must send that. Without it the VWC doesn't count.
 - **At a join** it doesn't count: a join carries no such proof.
 
-Where the proof isn't available, the way out is the member's: form the relationship under the persona DID they
-are a member with (in `openvtc`: *Contact you as* → *Your persona DID*, or `p`
-when accepting), publish it, and have it witnessed again. That relationship is
-then linked to the member's persona, which is what the statement is to show.
+Where the proof isn't available, the way out is the member's: form the
+relationship under the persona DID they are a member with (in `openvtc`:
+*Contact you as* → *Your persona DID*, or `p` when accepting), publish it, and
+have it witnessed again. That relationship is then linked to the member's
+persona, which is what the statement is to show.
 
 ## Setting the list
 

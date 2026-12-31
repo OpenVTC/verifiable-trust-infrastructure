@@ -415,8 +415,8 @@ fn is_stale_personhood_default(policy: &Policy) -> bool {
 /// for the credential shapes that preceded the DTG v1 context — a witness
 /// *type* rather than a `witnessed/1` statement — or one that reads the
 /// community's own identity check as a plain `IdentityVerificationCredential`
-/// (#1859) rather than as the `vetted/1` statement the community now records.
-/// Or one that does not say what this VTC keeps of relationship DIDs.
+/// (#1859) rather than as the `vetted/1` statement the community now records,
+/// or one that does not say what this VTC keeps of relationship DIDs.
 ///
 /// [`install_defaults`] only fills missing pointers, so a VTC first booted on
 /// an earlier binary keeps the personhood default it installed then. Shipping

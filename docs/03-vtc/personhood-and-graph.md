@@ -182,6 +182,16 @@ policy does:
 
 > One relationship DID may count for more than one member
 
+The VTC looks the relationship DID up during the assertion. A DID that lives at a
+host (`did:web`, `did:webvh`) is read there, so **that host can see this
+community ask for it**. A `did:key` or `did:peer` needs no host.
+
+Where a proof doesn't verify, the VTC's log names the member and that it didn't
+verify. It gives no reason, because the reason could name the relationship DID.
+One thing the VTC can't silence: a network library that keeps a connection open
+in the background may name the host, not the DID, if an operator turns on debug
+logging for it (`RUST_LOG=debug` or lower).
+
 **Publishing the relationship is another matter.** The default policy counts a
 VWC only for a relationship credential this community holds. When a member
 publishes one under a relationship DID, the audit trail records which member did

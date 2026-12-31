@@ -2707,6 +2707,170 @@ mod evidence_tests {
             }
         }
 
+        /// Stands in for the lookup of a `did:webvh`: it tells its log which DID
+        /// it reads, at every level, and finds the DID deactivated.
+        struct Deactivated {
+            looking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl affinidi_did_resolver_cache_sdk::AsyncResolver for Deactivated {
+            fn name(&self) -> &str {
+                "deactivated"
+            }
+
+            fn resolve<'a>(
+                &'a self,
+                did: &'a affinidi_tdk::did_common::DID,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = affinidi_did_resolver_cache_sdk::Resolution> + Send + 'a>,
+            > {
+                use std::sync::atomic::Ordering::SeqCst;
+                Box::pin(async move {
+                    self.lookups.fetch_add(1, SeqCst);
+                    self.looking.store(true, SeqCst);
+                    tracing::trace!("reading {did}");
+                    tracing::debug!("reading {did}");
+                    tracing::info!("reading {did}");
+                    for _ in 0..5 {
+                        tokio::task::yield_now().await;
+                    }
+                    tracing::warn!("{did} is deactivated");
+                    tracing::error!("{did} is deactivated");
+                    self.looking.store(false, SeqCst);
+                    Some(Err(
+                        affinidi_did_resolver_cache_sdk::ResolverError::ResolutionFailed(format!(
+                            "{did} is deactivated"
+                        )),
+                    ))
+                })
+            }
+        }
+
+        /// No line of the log, at any level, names the relationship DID or its
+        /// host: whether it cannot be found, is deactivated, lists a key of a
+        /// type this build does not know, or did not sign the entry. A proof by
+        /// another DID is refused without reading that DID's document. What
+        /// others log meanwhile is not lost.
+        #[tokio::test]
+        async fn the_log_never_names_a_relationship_did() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+            let mut fix = fixture().await;
+            let unread = "did:web:relationship.invalid";
+            let odd = "did:web:relationship.example";
+            let gone = "did:webvh:QmScid:relationship.test";
+            let key = |did: &str| {
+                Secret::generate_ed25519(Some(&format!("{did}#key-0")), Some(&[0x44; 32]))
+            };
+            let document = json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": odd,
+                "verificationMethod": [
+                    {
+                        "id": format!("{odd}#key-0"),
+                        "type": "Multikey",
+                        "controller": odd,
+                        "publicKeyMultibase": key(odd).get_public_keymultibase().unwrap(),
+                    },
+                    {
+                        "id": format!("{odd}#key-1"),
+                        "type": "JsonWebKey",
+                        "controller": odd,
+                        "publicKeyJwk": { "kty": "RSA", "n": "AQAB", "e": "AQAB" },
+                    },
+                ],
+                "authentication": [format!("{odd}#key-0"), format!("{odd}#key-1")],
+            });
+            let looking = std::sync::Arc::new(AtomicBool::new(false));
+            let lookups = std::sync::Arc::new(AtomicUsize::new(0));
+            // One of its own: a resolver takes no other lookup once it is shared.
+            let config = affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default();
+            let mut resolver = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(config.build())
+                .await
+                .unwrap();
+            resolver
+                .add_did_document(odd, serde_json::from_value(document).unwrap())
+                .await;
+            resolver.set_resolver(
+                affinidi_did_resolver_cache_sdk::MethodName::Webvh,
+                Box::new(Deactivated {
+                    looking: std::sync::Arc::clone(&looking),
+                    lookups: std::sync::Arc::clone(&lookups),
+                }),
+            );
+
+            fix.vtc.state.did_resolver = Some(resolver);
+
+            // By itself each lookup names the DID it is about.
+            let vm = fix.vtc.state.trust_task_vm_resolver();
+            for (did, host) in [
+                ("did:web:control.invalid", "control.invalid"),
+                ("did:webvh:QmScid:control.test", "control.test"),
+                (odd, "relationship.example"),
+            ] {
+                let logged = crate::test_support::CapturedWarnings::start_at(tracing::Level::TRACE);
+                let _ = vti_common::auth::PurposeVmResolver::published_key_types(
+                    &vm,
+                    did,
+                    vti_common::auth::ProofPurpose::Authentication,
+                )
+                .await;
+                assert!(logged.text().contains(host), "{did}: {}", logged.text());
+            }
+
+            for (case, did, signer, counts) in [
+                ("not found", unread, unread, false),
+                ("deactivated", gone, gone, false),
+                ("a key of an unknown type", odd, odd, true),
+                ("changed after signing", odd, odd, false),
+                ("by another DID", odd, gone, false),
+            ] {
+                let w = witnessed(&fix, did).await;
+                fix.member = another_member(&fix).await;
+                let vp = fix.presents(std::slice::from_ref(&w.vwc)).await;
+                let mut e = entry(&fix, did, &w.vwc, &vp);
+                if case == "changed after signing" {
+                    let challenge = std::mem::replace(&mut e["challenge"], json!("another"));
+                    e = signed(&[key(signer)], e).await;
+                    e["challenge"] = challenge;
+                } else {
+                    e = signed(&[key(signer)], e).await;
+                }
+                let evidence = std::slice::from_ref(&w.evidence);
+                let before = lookups.load(SeqCst);
+                let done = AtomicBool::new(false);
+                let logged = crate::test_support::CapturedWarnings::start_at(tracing::Level::TRACE);
+                let (answer, beside) = tokio::join!(
+                    async {
+                        let entries = [e];
+                        let answer = outcome(&fix, &fix.member.did, &vp, evidence, &entries).await;
+                        done.store(true, SeqCst);
+                        answer
+                    },
+                    async {
+                        let mut beside = 0;
+                        while !done.load(SeqCst) {
+                            if looking.load(SeqCst) {
+                                tracing::info!("logged beside a lookup");
+                                beside += 1;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                        beside
+                    }
+                );
+                let text = logged.text();
+                assert_eq!(answer.is_ok(), counts, "{case}: {answer:?}");
+                assert!(text.contains(&fix.member.did), "{case}: {text}");
+                assert!(!text.contains("relationship."), "{case}: {text}");
+                assert_eq!(text.matches("logged beside a lookup").count(), beside);
+                assert_eq!(beside > 0, case == "deactivated", "{case}");
+                if case == "by another DID" {
+                    assert_eq!(lookups.load(SeqCst), before);
+                }
+            }
+        }
+
         /// The checks of a witness credential hold for one about a relationship
         /// DID as well, and whatever the policy accepts: it reads no credential
         /// the host refused.

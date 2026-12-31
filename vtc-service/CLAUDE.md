@@ -961,7 +961,9 @@ When adding a flow, add it here and a line to the root index.
   assertion a VWC with one of the first three verdicts is left out before the
   policy runs. One about a relationship DID counts only with its entry in
   `relationshipProofs` (0.3, `credentials/relationship_proof.rs`); never store,
-  log or audit an entry or the pair of DIDs it joins. Never compare witness DIDs other than verbatim,
+  log or audit an entry or the pair of DIDs it joins. What a lookup below it
+  would log is silenced for that call; keep new calls inside
+  `RelationshipProof::verify`. Never compare witness DIDs other than verbatim,
   never let a community list its own DID.
 - **Code**: `vtc-service/src/credentials/{trusted_witnesses,witness}.rs`,
   `vtc-service/src/config_store.rs`, `vtc-service/src/members/ops/personhood.rs`,

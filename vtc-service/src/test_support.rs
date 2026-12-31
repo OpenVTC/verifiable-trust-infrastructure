@@ -3153,7 +3153,8 @@ pub fn dtg_json(dtg: &dtg_credentials::DTGCredential) -> serde_json::Value {
 }
 
 /// The warnings logged on this thread from [`CapturedWarnings::start`] on, for
-/// the crate's own tests.
+/// the crate's own tests; or everything down to a level
+/// ([`CapturedWarnings::start_at`]).
 #[cfg(test)]
 pub(crate) struct CapturedWarnings {
     written: Arc<std::sync::Mutex<Vec<u8>>>,
@@ -3163,6 +3164,10 @@ pub(crate) struct CapturedWarnings {
 #[cfg(test)]
 impl CapturedWarnings {
     pub(crate) fn start() -> Self {
+        Self::start_at(tracing::Level::WARN)
+    }
+
+    pub(crate) fn start_at(level: tracing::Level) -> Self {
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -3188,7 +3193,7 @@ impl CapturedWarnings {
         let written = Arc::<std::sync::Mutex<Vec<u8>>>::default();
         let sink = written.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .with_ansi(false)
             .with_writer(move || Sink(sink.clone()))
             .finish();

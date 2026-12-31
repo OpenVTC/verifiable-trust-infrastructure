@@ -8,8 +8,9 @@
 //!
 //! **Nothing here is kept.** An entry joins a member to a relationship DID, so
 //! it lives as long as the assertion that carried it: it is not stored, not
-//! audited and not logged. The types have no `Debug`, and no message here names
-//! a DID, a digest or a challenge.
+//! audited and not logged ([`RelationshipProof::verify`] says what an operator's
+//! debug logging can still show: the DID's host). The types have no `Debug`, and
+//! no message here names a DID, a digest or a challenge.
 //!
 //! The community keeps no record of the relationship DIDs that counted, so one
 //! may count for more than one member; the shipped personhood policy says so,
@@ -17,6 +18,8 @@
 
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
+use tracing::instrument::WithSubscriber;
+use tracing::subscriber::NoSubscriber;
 use vti_common::auth::{ProofPurpose, PurposeVmResolver, TrustTaskVmResolver};
 use vti_common::error::AppError;
 
@@ -161,7 +164,20 @@ impl RelationshipProof {
     /// §4.7.4, with the relationship DID in the place of the issuer).
     ///
     /// Fails closed: a DID that cannot be read has signed nothing.
+    ///
+    /// Nothing below this logs: a resolver names the DID it could not read, and
+    /// a line that names it beside the caller's own about the member would keep
+    /// the link. What is lost is the reason why a proof did not verify. This
+    /// holds for this future alone, whenever it is polled; other tasks log on.
+    /// It does not hold for a task that a library below starts: an HTTP client's
+    /// connection task may name the host at debug level.
     pub async fn verify(&self, resolver: &TrustTaskVmResolver) -> bool {
+        self.signed_by_its_did(resolver)
+            .with_subscriber(NoSubscriber::default())
+            .await
+    }
+
+    async fn signed_by_its_did(&self, resolver: &TrustTaskVmResolver) -> bool {
         let did = self.members.relationship_did.as_str();
         let set: Vec<&JsonValue> = match &self.members.proof {
             JsonValue::Array(set) => set.iter().collect(),
@@ -170,6 +186,12 @@ impl RelationshipProof {
         if !set.iter().all(|p| {
             p.get("proofPurpose").and_then(JsonValue::as_str)
                 == Some(ProofPurpose::Authentication.as_str())
+                // Before anything is resolved: an entry makes this service
+                // read no document but the relationship DID's own.
+                && p.get("verificationMethod")
+                    .and_then(JsonValue::as_str)
+                    .and_then(|method| method.strip_prefix(did))
+                    .is_some_and(|fragment| fragment.starts_with('#'))
         }) {
             return false;
         }
