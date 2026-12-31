@@ -439,7 +439,9 @@ fn served_digest(criterion: AcceptsCriterion) -> Result<Option<String>, AppError
 /// Removes the stored parameters and republishes the criterion without them; its named vetting
 /// is untouched. Enrolment rows and the spent-token ledger stay: withdrawing unmasks nothing, and
 /// a later publish derives the same keys, so enrolments under still-live labels work again.
-/// Withdrawing a criterion that has none is a success that says so (`withdrawn: false`).
+/// Withdrawing a criterion that has none is a success that says so (`withdrawn: false`). It is
+/// refused where the criterion asks for more statements than an application without hidden
+/// vetting may carry.
 pub(crate) async fn withdraw_hidden_vetting_core(
     state: &AppState,
     actor: &crate::acl::AdminActor,
@@ -457,6 +459,15 @@ pub(crate) async fn withdraw_hidden_vetting_core(
         })?;
     let withdrawn = criterion.hidden_vetting.take().is_some();
     if withdrawn {
+        // Without hidden vetting each statement is a credential in the application, and an
+        // application carries fewer of them than a proof: the number is lowered first.
+        if let Some(why) = criterion.unmeetable_statements() {
+            return Err(AppError::Conflict(format!(
+                "without hidden vetting nobody could meet criterion `{criterion_id}`: {why}. \
+                 Lower its number of statements first, then turn hidden vetting off"
+            ))
+            .into());
+        }
         // VTI-APV-023: taking a way of meeting the criterion away is as much a change to the
         // join criteria as adding one. Withdrawing what is not there changes nothing and asks
         // nothing.

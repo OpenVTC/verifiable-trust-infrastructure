@@ -1631,8 +1631,7 @@ pub async fn run_context_reprovision(
         return Err(format!(
             "the recipient's request key {admin_did} already has an ACL entry, so it was not \
              enrolled again and nothing was written. A bootstrap request key is single-use: ask \
-             the recipient for a fresh `pnm bootstrap request`, or, to reuse this one, remove \
-             its entry first:\n\n  vta acl delete {admin_did}"
+             the recipient for a fresh `pnm bootstrap request`"
         )
         .into());
     }

@@ -146,9 +146,8 @@ pub(crate) struct VtcWizardInputs {
     /// `"rest"`. Omit for the automatic TSP > DIDComm > REST, which moves on
     /// only when a transport fails to connect. A reply lost after the VTA acted
     /// is final — the setup DID's bootstrap entry is claimed — so force one
-    /// here to avoid a mediator known to drop replies (OpenVTC #501). A
-    /// transport the VTA does not advertise is ignored, and the automatic
-    /// choice used.
+    /// here to avoid a mediator known to drop replies (OpenVTC #501). With
+    /// one the VTA does not advertise, setup fails before anything is sent.
     #[serde(default)]
     pub provision_transport: Option<ProvisionTransport>,
 
@@ -470,7 +469,8 @@ fn validate(inputs: &VtcWizardInputs, level: KeyAssuranceLevel) -> Result<(), Ap
     }
 }
 
-/// `vtc setup --from <file>`: parse → (at level 2) ask the VTA whether it
+/// `vtc setup --from <file>`: parse → refuse a chosen transport the VTA does not
+/// advertise → (at level 2) ask the VTA whether it
 /// serves `vta/dids/attest/0.1` → [`apply`] → terse summary. The
 /// non-interactive counterpart to [`run_setup_wizard`](super::wizard::run_setup_wizard).
 ///
@@ -486,10 +486,16 @@ pub async fn run_setup_from_file(
         file_path.display()
     );
     let plan = parse_from_toml(&file_path, single_admin, key_assurance)?;
-    if plan.inputs.key_assurance >= KeyAssuranceLevel::RoleSeparated {
-        let resolved = vta_sdk::provision_client::resolve_vta(&plan.inputs.vta_did)
+    let level_two = plan.inputs.key_assurance >= KeyAssuranceLevel::RoleSeparated;
+    let resolved = if level_two || plan.inputs.provision_transport.is_some() {
+        vta_sdk::provision_client::resolve_vta(&plan.inputs.vta_did)
             .await
-            .ok();
+            .ok()
+    } else {
+        None
+    };
+    super::wizard::require_chosen_transport(resolved.as_ref(), plan.inputs.provision_transport)?;
+    if level_two {
         let leg = super::wizard::messaging_leg(resolved.as_ref(), &plan.inputs.transports);
         require_shared_leg(&plan, leg)?;
         let attest = super::wizard::probe_attest(

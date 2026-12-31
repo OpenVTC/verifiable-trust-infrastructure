@@ -677,9 +677,9 @@ When adding a flow, add it here and a line to the root index.
   an `attestation` role, the `VtaAuthorizationCredential` is signed through
   `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
   VTA's own identity (a super-admin, in practice); refused before minting,
-  with the super-admin grant for a setup DID (`pnm acl delete <did>` then
-  `pnm acl create --did <did> --role admin --claim-by 1h`, no
-  `--contexts`) and `pnm acl update <did> --capabilities-all` in the error.
+  with the super-admin grant for a setup DID (`pnm acl delete <did>`, then
+  `pnm acl create --did <new setup DID> --role admin --claim-by 1h`, no
+  `--contexts`: a DID whose grant was removed cannot be granted again) and `pnm acl update <did> --capabilities-all` in the error.
   The SDK's provision runners recognise that refusal and print the same fix
   (`vta_sdk::provision_client::grant`), and `vtc setup` reads the VTA's
   document first and prints the super-admin grant for a key-role VTA. Level 1

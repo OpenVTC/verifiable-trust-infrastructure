@@ -1248,7 +1248,8 @@ vtc/notifications/list/0.1
 vtc/notifications/relay/0.1
 vtc/notifications/show/0.1
 vtc/oid4vp/identities/list/0.1
-vtc/operator/offline-write/0.2
+vtc/operator/offline-write/0.2 retired
+vtc/operator/offline-write/0.3 = a record a community keeps of a command run on its host; it is never sent, and a document of this type is refused
 vtc/policies/test/0.1
 vtc/recognition/check/0.1
 vtc/registry/diagnostics/0.1

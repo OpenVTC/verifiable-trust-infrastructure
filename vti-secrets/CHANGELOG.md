@@ -2,6 +2,30 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-secrets-v0.72.0...vti-secrets-v0.73.0) — 2026-12-31
+
+
+### Build & CI
+
+- **deps**: Bump rust-toolchain from 1.100.1 to 1.101.0 ([#3539](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3539))
+
+* build(deps): bump rust-toolchain from 1.100.1 to 1.101.0
+
+  Bumps [rust-toolchain](https://github.com/rust-lang/rust) from 1.100.1 to 1.101.0.
+  - [Release notes](https://github.com/rust-lang/rust/releases)
+  - [Changelog](https://github.com/rust-lang/rust/blob/main/RELEASES.md)
+  - [Commits](https://github.com/rust-lang/rust/compare/1.100.1...1.101.0)
+
+  ---
+  updated-dependencies:
+  - dependency-name: rust-toolchain
+    dependency-version: 1.101.0
+    dependency-type: direct:production
+    update-type: version-update:semver-minor
+  ...
+
+
+
 ## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-secrets-v0.71.0...vti-secrets-v0.72.0) — 2026-12-30
 
 

@@ -22,7 +22,7 @@ use trust_tasks_rs::{Proof, TrustTask};
 
 use vta_service::test_support::{build_provisionable_test_app, build_test_app};
 use vti_common::auth::session::{Session, SessionState, get_session, now_epoch, store_session};
-use vti_common::auth::step_up::{new_pending_step_up, store_pending_step_up};
+use vti_common::auth::step_up::{get_pending_step_up, new_pending_step_up, store_pending_step_up};
 
 /// Turn enforcement on and install the rule that demands a stepped-up session
 /// for anything an un-elevated caller submits.
@@ -117,7 +117,6 @@ async fn did_signed_approve_response_elevates_session_to_aal2() {
         session_id.clone(),
         did.clone(),
         did.clone(), // self step-up: approver == subject
-        false,       // approver_any (self/delegated single-approver path)
         "aal2",
         vec!["did-signed".to_string()],
         300,
@@ -285,7 +284,6 @@ async fn explicit_did_signed_approve_response_elevates_session_to_aal2() {
         session_id.clone(),
         did.clone(),
         did.clone(), // self step-up: approver == subject
-        false,       // approver_any (self/delegated single-approver path)
         "aal2",
         vec!["did-signed".to_string()],
         300,
@@ -743,7 +741,6 @@ async fn delegated_approve_response_elevates_the_subjects_session() {
         session_id.clone(),
         subject.clone(),
         approver_did.clone(), // delegated: approver != subject
-        false,                // approver_any (self/delegated single-approver path)
         "aal2",
         vec!["did-signed".to_string()],
         300,
@@ -857,7 +854,6 @@ async fn unauthorized_approver_cannot_elevate() {
         session_id.clone(),
         subject.clone(),
         authorized.clone(),
-        false, // approver_any (self/delegated single-approver path)
         "aal2",
         vec!["did-signed".to_string()],
         300,
@@ -969,4 +965,117 @@ async fn unauthorized_approver_cannot_elevate() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.acr, "aal1", "subject session must remain AAL1");
+}
+
+/// A pending step-up that names no approver is answered by nobody, not even by
+/// its own subject with a valid proof: the session stays as it is, and the
+/// record is not consumed.
+#[tokio::test]
+async fn a_step_up_without_an_approver_is_answered_by_nobody() {
+    let (router, ctx) = build_test_app().await;
+    let sk = SigningKey::from_bytes(&[44u8; 32]);
+    let (did, mb) = did_key(&sk);
+    let session_id = "sess-no-approver".to_string();
+    let challenge = "Tm9BcHByb3ZlckNoYWxsZW5nZVZhbHVlWFg".to_string();
+    let session = Session {
+        session_id: session_id.clone(),
+        did: did.clone(),
+        challenge: String::new(),
+        state: SessionState::Authenticated,
+        created_at: now_epoch(),
+        last_seen: now_epoch(),
+        refresh_token: None,
+        refresh_expires_at: Some(now_epoch() + 86_400),
+        tee_attested: false,
+        amr: vec!["did".to_string()],
+        acr: "aal1".to_string(),
+        acr_expires_at: None,
+        token_id: Some("test-jti".into()),
+        session_pubkey_b58btc: None,
+        not_after: None,
+    };
+    store_session(&ctx.sessions_ks, &session).await.unwrap();
+    ctx.ensure_acl_entry(&did, "admin", vec![]).await;
+    let claims = ctx
+        .jwt_keys
+        .new_claims(
+            did.clone(),
+            session_id.clone(),
+            "admin".to_string(),
+            vec![],
+            900,
+            false,
+        )
+        .with_jti("test-jti");
+    let token = ctx.jwt_keys.encode(&claims).unwrap();
+    let pending = new_pending_step_up(
+        challenge.clone(),
+        session_id.clone(),
+        did.clone(),
+        "",
+        "aal2",
+        vec!["did-signed".to_string()],
+        300,
+    );
+    store_pending_step_up(&ctx.sessions_ks, &pending)
+        .await
+        .unwrap();
+
+    let mut doc: TrustTask<Value> = serde_json::from_value(json!({
+        "id": "approve-resp-no-approver",
+        "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+        "issuer": did,
+        "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
+        "payload": {
+            "subject": did,
+            "sessionId": session_id,
+            "challenge": challenge,
+            "decision": "approved",
+            "grantedAcr": "aal2",
+        },
+    }))
+    .unwrap();
+    let mut di = DataIntegrityProof::new(
+        CryptoSuite::EddsaJcs2022,
+        format!("{did}#{mb}"),
+        "assertionMethod".to_string(),
+        None,
+        Some("2026-05-31T00:00:00Z".to_string()),
+        None,
+    );
+    let input = prepare_sign_input(&doc, &di, CryptoSuite::EddsaJcs2022).unwrap();
+    di.proof_value = Some(multibase::encode(
+        Base::Base58Btc,
+        sk.sign(&input).to_bytes(),
+    ));
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/trust-tasks")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&doc).unwrap()))
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let answer = String::from_utf8_lossy(&bytes);
+    assert!(answer.contains("approverUnauthorized"), "{answer}");
+
+    let stored = get_session(&ctx.sessions_ks, &session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.acr, "aal1");
+    assert!(
+        get_pending_step_up(&ctx.sessions_ks, &challenge)
+            .await
+            .unwrap()
+            .is_some(),
+        "the record is not consumed"
+    );
 }

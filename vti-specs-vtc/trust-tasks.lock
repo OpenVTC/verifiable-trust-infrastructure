@@ -1918,9 +1918,9 @@ digest = "sha256:725c786d9f4f841f09e881ceed628aa067244ce4afe39364bc3b13f122b117a
 
 [[task]]
 slug = "vtc/operator/offline-write"
-version = "0.2"
-type_uri = "https://trusttasks.org/spec/vtc/operator/offline-write/0.2"
-digest = "sha256:2b51051336e6d52e256cba8f5cdf7be1b56faa8a932f6d3b5b52f0d3fcf04efa"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/vtc/operator/offline-write/0.3"
+digest = "sha256:12dc098741733b3fca3fa52e09f984e45de6ce15941f1035ddad523b7a5ef160"
 
 [[task]]
 slug = "vtc/policies/test"

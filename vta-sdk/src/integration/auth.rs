@@ -676,6 +676,7 @@ mod tests {
         let config = VtaServiceConfig::new(
             crate::credentials::CredentialBundle::new("did:example:me", "z", VTA),
             "ctx",
+            super::super::KeyRelease::Sealed,
         );
         send(authenticate(&config));
         send(super::super::startup(&config, &NoCache));
@@ -686,17 +687,18 @@ mod tests {
     impl super::super::SecretCache for NoCache {
         async fn store(
             &self,
-            _: &crate::did_secrets::DidSecretsBundle,
+            _: &super::super::KeptSecrets,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
         async fn load(
             &self,
-        ) -> Result<
-            Option<crate::did_secrets::DidSecretsBundle>,
-            Box<dyn std::error::Error + Send + Sync>,
-        > {
+        ) -> Result<Option<super::super::KeptSecrets>, Box<dyn std::error::Error + Send + Sync>>
+        {
             Ok(None)
+        }
+        async fn clear(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
         }
     }
 

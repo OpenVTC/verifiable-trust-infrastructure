@@ -32,6 +32,7 @@ pub(crate) mod pq_accept;
 pub(crate) mod presentation;
 mod realign;
 mod register_server;
+pub(crate) mod revocation_notices;
 mod servers;
 pub mod sign_in_services;
 pub(crate) mod transport;
