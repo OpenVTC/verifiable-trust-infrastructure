@@ -3392,6 +3392,11 @@ async fn vti_cal_108_what_is_done_to_a_connector_meanwhile_stands() {
                                 "busy": { "enabled": true }, "ics": { "sealedAddress": sealed } });
                 let made = ok(&handle_create_v2(&state, &alice(), create_v2(p)).await);
                 let id = made["connector"]["connectorId"].as_str().unwrap();
+                // The creation starts a pass of its own, which reads the address too. Read it
+                // here, so that the update alone asks for it below.
+                conn::settle_one(&state, id, crate::clock::now())
+                    .await
+                    .unwrap();
                 (id.to_string(), String::new())
             } else {
                 create_google(&state, "busy", true).await
@@ -3403,6 +3408,7 @@ async fn vti_cal_108_what_is_done_to_a_connector_meanwhile_stands() {
             let before = kept(&id).await;
             let (ks, of) = (state.calendar_ks.clone(), id.clone());
             let done = async move {
+                let _writes = conn::hold_writes().await;
                 let mut c = conn::get(&ks, &of).await.unwrap().unwrap();
                 match does {
                     "changes it" => {
@@ -3447,6 +3453,63 @@ async fn vti_cal_108_what_is_done_to_a_connector_meanwhile_stands() {
             if !updates {
                 assert_eq!(fake.lock().unwrap().revoked, ["rt-1"], "{case}");
             }
+        }
+    }
+}
+
+/// VTI-CAL-116: a removal goes by the connector as it is when it is marked: a calendar noted
+/// since the request was read is kept in the record, for the pass that deletes it, and a
+/// connector removed since is not brought back.
+#[tokio::test]
+async fn vti_cal_116_a_removal_keeps_what_was_done_meanwhile() {
+    let _g = SERIAL.lock().await;
+    let (_fake, _base) = start_fake().await;
+    for gone in [false, true] {
+        let (state, _dir) = state().await;
+        let (id, _) = create_google(&state, "busy", true).await;
+        // The removal reads the connector, erases the pending grant, and waits to write.
+        let writes = conn::hold_writes().await;
+        let removal = {
+            let (state, id) = (state.clone(), id.clone());
+            tokio::spawn(async move {
+                let p = json!({ "connectorId": id });
+                conn::begin_remove(&state, &alice(), &p, crate::clock::now()).await
+            })
+        };
+        let pending = format!("secret:cconn-auth:{id}");
+        while state
+            .external_secrets_ks
+            .get_raw(pending.clone())
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::task::yield_now().await;
+        }
+        if gone {
+            state
+                .calendar_ks
+                .remove(format!("cconn:{id}"))
+                .await
+                .unwrap();
+        } else {
+            let mut c = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
+            c.calendars[0].provider_id = Some("made-meanwhile".into());
+            conn::put(&state.calendar_ks, &c).await.unwrap();
+        }
+        drop(writes);
+        let answered = removal.await.unwrap();
+        if gone {
+            assert_eq!(answered.unwrap_err(), conn::Refusal::NotFound);
+            let held = conn::get(&state.calendar_ks, &id).await.unwrap();
+            assert!(held.is_none(), "it is not brought back");
+        } else {
+            let c = answered.unwrap();
+            assert_eq!(c.state, conn::ConnectorState::Removing);
+            assert_eq!(
+                c.calendars[0].provider_id.as_deref(),
+                Some("made-meanwhile")
+            );
         }
     }
 }
