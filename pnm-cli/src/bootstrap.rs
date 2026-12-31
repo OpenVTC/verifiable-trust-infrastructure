@@ -165,7 +165,9 @@ fn check_template_bundle(
     pinned_vta_did: &str,
     digest_checked: bool,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
+    use vta_sdk::provision_integration::template_verify::{
+        names_witnesses, verify_template_bootstrap,
+    };
     use vta_sdk::sealed_transfer::AssertionProof;
     use vta_sdk::sealed_transfer::verify::verify_producer_assertion_with_pubkey;
 
@@ -270,19 +272,6 @@ fn check_template_bundle(
     }
     said.push("  Only the digest vouches for who made the bundle.".into());
     Ok(said)
-}
-
-/// Whether an entry of a `did:webvh` log names witnesses. Their proofs are kept beside the log and
-/// are not in a bundle, so such a log cannot be checked offline.
-fn names_witnesses(log: &str) -> bool {
-    log.lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .any(|entry| {
-            let witness = &entry["parameters"]["witness"];
-            witness
-                .as_object()
-                .map_or(!witness.is_null(), |w| !w.is_empty())
-        })
 }
 
 /// The key that the VTA `did` signs bundles with, by its DID `document`, if the signature names it as

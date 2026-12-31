@@ -249,7 +249,7 @@ fn ask(choices: &[IdentityChoice]) -> Result<IdentityChoice, Box<dyn std::error:
         .collect();
     let i = dialoguer::Select::new()
         .with_prompt("Open the mediator console as")
-        .items(&labels)
+        .items(labels.iter().map(|l| vta_cli_common::render::shown(l)))
         .default(0)
         .interact()?;
     Ok(choices[i].clone())

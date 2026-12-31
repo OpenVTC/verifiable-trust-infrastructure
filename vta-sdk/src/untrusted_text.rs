@@ -51,9 +51,9 @@ pub fn sanitize_display_bounded(s: &str, max_chars: usize) -> String {
 }
 
 /// Whether `c` must not reach a terminal or a log line as-is: a control
-/// character (Unicode Cc) or a format character (Unicode Cf).
+/// character (Unicode Cc), a format character (Unicode Cf), or a line or paragraph separator.
 pub fn is_unsafe_display_char(c: char) -> bool {
-    c.is_control() || is_format_char(c)
+    c.is_control() || is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 fn push_escaped(out: &mut String, c: char) {
@@ -106,6 +106,14 @@ mod tests {
     fn plain_text_passes_through_unchanged() {
         let s = "did:web:example.com#key-1 — ünïcödé ok";
         assert_eq!(sanitize_display(s), s);
+    }
+
+    #[test]
+    fn line_and_paragraph_separators_are_escaped() {
+        assert_eq!(
+            sanitize_display("a\u{2028}b\u{2029}"),
+            "a\\u{2028}b\\u{2029}"
+        );
     }
 
     #[test]

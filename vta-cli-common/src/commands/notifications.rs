@@ -134,10 +134,7 @@ pub async fn cmd_notifications_show(
     );
     println!();
     println!("{BOLD}Delivering document, as received{RESET}");
-    println!(
-        "{}",
-        crate::render::json_for_terminal(&serde_json::to_string_pretty(&resp["document"])?)
-    );
+    crate::render::print_json(&resp["document"])?;
     Ok(())
 }
 

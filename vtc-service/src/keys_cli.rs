@@ -68,7 +68,7 @@ pub async fn run_request(config_path: Option<PathBuf>, out: Option<PathBuf>) -> 
     let json = serde_json::to_string_pretty(&request)?;
     match &out {
         Some(path) => std::fs::write(path, &json)?,
-        None => println!("{json}"),
+        None => vti_common::terminal::print_own(&vti_common::terminal::OwnText::json(&request)?),
     }
 
     let context = config.vta_context.as_deref().unwrap_or("<context>");

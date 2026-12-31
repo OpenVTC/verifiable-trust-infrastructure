@@ -18,10 +18,7 @@ fn print_result(label: &str, value: &Value) -> Result<(), Box<dyn std::error::Er
         print_json(value)?;
     } else {
         println!("{label}", label = shown(label));
-        println!(
-            "{}",
-            crate::render::json_for_terminal(&serde_json::to_string_pretty(value)?)
-        );
+        crate::render::print_json(value)?;
     }
     Ok(())
 }

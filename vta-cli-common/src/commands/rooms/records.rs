@@ -2,6 +2,7 @@
 //! curate, and the provenance a record states.
 
 use super::*;
+use crate::render::{OwnText, own_text, print_own};
 // What a host, a community or another member wrote is in what is printed here, so none of
 // it goes to the terminal as it came. JSON goes out through `render::print_json`.
 
@@ -174,12 +175,16 @@ pub(super) fn list_row(r: &Value, names: &vti_rooms::member_profile::Names) {
         .get("title")
         .or_else(|| r.get("cleartext").and_then(|c| c.get("title")))
         .and_then(Value::as_str)
-        .map(inert)
+        .map(inert_line)
         .unwrap_or_else(|| "(sealed)".to_string());
     let by = r
         .get("createdBy")
         .and_then(Value::as_str)
-        .and_then(|d| names.name(d).map(|n| format!("  — by \"{}\"", inert(n))))
+        .and_then(|d| {
+            names
+                .name(d)
+                .map(|n| format!("  — by \"{}\"", inert_line(n)))
+        })
         .unwrap_or_default();
     println!(
         "  {}  v{version}  {:<10} {title}{by}",
@@ -385,7 +390,7 @@ pub(super) fn older_page_hint(
     target: &RoomTarget<'_>,
     page: &NewestPage<'_>,
     listing: &Value,
-) -> Option<String> {
+) -> Option<OwnText> {
     let cursor = listing.get("nextCursor").and_then(Value::as_str)?;
     let mut base = format!(
         "pnm rooms {verb} --newest --room {} --host {} --host-did {}",
@@ -410,10 +415,10 @@ pub(super) fn older_page_hint(
         .filter_map(|r| r.get("version").and_then(Value::as_u64))
         .min();
     Some(match lowest {
-        Some(v) => format!(
+        Some(v) => own_text!(
             "Older records: {bounded} --cursor {cursor}\n           or: {base} --before-version {v}"
         ),
-        None => format!("Older records: {bounded} --cursor {cursor}"),
+        None => own_text!("Older records: {bounded} --cursor {cursor}"),
     })
 }
 
@@ -445,7 +450,10 @@ pub async fn cmd_rooms_list_newest(
         }
     }
     match older_page_hint("list", &target, &page, &listing) {
-        Some(hint) => println!("\n{hint}"),
+        Some(hint) => {
+            println!();
+            print_own(&hint);
+        }
         None => println!("\nThat is the whole listing."),
     }
     Ok(())
@@ -475,7 +483,8 @@ pub async fn cmd_rooms_read_newest(
     if !crate::render::is_json_output()
         && let Some(hint) = hint
     {
-        println!("\n{hint}");
+        println!();
+        print_own(&hint);
     }
     Ok(())
 }
@@ -526,17 +535,18 @@ pub async fn cmd_rooms_get(
             }
         } else {
             if let Some(title) = cleartext.get("title").and_then(Value::as_str) {
-                println!("{}\n", inert(title));
+                println!("{title}\n");
             }
             println!(
                 "{}",
-                inert(cleartext.get("body").and_then(Value::as_str).unwrap_or(""))
+                cleartext.get("body").and_then(Value::as_str).unwrap_or("")
             );
             // On this tier provenance is the writer's word as the host stored it, unsigned.
             if let Some(obj) = cleartext.as_object()
                 && vti_rooms::provenance::carries_any(obj)
             {
-                println!("\n{} (unsigned on an open room)", provenance_line(obj));
+                println!();
+                print_provenance("", obj, " (unsigned on an open room)");
             }
             if let Some(obj) = cleartext.as_object()
                 && let Some(line) = thread_line(obj)
@@ -582,21 +592,24 @@ pub async fn cmd_rooms_get(
         return Ok(());
     }
     if let Some(title) = &body.title {
-        println!("{}\n", inert(title));
+        println!("{title}\n");
     }
     if let Some(text) = &body.body {
-        println!("{}", inert(text));
+        println!("{text}");
     }
     if let Some(file) = &body.file {
         println!(
             "\nFile: {} ({} bytes). Fetch it with `pnm rooms file get {key}`.",
-            inert(&file.name),
+            inert_line(&file.name),
             file.size
         );
     }
-    println!("\nWritten by {} at version {version}.", body.author);
+    println!(
+        "\nWritten by {} at version {version}.",
+        inert_line(&body.author)
+    );
     if let Ok(Value::Object(obj)) = serde_json::to_value(body) {
-        println!("{}", provenance_line(&obj));
+        print_provenance("", &obj, "");
         if let Some(line) = thread_line(&obj) {
             println!("{line}");
         }
@@ -612,13 +625,13 @@ pub async fn cmd_rooms_get(
 pub(super) fn thread_line(obj: &serde_json::Map<String, Value>) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(k) = obj.get("kind").and_then(Value::as_str) {
-        parts.push(format!("Kind: {}", inert(k)));
+        parts.push(format!("Kind: {}", inert_line(k)));
     }
     if let Some(r) = obj.get("inReplyTo") {
         let key = r
             .get("key")
             .and_then(Value::as_str)
-            .map(inert)
+            .map(inert_line)
             .unwrap_or_default();
         match r.get("version").and_then(Value::as_u64) {
             Some(v) => parts.push(format!("In reply to {key}@{v}")),
@@ -626,10 +639,10 @@ pub(super) fn thread_line(obj: &serde_json::Map<String, Value>) -> Option<String
         }
     }
     if let Some(w) = obj.get("writtenAt").and_then(Value::as_str) {
-        parts.push(format!("written {}", inert(w)));
+        parts.push(format!("written {}", inert_line(w)));
     }
     if let Some(e) = obj.get("editedAt").and_then(Value::as_str) {
-        parts.push(format!("edited {}", inert(e)));
+        parts.push(format!("edited {}", inert_line(e)));
     }
     (!parts.is_empty()).then(|| parts.join("; "))
 }
@@ -645,13 +658,13 @@ pub(super) fn stored_line(record: &Value) -> Option<String> {
     }
     let mut line = String::from("The host first stored it");
     if let Some(c) = created {
-        line.push_str(&format!(" at {}", inert(c)));
+        line.push_str(&format!(" at {}", inert_line(c)));
     }
     if let Some(b) = by {
-        line.push_str(&format!(" for {}", inert(b)));
+        line.push_str(&format!(" for {}", inert_line(b)));
     }
     if let Some(b) = body {
-        line.push_str(&format!("; this body at {}", inert(b)));
+        line.push_str(&format!("; this body at {}", inert_line(b)));
     }
     line.push('.');
     Some(line)
@@ -763,14 +776,14 @@ pub async fn cmd_rooms_read(
             };
             println!(
                 "{}: not read [{code}]{again}: {}",
-                inert(key),
-                inert(e["message"].as_str().unwrap_or(""))
+                inert_line(key),
+                inert_line(e["message"].as_str().unwrap_or(""))
             );
             continue;
         }
         let version = r["version"].as_u64().unwrap_or(0);
         let status = r["status"].as_str().unwrap_or("active");
-        println!("{}  v{version}  {status}", inert(key));
+        println!("{}  v{version}  {status}", inert_line(key));
         let shown = match shown {
             Ok(s) => s,
             Err(e) => {
@@ -795,10 +808,10 @@ pub async fn cmd_rooms_read(
                 );
             } else {
                 if let Some(title) = obj.get("title").and_then(Value::as_str) {
-                    println!("  {}", inert(title));
+                    println!("  {title}");
                 }
                 if let Some(text) = obj.get("body").and_then(Value::as_str) {
-                    println!("  {}", inert(text));
+                    println!("  {text}");
                 }
                 if let Some(line) = thread_line(obj) {
                     println!("  {line}");
@@ -815,7 +828,7 @@ pub async fn cmd_rooms_read(
                     } else {
                         ""
                     };
-                    println!("  {}{unsigned}", provenance_line(obj).replace('\n', "\n  "));
+                    print_provenance("  ", obj, unsigned);
                 }
             }
         }
@@ -1014,7 +1027,7 @@ pub async fn cmd_rooms_name_set(
             "Your name in room {} is now \"{}\" (record {key}, version {version}, as {member}). \
              Other members see it beside your records; it is your claim, not a verified one.",
             target.room_id,
-            inert(name)
+            inert_line(name)
         );
     }
     Ok(())
@@ -1375,8 +1388,12 @@ pub(super) fn name_record_line(
 /// apart, and worded as their claim (`MemberProfileRecord`, *Showing a name*).
 pub(super) fn author_line(author: &str, names: &vti_rooms::member_profile::Names) -> String {
     match names.name(author) {
-        Some(n) => format!("{} (calls themselves \"{}\")", inert(author), inert(n)),
-        None => inert(author),
+        Some(n) => format!(
+            "{} (calls themselves \"{}\")",
+            inert_line(author),
+            inert_line(n)
+        ),
+        None => inert_line(author),
     }
 }
 
@@ -1484,12 +1501,22 @@ impl RecordProvenance {
     }
 }
 
+/// [`provenance_line`], each of its lines after `indent` and the last one before `end`.
+fn print_provenance(indent: &str, obj: &serde_json::Map<String, Value>, end: &str) {
+    let text = provenance_line(obj);
+    let lines: Vec<&str> = text.lines().collect();
+    for (n, line) in lines.iter().enumerate() {
+        let end = if n + 1 == lines.len() { end } else { "" };
+        println!("{indent}{line}{end}");
+    }
+}
+
 /// What a record says about the kind of claim it is, and whether it has lapsed — shown
 /// beside its author (`SealedRecordBody`, *Provenance*: a reader shows `basis`, or says none
 /// was stated). Never authority.
 pub(super) fn provenance_line(obj: &serde_json::Map<String, Value>) -> String {
     let mut line = match obj.get("basis").and_then(Value::as_str) {
-        Some(b) => format!("Basis: {}", inert(b)),
+        Some(b) => format!("Basis: {}", inert_line(b)),
         None => "Basis: not stated".to_string(),
     };
     if let Some(c) = obj.get("confidence").and_then(Value::as_f64) {
@@ -1509,7 +1536,7 @@ pub(super) fn provenance_line(obj: &serde_json::Map<String, Value>) -> String {
             .map(|p| {
                 p.iter()
                     .filter_map(Value::as_str)
-                    .map(inert)
+                    .map(inert_line)
                     .collect::<Vec<_>>()
                     .join(", ")
             })
@@ -1517,7 +1544,7 @@ pub(super) fn provenance_line(obj: &serde_json::Map<String, Value>) -> String {
         let note = use_for
             .get("note")
             .and_then(Value::as_str)
-            .map(|n| format!(" \"{}\"", inert(n)))
+            .map(|n| format!(" \"{}\"", inert_line(n)))
             .unwrap_or_default();
         line.push_str(&format!("\nFor use: {purposes}{note}"));
     }
@@ -1525,10 +1552,10 @@ pub(super) fn provenance_line(obj: &serde_json::Map<String, Value>) -> String {
         if vti_rooms::provenance::is_expired(obj, chrono::Utc::now()) {
             line.push_str(&format!(
                 "\nEXPIRED: its author stopped standing behind it at {}.",
-                inert(until)
+                inert_line(until)
             ));
         } else {
-            line.push_str(&format!("\nValid until {}.", inert(until)));
+            line.push_str(&format!("\nValid until {}.", inert_line(until)));
         }
     }
     line
@@ -1586,6 +1613,39 @@ mod tests {
     use super::*;
     use crate::commands::rooms::test_support::*;
     use serde_json::json;
+
+    #[test]
+    fn the_lines_of_provenance_are_ours_and_a_note_stays_in_its_place() {
+        let obj = serde_json::json!({
+            "basis": "verified",
+            "validFor": { "purposes": ["audit"], "note": "n\nValid until never." },
+            "validUntil": "2999-01-01T00:00:00Z",
+        });
+        let said = crate::render::overheard(|| {
+            super::print_provenance("  ", obj.as_object().unwrap(), " (unsigned)");
+        });
+        assert_eq!(said.lines().count(), 3, "{said}");
+        assert!(!said.contains('|'), "{said}");
+        assert!(
+            said.contains("\n  For use: audit \"n Valid until never.\"\n"),
+            "{said}"
+        );
+        assert!(said.ends_with(". (unsigned)\n"), "{said}");
+    }
+
+    #[test]
+    fn the_command_for_older_records_can_be_copied() {
+        let target = crate::commands::rooms::RoomTarget {
+            host_url: "https://community.example/v1",
+            host_did: Some("did:web:host.example"),
+            room_id: "did:web:room.example",
+        };
+        let listing = serde_json::json!({ "nextCursor": "c", "records": [{ "version": 3 }] });
+        let page = super::NewestPage::default();
+        let hint = super::older_page_hint("list", &target, &page, &listing).unwrap();
+        assert!(hint.contains("\n           or: "), "{hint}");
+        assert!(!hint.contains('|'), "{hint}");
+    }
 
     /// A newest-first page is shown in the order it was written, never in row order: an old
     /// message edited a moment ago heads the listing and is shown where it was written; a

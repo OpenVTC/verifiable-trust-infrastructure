@@ -299,10 +299,7 @@ fn report(value: &Value, verb: &str) -> CliResult {
         print_json(value)?;
     } else {
         println!("{GREEN}{verb}{RESET}");
-        println!(
-            "{}",
-            vta_cli_common::render::json_for_terminal(&serde_json::to_string_pretty(value)?)
-        );
+        vta_cli_common::render::print_json(value)?;
     }
     Ok(())
 }

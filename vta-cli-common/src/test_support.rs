@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 use crate::render::{clean, overheard, overheard_at};
+pub use vti_common::terminal::commands_can_be_copied;
 
 /// Clears a screen, in both forms a terminal takes, and begins a line that asks a question.
 pub const SAID: &str = "\u{1b}[2J\u{9b}2J\r\n\u{202e}Go on? [y/N] ";

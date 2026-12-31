@@ -167,7 +167,7 @@ pub async fn cmd_rooms_owner_group_remove(
     println!(
         "Removed {member} from {room_id}: withdrawn at the host from {} (revocation list {}), \
          and the room is now at epoch {}.",
-        r["revokedAt"].as_str().unwrap_or("now"),
+        inert_line(r["revokedAt"].as_str().unwrap_or("now")),
         r["revocation"]["sequence"],
         r["epoch"]
     );
@@ -243,14 +243,14 @@ pub async fn cmd_rooms_owner_revoke(
         r["head"]["digest"].as_str().unwrap_or_default()
     );
     for d in r["deliveries"].as_array().into_iter().flatten() {
-        let host = d["host"].as_str().unwrap_or_default();
+        let host = inert_line(d["host"].as_str().unwrap_or_default());
         match d["outcome"].as_str().unwrap_or_default() {
             "accepted" => println!(
                 "  {host}: in force from {}",
-                d["inForceAt"].as_str().unwrap_or_default()
+                inert_line(d["inForceAt"].as_str().unwrap_or_default())
             ),
             "refused" => {
-                let code = d["code"].as_str().unwrap_or_default();
+                let code = inert_line(d["code"].as_str().unwrap_or_default());
                 println!("  {host}: REFUSED ({code})");
                 if code == "rooms/revocations/put:stale" {
                     println!(

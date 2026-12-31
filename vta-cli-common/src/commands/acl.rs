@@ -384,7 +384,7 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
         shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(keys) = format_allowed_keys(entry.allowed_keys.as_deref()) {
-        println!("Allowed keys:     {keys}");
+        println!("Allowed keys:     {keys}", keys = shown(&keys));
     }
     println!(
         "Capabilities:     {}",
@@ -470,7 +470,7 @@ pub async fn cmd_acl_create(
         shown(&format_contexts(&entry.role, &entry.allowed_contexts))
     );
     if let Some(keys) = format_allowed_keys(entry.allowed_keys.as_deref()) {
-        println!("  Allowed keys: {keys}");
+        println!("  Allowed keys: {keys}", keys = shown(&keys));
     }
     // Echoed from the entry the VTA stored, so an operator sees the narrowing
     // that actually took effect rather than the one they asked for — and shown
@@ -642,7 +642,7 @@ pub async fn cmd_acl_update(
             Some([]) => "(none — may invoke the signing oracle on no keys)".to_string(),
             Some(keys) => format!("keys [{}]", keys.join(", ")),
         };
-        println!("  Allowed keys: {rendered}");
+        println!("  Allowed keys: {rendered}", rendered = shown(&rendered));
     }
     // Echo the scope only when this call set it, so "unchanged" is visibly
     // different from "set to confer nothing".
@@ -652,7 +652,7 @@ pub async fn cmd_acl_update(
             ApproveScope::All => "all contexts".to_string(),
             ApproveScope::Contexts(cs) => format!("contexts [{}]", cs.join(", ")),
         };
-        println!("  Approve:  {rendered}");
+        println!("  Approve:  {rendered}", rendered = shown(&rendered));
     }
     // Echoed from the entry the VTA returned, not from the flags: a narrowing
     // an operator cannot read back is one they cannot verify, and the whole
@@ -664,7 +664,7 @@ pub async fn cmd_acl_update(
         } else {
             held.join(", ")
         };
-        println!("  Capabilities: {rendered}");
+        println!("  Capabilities: {rendered}", rendered = shown(&rendered));
     }
     if purposes.is_some() {
         println!("  Purposes: {}", shown(&format_purposes(entry.purposes())));

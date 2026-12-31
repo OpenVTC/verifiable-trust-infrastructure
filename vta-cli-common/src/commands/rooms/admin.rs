@@ -2,6 +2,7 @@
 //! signal delay, and creating a room.
 
 use super::*;
+use crate::render::{OwnText, eprint_own, own_text, print_own};
 // What a host, a community or another member wrote is in what is printed here, so none of
 // it goes to the terminal as it came. JSON goes out through `render::print_json`.
 
@@ -97,10 +98,12 @@ pub async fn cmd_rooms_prune(
     }
     let policy = info.retention_policy.as_ref().map(wire_str);
 
-    eprintln!(
-        "{}",
-        prune_warning(target.room_id, before_epoch, current, policy.as_deref())
-    );
+    eprint_own(&prune_warning(
+        target.room_id,
+        before_epoch,
+        current,
+        policy.as_deref(),
+    ));
     match prune_guard(
         assume_yes,
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
@@ -174,7 +177,7 @@ pub(super) fn prune_warning(
     before_epoch: u32,
     current: u32,
     policy: Option<&str>,
-) -> String {
+) -> OwnText {
     // The off-by-one `rooms/epoch/prune/0.2` states: rung `N = beforeEpoch` survives and
     // still yields epoch `N − 1`, so the floor is `N − 1` and what becomes unreadable is
     // everything *below* it.
@@ -187,14 +190,7 @@ pub(super) fn prune_warning(
     } else {
         format!("epochs 1 to {}", floor - 1)
     };
-    let policy_line = match policy {
-        Some("fromJoin") => {
-            "\n  This room's retention policy is `fromJoin`: it keeps no chain, so there may be \
-             nothing to drop."
-        }
-        _ => "",
-    };
-    format!(
+    let mut out = own_text!(
         "WARNING: this cannot be undone.\n\n\
          Pruning room {room_id} (now at epoch {current}) below epoch {before_epoch} makes \
          {span} unreadable for good:\n\
@@ -207,10 +203,19 @@ pub(super) fn prune_warning(
          floor ({floor}), and members' VTAs that learn it forget the rungs and keys they \
          hold below it and never take them back. It is not a recall: anything already \
          read, decrypted or exported stays where it is, and a VTA that does not conform \
-         keeps what it held.{policy_line}\n\
-         \n  Pruning straight after a membership change tells the host why the change \
+         keeps what it held."
+    );
+    if policy == Some("fromJoin") {
+        out.add(&own_text!(
+            "\n  This room's retention policy is `fromJoin`: it keeps no chain, so there may be \
+             nothing to drop."
+        ));
+    }
+    out.add(&own_text!(
+        "\n\n  Pruning straight after a membership change tells the host why the change \
          happened; wait if that matters."
-    )
+    ));
+    out
 }
 
 /// `notAhead`, said before anything is sent, with the floor that would work.
@@ -329,7 +334,7 @@ pub async fn cmd_rooms_records_prune(
         .await
         .map_err(|e| records_prune_refused(e, &target))?;
     let preview = serde_json::to_value(&preview)?;
-    eprintln!("{}", records_prune_preview(target.room_id, &preview));
+    eprint_own(&records_prune_preview(target.room_id, &preview));
     if dry_run {
         if crate::render::is_json_output() {
             crate::render::print_json(&preview)?;
@@ -395,7 +400,7 @@ pub async fn cmd_rooms_records_prune(
 
 /// What a dry run says, and what a prune is — in the specification's terms: records go
 /// outright, tombstones included; nothing already read is recalled.
-pub(super) fn records_prune_preview(room_id: &str, preview: &Value) -> String {
+pub(super) fn records_prune_preview(room_id: &str, preview: &Value) -> OwnText {
     let removed = preview["removed"].as_u64().unwrap_or(0);
     let blobs = preview["blobsReleased"].as_u64().unwrap_or(0);
     let rule = &preview["recordRetention"];
@@ -406,7 +411,7 @@ pub(super) fn records_prune_preview(room_id: &str, preview: &Value) -> String {
     if let Some(d) = rule["recordDays"].as_u64() {
         rule_text.push(format!("records kept {d} days unless pinned"));
     }
-    format!(
+    own_text!(
         "Room {room_id} keeps its records by this rule: {}.\n\
          Under it, a prune now removes {removed} record(s){}.\n\n\
          WARNING: a prune cannot be undone. Removed records go outright — tombstones \
@@ -482,7 +487,7 @@ pub async fn cmd_rooms_retention_show(
         }))?;
         return Ok(());
     }
-    println!("{}", retention_lines(&info));
+    print_own(&retention_lines(&info));
     if let Some(delay) = info.get("signalDelay").and_then(Value::as_str) {
         println!("{}", signal_delay_text(delay));
     }
@@ -700,17 +705,17 @@ pub(super) fn retention_text(rule: &Value) -> String {
 }
 
 /// The retention and latest prune `rooms/info/0.3` reports, as lines.
-pub(super) fn retention_lines(info: &Value) -> String {
+pub(super) fn retention_lines(info: &Value) -> OwnText {
     let rule = info.get("recordRetention").cloned().unwrap_or(Value::Null);
-    let mut out = format!("Record retention: {}", retention_text(&rule));
+    let mut out = own_text!("Record retention: {}", retention_text(&rule));
     match info.get("lastPrune") {
-        Some(p) => out.push_str(&format!(
+        Some(p) => out.add(&own_text!(
             "\nLast prune: {} record(s) at {}, version {}",
             p["removed"],
             p["prunedAt"].as_str().unwrap_or("?"),
             p["version"]
         )),
-        None => out.push_str("\nLast prune: never"),
+        None => out.add(&own_text!("\nLast prune: never")),
     }
     out
 }

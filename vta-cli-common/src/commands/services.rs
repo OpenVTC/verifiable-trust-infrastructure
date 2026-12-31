@@ -543,10 +543,7 @@ pub async fn cmd_services_report(
     };
     match format {
         ReportFormat::Json => {
-            println!(
-                "{}",
-                crate::render::json_for_terminal(&serde_json::to_string_pretty(&report)?)
-            );
+            crate::render::print_json(&report)?;
         }
         ReportFormat::Table => {
             println!("Service-management report");

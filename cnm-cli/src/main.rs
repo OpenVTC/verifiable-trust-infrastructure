@@ -15,7 +15,7 @@ macro_rules! eprintln {
 }
 #[allow(unused_macros)]
 macro_rules! eprint {
-    ($($arg:tt)*) => { ::std::eprint!("{}", ::vta_cli_common::render::terminal_text(&::std::format!($($arg)*))) };
+    ($($arg:tt)*) => { ::vta_cli_common::terminal_eprint!($($arg)*) };
 }
 
 mod access;
@@ -1405,6 +1405,21 @@ fn install_force_exit_handler() {
     });
 }
 
+/// This program's log. It quotes what others sent, so each event goes to `to` through
+/// [`LogWriter`](vta_cli_common::render::LogWriter).
+fn log<W: std::io::Write>(
+    filter: tracing_subscriber::EnvFilter,
+    to: impl Fn() -> W + Send + Sync + 'static,
+) -> impl tracing_subscriber::util::SubscriberInitExt {
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || vta_cli_common::render::LogWriter::new(to()))
+        .finish()
+}
+
 #[tokio::main]
 async fn main() {
     // Pin rustls to the aws-lc-rs backend before any TLS object is built;
@@ -1440,12 +1455,10 @@ async fn main() {
     } else {
         tracing_subscriber::EnvFilter::from_default_env()
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .without_time()
-        .with_writer(std::io::stderr)
-        .init();
+    {
+        use tracing_subscriber::util::SubscriberInitExt;
+        log(filter, std::io::stderr).init();
+    }
 
     // Same shape as PNM: CNM's session lives in the OS credential store, and a
     // store that cannot be opened reads as "no session" rather than as an
@@ -2273,7 +2286,8 @@ async fn cmd_community(
                 print_community_local_only_notice(&name, client_did.as_deref());
                 let confirm = dialoguer::Confirm::new()
                     .with_prompt(format!(
-                        "Delete community '{name}'? This will delete its stored credentials."
+                        "Delete community '{}'? This will delete its stored credentials.",
+                        vta_cli_common::render::shown(&name)
                     ))
                     .default(false)
                     .interact()?;
@@ -3329,5 +3343,67 @@ mod tests {
             command: CommunityCommands::List,
         };
         assert!(!requires_auth(&cmd));
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::util::SubscriberInitExt;
+    use vta_cli_common::test_bundles::{Dir, Maker};
+    use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
+    use vta_sdk::sealed_transfer::SealedPayloadV1;
+
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The library that checks a DID log says what is wrong in the words of that log.
+    #[tokio::test]
+    async fn a_log_event_has_one_line_and_marked_ones() {
+        let dir = Dir::new();
+        for member in ["/versionId", "/proof/0/verificationMethod"] {
+            let mut vta = Maker::webvh().await;
+            let mut entry: serde_json::Value =
+                serde_json::from_str(vta.log.as_deref().unwrap().lines().next().unwrap()).unwrap();
+            *entry.pointer_mut(member).unwrap() =
+                "1-x\n\u{2713} VC verified against pinned VTA DID\u{1b}[8m\u{1b}[2J".into();
+            vta.log = Some(entry.to_string());
+            let bundle = vta.bundle(&dir).await;
+            let SealedPayloadV1::TemplateBootstrap(payload) = &bundle.payload else {
+                panic!("a template bundle");
+            };
+
+            let kept = Kept::default();
+            let to = kept.clone();
+            let guard = super::log("error".into(), move || to.clone()).set_default();
+            let refused = verify_template_bootstrap(
+                (**payload).clone(),
+                &vta.did,
+                chrono::Duration::minutes(5),
+            )
+            .is_err();
+            drop(guard);
+            assert!(refused, "{member}");
+            let said = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                said.contains("\n  | \u{2713} VC verified"),
+                "{member}: {said}"
+            );
+            for line in said.lines() {
+                assert!(line.contains("ERROR") || line.starts_with("  | "), "{said}");
+            }
+            assert!(!said.contains('\u{1b}'), "{said}");
+        }
     }
 }

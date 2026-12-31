@@ -3,6 +3,11 @@
 //! Everything else is in the library beside this, so the same router can be driven from a
 //! test or the `data_room` example without a socket.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 // jemalloc as the global allocator (the `jemalloc` feature, on by default).
 // glibc malloc keeps freed pages in its arenas rather than returning them, so
 // RSS ratchets to the high-water mark and never falls back — indistinguishable
@@ -341,14 +346,25 @@ fn parse_size(s: &str) -> Result<u64, String> {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "room_host=info".into()),
         )
+        .with_ansi(false)
+        .with_writer(|| vti_common::terminal::LogWriter::new(std::io::stdout()))
         .init();
+    match start().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("{e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
 
+async fn start() -> anyhow::Result<()> {
     // The keyring is a process-wide default that the *consuming binary* installs — a
     // library cannot, because the choice of platform store is the binary's. Without this,
     // `--features session-keyring` compiles and then fails at the first session read with
@@ -519,10 +535,15 @@ async fn main() -> anyhow::Result<()> {
         None => None,
         Some(vta_did) => match room_host::onboarding::enrol(&args.data_dir, vta_did)? {
             room_host::onboarding::Enrolment::AwaitingGrant { ephemeral_did } => {
-                println!(
-                    "{}",
-                    room_host::onboarding::grant_instructions(&ephemeral_did, vta_did)
+                // The VTA is named by whoever starts this host.
+                let text = room_host::onboarding::grant_instructions(
+                    &ephemeral_did,
+                    &vti_common::terminal::shown(vta_did),
                 );
+                vti_common::terminal::print_own(&vti_common::terminal::OwnText::of(
+                    &text,
+                    usize::MAX,
+                ));
                 return Ok(());
             }
             room_host::onboarding::Enrolment::Enrolled => {

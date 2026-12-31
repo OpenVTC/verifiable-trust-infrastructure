@@ -17,6 +17,11 @@
 //!
 //! The library target exists for tests; the binary is the product.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod print_macros;
+
 pub mod config;
 pub mod correlation;
 pub mod dispatch;

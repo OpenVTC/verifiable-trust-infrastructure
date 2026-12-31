@@ -15,8 +15,11 @@ macro_rules! eprintln {
 }
 #[allow(unused_macros)]
 macro_rules! eprint {
-    ($($arg:tt)*) => { ::std::eprint!("{}", $crate::render::terminal_text(&::std::format!($($arg)*))) };
+    ($($arg:tt)*) => { $crate::terminal_eprint!($($arg)*) };
 }
+
+#[doc(hidden)] // For the macros of `render`.
+pub use vti_common::terminal_line;
 
 pub mod commands;
 // Reading and atomically saving a CLI's TOML profile (#2582).
@@ -35,6 +38,8 @@ pub mod duration;
 // Exit codes shared by both CLIs (#2587).
 pub mod exit;
 pub mod local_keygen;
+#[cfg(test)]
+mod output_check;
 // A DID as a QR code, for the terminal or an SVG file (`pnm vta qr`).
 pub mod qr;
 pub mod render;

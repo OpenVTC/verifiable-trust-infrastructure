@@ -551,7 +551,7 @@ pub async fn cmd_webvh_did_create_presented(
     if let Some(ref log_entry) = result.log_entry {
         println!();
         println!("Log Entry (did.jsonl):");
-        println!("{}", crate::render::json_for_terminal(log_entry));
+        crate::render::print_json_text(log_entry);
         println!();
         for line in hosting_guidance(result.is_serverless(), result.server_id.as_deref()) {
             println!("{line}");
@@ -780,7 +780,7 @@ pub async fn cmd_webvh_did_log(
         None => {
             // Raw to stdout — pipe to a file, to `curl --data-binary`,
             // or to `.well-known/did.jsonl` directly.
-            ::std::print!("{log}");
+            crate::render::print_data(&log);
         }
     }
     Ok(())

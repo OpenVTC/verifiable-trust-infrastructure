@@ -666,7 +666,7 @@ pub async fn cmd_context_delete(
             orphans.len()
         );
         for line in &orphans {
-            eprintln!("  - {line}");
+            eprintln!("  - {line}", line = shown(line));
         }
     }
     super::keys::warn_secrets_left(&left);

@@ -63,10 +63,7 @@ fn print_result(label: &str, value: &Value) -> CmdResult {
         print_json(value)?;
     } else {
         println!("{label}");
-        println!(
-            "{}",
-            crate::render::json_for_terminal(&serde_json::to_string_pretty(value)?)
-        );
+        crate::render::print_json(value)?;
     }
     Ok(())
 }
@@ -645,9 +642,7 @@ fn render_preview(result: &Value, context_id: &str, verifier_did: &str, purpose:
         crate::tell!(
             "{YELLOW}Preview response was not in the expected shape; showing it as received.{RESET}"
         );
-        let text =
-            serde_json::to_string_pretty(received).unwrap_or_else(|_| format!("{received:?}"));
-        println!("{}", crate::render::json_for_terminal(&text));
+        crate::render::print_json_or_exit(received, "the preview");
         return;
     };
 

@@ -22,6 +22,7 @@ use crate::config::{
 };
 use crate::onboard::{self, CommunityIdentity, PersonalState};
 use crate::pnm_profile;
+use vta_cli_common::render::{eprint_own, shown};
 use vta_sdk::prelude::*;
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -44,11 +45,15 @@ async fn prompt_for_sealed_credential(
     eprintln!("you trust, separately from the bundle: it is what shows the bundle is theirs.");
     eprintln!();
     let path: String = Input::new()
-        .with_prompt(format!("Path to the {label} armored sealed bundle"))
+        .with_prompt(format!(
+            "Path to the {} armored sealed bundle",
+            shown(label)
+        ))
         .interact_text()?;
     let digest: String = Input::new()
         .with_prompt(format!(
-            "Expected SHA-256 digest for the {label} bundle (64 hex characters)"
+            "Expected SHA-256 digest for the {} bundle (64 hex characters)",
+            shown(label)
         ))
         .validate_with(|input: &String| digest_prompt_validator(input))
         .interact_text()?;
@@ -113,7 +118,7 @@ async fn resolve_vta_url(did: &str) -> Result<String, Box<dyn std::error::Error>
 /// `label` is a human-readable prefix like "Personal" or "Community".
 async fn prompt_vta_did(label: &str) -> Result<(String, String), Box<dyn std::error::Error>> {
     let did: String = Input::new()
-        .with_prompt(format!("{label} VTA DID"))
+        .with_prompt(format!("{} VTA DID", shown(label)))
         .interact_text()?;
     let did = did.trim().to_string();
     if did.is_empty() {
@@ -131,7 +136,7 @@ async fn prompt_vta_did(label: &str) -> Result<(String, String), Box<dyn std::er
 
 fn optional_did(prompt: &str) -> CliResult<Option<String>> {
     let v: String = Input::new()
-        .with_prompt(prompt)
+        .with_prompt(shown(prompt))
         .allow_empty(true)
         .interact_text()?;
     let v = v.trim();
@@ -151,7 +156,10 @@ pub async fn run_setup_wizard() -> CliResult {
     let ready = match onboard::personal_state(&config, &store) {
         PersonalState::Complete { vta_did } => {
             let choice = Select::new()
-                .with_prompt(format!("Your personal VTA is already set up ({vta_did})"))
+                .with_prompt(format!(
+                    "Your personal VTA is already set up ({})",
+                    shown(&vta_did)
+                ))
                 .items(["Keep it and add a community", "Set it up again"])
                 .default(0)
                 .interact()?;
@@ -165,7 +173,8 @@ pub async fn run_setup_wizard() -> CliResult {
         PersonalState::Pending { admin_did, .. } => {
             let choice = Select::new()
                 .with_prompt(format!(
-                    "A personal-VTA setup is pending (admin DID {admin_did})"
+                    "A personal-VTA setup is pending (admin DID {})",
+                    shown(&admin_did)
                 ))
                 .items([
                     "Continue it — the grant has been made",
@@ -235,7 +244,8 @@ async fn personal_step_interactive(
     for m in &pnm_matches {
         items.push(format!(
             "Bootstrap from your existing pnm session ('{}' — {})",
-            m.slug, m.name
+            shown(&m.slug),
+            shown(&m.name)
         ));
     }
     items.push("I have a sealed bundle from an admin (air-gapped/remote)".to_string());
@@ -253,7 +263,7 @@ async fn personal_step_interactive(
         eprintln!();
         eprintln!("  \x1b[1mAdmin DID:\x1b[0m {did}");
         eprintln!();
-        eprintln!("{}", onboard::personal_grant_commands(&did));
+        eprint_own(&onboard::personal_grant_commands(&did));
         eprintln!();
         let now = Confirm::new()
             .with_prompt("Has the grant been made? Authenticate now")
@@ -298,7 +308,7 @@ fn print_personal_pending(name: &str, did: &str) {
     eprintln!();
     eprintln!("  \x1b[1mAdmin DID:\x1b[0m {did}");
     eprintln!();
-    eprintln!("{}", onboard::personal_grant_commands(did));
+    eprint_own(&onboard::personal_grant_commands(did));
     eprintln!();
     eprintln!("Once the VTA is running and the grant is in place, finish with:");
     eprintln!("  \x1b[1mcnm setup continue {name} --vta-did <did:...>\x1b[0m");
@@ -393,7 +403,7 @@ pub async fn start_personal_non_interactive(name: &str, overwrite: bool) -> CliR
     eprintln!("Pending personal VTA '{slug}' created.");
     eprintln!("  Admin DID: {did}");
     eprintln!();
-    eprintln!("{}", onboard::personal_grant_commands(&did));
+    eprint_own(&onboard::personal_grant_commands(&did));
     eprintln!();
     eprintln!("Next: cnm setup continue {slug} --vta-did <did:...>");
     onboard::emit_json(&slug, &did, "pending")?;
@@ -490,7 +500,7 @@ pub async fn add_community(args: AddCommunityArgs) -> CliResult {
         eprintln!("  Reused from '{from}' — the two communities now share this key.");
     }
     eprintln!();
-    eprintln!("{}", onboard::community_grant_commands(&slug, &did));
+    eprint_own(&onboard::community_grant_commands(&slug, &did));
     onboard::emit_json(&slug, &did, "pending")?;
     Ok(())
 }
@@ -587,7 +597,7 @@ async fn community_step_interactive(config: &mut CnmConfig, store: &SessionStore
                 let others: Vec<&String> = config.communities.keys().collect();
                 let pick = Select::new()
                     .with_prompt("Reuse the identity of")
-                    .items(&others)
+                    .items(others.iter().map(|slug| shown(slug)))
                     .default(0)
                     .interact()?;
                 let from = others[pick].clone();
@@ -596,7 +606,11 @@ async fn community_step_interactive(config: &mut CnmConfig, store: &SessionStore
                      both ACLs link them to one operator."
                 );
                 if !Confirm::new()
-                    .with_prompt(format!("Use '{from}'s identity for '{community_slug}'"))
+                    .with_prompt(format!(
+                        "Use '{}'s identity for '{}'",
+                        shown(&from),
+                        shown(&community_slug)
+                    ))
                     .default(false)
                     .interact()?
                 {
@@ -622,10 +636,7 @@ async fn community_step_interactive(config: &mut CnmConfig, store: &SessionStore
             eprintln!();
             eprintln!("  \x1b[1mCommunity admin DID:\x1b[0m {did}");
             eprintln!();
-            eprintln!(
-                "{}",
-                onboard::community_grant_commands(&community_slug, &did)
-            );
+            eprint_own(&onboard::community_grant_commands(&community_slug, &did));
             eprintln!();
             if vtc_did.is_none()
                 || !Confirm::new()

@@ -35,3 +35,6 @@ pub mod webvh_edit;
 // #2588: every read handler answers in JSON.
 #[cfg(test)]
 mod json_census;
+// A value from another party stays on the line it is shown on.
+#[cfg(test)]
+mod single_values;

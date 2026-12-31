@@ -658,7 +658,7 @@ pub async fn run_did_log(
         None => {
             // Raw to stdout so it can be piped to a webvh server or
             // saved to `.well-known/did.jsonl` directly.
-            ::std::print!("{log}");
+            vta_cli_common::render::print_data(&log);
         }
     }
     Ok(())

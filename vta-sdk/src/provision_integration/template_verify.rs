@@ -92,6 +92,20 @@ impl VerifiedTemplateBootstrap {
     }
 }
 
+/// Whether any entry of a `did:webvh` log names witnesses, in whatever form. Their proofs are kept
+/// beside the log and are not in a bundle, so such a log cannot be checked offline.
+#[doc(hidden)] // For the CLIs, which say so before they check the rest.
+pub fn names_witnesses(log: &str) -> bool {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|entry| {
+            let witness = &entry["parameters"]["witness"];
+            witness
+                .as_object()
+                .map_or(!witness.is_null(), |w| !w.is_empty())
+        })
+}
+
 /// The DID document of `did` that a bundle's VC is judged by, worked out from the DID itself.
 ///
 /// The document in the bundle proves nothing by itself: whoever makes a bundle can put any document
@@ -127,6 +141,12 @@ fn document_of(
             "the bundle holds no DID log for {did}, so its DID document cannot be checked"
         ));
     };
+    if names_witnesses(log) {
+        return refused(format!(
+            "the DID log of {did} names witnesses, whose proofs are not in the bundle, so it cannot \
+             be checked"
+        ));
+    }
     let document = replay(did, log)?;
     if document.get("id").and_then(serde_json::Value::as_str) != Some(did) {
         return refused(format!("the DID log in the bundle is not the log of {did}"));
@@ -598,7 +618,44 @@ mod tests {
         witness.id = format!("did:key:{key}#{key}");
         let vta = Vta::webvh_with(Some(&witness)).await;
         let why = refused(vta.payload().await, &vta.trust.vta_did);
-        assert!(why.to_lowercase().contains("witness"), "{why}");
+        assert!(why.contains("names witnesses"), "{why}");
+    }
+
+    /// Whichever entry names them, and whether or not the setting is well formed.
+    #[tokio::test]
+    async fn a_log_is_refused_by_any_entry_that_names_witnesses() {
+        let mut vta = Vta::webvh().await;
+        vta.replace_key().await;
+        let log = vta.trust.vta_did_log.clone().unwrap();
+        for setting in [
+            json!({ "threshold": 1, "witnesses": [{ "id": "did:key:z6Mk" }] }),
+            json!({ "threshold": 1, "witnesses": [] }),
+            json!({ "threshold": "1", "witnesses": [{ "id": "did:key:z6Mk" }] }),
+            json!({ "quorum": 1 }),
+            json!(["did:key:z6Mk"]),
+            json!("did:key:z6Mk"),
+            json!(1),
+        ] {
+            for at in 0..2 {
+                let mut lines: Vec<Value> = log
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(lines.len(), 2);
+                lines[at]["parameters"]["witness"] = setting.clone();
+                let lines: Vec<String> = lines.iter().map(Value::to_string).collect();
+                vta.trust.vta_did_log = Some(lines.join("\n"));
+                let why = refused(vta.payload().await, &vta.trust.vta_did);
+                assert!(why.contains("names witnesses"), "{setting} in {at}: {why}");
+            }
+        }
+        // What says that there are none is no reason to refuse.
+        for none in [json!({}), Value::Null] {
+            let entry = json!({ "parameters": { "witness": none } });
+            assert!(!names_witnesses(&entry.to_string()));
+        }
+        vta.trust.vta_did_log = Some(log);
+        assert!(verify(vta.payload().await, &vta.trust.vta_did).is_ok());
     }
 
     #[tokio::test]

@@ -56,7 +56,8 @@ use vti_common::setup::secrets_prompt::{
 use vti_common::store::Store;
 
 use crate::one_word::one_word;
-use crate::print_macros::shown_short;
+use vti_common::own_text;
+use vti_common::terminal::{OwnText, print_own, shown_short};
 
 use crate::config::{AppConfig, AuthConfig, LogConfig, MessagingConfig, SecretsConfig};
 use crate::install::{
@@ -1576,9 +1577,11 @@ async fn prompt_webvh_domain(
 fn prompt_hosted_path(method: IdentityMethod, server_id: &str) -> Result<Option<String>, AppError> {
     let (explanation, prompt) = hosted_path_text(method, &shown_short(server_id));
     println!();
-    println!("{explanation}");
+    for line in explanation.lines() {
+        println!("{line}");
+    }
     let raw: String = Input::new()
-        .with_prompt(prompt)
+        .with_prompt(vti_common::terminal::shown(prompt))
         .default(String::new())
         .allow_empty(true)
         .validate_with(|s: &String| check_hosted_path(method, s))
@@ -1689,7 +1692,7 @@ fn aws_resolver() -> Result<(String, Option<String>), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -1745,7 +1748,7 @@ fn gcp_resolver() -> Result<(String, String), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -1808,7 +1811,7 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
             items.push("Create new secret".into());
             let pick = dialoguer::Select::new()
                 .with_prompt("Select an existing secret or create a new one")
-                .items(&items)
+                .items(items.iter().map(|item| shown_short(item)))
                 .default(0)
                 .interact()?;
             if pick == items.len() - 1 {
@@ -2255,11 +2258,16 @@ impl OperatorMessages for VtcHostMessages {
         // form failed against a fresh VTA where the target context
         // hadn't been created yet — the VTA returned "context not
         // found" and the wizard hung.
-        format!(
-            "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
-             --admin-did {setup_did} --admin-expires 1h --admin-handoff"
-        )
+        context_command(context_id, setup_did).to_string()
     }
+}
+
+/// [`OperatorMessages::pnm_admin_command_hint`] of the VTC, as text of this program.
+fn context_command(context_id: &str, setup_did: &str) -> OwnText {
+    own_text!(
+        "pnm contexts create --id {context_id} --name \"VTC\" \\\n  \
+         --admin-did {setup_did} --admin-expires 1h --admin-handoff"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2472,10 +2480,9 @@ fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey) {
         inputs.vta_did
     );
     println!();
-    println!(
-        "  {}",
-        VtcHostMessages.pnm_admin_command_hint(&inputs.context, &setup_key.did)
-    );
+    let mut command = own_text!("  ");
+    command.add(&context_command(&inputs.context, &setup_key.did));
+    print_own(&command);
     println!();
     println!("  If the context already exists, grant admin access to the ephemeral DID instead:");
     println!();
@@ -3212,5 +3219,18 @@ mod tests {
         assert_ne!(second, first, "an existing admin key is never overwritten");
         assert_eq!(std::fs::read(&first).unwrap(), before);
         assert!(second.exists());
+    }
+}
+
+#[cfg(test)]
+mod copied_command_tests {
+    #[test]
+    fn the_commands_of_the_setup_can_be_copied() {
+        let command = super::context_command("vtc", "did:key:z6MkSetup");
+        assert!(
+            command.contains("\\\n  --admin-did did:key:z6MkSetup"),
+            "{command}"
+        );
+        vti_common::terminal::commands_can_be_copied(&command.to_print(true));
     }
 }
