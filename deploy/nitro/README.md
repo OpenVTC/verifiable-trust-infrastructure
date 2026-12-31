@@ -1067,6 +1067,20 @@ cd ../../..
 
 ```
 
+**Run the proxy under something that starts it again when it fails.** It holds
+the VTA's database. Once that has been *poisoned* for 30 seconds (a flush or a
+journal write failed, and the database refuses every write until it is
+reopened) the proxy logs `stopping: the database refuses every write` and exits
+with code 1. It also exits when it cannot open the database.
+`deploy-enclave.sh` runs it through `run-restarting.sh`, which starts it again
+after 10 seconds; under systemd set `Restart=on-failure` and `RestartSec=10`.
+The enclave stays up and reconnects. If the proxy keeps stopping, the disk under
+the data directory is full or failing.
+
+To stop a proxy that `deploy-enclave.sh` started, stop the loop:
+`kill "$(cat .deploy-nitro/proxy.pid)"`. Stopped by its own PID, the proxy is
+started again.
+
 The proxy starts four channels:
 
 | Channel | Flow | Purpose |
@@ -1846,6 +1860,7 @@ jobs:
 | `build-vta.sh` | Build host / CI | Builds + signs the EIF and emits a deployable bundle (EIF, config, PCR values, manifest) |
 | `deploy-enclave.sh` | Parent EC2 | Consumes a bundle, installs the resolver sidecar, starts the enclave-proxy, launches the enclave |
 | `deploy-vta.sh` | Build host *and* EC2 (dev only) | Thin wrapper around the two scripts above — single-host dev/test convenience |
+| `run-restarting.sh` | Parent EC2 | Starts the enclave-proxy again when it exits with an error |
 | `deploy-common.sh` | (sourced) | Shared helpers: logging, prompting, pid tracking, group checks |
 | `generate-signing-key.sh` | Build host / CI | Generate EC P-384 signing key + certificate |
 | `setup-kms-policy.sh` | Admin workstation | Create/update KMS key with PCR-pinned policy |
