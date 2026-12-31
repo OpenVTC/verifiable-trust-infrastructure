@@ -3173,6 +3173,18 @@ impl CapturedWarnings {
                 Ok(())
             }
         }
+        // While one subscriber is the only one, `tracing` asks the thread that
+        // reaches an event first whether anyone wants it, and keeps the answer:
+        // a test beside this one would silence the event here. With a second
+        // one alive it asks them all.
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::io::sink)
+                .finish()
+                .into()
+        });
+        std::sync::LazyLock::force(&SECOND);
         let written = Arc::<std::sync::Mutex<Vec<u8>>>::default();
         let sink = written.clone();
         let subscriber = tracing_subscriber::fmt()
