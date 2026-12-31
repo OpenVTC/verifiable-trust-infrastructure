@@ -3134,6 +3134,17 @@ pub async fn audit_offline_break_glass(state: &AppState) {
         }
     };
     for (key, w) in writes {
+        // A released binding changes nobody's access, so it is no
+        // `offline-write/0.2` and there is nothing to acknowledge: its audit
+        // row is the record, and the marker is kept until that is written.
+        if w.action == crate::members::pseudonym::RELEASE_ACTION {
+            if audit_offline_change(state, &w).await
+                && let Err(e) = state.install_store.clear_break_glass(key).await
+            {
+                error!(error = %e, "could not clear a break-glass marker");
+            }
+            continue;
+        }
         let write = OperatorWrite {
             marker: format!("break-glass:{}", String::from_utf8_lossy(&key)),
             command: w.command.clone(),
@@ -3155,27 +3166,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                     "an offline change (break-glass) was made since the daemon last ran \
                      — auditing now and raising it for every administrator to acknowledge",
                 );
-                if let Some(writer) = state.audit_writer.as_ref()
-                    && let Err(e) = writer
-                        .write(
-                            "did:key:vtc-break-glass",
-                            Some(&w.did),
-                            vtc_audit::AuditEvent::AclBreakGlassWritten(
-                                vtc_audit::BreakGlassAclData {
-                                    command: w.command.clone(),
-                                    action: w.action.clone(),
-                                    did: w.did.clone(),
-                                    role: w.role.clone(),
-                                    contexts: w.contexts.clone(),
-                                    operator_hostname: w.operator_hostname.clone(),
-                                    invoked_at: w.invoked_at,
-                                },
-                            ),
-                        )
-                        .await
-                {
-                    error!(error = %e, "failed to emit AclBreakGlassWritten envelope");
-                }
+                audit_offline_change(state, &w).await;
                 if let Err(e) = raise_operator_item(state, &write).await {
                     error!(error = %e, "could not raise an offline write for acknowledgement; kept for the next boot");
                     continue;
@@ -3190,6 +3181,33 @@ pub async fn audit_offline_break_glass(state: &AppState) {
             error!(error = %e, "could not clear a break-glass marker");
         }
     }
+}
+
+/// Write the audit row of a change an offline command made. Returns whether it
+/// was written.
+async fn audit_offline_change(state: &AppState, w: &crate::install::PendingBreakGlassAcl) -> bool {
+    let Some(writer) = state.audit_writer.as_ref() else {
+        return false;
+    };
+    let written = writer
+        .write(
+            "did:key:vtc-break-glass",
+            Some(&w.did),
+            vtc_audit::AuditEvent::AclBreakGlassWritten(vtc_audit::BreakGlassAclData {
+                command: w.command.clone(),
+                action: w.action.clone(),
+                did: w.did.clone(),
+                role: w.role.clone(),
+                contexts: w.contexts.clone(),
+                operator_hostname: w.operator_hostname.clone(),
+                invoked_at: w.invoked_at,
+            }),
+        )
+        .await;
+    if let Err(e) = &written {
+        error!(error = %e, "failed to emit AclBreakGlassWritten envelope");
+    }
+    written.is_ok()
 }
 
 #[cfg(test)]
