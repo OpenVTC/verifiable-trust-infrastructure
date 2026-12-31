@@ -1,4 +1,4 @@
-//! `vta/dids/attest/0.1` on the wire: the refusals a consumer is told, each
+//! `vta/dids/attest` on the wire: the refusals a consumer is told, each
 //! by its declared code (VTI-VTA-009). The signing itself is exercised over a
 //! key-role VTA in `operations::provision_integration::vta_keys`'s tests.
 
@@ -8,11 +8,16 @@ use super::*;
 use crate::operations::did_attest::ArtefactReason;
 
 const ATTEST: &str = "https://trusttasks.org/spec/vta/dids/attest/0.1";
+const ATTEST_0_2: &str = "https://trusttasks.org/spec/vta/dids/attest/0.2";
 
 fn doc_with(payload: Value) -> TrustTask<Value> {
+    doc_at(ATTEST, payload)
+}
+
+fn doc_at(uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": ATTEST,
+        "type": uri,
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": crate::test_support::super_admin_claims().did,
         "recipient": "did:web:vta.example",
@@ -63,6 +68,28 @@ async fn vti_vta_009_an_identity_not_held_is_not_found() {
         .await;
         assert_eq!(code(&body(&out)), "vta/dids:notFound", "{did}");
     }
+}
+
+/// A `did` of over 4,096 characters is read at 0.2 — answered as any identity
+/// this VTA does not hold is — and refused by 0.1's own bound.
+#[tokio::test]
+async fn a_did_over_4096_characters_is_read_at_0_2_and_refused_at_0_1() {
+    let did = crate::test_support::did_over_4096();
+    assert!((4097..=8192).contains(&did.len()), "{}", did.len());
+    let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+    let auth = crate::test_support::super_admin_claims();
+    let ask = |uri: &str| {
+        doc_at(
+            uri,
+            json!({ "did": did, "kind": "credential", "document": credential(&did) }),
+        )
+    };
+
+    let out = handle_attest(&state, &auth, ask(ATTEST_0_2)).await;
+    assert_eq!(code(&body(&out)), "vta/dids:notFound");
+
+    let out = handle_attest(&state, &auth, ask(ATTEST)).await;
+    assert_eq!(code(&body(&out)), "malformedRequest");
 }
 
 /// Every refusal reaches the wire as its declared code, with the details the

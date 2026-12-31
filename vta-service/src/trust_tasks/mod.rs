@@ -5134,6 +5134,10 @@ dispatch_table! {
     // through. Mutating (the signing record), acting as the subject.
     vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_1 => dids_attest::handle_attest
         [ Mutating None true ],
+    // 0.2 admits an 8,192-character `did`; same handler, which reads the
+    // request at the version asked.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_2 => dids_attest::handle_attest
+        [ Mutating None true ],
     // A key-role identity's non-key members (key-roles plan, step 8b): one
     // did:webvh log entry, which also moves the update key to its committed
     // successor — the specification's `destructive`, as the level-1 update
