@@ -2,6 +2,24 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.60.5](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.60.4...cnm-cli-v0.60.5) — 2026-12-31
+
+
+### Fixed
+
+- Check what joins and personhood rest on, ask again after waits, and print others' text plainly (#3627)
+
+* fix(vtc-service): a witness credential counts toward a join criterion only on the host's verdict
+
+  A `witnessed/1` statement counts on the host's full verdict: a trusted
+  witness, a completed session, an edge held here. On every path it is known by
+  its predicate. A wallet session carries no outcome evidence, so such a
+  credential answers no query there and counts toward no criterion, evidence
+  recorded earlier included.
+
+  Other statements count as before.
+
+
 ## [0.60.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.60.3...cnm-cli-v0.60.4) — 2026-12-29
 
 
