@@ -25,7 +25,8 @@
 //!
 //! - refuses a planned change on a held DID with `heldElsewhere` unless the
 //!   request carries an explicit acknowledgement, audited with the evidence it
-//!   overrode (VTI-KEY-233);
+//!   overrode (VTI-KEY-233) by whoever applies the change
+//!   ([`AcknowledgedBreak`]);
 //! - refuses any of them, with no online override, on the DID of the mediator
 //!   this VTA connects through (`wouldStrandTransport`, VTI-KEY-231), save for
 //!   one that only lists a key nobody uses yet ([`Break::Listed`]). VTI-KEY-231
@@ -55,9 +56,14 @@
 //! typed member acknowledges ([`acknowledged`]). [`Refusal`] carries both
 //! forms; [`Refusal::declared`] says which one the request's version takes.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
+
+use crate::operations::dids::plans::PlanStore;
 
 /// The `ext` namespace carrying the interim acknowledgement.
 pub const OVERRIDE_NAMESPACE: &str = "org.openvtc.holder-break";
@@ -411,7 +417,9 @@ const OFFLINE_UPDATE: &str = "There is no online path: stop the VTA and make the
 
 /// Check `brk` against what holds `did`. `Ok` when nothing is held, when the
 /// change is a revocation leaving held keys, or when a planned change carries
-/// the acknowledgement its version takes (audited here, `security_alert`).
+/// the acknowledgement its version takes. Then the answer is the
+/// [`AcknowledgedBreak`], for whoever applies the change to record: nothing is
+/// audited here, where nothing has happened yet.
 /// `type_uri` is the request's task version: it decides the refusal's form
 /// and which acknowledgement counts. A store error is a refusal (fail closed),
 /// as the conflict form of an internal error.
@@ -425,10 +433,10 @@ pub async fn check(
     type_uri: &str,
     raw: &Value,
     brk: Break,
-) -> Result<(), CheckError> {
+) -> Result<Option<AcknowledgedBreak>, CheckError> {
     let held = holding(stores, did, log_did).await?;
     if !held.is_held() {
-        return Ok(());
+        return Ok(None);
     }
     let typed = speaks_held_keys(type_uri);
     let evidence = held.describe();
@@ -464,7 +472,7 @@ pub async fn check(
         ));
     }
     match brk {
-        Break::Revocation { .. } => Ok(()),
+        Break::Revocation { .. } => Ok(None),
         Break::LastKey { what } => {
             let safe = "Add a second key to the role first and let the holder load it, or \
                         revoke offline.";
@@ -514,19 +522,209 @@ pub async fn check(
         Break::Planned { what, .. } | Break::Listed { what, .. } => {
             tracing::warn!(security_alert = true, actor, did, evidence = %evidence,
                 "a key change that strands the DID's holder was acknowledged and allowed");
-            vta_audit::record_with_detail_best_effort(
-                stores.audit,
-                HOLDER_BREAK_ACTION,
-                actor,
-                Some(did),
-                "success",
-                None,
-                None,
-                Some(&format!("acknowledged: {what}; evidence: {evidence}")),
-            )
-            .await;
-            Ok(())
+            Ok(Some(AcknowledgedBreak {
+                actor: actor.to_string(),
+                did: did.to_string(),
+                what,
+                evidence,
+                begun: Arc::default(),
+            }))
         }
+    }
+}
+
+/// A break of what holds a DID that its caller acknowledged ([`check`]), and
+/// its [`HOLDER_BREAK_ACTION`] rows.
+///
+/// Whoever applies the change writes them: `pending` before the first step
+/// that cannot be taken back ([`Self::begin`]), without which the change is
+/// not made, then `success` once it is applied or `failure` where it is not.
+/// The outcome cannot be a precondition of what has happened, so one that
+/// cannot be written is logged with `security_alert`, and the `pending` row
+/// stands. A dry run and a refusal write no row of a break that happened.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[must_use = "an acknowledged break is recorded by whoever applies the change"]
+pub struct AcknowledgedBreak {
+    actor: String,
+    did: String,
+    what: String,
+    evidence: String,
+    /// Whether [`Self::begin`] wrote its row, shared by every clone: from then
+    /// on the outcome is the applying step's to record.
+    #[serde(skip)]
+    begun: Arc<AtomicBool>,
+}
+
+impl AcknowledgedBreak {
+    /// Record that the change is about to be made, as `reference` (the plan,
+    /// or the operation). An error means the change is not to be made.
+    pub async fn begin(
+        &self,
+        audit: &vta_audit::SharedAuditSink,
+        reference: &str,
+        channel: &str,
+    ) -> Result<(), AppError> {
+        vta_audit::record_with_detail_or_withhold(
+            audit,
+            HOLDER_BREAK_ACTION,
+            &self.actor,
+            Some(&self.did),
+            "pending",
+            Some(channel),
+            None,
+            Some(&self.detail(reference, "about to be applied")),
+        )
+        .await?;
+        self.begun.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Take it that an earlier attempt wrote the `pending` row.
+    pub fn begun_before(&self) {
+        self.begun.store(true, Ordering::SeqCst);
+    }
+
+    /// Record that the change is applied; `how` says what that means here.
+    pub async fn applied(
+        &self,
+        audit: &vta_audit::SharedAuditSink,
+        reference: &str,
+        how: &str,
+        channel: &str,
+    ) {
+        self.outcome(audit, "success", &self.detail(reference, how), channel)
+            .await;
+    }
+
+    /// Record that the change was not applied, and `why`.
+    pub async fn not_applied(
+        &self,
+        audit: &vta_audit::SharedAuditSink,
+        reference: &str,
+        why: &str,
+        channel: &str,
+    ) {
+        // An error's text may quote a host or a request.
+        let why = vti_common::error::quote_untrusted(why, 500);
+        let how = format!("not applied: {why}");
+        self.outcome(audit, "failure", &self.detail(reference, &how), channel)
+            .await;
+    }
+
+    /// Record that the request came to nothing before anything began, and
+    /// `why`. Nothing once [`Self::begin`] has written its row: whoever wrote
+    /// that one records the outcome.
+    pub async fn refused(
+        &self,
+        audit: &vta_audit::SharedAuditSink,
+        reference: &str,
+        why: &str,
+        channel: &str,
+    ) {
+        if !self.begun.load(Ordering::SeqCst) {
+            self.not_applied(audit, reference, why, channel).await;
+        }
+    }
+
+    fn detail(&self, reference: &str, how: &str) -> String {
+        format!(
+            "{how}; reference: {reference}; acknowledged: {}; evidence: {}",
+            self.what, self.evidence
+        )
+    }
+
+    async fn outcome(
+        &self,
+        audit: &vta_audit::SharedAuditSink,
+        outcome: &str,
+        detail: &str,
+        channel: &str,
+    ) {
+        if let Err(e) = vta_audit::record_with_detail(
+            audit,
+            HOLDER_BREAK_ACTION,
+            &self.actor,
+            Some(&self.did),
+            outcome,
+            Some(channel),
+            None,
+            Some(detail),
+        )
+        .await
+        {
+            tracing::error!(security_alert = true, actor = %self.actor, did = %self.did, outcome,
+                detail, error = %e,
+                "the outcome of an acknowledged break of a DID's holder could not be recorded");
+        }
+    }
+}
+
+/// Begin `brk` for plan `preview_id` ([`AcknowledgedBreak::begin`]), kept with
+/// the plan first, so that whoever ends the apply can record how it ended.
+pub async fn begin_planned_break(
+    plans: &PlanStore<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    preview_id: &str,
+    brk: &AcknowledgedBreak,
+    channel: &str,
+) -> Result<(), AppError> {
+    plans.keep_holder_break(preview_id, brk).await?;
+    let begun = brk.begin(audit, preview_id, channel).await;
+    if begun.is_err() {
+        forget_break(plans, preview_id).await;
+    }
+    begun
+}
+
+/// Record that the acknowledged break kept with plan `preview_id`, if there is
+/// one, is applied: its entry `version_id` is committed here.
+pub async fn planned_break_applied(
+    plans: &PlanStore<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    preview_id: &str,
+    version_id: &str,
+    channel: &str,
+) {
+    if let Some(brk) = kept_break(plans, preview_id).await {
+        let how = format!("applied as version {version_id}");
+        brk.applied(audit, preview_id, &how, channel).await;
+        forget_break(plans, preview_id).await;
+    }
+}
+
+/// Record that the acknowledged break kept with plan `preview_id`, if there is
+/// one, did not happen, and `why`.
+pub async fn planned_break_not_applied(
+    plans: &PlanStore<'_>,
+    audit: &vta_audit::SharedAuditSink,
+    preview_id: &str,
+    why: &str,
+    channel: &str,
+) {
+    if let Some(brk) = kept_break(plans, preview_id).await {
+        brk.not_applied(audit, preview_id, why, channel).await;
+        forget_break(plans, preview_id).await;
+    }
+}
+
+async fn kept_break(plans: &PlanStore<'_>, preview_id: &str) -> Option<AcknowledgedBreak> {
+    match plans.holder_break(preview_id).await {
+        Ok(brk) => brk,
+        Err(e) => {
+            tracing::error!(security_alert = true, preview_id, error = %e,
+                "whether a change broke a DID's holder could not be read; its outcome is not \
+                 recorded");
+            None
+        }
+    }
+}
+
+/// A row left behind is dropped with its plan
+/// ([`PlanStore::drop_orphaned_observations`]).
+async fn forget_break(plans: &PlanStore<'_>, preview_id: &str) {
+    if let Err(e) = plans.forget_holder_break(preview_id).await {
+        tracing::warn!(preview_id, error = %e, "a recorded holder break was not dropped");
     }
 }
 

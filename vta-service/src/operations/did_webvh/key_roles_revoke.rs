@@ -1474,6 +1474,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: step_up(request.role, level),
         authority: key_role_append::EntryAuthority::RoleKey,
+        holder_break: None,
     };
     let change = |plan: &Plan| match plan.preview.get("document") {
         Some(doc) if doc.is_object() => Ok(EntryChange {

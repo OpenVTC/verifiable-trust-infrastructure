@@ -999,6 +999,7 @@ async fn publish(
                 // Given to the rotation, before its keys were delivered.
                 step_up: false,
                 authority: key_role_append::EntryAuthority::RoleKey,
+                holder_break: None,
             },
             |plan| {
                 Ok(EntryChange {

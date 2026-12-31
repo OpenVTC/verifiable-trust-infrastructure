@@ -46,7 +46,7 @@ use vta_key_roles::update::check_non_key_change;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 
-use super::holder_guard::{self, Break, Family};
+use super::holder_guard::{self, AcknowledgedBreak, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, mint_successor, read_head, refuse_in_flight,
@@ -322,16 +322,26 @@ async fn update(
 
     let request = read_request(raw, type_uri, did, profile, channel)?;
     let applying = request.preview_id.filter(|_| !request.dry_run);
-    if !request.offline() {
-        refuse_profile_of_held(deps, auth, &request, &log_did, &head.document).await?;
-    }
+    let holder_break = match request.offline() {
+        true => None,
+        false => refuse_profile_of_held(deps, auth, &request, &log_did, &head.document).await?,
+    };
     if let Some(preview_id) = applying {
         // The checks below were made against the base version when the plan
         // was previewed, and the plan binds this request to that version
         // (§6.1 item 2): an apply is the plan's to judge. Judged again here,
         // they would refuse the resume of an apply that already wrote its
         // entry locally — its own change would read as no change.
-        return apply(deps, auth, &request, &head, preview_id, level).await;
+        return apply(
+            deps,
+            auth,
+            &request,
+            &head,
+            preview_id,
+            level,
+            holder_break.as_ref(),
+        )
+        .await;
     }
     if let Some(expected) = request.expected_version_id
         && expected != head.version_id
@@ -390,27 +400,27 @@ async fn refuse_profile_of_held(
     request: &Request<'_>,
     log_did: &str,
     current: &Value,
-) -> Result<(), KeyRoleUpdateError> {
+) -> Result<Option<AcknowledgedBreak>, KeyRoleUpdateError> {
     let Some(next) = &request.change.document else {
-        return Ok(());
+        return Ok(None);
     };
     if !holder_guard::advertises_pq_hybrid(next)
         || holder_guard::advertises_pq_hybrid(current)
         || super::key_roles_rotate::is_own_identity(deps, request.did, log_did).await?
     {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run)
         && PlanStore::new(deps.plans_ks)
             .holds_signed_entry_of(preview_id, request.type_uri, &auth.did, &digest(request)?)
             .await?
     {
-        return Ok(());
+        return Ok(None);
     }
     let what = "the update advertises the hybrid post-quantum DIDComm profile, from which on \
                 senders use its ML-KEM-1024 key"
         .into();
-    holder_guard::check(
+    Ok(holder_guard::check(
         deps.guard_stores(),
         Family::Dids,
         &auth.did,
@@ -423,8 +433,7 @@ async fn refuse_profile_of_held(
             safe: holder_guard::advertise_when_held(),
         },
     )
-    .await?;
-    Ok(())
+    .await?)
 }
 
 impl Request<'_> {
@@ -808,6 +817,7 @@ async fn apply(
     head: &IdentityHead,
     preview_id: &str,
     level: KeyAssuranceLevel,
+    holder_break: Option<&AcknowledgedBreak>,
 ) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
     let digest = digest(request)?;
     let args = ApplyArgs {
@@ -818,6 +828,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: !request.offline() && requires_bound_step_up(KeyChange::Update, level),
         authority: key_role_append::EntryAuthority::RoleKey,
+        holder_break: holder_break,
     };
     // The entry publishes the plan's own document, the one the approver was
     // shown (CONVENTIONS §6.1 item 1): the request's, with the VTA's own

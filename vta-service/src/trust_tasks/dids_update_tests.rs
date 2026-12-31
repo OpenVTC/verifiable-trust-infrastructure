@@ -1886,6 +1886,7 @@ async fn compromise_change_on(
             head_version_id: &head.version_id,
             step_up: false,
             authority: EntryAuthority::RoleKey,
+            holder_break: None,
         },
         ChangePurpose::CompromiseRevocation,
         move |_| {

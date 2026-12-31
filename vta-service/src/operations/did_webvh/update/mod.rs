@@ -65,7 +65,8 @@ pub(crate) use rotate::{
 };
 pub use rotate::{
     StagedRotationRecovery, any_own_rotation_pending, own_recovery_failed, own_rotation_pending,
-    recover_staged_rotations, rotate_did_webvh_keys, set_own_rotation_pending,
+    recover_staged_rotations, rotate_did_webvh_keys, rotate_did_webvh_keys_breaking,
+    set_own_rotation_pending,
 };
 pub(crate) use rotate::{held_rotation_of, own_head_unconfirmed};
 pub use state::resolve_webvh_did;

@@ -130,6 +130,12 @@ pub struct UpdateDidWebvhOptions {
     #[serde(skip)]
     #[schema(ignore)]
     pub refuse_unasked_xwing: bool,
+    /// What the update breaks for the DID's holder, acknowledged by its caller
+    /// (`holder_guard::check`), set by the server — never read from a request.
+    /// Its audit rows are written around the commit.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub holder_break: Option<crate::operations::did_webvh::holder_guard::AcknowledgedBreak>,
 }
 
 /// What an update needs to manage the hybrid post-quantum DIDComm profile of

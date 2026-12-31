@@ -1138,6 +1138,28 @@ async fn report(
     info!(did, preview_id, outcome = %outcome.detail(), "a key-role change was reconciled");
 }
 
+/// The channel of the holder-break outcomes recorded here.
+const BREAK_CHANNEL: &str = "reconciler";
+const STOPPED: &str = "the apply stopped before its entry was held";
+const SUPERSEDED: &str = "the identity moved past it onto another entry";
+
+/// The acknowledged break `preview_id` was, if any, did not happen.
+async fn break_not_applied(
+    deps: &AppendDeps<'_>,
+    plans: &PlanStore<'_>,
+    preview_id: &str,
+    why: &str,
+) {
+    super::holder_guard::planned_break_not_applied(
+        plans,
+        deps.audit,
+        preview_id,
+        why,
+        BREAK_CHANNEL,
+    )
+    .await;
+}
+
 async fn settle(
     deps: &AppendDeps<'_>,
     plans: &PlanStore<'_>,
@@ -1198,6 +1220,7 @@ async fn settle(
                     "the stopped upgrade {preview_id} changed before it was set aside"
                 )));
             }
+            break_not_applied(deps, plans, &preview_id, STOPPED).await;
             error!(
                 security_alert = true,
                 did,
@@ -1223,6 +1246,7 @@ async fn settle(
             );
         }
         plans.release(claimed).await?;
+        break_not_applied(deps, plans, &preview_id, STOPPED).await;
         return Ok(Reconciled::Released);
     };
     let entry: PreparedEntry = match serde_json::from_value(prepared) {
@@ -1351,6 +1375,14 @@ pub(super) async fn complete(
     let preview_id = claimed.plan().preview_id.clone();
     let posture = super::key_roles_posture::is_posture_plan(claimed.plan());
     commit_local(deps, head, entry, full_log, hosted).await?;
+    super::holder_guard::planned_break_applied(
+        plans,
+        deps.audit,
+        &preview_id,
+        &entry.version_id,
+        BREAK_CHANNEL,
+    )
+    .await;
     match crate::operations::dids::role_keys::activate_and_complete_reporting(
         plans,
         deps.keys_ks,
@@ -1513,6 +1545,7 @@ async fn supersede_claimed(
     // not a revocation for compromise's, whose marks outlive it (#3283
     // re-review, L1).
     crate::operations::dids::role_keys::lift_unless_compromise(deps.keys_ks, &plan).await?;
+    break_not_applied(deps, plans, &plan.preview_id, SUPERSEDED).await;
     plans.drop_quarantined(&plan).await?;
     plans.forget_observation(&plan.preview_id).await?;
     error!(
@@ -1687,6 +1720,11 @@ pub(crate) async fn settle_quarantined(
     // not a revocation for compromise's, whose marks outlive it (#3283
     // re-review, L1).
     crate::operations::dids::role_keys::lift_unless_compromise(deps.keys_ks, plan).await?;
+    // Of an identity no longer held here, what became of the entry is not
+    // known: the `pending` row stands.
+    if head.is_some() {
+        break_not_applied(deps, &plans, &plan.preview_id, SUPERSEDED).await;
+    }
     if !plans.drop_quarantined(plan).await? {
         return Ok(None);
     }
