@@ -349,7 +349,54 @@ async fn status_does_not_take_a_forked_log_for_the_end() {
     assert!(said.contains("does not contain version 2-"), "{said}");
 
     c.damage(LATEST).await;
+    assert!(real.confirm(ks).await.is_ok(), "the copy is enough");
+    assert!(forked.confirm(ks).await.is_err());
+    c.damage(LATEST_COPY).await;
     assert!(real.confirm(ks).await.is_err());
+}
+
+/// One damaged entry does not hide an end, and lets no fork take its place.
+#[tokio::test]
+async fn a_damaged_latest_version_is_taken_anew_from_a_log_that_goes_on() {
+    let (did, key, lines) = mint().await;
+    let forked = fork(&lines, &key).await;
+    for entry in [LATEST, LATEST_COPY] {
+        let c = Community::new(&did).await;
+        let ks = &c.vtc.state.community_ks;
+        c.serve(&lines[..2]);
+        assert_eq!(c.check().await, Ok(None));
+        c.damage(entry).await;
+
+        // Two entries of the fork, which does not end there, and then its end.
+        for other in [&forked[..2], &forked[..]] {
+            c.serve(other);
+            let why = c.check().await.unwrap_err();
+            assert!(why.contains("does not contain version 2-"), "{why}");
+            assert!(ks.get::<Latest>(entry).await.is_err(), "not replaced");
+        }
+
+        c.serve(&lines[..2]);
+        assert_eq!(c.check().await, Ok(None));
+        let latest: Latest = ks.get(entry).await.unwrap().expect("written anew");
+        assert!(latest.version_id.starts_with("2-"));
+
+        c.damage(entry).await;
+        c.serve(&lines);
+        assert!(c.check().await.unwrap().is_some(), "the end is noticed");
+    }
+}
+
+/// With both damaged nothing can be compared: it says what to do.
+#[tokio::test]
+async fn two_damaged_latest_versions_take_no_log_for_the_reference() {
+    let (did, _, lines) = mint().await;
+    let c = Community::new(&did).await;
+    c.serve(&lines[..2]);
+    assert_eq!(c.check().await, Ok(None));
+    c.damage(LATEST).await;
+    c.damage(LATEST_COPY).await;
+    let why = c.check().await.unwrap_err();
+    assert!(why.contains("Restore a backup"), "{why}");
 }
 
 /// The document of a deactivated log is not one to judge the keys by.

@@ -289,12 +289,15 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     // goes on from the latest version the VTC has seen. After that no ping: nothing
     // is signed as the DID.
     let mut ended = None;
+    let mut unread = false;
     if let Some(did) = &config.vtc_did {
         let community_ks = store.keyspace(keyspaces::COMMUNITY)?;
         let stored = crate::did_ended::stored(&community_ks, did).await;
         if let Err(e) = &stored {
+            unread = true;
             eprintln!(
-                "  {YELLOW}!{RESET} whether the DID has ended could not be read from the store: {e}",
+                "  {YELLOW}!{RESET} whether the DID has ended could not be read from the store, so \
+                 nothing is signed for a ping: {e}",
                 e = shown(&e.to_string())
             );
         }
@@ -312,7 +315,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     }
 
     // 7. Trust-ping to mediator
-    if let (Some(vtc_did), Some(mediator), None) = (&config.vtc_did, mediator_did, &ended) {
+    if !unread
+        && ended.is_none()
+        && let (Some(vtc_did), Some(mediator)) = (&config.vtc_did, mediator_did)
+    {
         match tokio::time::timeout(
             Duration::from_secs(10),
             send_trust_ping(&config, vtc_did, mediator),

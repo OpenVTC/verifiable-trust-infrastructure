@@ -35,7 +35,10 @@ use crate::transport_capability::{Finding, FindingCode, Severity};
 /// The rows of this module in the `community` keyspace.
 pub(crate) const PREFIX: &str = "own_did:";
 const ENDED: &str = "own_did:ended";
+/// The latest version seen, twice: if one entry is damaged, the log is still
+/// compared with the other before it takes its place.
 const LATEST: &str = "own_did:latest_version";
+const LATEST_COPY: &str = "own_did:latest_version_copy";
 
 /// How often a running VTC reads the log.
 const RECHECK_EVERY: Duration = Duration::from_secs(300);
@@ -336,7 +339,7 @@ pub(crate) async fn claimed(config: &AppConfig, did: &str) -> Option<Claimed> {
 impl Claimed {
     /// The end, if the log goes on from the latest version this VTC has seen.
     pub(crate) async fn confirm(&self, community: &KeyspaceHandle) -> Result<Ended, String> {
-        let seen = latest_seen(community, &self.did).await?;
+        let seen = latest_seen(community, &self.did).await?.version;
         let mut why = String::new();
         for reading in &self.readings {
             match seen
@@ -387,18 +390,42 @@ struct Latest {
     version_id: String,
 }
 
-async fn latest_seen(community: &KeyspaceHandle, did: &str) -> Result<Option<String>, String> {
-    let latest: Option<Latest> = community
-        .get(LATEST)
-        .await
-        .map_err(|e| format!("the latest version seen of {did}'s log cannot be read: {e}"))?;
-    Ok(latest.filter(|l| l.did == did).map(|l| l.version_id))
+/// What the store says of the latest version seen.
+#[derive(Default)]
+struct Seen {
+    version: Option<String>,
+    /// Why one of the two entries cannot be read.
+    damaged: Option<String>,
+}
+
+/// # Errors
+/// Neither entry can be read: then no log can be compared, and none is taken
+/// for the reference.
+async fn latest_seen(community: &KeyspaceHandle, did: &str) -> Result<Seen, String> {
+    let read = async |entry: &str| -> Result<Option<String>, String> {
+        let latest: Option<Latest> = community.get(entry).await.map_err(|e| e.to_string())?;
+        Ok(latest.filter(|l| l.did == did).map(|l| l.version_id))
+    };
+    let (version, damaged) = match (read(LATEST).await, read(LATEST_COPY).await) {
+        (Ok(version), Ok(copy)) => (version.or(copy), None),
+        // The other entry may only be missing, and then nothing is known.
+        (Ok(Some(version)), Err(e)) | (Err(e), Ok(Some(version))) => (Some(version), Some(e)),
+        (Err(e), _) | (_, Err(e)) => {
+            return Err(format!(
+                "the latest version seen of {did}'s log cannot be read from this VTC's store \
+                 ({e}), so it cannot notice the end of its DID. Restore a backup into an empty \
+                 data folder"
+            ));
+        }
+    };
+    Ok(Seen { version, damaged })
 }
 
 /// Why it is not known whether the DID has ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unknown {
-    /// The log could not be read. Nothing stored says that it has ended.
+    /// The log could not be read, or not be compared with the latest version seen.
+    /// Nothing stored says that it has ended.
     Log(String),
     /// Nor could what is stored, which may be an end.
     Stored(String),
@@ -430,8 +457,8 @@ pub(crate) async fn check(
     };
     let from_log = async {
         let seen = latest_seen(community, did).await?;
-        let readings = readings(config, did, seen.as_deref()).await?;
-        Ok(record(community, did, seen.as_deref(), &readings).await)
+        let readings = readings(config, did, seen.version.as_deref()).await?;
+        Ok(record(community, did, &seen, &readings).await)
     };
     match (from_log.await, unread) {
         (Ok(None), Some(_)) => {
@@ -456,7 +483,7 @@ pub(crate) async fn check(
 async fn record(
     community: &KeyspaceHandle,
     did: &str,
-    seen: Option<&str>,
+    seen: &Seen,
     readings: &[Reading],
 ) -> Option<Ended> {
     let ended = end_in(did, readings);
@@ -470,13 +497,23 @@ async fn record(
             .latest()
             .to_string(),
     };
-    if seen != Some(version_id.as_str()) {
+    if let Some(e) = &seen.damaged {
+        error!(
+            error = %e,
+            "one of the two entries with the latest version seen of this VTC's DID log cannot be \
+             read. It is written anew from the verified log, which goes on from the other: \
+             version {version_id}"
+        );
+    }
+    if seen.damaged.is_some() || seen.version.as_deref() != Some(version_id.as_str()) {
         let latest = Latest {
             did: did.to_string(),
             version_id,
         };
-        if let Err(e) = community.insert(LATEST, &latest).await {
-            warn!(error = %e, "the latest version of this VTC's DID log could not be stored");
+        for entry in [LATEST_COPY, LATEST] {
+            if let Err(e) = community.insert(entry, &latest).await {
+                warn!(error = %e, "the latest version of this VTC's DID log could not be stored");
+            }
         }
     }
     if let Some(ended) = &ended
