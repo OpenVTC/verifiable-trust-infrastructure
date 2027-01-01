@@ -495,7 +495,12 @@ async fn reconcile_internal_keys(target: &BackupTarget<'_>) -> Result<Vec<String
     let (mut lost, mut kept) = (Vec::new(), std::collections::BTreeSet::new());
     for id in restored_internal {
         let row = format!("{INTERNAL_KEY_PREFIX}{id}");
-        if matches!(sealed.get_raw(row.clone()).await, Ok(Some(_))) {
+        // A row that can't be read now stops the restore, which the next start
+        // runs again: only a row that was read and does not open may go.
+        let opens = sealed.opens(row.clone()).await;
+        #[cfg(test)]
+        let opens = crate::fault::at(crate::fault::At::InternalKey).and(opens);
+        if opens? == Some(true) {
             kept.insert(sealed.disk_name(row)?);
         } else {
             lost.push(id);

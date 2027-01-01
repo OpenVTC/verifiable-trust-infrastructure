@@ -469,6 +469,13 @@ impl VsockKeyspaceHandle {
         }
     }
 
+    /// See [`super::KeyspaceHandle::opens`].
+    pub async fn opens(&self, key: impl Into<Vec<u8>>) -> Result<Option<bool>, AppError> {
+        let key = key.into();
+        let stored = self.get_stored(&key).await?;
+        Ok(stored.map(|bytes| self.maybe_decrypt(&key, &bytes).is_ok()))
+    }
+
     /// The stored bytes at `key` (ciphertext when encrypted), undecrypted.
     async fn get_stored(&self, key: &[u8]) -> Result<Option<Vec<u8>>, AppError> {
         let mut payload = vec![OP_GET];

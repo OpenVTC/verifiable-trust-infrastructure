@@ -1403,6 +1403,21 @@ async fn internal_keys_after_a_restore(hidden: bool) {
         panic!("pending")
     };
     let mut config = config_lock.into_inner();
+
+    // A read error says nothing about the key: the restore stops, and the next
+    // start runs it again.
+    use crate::fault::{At, FAILS};
+    let stopped = FAILS
+        .scope(At::InternalKey, ready.apply(&source_target, &mut config))
+        .await;
+    let why = stopped.err().expect("the restore stops").to_string();
+    assert!(why.contains("injected failure"), "{why}");
+    let PendingRestore::Ready(ready) = restore::load_pending(&source_target, &SOURCE_SEED)
+        .await
+        .unwrap()
+    else {
+        panic!("still pending")
+    };
     let applied = ready.apply(&source_target, &mut config).await.unwrap();
     assert!(applied.provenance.internal_keys_lost.is_empty());
     assert!(
