@@ -106,6 +106,7 @@ mod issuer_census;
 mod join_didcomm;
 mod join_requests;
 mod join_tsp;
+mod key_refresh_live;
 mod member_portal;
 mod member_portal_oob;
 mod member_push_didcomm;

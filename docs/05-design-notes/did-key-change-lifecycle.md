@@ -128,7 +128,7 @@ client is `pnm did-mgmt dids posture`.
 | Holder | How it gets the keys | How it learns of a change |
 |---|---|---|
 | **Mediator** | At boot (`src/common/config/vta_bootstrap.rs`): when self-mediated and the cache is fresh, it boots from the cache without contacting the VTA. With an expired cache it tries REST, then falls back to the expired cache. The cache (`vta_cache.rs`) is an HMAC'd backend entry with `[secrets] cache_ttl` defaulting to 30 days. | **It polls.** `src/tasks/vta_refresh.rs` runs every `clamp(cache_ttl/4, 5 min, 1 h)`, which is 1 h by default and 6 h when `cache_ttl = 0`. When self-mediated, `src/tasks/vta_loopback.rs` signs `vta/contexts/secrets` as the mediator's VTA credential (a `did:key`), writes it straight into the VTA's queue, and polls the credential's own queue for 30 s. There is no push, no admin reload, and no handler for a notice from the VTA. |
-| **VTC** (`vtc-service`) | A sealed bundle at setup. It keeps no VTA credential (`src/setup/refresh.rs`). `bundle_from_raw` hard-codes `#key-0`/`#key-1` (`src/setup/bundle.rs:515-518`). | It does not. An operator-driven `vtc keys request` → `pnm keys bundle` → `vtc keys refresh` exists, **for level-1 did:webs only** (`setup/refresh.rs`). Boot refuses a stale signing key (`stale_signing_key`), also did:webs only. Message key ids fall back to `#key-0`/`#key-1` when resolution fails (`src/messaging.rs:135-150`). |
+| **VTC** (`vtc-service`) | A sealed bundle at setup. It keeps no VTA credential (`src/setup/refresh.rs`). `bundle_from_raw` hard-codes `#key-0`/`#key-1` (`src/setup/bundle.rs:515-518`). | It does not. An operator-driven `vtc keys request` → `pnm keys bundle` → `vtc keys refresh` exists, for level-1 did:webs and for level-2 did:webvh (`setup/refresh.rs`). With a stale signing key a did:webs refuses to start (`stale_signing_key`); a did:webvh starts and reports it (`stale_key_findings`). To replace a key: add one at the VTA, `refresh --take-newest`, retire the old one (`pnm did-mgmt role-keys add` and `retire`); revoke it instead only if it may have leaked. Message key ids fall back to `#key-0`/`#key-1` when resolution fails (`src/messaging.rs:135-150`). |
 | **Witness** (`vti-witness`) | A `DidSecretsBundle` per identity, opened once at setup (`src/keys.rs`, `src/setup.rs`). Signs with the first Ed25519 key. | It does not. |
 | **Voting service** | Same pattern (`vti-voting-service/src/identity.rs`) | It does not. |
 | **Room host** (`room-host`) | Fetches `vta/contexts/secrets` at boot through `vti_secrets::IntegrationOnboarding` (`src/onboarding.rs`), and falls back to its cache | Only at restart. |
@@ -878,9 +878,13 @@ VTC, witness and voting service.
 
 - Until they have it, they are holders with no notice transport. Their changes
   park at phase A until the operator re-delivers the keys and runs `advance`.
-- The VTC's `setup/refresh.rs` flow is that manual path today. It needs
-  extending from did:webs to did:webvh, and its `#key-0`/`#key-1` fallbacks
-  replaced by selection by role (VTI-KEY-094).
+- The VTC's `setup/refresh.rs` flow is the VTC's half of that manual path. It
+  takes over the keys of a did:webs, and of a did:webvh at level 2, where it
+  selects them by role (VTI-KEY-094) among the keys the document lists and keeps
+  the replaced `messaging` key to decrypt with. The VTA's half is missing: a VTC
+  provisioned by the VTA has no entry that can be given keys, so a rotation of
+  its `operational` or `messaging` key is refused (`heldElsewhere`) before a
+  change is opened.
 
 ### Changes on the VTA side for capability advertisement
 

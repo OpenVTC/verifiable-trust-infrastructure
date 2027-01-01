@@ -398,7 +398,8 @@ talking to it?":
 `transportFindings` is the same list `vtc status` prints and the daemon
 logs at messaging start, from one function
 (`transport_capability::findings_for_build`) — so no two surfaces can
-tell you a different story about the same document. Four codes, and
+tell you a different story about the same document. The two key findings
+are worked out from the keys this VTC holds, at each call. Six codes, and
 `code` is the stable identity: `message` is prose written for a human
 and will be reworded, so match on the code and never on a substring.
 
@@ -415,8 +416,10 @@ a `trust-tasks-rs` spec release, not a change in this repo.
 | `noMessagingAdvertised` | `warn` | No `TSPTransport` and no `DIDCommMessaging`: REST-only. Legal (it is what the `vtc-host` template mints by default) but nothing reaches this VTC over a mediator. |
 | `noDidcommFallback` | `warn` | TSP advertised with nothing behind it. A peer that does not speak TSP has no messaging route in. |
 | `servedNotAdvertised` | `info` | The binary serves more than it promises. Normal mid-rollout — ship the capable binary, then add the service entry. Never a fault. |
+| `signingKeyNotListed` | `error` | The document no longer lists the key this VTC signs with: others refuse what it signs. Run `vtc keys request`, then `vtc keys refresh`. |
+| `messagingKeyNotListed` | `error` | The document no longer lists the key this VTC decrypts with: it cannot read new messages. Same remedy. |
 
-The first two are statements about the *shape* of the advertised set,
+`noMessagingAdvertised` and `noDidcommFallback` are statements about the *shape* of the advertised set,
 not about any one protocol, so they cannot be reconstructed from the
 `transports` table above. Read the findings; do not re-derive them.
 

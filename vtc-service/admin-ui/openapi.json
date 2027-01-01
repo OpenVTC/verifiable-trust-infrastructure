@@ -1715,7 +1715,9 @@
           "advertisedNotServable",
           "noMessagingAdvertised",
           "noDidcommFallback",
-          "servedNotAdvertised"
+          "servedNotAdvertised",
+          "signingKeyNotListed",
+          "messagingKeyNotListed"
         ]
       },
       "GenerationRow": {

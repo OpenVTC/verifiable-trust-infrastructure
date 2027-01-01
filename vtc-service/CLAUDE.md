@@ -273,7 +273,7 @@ When adding a flow, add it here and a line to the root index.
 - **Taking over a rotated did:webs key** (`vtc keys request` / `refresh`,
   `keys_cli.rs`, `setup/refresh.rs`): `pnm webs rotate` replaces the key and
   its id, so the stored bundle goes stale; boot then refuses
-  (`stale_signing_key`, VTI-KEY-042) unless the host is unreachable (warns).
+  (`stale_signing_key`, VTI-KEY-042) unless the host is unreachable (logged).
   The VTC keeps no VTA credential, so the keys come by the sealed hand-off
   `vtc oid4vp` uses: `request` writes a `BootstrapRequest` (seed + nonce at
   `<data_dir>/keys/refresh.request-key`, 0600), `pnm keys bundle <context>
@@ -283,7 +283,24 @@ When adding a flow, add it here and a line to the root index.
   that id for its role. **What breaks it:** dropping the derivation root
   (`carry_derivation_root_to` — the first signing key stays the root, or the
   store becomes unreadable), or trusting the bundle's ids over the resolved
-  document's. Level-1 only; a key-role bundle is refused.
+  document's. A did:webs bundle with key roles is refused.
+- **The same at level 2** (`did:webvh`, `setup/refresh.rs`): the *document*
+  says which kind a VTC is, never the bundle, whose shape is the same for both
+  levels. Keys are matched by role against what the document lists, the key held
+  now first. The replaced `messaging` key goes to `setup/retiring.rs` (the
+  `community` keyspace, so an older version still reads its bundle) and only
+  decrypts, while the document lists it unrevoked: read at boot, when a log is
+  installed and every minute (`retiring::recheck`), which also takes the key out
+  of the running listener.
+- **The VTC's own document, offline or at boot**: `setup/own_document.rs`. It
+  resolves with a time limit and falls back to the log this VTC serves itself,
+  verified whole. On a document read this way that does not list a key the VTC
+  holds, a did:webvh starts, logs an error and reports it in the diagnostics
+  and `vtc status` (`refresh::stale_key_findings`); a did:webs refuses to start.
+  Anything unreadable is logged as an error.
+- **Replacing the key bundle** (`keys_cli::replace_bundle`): written, read back
+  from a store opened anew, and the old bundle put back on a mismatch. The
+  request key is deleted only after that.
 - **Secrets**: `[secrets] backend = "vault"|"k8s"|"aws"|"gcp"|"azure"|`
   `"keyring"|"config"|"plaintext"` selects the store explicitly (validated,
   fail-closed); omit for legacy implicit resolution. All backends except
