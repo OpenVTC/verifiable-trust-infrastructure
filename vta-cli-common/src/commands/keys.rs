@@ -40,7 +40,7 @@ pub async fn cmd_key_create(
     mnemonic: Option<String>,
     label: Option<String>,
     context_id: Option<String>,
-    internal: bool,
+    internal_key_id: Option<String>,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let key_type = match key_type {
@@ -68,7 +68,7 @@ pub async fn cmd_key_create(
     // from a backup. Say so plainly, and require the operator to type the
     // consequence rather than mash `y` — a habitual yes/no prompt is not
     // proportionate to a permanent, silent loss of signing ability.
-    if internal {
+    if internal_key_id.is_some() {
         eprintln!();
         eprintln!("  ⚠  You are about to create a NON-RECOVERABLE internal key.");
         eprintln!();
@@ -103,7 +103,8 @@ pub async fn cmd_key_create(
     }
 
     let mut req = CreateKeyRequest::new(key_type);
-    if internal {
+    if let Some(id) = internal_key_id {
+        req = req.key_id(id);
         req.internal = Some(true);
     }
     if let Some(p) = derivation_path {

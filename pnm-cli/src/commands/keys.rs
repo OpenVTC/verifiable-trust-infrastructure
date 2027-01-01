@@ -18,7 +18,8 @@ pub(crate) async fn run(
             mnemonic,
             label,
             context_id,
-            internal,
+            internal: _,
+            key_id,
             yes,
         } => {
             let mnemonic = keys::read_mnemonic(mnemonic_file.as_deref(), mnemonic)?;
@@ -29,7 +30,7 @@ pub(crate) async fn run(
                 mnemonic.map(|m| m.to_string()),
                 label,
                 context_id,
-                internal,
+                key_id,
                 yes,
             )
             .await

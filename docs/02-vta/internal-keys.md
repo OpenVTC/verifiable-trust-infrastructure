@@ -99,16 +99,16 @@ internal keys as an enforceable property.
 ## Using them
 
 ```bash
-pnm keys create --key-type ed25519 --internal --context my-app
+pnm keys create --key-type ed25519 --internal --key-id my-signer --context my-app
 ```
 
 The CLI prints the full warning and requires you to type the confirmation
 phrase. `--yes` skips the prompt for automation — use it only where the
 consequence is already understood and recorded.
 
-An internal key **requires an explicit `--key-id`-equivalent identity**: it has
-no derivation path to be named after, and minting an unrecoverable key under a
-generated name the operator never chose is a good way to lose it.
+An internal key **requires an explicit `--key-id`**: it has no derivation path
+to be named after, and minting an unrecoverable key under a generated name the
+operator never chose is a good way to lose it.
 
 Signing works exactly as it does for any other key: through the `keys/sign`
 Trust Task (and its narrower siblings `keys/sign-jws`, `keys/sign-csr`,
