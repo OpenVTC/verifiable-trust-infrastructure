@@ -491,14 +491,14 @@ findings are worth keeping:
   answer to a *different* decision aimed at an already-decided request.
   `vti_ops_025_a_replayed_decision_does_not_issue_a_second_credential` drives
   it through the issuance path and counts the credentials.
-- **One divergence surfaced, pinned rather than fixed.**
+- **One divergence surfaced, pinned then and fixed since.**
   `vtc/community/profile/update/0.1` says its nullable members may be set to
-  `null` to clear them; they cannot be, because `CommunityProfileUpdate` types
-  them `Option<Option<String>>` with no double-option deserializer and serde
-  folds `null` onto the outer `None`. It is the store's behaviour rather than
-  the transport's, so it predates this binding and holds identically on the
-  bearer route — what this batch owes is that the two doors agree, and they
-  do. `an_explicit_null_does_not_yet_clear_a_nullable_member` pins it.
+  `null` to clear them. They could not be, because `CommunityProfileUpdate`
+  typed them `Option<Option<String>>` with no double-option deserializer and
+  serde folded `null` onto the outer `None`. It was the store's behaviour
+  rather than the transport's, so this binding left it as it was. The type now
+  tells `null` from an omitted member, and
+  `an_explicit_null_clears_a_nullable_member` holds it.
 
 **The 64 KiB body cap, checked for `community/profile/update`.** It is the one
 verb moved so far that carries operator-authored content, so §6b's instruction
