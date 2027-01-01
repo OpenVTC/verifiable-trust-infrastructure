@@ -716,7 +716,7 @@ fn proof_value_signature(
     let proof_value = proof_value
         .and_then(Value::as_str)
         .ok_or_else(|| VerifyError::Malformed("the proof has no proofValue".to_string()))?;
-    let (base, signature) = multibase::decode(proof_value)
+    let (base, signature) = crate::bounded_multibase::decode(proof_value)
         .map_err(|_| VerifyError::Malformed("the proofValue is not multibase".to_string()))?;
     if base != suite.proof_value_base() {
         let wanted = match suite.proof_value_base() {

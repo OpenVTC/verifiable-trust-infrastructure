@@ -131,6 +131,18 @@ pub struct StageMeta {
     /// boot that applies it the store may be under a key the VTA no longer has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ties: Vec<crate::ties::CarriedRow>,
+    /// The counters of the store the restore replaces, read with [`Self::ties`]
+    /// and for the same reason: a path it handed out is not handed out again
+    /// ([`crate::key_counters`]).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::key_counters::CarriedCounters::is_empty"
+    )]
+    pub counters: crate::key_counters::CarriedCounters,
+    /// The rows of the backup and of the store it replaces that could not be
+    /// read, for the audit row of the restore.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged_rows: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -431,6 +443,8 @@ mod tests {
                 version: 7,
             }),
             ties: Vec::new(),
+            counters: Default::default(),
+            damaged_rows: Vec::new(),
         }
     }
 

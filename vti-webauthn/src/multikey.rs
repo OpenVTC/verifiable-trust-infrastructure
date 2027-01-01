@@ -21,6 +21,10 @@ use crate::resolver::{ResolverError, VerificationAlgorithm};
 /// Multicodec varint integer for the P-256 public-key type.
 const MULTICODEC_P256: u64 = 0x1200;
 
+/// The longest multikey that is decoded: `affinidi-encoding`'s
+/// `MAX_MULTIKEY_LEN`, which leaves room for every key type in use.
+const MAX_MULTIKEY_LEN: usize = 8_192;
+
 /// Decode a `publicKeyMultibase` value into algorithm + raw public-key
 /// bytes (multicodec prefix stripped).
 ///
@@ -30,6 +34,15 @@ const MULTICODEC_P256: u64 = 0x1200;
 pub fn decode_multikey(
     multibase_str: &str,
 ) -> Result<(VerificationAlgorithm, Vec<u8>), ResolverError> {
+    // Decoding base58 takes time that grows with the square of the length, and
+    // the text is from a document that anybody may have written.
+    if multibase_str.len() > MAX_MULTIKEY_LEN {
+        return Err(ResolverError::MalformedVm(format!(
+            "a multikey of {} characters is longer than any key (at most {MAX_MULTIKEY_LEN})",
+            multibase_str.len()
+        )));
+    }
+
     // 1. Multibase decode. The W3C Multikey spec mandates base58btc
     //    (the `z` multibase prefix); reject anything else.
     let (base, bytes) = multibase::decode(multibase_str)

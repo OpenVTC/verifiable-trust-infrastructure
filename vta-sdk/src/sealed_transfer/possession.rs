@@ -112,7 +112,7 @@ pub fn signature_verifies(
     {
         return false;
     }
-    let Ok((_, signature)) = multibase::decode(signature) else {
+    let Ok((_, signature)) = crate::bounded_multibase::decode(signature) else {
         return false;
     };
     crate::jws::JwsKey::from_did_key(&format!("did:key:{public_key_multibase}"))
@@ -191,7 +191,7 @@ fn raw_public_key(key_type: &KeyType, multikey: &str) -> Result<Vec<u8>, SealedT
             "the public key is not a {key_type} multikey"
         )));
     }
-    let (_, bytes) = multibase::decode(multikey)
+    let (_, bytes) = crate::bounded_multibase::decode(multikey)
         .map_err(|e| SealedTransferError::Wire(format!("the public key: {e}")))?;
     Ok(bytes[key_type.multicodec_public().len()..].to_vec())
 }

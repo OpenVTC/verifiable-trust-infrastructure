@@ -76,6 +76,27 @@ pub(super) fn earlier_removal_refused(
     ))
 }
 
+/// What an advance's answer says of the room's profile where it was not written again under the
+/// new epoch, with the command that sets it.
+#[doc(hidden)]
+pub fn profile_not_carried<T: serde::Serialize>(
+    answer: &T,
+    room_id: &str,
+    host_did: &str,
+) -> Option<crate::render::OwnText> {
+    let answer = serde_json::to_value(answer).ok()?;
+    let why = answer
+        .pointer("/ext/org.openvtc.rooms/profileNotCarried")?
+        .as_str()?;
+    Some(crate::render::own_text!(
+        "  ! {}\n    See what can be read with `pnm rooms profile show --room {room_id} \
+         --host-did {host_did}`, and set it with `pnm rooms profile set --room {room_id} \
+         --host-did {host_did} --replace --name \"<the room's name>\"` and everything else it \
+         should say.",
+        inert_line(why)
+    ))
+}
+
 /// `rooms owner group-remove` — remove a member from a room
 /// (`rooms/owner/group/remove/0.4`, trust-tasks-tf #975).
 ///
@@ -149,6 +170,7 @@ pub async fn cmd_rooms_owner_group_remove(
             )
             .unwrap_or_else(|| hint(e))
         })?;
+    let not_carried = profile_not_carried(&resp, room_id, host_did);
     if !resp.withdrawn {
         // A private room: never represented as a withdrawal (the producer requirement).
         println!(
@@ -161,6 +183,9 @@ pub async fn cmd_rooms_owner_group_remove(
              To reset every credential the room has issued, run `pnm rooms owner revoke \
              --reset` and re-admit those who remain."
         );
+        if let Some(line) = not_carried {
+            crate::render::print_own(&line);
+        }
         return Ok(());
     }
     let r = serde_json::to_value(&resp).unwrap_or_default();
@@ -184,6 +209,9 @@ pub async fn cmd_rooms_owner_group_remove(
         "  The host refuses their credentials, and anything they delegated, from now on. \
          Nothing they already read can be recalled."
     );
+    if let Some(line) = not_carried {
+        crate::render::print_own(&line);
+    }
     Ok(())
 }
 
@@ -375,6 +403,9 @@ pub async fn cmd_rooms_owner_group_renew(
          it can write again: each runs `pnm rooms keys commit --room {room_id} --host <url> \
          --host-did {host_did}`."
     );
+    if let Some(line) = profile_not_carried(&resp, room_id, host_did) {
+        crate::render::print_own(&line);
+    }
     Ok(())
 }
 
@@ -436,6 +467,9 @@ pub async fn cmd_rooms_owner_group_add(
          through the host.",
         out.display()
     );
+    if let Some(line) = profile_not_carried(&resp, room_id, host_did) {
+        crate::render::print_own(&line);
+    }
     Ok(())
 }
 

@@ -551,13 +551,18 @@ where
         .await?
         .map(|c| c.base_path)
         .unwrap_or_default();
-    let count = if base.is_empty() {
-        0
+    // The base's own counter, then that of each branch a restore drew.
+    let counted = if base.is_empty() {
+        Vec::new()
     } else {
-        crate::keys::paths::peek_path_counter(keys_ks, &base).await?
+        crate::keys::paths::counted_bases(keys_ks, &base).await?
     };
+    let count = counted.first().map_or(0, |b| b.next);
     let authorized = match custody::authorize_pcs_search(context_id, &base, count) {
-        Ok(a) => a,
+        Ok(a) => counted
+            .iter()
+            .filter_map(|b| b.branch.map(|branch| (branch, b.next)))
+            .fold(a, |a, (branch, next)| a.and_branch(branch, next)),
         Err(v) => {
             report(audit_sink, actor, &v, None, Some(context_id), channel).await;
             return Err(v.into());
@@ -771,6 +776,83 @@ pub async fn authorize_explicit_key_path(
         return Err(v.into());
     }
     Ok(())
+}
+
+/// Refuse a caller-chosen path below a context's base that is not below the
+/// branch in force, once a restore drew one (`vti_common::store::branch`).
+///
+/// What lies at such a path may have been handed out after the backup was
+/// taken, and nothing here remembers it: a key made there could be one that a
+/// service or another role already holds. That goes for a key of no context too,
+/// where the path lies in the tree of the contexts: which contexts were made
+/// after the backup is not known. A path a record here has is known,
+/// and is judged by [`refuse_retired_path`].
+pub async fn refuse_path_before_restore(
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    path: &str,
+    context_id: Option<&str>,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<(), AppError> {
+    let context = match context_id {
+        Some(id) => get_context(contexts_ks, id).await?,
+        None => None,
+    };
+    let of_context = context.is_some();
+    let base = context.map_or(crate::contexts::CONTEXT_KEY_BASE.to_string(), |c| {
+        c.base_path
+    });
+    let in_force = crate::keys::paths::base_in_force(keys_ks, &base).await?;
+    let within = |base: &str| custody::lies_in_base(base, path).unwrap_or(false);
+    let known_new = if of_context {
+        within(&in_force)
+    } else {
+        !within(&base)
+    };
+    if in_force == base || known_new {
+        return Ok(());
+    }
+    // Of the seed in use: at the same path another seed makes another key.
+    let active = crate::keys::seeds::get_active_seed_id(keys_ks)
+        .await
+        .map_err(|e| AppError::Internal(format!("active seed id: {e}")))?;
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        if serde_json::from_slice::<KeyRecord>(&value).is_ok_and(|r| {
+            r.seed_id.is_none_or(|id| id == active)
+                && same_derivation_path(&r.derivation_path, path)
+        }) {
+            return Ok(());
+        }
+    }
+    let reason = format!(
+        "this VTA was restored from a backup, and the key at `{path}` may have been made and \
+         given to a service before that; no new key is made there"
+    );
+    error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        context_id = context_id.unwrap_or("-"),
+        channel,
+        reason = %reason,
+        "key custody violation refused",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        CUSTODY_VIOLATION_ACTION,
+        &auth.did,
+        None,
+        "denied",
+        Some(channel),
+        context_id,
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Conflict(format!(
+        "{reason}. Omit `derivationPath` and the VTA allocates a fresh one"
+    )))
 }
 
 /// Authorize a delegated-identity signature (`keys/derive-and-sign*`): a

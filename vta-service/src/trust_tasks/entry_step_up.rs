@@ -58,6 +58,7 @@ use crate::error::AppError;
 use crate::server::AppState;
 
 /// The rejection code a step-up refusal carries on both transports.
+#[cfg(test)]
 const STEP_UP_REQUIRED: &str = "auth:step_up_required";
 
 /// What the caller's entry asks of this request.
@@ -166,33 +167,6 @@ pub(super) async fn check(
             Some(RejectReason::PermissionDenied {
                 reason: "the caller's step-up requirement could not be read".to_string(),
             })
-        }
-    }
-}
-
-/// The same check for a REST route kept as a declared exception
-/// (`deprecation::REST_EXCEPTIONS`), which never reaches the Trust Task gate.
-///
-/// The refusal carries what the Trust Task refusal carries — the code
-/// `auth:step_up_required` and the signed approve-request — as
-/// [`AppError::ApprovalRequired`], so a client reads both with one parser.
-pub(crate) async fn require_for_rest(state: &AppState, auth: &AuthClaims) -> Result<(), AppError> {
-    match requirement(state, &auth.did).await? {
-        EntryStepUp::None => Ok(()),
-        EntryStepUp::Unsatisfiable(mode) => {
-            Err(AppError::Forbidden(unsatisfiable(&auth.did, mode)))
-        }
-        EntryStepUp::Reauth => {
-            if auth.require_fresh_step_up(&state.sessions_ks).await.is_ok() {
-                return Ok(());
-            }
-            match super::step_up::initiate_self_step_up(state, auth, &Value::Null).await {
-                RejectReason::TaskFailed { details, .. } => Err(AppError::ApprovalRequired {
-                    code: STEP_UP_REQUIRED,
-                    details: details.unwrap_or(Value::Null),
-                }),
-                _ => Err(AppError::Internal("failed to initiate step-up".into())),
-            }
         }
     }
 }
@@ -367,8 +341,9 @@ mod tests {
                 .await
                 .expect("refused");
             assert!(reason_code(&refused).contains("VTI-APV-005"), "{refused:?}");
+            #[cfg(feature = "webvh")]
             assert!(matches!(
-                require_for_rest(&state, &auth).await,
+                over_rest(&state, &auth).await,
                 Err(AppError::Forbidden(_))
             ));
         }
@@ -427,7 +402,8 @@ mod tests {
             bearer_session(&state, &did, "sess-n", "aal1", None).await;
             let auth = claims(&did, "sess-n");
             assert!(check(&state, &auth, TASK, &Value::Null).await.is_none());
-            assert!(require_for_rest(&state, &auth).await.is_ok());
+            #[cfg(feature = "webvh")]
+            assert!(over_rest(&state, &auth).await.is_ok());
         }
     }
 
@@ -512,8 +488,15 @@ mod tests {
         assert_eq!(ran["type"], format!("{TASK}#response"), "{ran}");
     }
 
+    /// The gate as a REST route asks it, with no rule and enforcement off.
+    #[cfg(feature = "webvh")]
+    async fn over_rest(state: &AppState, auth: &AuthClaims) -> Result<Vec<String>, AppError> {
+        super::super::policy_gate::rest_gate(state, auth, TASK, &Value::Null).await
+    }
+
     /// The REST form refuses with the same code and approve-request, and
     /// passes a live elevation.
+    #[cfg(feature = "webvh")]
     #[tokio::test]
     async fn vti_acl_002_rest_refusal_carries_the_approve_request() {
         let (state, _dir) = build_signing_test_app_state().await;
@@ -521,7 +504,7 @@ mod tests {
         seed(&state, &did, Some(StepUpMode::SelfApprove)).await;
         bearer_session(&state, &did, "sess-r", "aal1", None).await;
         let auth = claims(&did, "sess-r");
-        match require_for_rest(&state, &auth).await {
+        match over_rest(&state, &auth).await {
             Err(AppError::ApprovalRequired { code, details }) => {
                 assert_eq!(code, STEP_UP_REQUIRED);
                 assert_eq!(details["approveRequest"]["recipient"], did.as_str());
@@ -529,6 +512,6 @@ mod tests {
             other => panic!("expected ApprovalRequired, got {other:?}"),
         }
         bearer_session(&state, &did, "sess-r", "aal2", Some(now_epoch() + 600)).await;
-        assert!(require_for_rest(&state, &auth).await.is_ok());
+        assert!(over_rest(&state, &auth).await.is_ok());
     }
 }

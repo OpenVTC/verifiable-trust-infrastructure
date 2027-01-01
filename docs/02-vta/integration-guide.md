@@ -518,6 +518,12 @@ pnm acl create --did <fetcher-did> --role initiator --contexts <context> \
   --capabilities context-secrets-release
 ```
 
+Give a service only what it needs. One that does nothing but fetch its keys can
+have the role `reader` in place of `initiator`. One that cannot use 2.0 yet has to
+be an administrator of the context; list its capabilities then, `key-export` among
+them, and leave out `key-mint` unless the service changes keys itself:
+`pnm acl update <did> --capabilities key-export,<others it needs>`.
+
 > **2.0 only.** A release under the capability is answered only by
 > `vta/contexts/secrets/2.0`, which seals the keys with sealed transfer v3 to
 > the fresh ML-KEM-1024 `sealingKey` the request names (one key per request: a

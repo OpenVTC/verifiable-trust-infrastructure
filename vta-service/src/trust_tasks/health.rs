@@ -432,6 +432,7 @@ mod tests {
                 vta_sdk::protocols::backup_management::types::BackupEnvironment::Plain,
             internal_keys_lost: vec!["audit-signer".into()],
             hosted_dids_detached: vec![],
+            damaged_rows: vec![],
             moved: false,
             audited: true,
         };
@@ -488,6 +489,7 @@ mod tests {
                 vta_sdk::protocols::backup_management::types::BackupEnvironment::Plain,
             internal_keys_lost: vec![],
             hosted_dids_detached: vec![],
+            damaged_rows: vec![],
             moved: false,
             audited: true,
         };

@@ -270,37 +270,55 @@ digest = "sha256:f6d98fdf53e133fd2597216780be73d086715dfdf717f5af7592c73fa0308c5
 slug = "hcp/management-client/get"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/management-client/get/0.1"
-digest = "sha256:1febfd56f8771a35fbcec7dee15574e4c2faad796a9f64b4a9f25e739d0ff85a"
+digest = "sha256:d1d1a5b7fec9c900306dd38b4682d1f8366336098623cc700d056deddec7735b"
 
 [[task]]
 slug = "hcp/management-client/get"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/hcp/management-client/get/0.2"
-digest = "sha256:180e75dbe8b7e362e2cfe2a4bd772efaf450241414a4e27ead69275eed3ffe64"
+digest = "sha256:7aa93127b184039d0b36597fdb2346215300955a98297deb5f893d572a8293a3"
+
+[[task]]
+slug = "hcp/management-client/get"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/hcp/management-client/get/0.3"
+digest = "sha256:e41bc821c885029d5da60a4ba56f1e0ca0e38b4c8a8661b856cf9eb2ded86add"
 
 [[task]]
 slug = "hcp/management-client/removal-notice"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/management-client/removal-notice/0.1"
-digest = "sha256:b68dea48b7d9a6d12322f58f9185c821473adcaee9f0923fb753631412c21d9b"
+digest = "sha256:99f6df56914ddfd4444295bfa6c5c7143cc394eb4417c1fef34c18af0083fd55"
 
 [[task]]
 slug = "hcp/management-client/removal-notice"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/hcp/management-client/removal-notice/0.2"
-digest = "sha256:8af39033cc990f5cd63abe6ea0aec5bc2e169bddb0c1aa7b68782a849ab7e1d3"
+digest = "sha256:f9b55ab8013cbdc6e6d9ea605baaf1fd7726cd64e68c3da039a4b386eb345bdc"
+
+[[task]]
+slug = "hcp/management-client/removal-notice"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/hcp/management-client/removal-notice/0.3"
+digest = "sha256:b953c540d9122b4aefa1b0ef456656e9724e308f65a01fa7d750c0e178fa3555"
 
 [[task]]
 slug = "hcp/management-client/set"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/management-client/set/0.1"
-digest = "sha256:3d0a11fafc5c3bc5fd66b6c0cb354f74e6c8f9ca6fb33f8a7657de26a86a5a46"
+digest = "sha256:ba1cc7ca0e0d48c171e6d65e2b232bf336dc4a821011995a41f25d543448b033"
 
 [[task]]
 slug = "hcp/management-client/set"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/hcp/management-client/set/0.2"
-digest = "sha256:6661857f02f8d79a90d862b7ce0aa34b75882220756594d120e0f7217eb5646b"
+digest = "sha256:8f5129b2a35141e48b979aea06680ff17eaeab094bfb6b5f3a6204b098a157a0"
+
+[[task]]
+slug = "hcp/management-client/set"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/hcp/management-client/set/0.3"
+digest = "sha256:c302a2e91c2ba0851c869d5dcbf4a4b91f6a140b8e58b64ed62a8e63491b7215"
 
 [[task]]
 slug = "hcp/rules/list"

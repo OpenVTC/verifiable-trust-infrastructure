@@ -28,7 +28,7 @@ use super::signing_as_another_subject::{
 };
 
 /// The caller's entry, an administrator of [`CTX`], with `rights` alone.
-fn with_rights(rights: &[Capability]) -> AclEntry {
+pub(super) fn with_rights(rights: &[Capability]) -> AclEntry {
     let mut entry = admin();
     entry.capabilities = [&[Capability::RoomPresent], rights].concat();
     entry
@@ -41,7 +41,7 @@ async fn hold(w: &World, rights: &[Capability]) {
 }
 
 const MINT: &[Capability] = &[Capability::KeyMint];
-const BOTH: &[Capability] = &[Capability::KeyMint, Capability::KeyExport];
+pub(super) const BOTH: &[Capability] = &[Capability::KeyMint, Capability::KeyExport];
 
 /// Refused for want of `lacking`, and told what to ask for.
 fn refused(what: &str, (status, body): (StatusCode, Value), lacking: &str) {
@@ -58,7 +58,7 @@ fn done(what: &str, (status, body): (StatusCode, Value)) -> Value {
 }
 
 /// A request over REST with the caller's token.
-async fn rest(w: &World, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn rest(w: &World, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let req = Request::builder()
         .uri(path)
         .method(method)
@@ -105,7 +105,7 @@ async fn with_a_service(w: &World, did: &str, n: u8) -> Value {
 }
 
 /// A DID this VTA keeps in [`CTX`] that is no access-control subject.
-async fn did_of_context(w: &World, url: &str) -> String {
+pub(super) async fn did_of_context(w: &World, url: &str) -> String {
     let did = webvh_subject_at(w, url, vec![CTX.into()], false).await;
     delete_acl_entry(&w.ctx.acl_ks, &did).await.unwrap();
     did
@@ -385,9 +385,9 @@ async fn a_did_template_is_written_with_the_rights_of_a_key_in_a_document() {
 
 // ─── one change, approved ────────────────────────────────────────────────────
 
-const APPROVER: u8 = 0x71;
+pub(super) const APPROVER: u8 = 0x71;
 
-fn approver() -> String {
+pub(super) fn approver() -> String {
     did_for_seed(APPROVER).0
 }
 
@@ -435,12 +435,12 @@ decision := {{"decision": "allow"}} if not asked
     .unwrap();
 }
 
-async fn name(w: &World, entry: &AclEntry) {
+pub(super) async fn name(w: &World, entry: &AclEntry) {
     store_acl_entry(&w.ctx.acl_ks, entry).await.unwrap();
 }
 
 /// An entry with approve authority over `scope` and no other.
-fn approve_only(scope: ApproveScope) -> AclEntry {
+pub(super) fn approve_only(scope: ApproveScope) -> AclEntry {
     let mut entry = AclEntry::new(approver(), Role::Monitor, "test");
     entry.approve_scope = scope;
     entry
@@ -453,7 +453,7 @@ fn administrator_with(rights: &[Capability]) -> AclEntry {
 }
 
 /// The approval asked for in `held`, given with the key of `seed`.
-async fn approve(w: &World, seed: u8, held: &Value) -> (StatusCode, Value) {
+pub(super) async fn approve(w: &World, seed: u8, held: &Value) -> (StatusCode, Value) {
     let did = did_for_seed(seed).0;
     let entry = get_acl_entry(&w.ctx.acl_ks, &did).await.unwrap().unwrap();
     let token = w
@@ -1636,11 +1636,13 @@ fn not_open(what: &str, reply: &Value) {
     );
 }
 
-/// The root seed makes the keys of the whole VTA, its own among them. It is
-/// replaced by an administrator of all of it whose own entry is not narrowed,
-/// with recovery words and without, over every transport.
+/// The root seed makes the keys of the whole VTA, its own among them. Who is no
+/// administrator of all of it, not narrowed, is told that it is not open to
+/// them; who is, that nobody rotates it, and what to do. Over every transport,
+/// with recovery words and without, and nothing changes.
 #[tokio::test]
-async fn the_root_seed_is_replaced_by_an_administrator_not_narrowed() {
+async fn the_root_seed_is_replaced_by_nobody() {
+    use vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED;
     const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
                          abandon abandon abandon about";
     let w = world(AdminScope::Context, of_all(None)).await;
@@ -1667,13 +1669,18 @@ async fn the_root_seed_is_replaced_by_an_administrator_not_narrowed() {
     }
 
     name(&w, &of_all(None)).await;
-    done("without words", as_caller(&w, task, json!({})).await);
-    let ask = json!({ "mnemonic": WORDS });
-    done("with words", as_caller(&w, task, ask).await);
-    assert_eq!(active().await.unwrap(), first + 2);
+    for ask in [json!({}), json!({ "mnemonic": WORDS })] {
+        let (status, body) = as_caller(&w, task, ask.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.to_string().contains(SEED_ROTATION_REFUSED), "{body}");
+        let reply = over_tsp(&w, task, ask).await;
+        assert!(reply.to_string().contains(SEED_ROTATION_REFUSED), "{reply}");
+    }
+    assert_eq!(active().await.unwrap(), first);
 }
 
-/// No approval stands in for the caller's own entry.
+/// No approval stands in for the caller's own entry: under a rule that requires
+/// one, none is asked for, and the caller is told that it may not.
 #[tokio::test]
 async fn an_approval_does_not_open_the_root_seed() {
     let w = world(AdminScope::Context, of_all(Some(BOTH))).await;
@@ -1685,11 +1692,9 @@ async fn an_approval_does_not_open_the_root_seed() {
     let active = || vta_service::keys::seeds::get_active_seed_id(&w.ctx.state.keys_ks);
     let first = active().await.unwrap();
 
-    let waiting = held("asked", as_caller(&w, task, json!({})).await);
-    done("approval", approve(&w, APPROVER, &waiting).await);
     let (status, body) = as_caller(&w, task, json!({})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    not_open("approved", &body);
+    not_open("asked", &body);
     assert_eq!(active().await.unwrap(), first);
 }
 

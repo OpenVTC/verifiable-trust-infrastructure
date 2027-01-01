@@ -450,12 +450,15 @@ adds dedicated management tokens beside it (below); the departure from HCP's
 token model is recorded (§12).
 
 **Choosing and naming the Management Client** (`hcp/management-client/{get,set}/0.1`
-and `0.2`, dtgwg-trust-tasks-tf #1501 and #1505, the suite's questions 74 and 82;
+to `0.3`, dtgwg-trust-tasks-tf #1501 and #1505, the suite's questions 74 and 82;
 `vta_hcp::management_client`). 0.2 bounds each DID at 4,096 characters rather
 than 2,048 (trust-tasks-tf #1543), so an ML-DSA-65 or -87 `did:key` can be a
-key; 0.1 is still answered, and refuses (`taskFailed`, naming 0.2) to answer a
-list holding a DID it cannot carry rather than leave the key out. A
-`removal-notice` goes at 0.1 unless it names such a DID, then at 0.2. The Management Client is an **ordered list of
+key; 0.3 bounds it at 8,192 (#1648), so the `did:peer:2` of a post-quantum
+client can be one too, or be named as the administrator who added a key or
+asked for a removal. The earlier versions are still answered, and refuse
+(`taskFailed`, naming 0.3) to answer a list holding a DID they cannot carry
+rather than leave the key out; a change asked at one stands. A
+`removal-notice` goes at the earliest version that carries every DID it names. The Management Client is an **ordered list of
 the person's keys**, one per device, at most `maxKeys` (8), one of them the
 **primary**. Wherever a specification requires "the Management Client in
 effect", any listed key qualifies: governance, a tokenless create, a
@@ -624,7 +627,8 @@ Management Client's own reads still return it.
   its delivery is a `mcnotice:<threadId>` row in `hcp_holds`, settled by that
   key's empty `#response` or signed, non-retryable `trust-task-error`, and swept an
   hour after it gives up (`operations::hcp::sweep_holds`). Best effort: the
-  change is recorded first, and a notice that cannot be signed or queued is
+  change is recorded first, its notices go out next, whatever becomes of the
+  answer to the request, and a notice that cannot be signed or queued is
   logged and audited (`management_client.notice`, `notQueued`), never
   undoing the change; its delivery row is recorded first, so the push
   engine's sweep queues it again through the same engine
@@ -1120,7 +1124,13 @@ the provider, not a site.
   is empty, so they are withheld until the first sweep. An `active` entry
   whose credential's `validUntil` has passed reads `expired` to the
   Management Client and is disclosed by neither query nor get
-  (`OutsideGrantCause::Expired`). The vault's status-list resolver refuses a
+  (`OutsideGrantCause::Expired`). A withdrawal sets the entry `deleted`
+  whatever its status was. The sweep first carries through, once per store,
+  each recorded withdrawal whose entry is not `deleted`
+  (`vta_hcp::withdrawals`, mark `done:withdrawals` in `hcp_entries`), under a
+  `context.withdrawn` event of the provider whose `reason` says so. An entry
+  confirmed since is left; one with a version recorded since is left and
+  logged by its id. The vault's status-list resolver refuses a
   list credential outside its own validity period (`validFrom`,
   `validUntil`, `expirationDate`). **Import** re-verifies every credential
   an entry carries (`vc_evidence::reverify_imported`, the write's budget):

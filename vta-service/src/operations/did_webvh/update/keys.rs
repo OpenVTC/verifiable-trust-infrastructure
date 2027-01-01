@@ -14,36 +14,38 @@ use didwebvh_rs::multibase_type::Multibase;
 use super::errors::UpdateDidWebvhError;
 use super::legacy::{legacy_lookup_by_public_key, legacy_lookup_pre_rotation_by_hash};
 use super::options::DerivedWebvhKey;
-use crate::keys::paths::{allocate_paths, path_at, peek_path_counter, peek_paths};
+use crate::error::AppError;
+use crate::keys::paths::{
+    CountedBase, PathPin, allocate_paths, counted_bases, path_at, peek_paths,
+};
 use crate::operations::did_webvh::webvh_keys::{self, WebvhKeyHandle, WebvhKeyRole};
 use crate::store::KeyspaceHandle;
 
 /// Allocate and derive `count` keys as **one contiguous block**, optionally
-/// asserting the block starts at `expected_start`.
+/// asserting the block starts at `expected`.
 ///
 /// Allocated as a block because the two differences from a loop of single
 /// allocations are the two halves of the race this closes:
 ///
 /// - **one block, not `count` allocations** — so a concurrent update cannot split
 ///   the auth key from the pre-rotation keys, which a plan peeked as adjacent;
-/// - **`expected_start`** — so if anything moved the counter between the plan that
+/// - **`expected`** — so if anything moved the counter between the plan that
 ///   was shown to a human and this execution, the allocation fails with a
 ///   `Conflict` rather than silently installing keys the approver never saw.
 ///
-/// `expected_start` is the value the plan peeked
-/// ([`crate::keys::paths::peek_path_counter`]). Passing it is what turns "the
+/// `expected` is what the plan peeked ([`crate::keys::paths::peek_pin`]). Passing it is what turns "the
 /// keys the approver saw are *probably* the keys that execute" into a guarantee.
 pub(in crate::operations::did_webvh) async fn derive_webvh_keys_block(
     keys_ks: &KeyspaceHandle,
     engine: &crate::keys::engine::KeyEngine,
     base_path: &str,
     count: u32,
-    expected_start: Option<u32>,
+    expected: Option<&PathPin>,
 ) -> Result<Vec<DerivedWebvhKey>, UpdateDidWebvhError> {
     if count == 0 {
         return Ok(vec![]);
     }
-    let paths = allocate_paths(keys_ks, base_path, count, expected_start)
+    let paths = allocate_paths(keys_ks, base_path, count, expected)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("allocate_paths: {e}")))?;
     derive_webvh_keys_at(keys_ks, engine, &paths).await
@@ -79,7 +81,7 @@ pub(in crate::operations::did_webvh) async fn peek_webvh_keys(
 /// The derivation itself: seed → BIP-32 root → one key per path. Shared by the
 /// allocating and peeking entry points above so a prediction and the run it
 /// predicts cannot drift apart. Pure with respect to the keyspace.
-async fn derive_webvh_keys_at(
+pub(super) async fn derive_webvh_keys_at(
     keys_ks: &KeyspaceHandle,
     engine: &crate::keys::engine::KeyEngine,
     paths: &[String],
@@ -229,6 +231,48 @@ pub(in crate::operations::did_webvh) async fn load_active_update_key(
     )))
 }
 
+/// The most keys one [`recover_signing_key_by_hash`] derives, over the base,
+/// every branch below it and the paths that records name.
+const RECOVERY_MAX_DERIVATIONS: usize = 20_000;
+
+/// The paths right below `base_path`, or below a branch of it, that a key record
+/// or a kept key names and no counter in `bases` reaches: chosen by hand, or
+/// counted by a lost counter. Not the paths of child contexts.
+async fn uncounted_paths(
+    keys_ks: &KeyspaceHandle,
+    base_path: &str,
+    bases: &[CountedBase],
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    let mut named: Vec<String> = vta_support::ties::readable_keys(keys_ks)
+        .await?
+        .into_iter()
+        .filter_map(|tie| tie.derivation_path)
+        .collect();
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        if let Ok(record) = serde_json::from_slice::<crate::keys::KeyRecord>(&value) {
+            named.push(record.derivation_path);
+        }
+    }
+    let uncounted = |path: &str| {
+        let hardened = |part: &str| part.strip_suffix('\'')?.parse::<u32>().ok();
+        let Some(below) = path
+            .strip_prefix(base_path)
+            .and_then(|p| p.strip_prefix('/'))
+        else {
+            return false;
+        };
+        let (branch, index) = match below.split_once('/') {
+            None => (None, hardened(below)),
+            Some((b, rest)) => match hardened(b) {
+                Some(b) if vti_common::store::branch::is_branch(b) => (Some(b), hardened(rest)),
+                _ => return false,
+            },
+        };
+        index.is_some_and(|i| !bases.iter().any(|b| b.branch == branch && i <= b.next))
+    };
+    Ok(named.into_iter().filter(|path| uncounted(path)).collect())
+}
+
 /// Recover a signing key the handle cache can no longer find, by re-deriving it
 /// from the seed.
 ///
@@ -252,11 +296,32 @@ async fn recover_signing_key_by_hash(
     scid: &str,
     target_hash: &str,
 ) -> Result<Option<WebvhKeyHandle>, UpdateDidWebvhError> {
-    let counter = peek_path_counter(keys_ks, base_path).await.map_err(|e| {
-        UpdateDidWebvhError::Persistence(format!("peek_path_counter for key recovery: {e}"))
-    })?;
-    for i in 0..=counter {
-        let path = path_at(base_path, i);
+    let failed =
+        |e| UpdateDidWebvhError::Persistence(format!("path counters for key recovery: {e}"));
+    let mut bases = counted_bases(keys_ks, base_path).await.map_err(failed)?;
+    let now = crate::keys::paths::base_in_force(keys_ks, base_path)
+        .await
+        .map_err(failed)?;
+    // The newest keys first: a lost handle is likelier to be one of them.
+    bases.sort_by_key(|b| b.path != now);
+    let named = uncounted_paths(keys_ks, base_path, &bases)
+        .await
+        .map_err(failed)?;
+    let candidates = named.into_iter().chain(
+        bases
+            .iter()
+            .flat_map(|b| (0..=b.next).rev().map(|i| path_at(&b.path, i))),
+    );
+    for (tried, path) in candidates.enumerate() {
+        if tried == RECOVERY_MAX_DERIVATIONS {
+            tracing::warn!(
+                scid,
+                target_hash,
+                tried,
+                "the search for a signing key ended at its limit; older keys were not tried"
+            );
+            break;
+        }
         let derived = derive_webvh_keys_at(keys_ks, engine, std::slice::from_ref(&path)).await?;
         let Some(key) = derived.into_iter().find(|k| k.hash == target_hash) else {
             continue;
@@ -272,7 +337,13 @@ async fn recover_signing_key_by_hash(
             // Cosmetic: the resolver matches by hash, and the caller signs via
             // the derivation path. It becomes a normal active handle again the
             // moment the next version installs and supersedes.
-            version_id: format!("recovered-{i}"),
+            version_id: format!(
+                "recovered-{}",
+                path.rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches('\'')
+            ),
             hash: key.hash,
             public_key: key.public_key,
             derivation_path: key.derivation_path,

@@ -212,20 +212,20 @@ uniffi = "0.33"
 # `affinidi-messaging-delivery` 0.4 (receipt policy, VTI-TRN-061), the
 # generation mediator 0.72 is built on. 0.64 goes with `affinidi-messaging-sdk`
 # 0.62 and `trust-tasks-rs` 0.49, the generation mediator 0.74 is built on.
-affinidi-tdk = "0.64"
+affinidi-tdk = "0.65"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
 # 0.5.4: ML-KEM-1024 key generation and its multicodecs.
 # 0.5.5: the MLKEM768-X25519 TSP key (keys/_shared/0.5 §10).
 # 0.5.7: `hpke-10-ke` (HPKE-10 key-encapsulation keys).
-affinidi-crypto = "0.5.7"
+affinidi-crypto = "0.5.8"
 # W3C VC Data Model 2.0 + Data Integrity proofs. Used by the
 # provision-integration flow (VP-framed bootstrap request, VC-issued
 # admin authorization). See CLAUDE.md "Authorization claims" principle.
 # 0.4 has no chrono in its API (affinidi-tdk-rs #1246); the same release
 # `affinidi-tdk`'s `vc` feature names.
-affinidi-vc = "0.4"
+affinidi-vc = "0.4.1"
 # `ml-dsa` compiles the ML-DSA-44 cryptosuites (mldsa44-jcs-2024 /
 # -rdfc-2024). Without it `CryptoSuite::default_for_key_type` has no arm for
 # an ML-DSA key, returns `None`, and the signer falls back to Ed25519 — so a
@@ -236,8 +236,8 @@ affinidi-vc = "0.4"
 # (the `=0.7.13` pin that held 0.7.14's patch-level bbs bump off is gone).
 # 0.8.7: its public `KeyType` is affinidi-crypto 0.3's.
 # 0.11: the TDK 0.55 generation; an ML-DSA-44 `proofValue` is base64url.
-affinidi-data-integrity = { version = "0.11", features = ["ml-dsa"] }
-affinidi-status-list = "0.3"
+affinidi-data-integrity = { version = "0.11.2", features = ["ml-dsa"] }
+affinidi-status-list = "0.3.1"
 
 # Credential formats for the credential-centric VTI architecture
 # (docs/05-design-notes/vti-credential-architecture.md). All published on
@@ -262,12 +262,12 @@ affinidi-status-list = "0.3"
 # BBS proof path is wired. If you path-override these to the local TDK for an
 # unreleased change (e.g. DCQL), override the whole interdependent set together
 # to avoid a duplicate-version split.
-affinidi-sd-jwt = "0.2.3"
+affinidi-sd-jwt = "0.2.7"
 affinidi-bbs = "0.5"
-affinidi-openid4vp = "0.2"
+affinidi-openid4vp = "0.2.1"
 # The JOSE core under openid4vp: ECDH-ES response decryption (`jwe`) for the
 # VTC's OpenID4VP verifier (#1988).
-affinidi-oid4vc-core = { version = "0.2", default-features = false }
+affinidi-oid4vc-core = { version = "0.2.1", default-features = false }
 affinidi-mdoc = { version = "0.6.4", default-features = false, features = ["es256"] }
 # Both already enter the graph through `affinidi-mdoc`; declared here because
 # the mdoc receive path names their types directly (`coset` for the COSE_Sign1
@@ -295,7 +295,7 @@ jiff = { version = "1.1", default-features = false }
 # dependency (it replaced `rsa` for KMS CMS unwrap in 0.5). Same crypto, no new
 # production tree.
 x509-parser = { version = "0.18", features = ["verify-aws"] }
-affinidi-openid4vci = "0.3"
+affinidi-openid4vci = "0.3.1"
 # 0.7.4 `ml-kem`: ML-KEM-1024 secrets for the hybrid DIDComm envelope.
 # 0.7.5 `mlkem768-x25519`: the TSP hybrid KEM key, from its 32-byte seed.
 # 0.7.6 `hpke-10-ke`: HPKE-10 key-encapsulation secrets.
@@ -318,11 +318,11 @@ affinidi-secrets-resolver = { version = "0.7.6", features = ["hpke-10-ke", "ml-d
 # `ReceiptPolicy` is installed (`with_receipt_policy`) saying who has standing
 # (VTI-TRN-061); the VTA and VTC install theirs (`VtaReceiptPolicy`,
 # `VtcReceiptPolicy`).
-affinidi-messaging-delivery = "0.4"
+affinidi-messaging-delivery = "0.4.1"
 # Transport-agnostic messaging contract (`MessageTransport`, `Inbound`,
 # `ReceivedMessage`, `MessagingError`) the delivery layer builds on. Referenced
 # directly by services that demux `MessagingService::subscribe()` inbound.
-affinidi-messaging-core = "0.1.12"
+affinidi-messaging-core = "0.1.16"
 # The messaging SDK, taken directly (not only through `affinidi-tdk`) so a
 # member's `tsp` feature can turn on the SDK's own `tsp` ops (`atm.tsp()`),
 # which `affinidi-tdk/tsp` does not forward. One requirement here rather than a
@@ -424,7 +424,7 @@ affinidi-messaging-core = "0.1.12"
 # 0.61.2: a websocket that is stopped while it connects is not opened, and live
 # delivery is asked for until the mediator confirms it.
 # 0.62 is on `trust-tasks-rs` 0.49, the workspace's copy (affinidi-tdk-rs #1298).
-affinidi-messaging-sdk = { version = "0.62.0", default-features = false }
+affinidi-messaging-sdk = { version = "0.63.0", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
@@ -1108,11 +1108,11 @@ k8s-openapi = { version = "0.29", features = ["latest"] }
 # below, `affinidi-encoding` is already a dependency of it).
 # 0.11.8: `DIDCacheClient::refresh`, which keeps the cached document while it
 # asks again and when that fails (`vta_sdk::did_refresh`).
-affinidi-did-resolver-cache-sdk = { version = "0.11.8", features = ["network", "did-webs", "ml-dsa"] }
+affinidi-did-resolver-cache-sdk = { version = "0.11.9", features = ["network", "did-webs", "ml-dsa"] }
 # The local-only resolvers, for methods that carry their keys in the identifier. Not a
 # second resolver: the cache SDK already depends on this and uses the same types, but does
 # not re-export them, and a verifier promising "no I/O" needs to reach them directly.
-affinidi-did-resolver-traits = { version = "0.3" }
+affinidi-did-resolver-traits = { version = "0.3.2" }
 # Creating and continuing a did:webs (docs/05-design-notes/did-webs-in-the-vta.md):
 # the controller side of affinidi-did-webs, the same release the resolver above
 # reads with. `create` pulls `affinidi-keri` without its LMDB store (did-webs
@@ -1120,7 +1120,7 @@ affinidi-did-resolver-traits = { version = "0.3" }
 # 0.17 / keri 0.11 are chrono-free (`affinidi-time` at their boundary), and
 # keri's types (`KeyState`, `InceptionConfig`) are in did-webs' API, so the
 # four move together.
-affinidi-did-webs = { version = "0.17", features = ["create"] }
+affinidi-did-webs = { version = "0.17.2", features = ["create"] }
 affinidi-keri = { version = "0.11", default-features = false }
 affinidi-keri-core = "0.11"
 affinidi-keri-crypto = "0.11"
@@ -1145,7 +1145,7 @@ agent-names = "0.3"
 # 0.6.7: a `did:peer:2` carries and resolves an ML-KEM-512/768/1024 or X-Wing
 # key under purpose `E` (kept a Multikey on expansion), and its resolved
 # services keep the short-form `a` / `r`; it requires affinidi-encoding 0.2.5.
-affinidi-did-common = { version = "0.6.7", features = ["ml-dsa"] }
+affinidi-did-common = { version = "0.6.12", features = ["ml-dsa"] }
 
 # WebAuthn / passkey infrastructure: the relying party is our own
 # (`vti_webauthn::rp`, aws-lc-rs + ciborium), used through `vti-passkey` by the
@@ -1227,7 +1227,7 @@ affinidi-messaging-didcomm = "0.17.3"
 # 0.72.0 is on `affinidi-messaging-sdk` 0.60 / `affinidi-tdk` 0.62
 # (affinidi-messaging-mediator #491).
 # 0.74.0 is on 0.62 / 0.64 and `trust-tasks-rs` 0.49, the workspace's line.
-affinidi-messaging-test-mediator = { version = "0.74.0", features = ["tsp"] }
+affinidi-messaging-test-mediator = { version = "0.74.1", features = ["tsp"] }
 # The test mediator's store trait, for tests that inspect what it holds
 # (already in the graph through the test mediator, same release line).
 affinidi-messaging-mediator-common = "0.74.0"
@@ -1346,4 +1346,3 @@ type_complexity = "allow"
 # ever reports one, the fix is the same choice we faced here: patch it (fast,
 # and it will break again on the next minor bump) or cut the dependency edge
 # upstream (slower, permanent).
-

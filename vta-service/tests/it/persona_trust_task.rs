@@ -3896,6 +3896,7 @@ async fn a_derived_value_stays_derived_and_an_endorsement_must_be_held() {
         valid_until: None,
         received_at: "2026-01-01T00:00:00Z".into(),
         source: None,
+        accepted: false,
         tags: Default::default(),
         body: b"opaque".to_vec(),
         lifecycle: vti_common::vault::VaultStatus::Active,
@@ -4010,6 +4011,7 @@ async fn a_credential_backed_value_follows_its_credential_and_fails_closed() {
         valid_until: None,
         received_at: "2026-01-01T00:00:00Z".into(),
         source: None,
+        accepted: false,
         tags: Default::default(),
         body: serde_json::to_vec(&json!({
             "type": ["VerifiableCredential"],

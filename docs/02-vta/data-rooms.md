@@ -1960,7 +1960,13 @@ reaches the host (`noAuthority`). Setting takes `write` and `curate` or
 
 **The newest accepted profile wins.** The read walks down from the current
 epoch and takes the first profile it accepts, or stops at a retracted one
-(`cleared`). A profile found below the current epoch is `stale`.
+(`cleared`). A profile found below the current epoch is `stale`. When the DID of
+a profile's author cannot be read, the answer is that the profile is **not known
+yet** (`unavailable`), never the one before it.
+
+After the author of a profile has changed keys, `pnm rooms profile show` gives the
+profile before it, or none, until somebody sets the room's profile again, and says that a
+newer record was passed over.
 
 **Every advance re-writes it.** On a `fromJoin` room a member cannot read below
 the epoch they joined at. So your VTA, as a sealed room's owner, reads the
@@ -1968,6 +1974,18 @@ profile before each `group-add`, `group-remove` or `group-renew` and writes it
 again under the new epoch, as you, once the host accepts the advance. A
 re-write that fails never fails, delays or undoes the advance; it is retried a
 few times and logged. A room with no profile, or a cleared one, gets none.
+Nor does one whose newest profile cannot be checked, because its author's DID
+cannot be read or no longer lists the key it was signed with: the older one is
+not signed in its place, and the answer to the advance says so and why, which
+`pnm` prints. Whoever may name the room then decides: wait, set it again
+(`pnm rooms profile set --replace --name …`, which says what it replaces and
+does not need to be able to read it), or `pnm rooms profile clear`. Without
+`--replace`, `set` takes what you do not give from the profile it reads, and
+refuses where that one may not be the present one.
+
+While the DID of the newest profile's author does not answer, the record members
+that profile permits are not known either, so clients leave the optional ones
+out: replies, reactions and names are refused.
 
 **Which record members the room's writers may use.** A record can say what it
 is to a reader — a note, a message or a reaction (`kind`) — what it answers

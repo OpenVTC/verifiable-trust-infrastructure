@@ -1339,8 +1339,10 @@ pub(crate) mod tests {
     /// The client's close reaching the mediator, once its transport is gone.
     const CLOSE_SEEN: std::time::Duration = std::time::Duration::from_millis(500);
 
-    /// The messaging SDK's login timeout (10 s), and a margin.
-    const LOGIN_GIVEN_UP: std::time::Duration = std::time::Duration::from_secs(15);
+    /// The messaging SDK's login timeout (10 s), the time it leaves a request
+    /// already sent to be answered (30 s, `affinidi-tdk-common` 0.11.2), and a
+    /// margin.
+    const LOGIN_GIVEN_UP: std::time::Duration = std::time::Duration::from_secs(45);
 
     fn didcomm_connect<'a>(
         hub: &'a Arc<SessionHub>,

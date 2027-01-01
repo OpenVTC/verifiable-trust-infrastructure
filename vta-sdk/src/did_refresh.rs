@@ -20,8 +20,9 @@ use affinidi_did_resolver_cache_sdk::{ResolveResponse, errors::DIDCacheError};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
+use tokio::time::{Instant, timeout};
 
 /// The least time between two forced re-resolutions of the same DID.
 ///
@@ -34,6 +35,15 @@ use tokio::sync::{Semaphore, watch};
 /// refreshes, and the retry succeeds) while capping what a flood can extract to
 /// one fetch per DID per window.
 pub const FRESH_RESOLVE_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a verification waits for a document it asks for again. Shorter than
+/// a first look-up may take: the verifier has a document already.
+const FRESH_RESOLVE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a fetch that nobody may be waiting for any more goes on: as long
+/// as a first look-up may take. Until it ends, whoever needs the document
+/// waits for this fetch ([`FRESH_RESOLVE_WAIT`] each) and starts none.
+const FRESH_RESOLVE_TIME: Duration = Duration::from_secs(20);
 
 /// Most DIDs tracked for [`FRESH_RESOLVE_MIN_INTERVAL`] at once.
 const FRESH_RESOLVE_TRACKED_MAX: usize = 4096;
@@ -67,6 +77,16 @@ struct LastRefresh {
     outcome: watch::Receiver<Outcome>,
 }
 
+impl LastRefresh {
+    /// Whether it had been running or done for less than the window at `now`,
+    /// or still runs. One whose task is gone does not.
+    fn holds(&self, now: Instant) -> bool {
+        now.duration_since(self.at) < FRESH_RESOLVE_MIN_INTERVAL
+            || (self.outcome.has_changed().is_ok()
+                && matches!(*self.outcome.borrow(), Outcome::Running))
+    }
+}
+
 /// How a forced refresh stands.
 #[derive(Clone, Debug)]
 enum Outcome {
@@ -93,20 +113,17 @@ impl RefreshFloor {
     }
 
     /// Record a refresh of `did` at `now`, unless it had one within
-    /// [`FRESH_RESOLVE_MIN_INTERVAL`].
+    /// [`FRESH_RESOLVE_MIN_INTERVAL`] or one is running.
     fn admit(&self, did: &str, now: Instant) -> Slot {
         let mut last = self
             .last
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(recent) = last
-            .get(did)
-            .filter(|l| now.duration_since(l.at) < FRESH_RESOLVE_MIN_INTERVAL)
-        {
+        if let Some(recent) = last.get(did).filter(|l| l.holds(now)) {
             return Slot::Taken(recent.outcome.clone());
         }
         if !last.contains_key(did) && last.len() >= self.capacity {
-            last.retain(|_, l| now.duration_since(l.at) < FRESH_RESOLVE_MIN_INTERVAL);
+            last.retain(|_, l| l.holds(now));
             if last.len() >= self.capacity
                 && let Some(oldest) = last
                     .iter()
@@ -209,26 +226,33 @@ pub async fn refresh_cached(resolver: &DIDCacheClient, did: &str) -> Refreshed {
         return Refreshed::NotAsked;
     };
     let mut outcome = match LAST_FRESH_RESOLVE.admit(did, Instant::now()) {
-        Slot::Taken(outcome) => outcome,
+        Slot::Taken(outcome) => {
+            // Whoever only waits runs nothing.
+            drop(permit);
+            outcome
+        }
         Slot::Free(report) => {
             let outcome = report.subscribe();
             let (resolver, did) = (resolver.clone(), did.to_string());
             tokio::spawn(async move {
                 let _permit = permit;
-                report.send_replace(match resolver.refresh(&did).await {
-                    Ok(_) | Err(DIDCacheError::OlderVersion { .. }) => Outcome::Current,
-                    Err(e) => Outcome::Failed(e),
+                let fetched = timeout(FRESH_RESOLVE_TIME, resolver.refresh(&did)).await;
+                report.send_replace(match fetched {
+                    Ok(Ok(_) | Err(DIDCacheError::OlderVersion { .. })) => Outcome::Current,
+                    Ok(Err(e)) => Outcome::Failed(e),
+                    Err(_) => Outcome::Failed(not_in_time()),
                 });
             });
             outcome
         }
     };
     let running = matches!(*outcome.borrow(), Outcome::Running);
-    let outcome = outcome
-        .wait_for(|o| !matches!(o, Outcome::Running))
-        .await
-        .map(|o| o.clone());
-    match outcome {
+    let done = outcome.wait_for(|o| !matches!(o, Outcome::Running));
+    let Ok(outcome) = timeout(FRESH_RESOLVE_WAIT, done).await else {
+        // The fetch goes on: its document is there for the next.
+        return Refreshed::Failed(not_in_time());
+    };
+    match outcome.map(|o| o.clone()) {
         Ok(Outcome::Failed(e)) => Refreshed::Failed(e),
         Ok(_) if running => Refreshed::Fetched,
         Ok(_) => Refreshed::Current,
@@ -237,6 +261,10 @@ pub async fn refresh_cached(resolver: &DIDCacheClient, did: &str) -> Refreshed {
             "the DID document could not be fetched again".to_string(),
         )),
     }
+}
+
+fn not_in_time() -> DIDCacheError {
+    DIDCacheError::DIDError("the DID document could not be fetched again in time".to_string())
 }
 
 /// Make sure the next resolution of `did` gives its current document or fails,
@@ -581,6 +609,8 @@ pub(crate) mod scripted_host {
     #[derive(Clone, Default)]
     pub(crate) struct ScriptedHost {
         pub(crate) gate: Arc<tokio::sync::RwLock<()>>,
+        /// How long each answer takes beyond that.
+        pub(crate) delay: Arc<Mutex<std::time::Duration>>,
         document: Arc<Mutex<Option<Document>>>,
         asked: Arc<Mutex<Vec<String>>>,
     }
@@ -625,8 +655,10 @@ pub(crate) mod scripted_host {
                 .unwrap()
                 .clone()
                 .ok_or_else(|| ResolverError::ResolutionFailed("the host is down".into()));
+            let delay = *self.delay.lock().unwrap();
             Box::pin(async move {
                 let _open = self.gate.read().await;
+                tokio::time::sleep(delay).await;
                 Some(answer)
             })
         }
@@ -818,6 +850,73 @@ mod changed_document_tests {
             assert!(cached.cache_hit);
             assert!(lists_vm(&cached.doc, &format!("{did}#key-1")));
         }
+    }
+
+    /// A check waits [`FRESH_RESOLVE_WAIT`] for the answer, and the document
+    /// stays. Later ones wait as long for the same fetch, until its own time is
+    /// over; the one after that starts a new fetch.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_is_waited_for_so_long() {
+        let did = "did:web:host-pending.example";
+        let (client, host) = holding_the_old_document(did, did).await;
+        let pending = host.gate.write().await;
+
+        let new = format!("{did}#key-2");
+        let started = Instant::now();
+        while started.elapsed() < FRESH_RESOLVE_TIME {
+            let asked = Instant::now();
+            resolve_for_vm(&client, did, &new)
+                .await
+                .expect_err("the host did not answer");
+            let waited = asked.elapsed();
+            assert!(waited < FRESH_RESOLVE_WAIT + Duration::from_secs(1));
+            assert!(client.resolve(did).await.expect("still held").cache_hit);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(host.asked().len(), 1, "one fetch for all of them");
+
+        drop(pending);
+        let next = resolve_for_vm(&client, did, &new).await;
+        assert!(lists_vm(&next.expect("the host answers").doc, &new));
+        assert_eq!(host.asked().len(), 1);
+    }
+
+    /// A host slower than [`FRESH_RESOLVE_WAIT`] whose party has just changed
+    /// its key: the first message is refused, the same one sent again at once
+    /// is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_sent_again_finds_a_slow_hosts_new_key() {
+        let did = "did:web:host-slow.example";
+        let (client, host) = holding_the_old_document(did, did).await;
+        *host.delay.lock().unwrap() = Duration::from_secs(8);
+        let new = format!("{did}#key-2");
+        resolve_for_vm(&client, did, &new)
+            .await
+            .expect_err("not in time");
+        let again = resolve_for_vm(&client, did, &new).await;
+        assert!(lists_vm(&again.expect("sent again").doc, &new));
+        assert_eq!(host.asked().len(), 1, "the fetch was shared");
+    }
+
+    /// A fetch that began before the party published its new key brings the
+    /// document without it. The message after that causes a new fetch.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_older_than_the_new_key_is_not_the_last_word() {
+        let did = "did:web:host-publishing.example";
+        let (client, host) = holding_the_old_document(did, did).await;
+        *host.delay.lock().unwrap() = Duration::from_secs(8);
+        let newest = format!("{did}#key-3");
+        resolve_for_vm(&client, did, &newest)
+            .await
+            .expect_err("not in time");
+        host.serve(Some(document(did, "key-3")));
+        *host.delay.lock().unwrap() = Duration::ZERO;
+
+        let shared = resolve_for_vm(&client, did, &newest).await;
+        assert!(!lists_vm(&shared.expect("fetched").doc, &newest));
+        let next = resolve_for_vm(&client, did, &newest).await;
+        assert!(lists_vm(&next.expect("fetched").doc, &newest));
+        assert_eq!(host.asked().len(), 2);
     }
 
     /// One party's DID document as its host serves it now, and how often it was

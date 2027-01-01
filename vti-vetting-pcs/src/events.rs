@@ -72,7 +72,7 @@ use predicate_credential_system::{
         Attestation, AttestationStatement, Backend, Credential, CredentialRequest, Decision,
         Helper, HelperKey, IssuanceState, Policy, Reply, User,
     },
-    serialization::{WireFormat, from_multibase, to_multibase},
+    serialization::{WireFormat, to_multibase},
     sigma::{FSProof, GroupRelation, LinearEquation, fiat_shamir},
 };
 use rand::{CryptoRng, RngCore, SeedableRng};
@@ -381,7 +381,7 @@ impl ClassKeys {
     /// # Errors
     /// [`ProtoError::Pcs`] / [`ProtoError::Serialization`] if the text does not decode.
     pub fn from_text(text: &str) -> Result<Self, ProtoError> {
-        let bytes = from_multibase(text)?;
+        let bytes = crate::scheme::bytes_from_text(text, crate::scheme::MAX_LIST_LEN)?;
         let mut reader = bytes.as_slice();
         let n = u64::deserialize_compressed(&mut reader).map_err(PcsError::from)?;
         if n > MAX_CLASS_KEYS {

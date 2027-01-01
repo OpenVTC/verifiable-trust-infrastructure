@@ -1256,6 +1256,19 @@ pub(super) async fn handle_sign_document(
     .await;
     match signed {
         Ok(s) => {
+            let followed = async {
+                let context =
+                    operations::notifications::held_context_of(state, &s.signer_did).await?;
+                operations::accepted_credentials::follow_signed(
+                    &state.vault_ks,
+                    &s.document,
+                    context.as_deref(),
+                )
+                .await
+            };
+            if let Err(e) = followed.await {
+                return app_error_to_reject(&doc, e);
+            }
             let body = serde_json::json!({
                 "keyId": named.wire.as_str(),
                 "signerDid": s.signer_did,
@@ -1612,7 +1625,7 @@ pub(super) async fn handle_import(
         // above refused it otherwise. The key arrives multicodec-prefixed
         // (ed25519-priv `0x8026`); strip the prefix so the operation receives
         // the raw private key, exactly as the sealed and JWE carriers deliver.
-        match multibase::decode(mb) {
+        match vta_sdk::bounded_multibase::decode(mb) {
             Ok((_, decoded)) => match decoded.len() {
                 34 => decoded[2..].to_vec(),
                 32 => decoded,

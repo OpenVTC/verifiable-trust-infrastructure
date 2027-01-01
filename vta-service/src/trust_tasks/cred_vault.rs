@@ -136,7 +136,7 @@ pub(super) async fn handle_receive(
     };
 
     let now = crate::clock::now();
-    let provenance = Some("vault/credentials/receive/0.1".to_string());
+    let provenance = Some(vta_vault::model::DEPOSIT_SOURCE.to_string());
 
     // Two wire shapes, one per credential family. The format tag decides;
     // absent means Data-Integrity, which is what every existing client sends.
@@ -317,6 +317,10 @@ pub(super) async fn handle_receive(
                 },
             );
         }
+    };
+    let verified = StoredCredential {
+        accepted: true,
+        ..verified
     };
     // The issuer was looked up meanwhile.
     if let Err(e) = crate::auth::standing::recheck(auth).await {
@@ -937,6 +941,7 @@ mod tests {
             valid_until: None,
             received_at: "2026-01-01T00:00:00Z".into(),
             source: None,
+            accepted: false,
             tags: Default::default(),
             body,
             lifecycle: VaultStatus::Active,
@@ -1543,6 +1548,7 @@ mod present_tests {
             valid_until: None,
             received_at: "2026-01-01T00:00:00Z".into(),
             source: None,
+            accepted: false,
             tags: Default::default(),
             body: serde_json::to_vec(&vc).unwrap(),
             lifecycle: VaultStatus::Active,
@@ -1633,6 +1639,7 @@ mod present_tests {
             valid_until: valid_until.map(str::to_string),
             received_at: "2026-01-01T00:00:00Z".into(),
             source: None,
+            accepted: false,
             tags: Default::default(),
             body: serde_json::to_vec(&vc).unwrap(),
             lifecycle: VaultStatus::Active,

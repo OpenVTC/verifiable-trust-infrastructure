@@ -240,7 +240,9 @@ pub(super) async fn payload_approval(
     Err(hold(state, doc, &plan, reason, person).await)
 }
 
-async fn hold(
+/// [`hold_for_step_up`]; `person` asks for evidence that a person was there, as
+/// in [`payload_approval`].
+pub(super) async fn hold(
     state: &AppState,
     doc: &TrustTask<Value>,
     plan: &Plan,

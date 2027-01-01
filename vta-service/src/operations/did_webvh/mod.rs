@@ -3700,6 +3700,73 @@ mod tests {
     use vti_common::acl::Role;
     use vti_common::config::StoreConfig as VtiStoreConfig;
 
+    /// An imported key given for a DID is loaded after a seed rotation too.
+    #[tokio::test]
+    async fn an_imported_key_is_loaded_after_a_seed_rotation() {
+        use crate::keys::seed_store::{PlaintextSeedStore, SeedStore};
+        use crate::operations::keys::{ImportKeyParams, import_key};
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(&VtiStoreConfig {
+            data_dir: dir.path().join("store"),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let ks = |name| store.keyspace(name).unwrap();
+        let (keys_ks, imported_ks) = (
+            ks(crate::keyspaces::KEYS),
+            ks(crate::keyspaces::IMPORTED_SECRETS),
+        );
+        let contexts_ks = ks(crate::keyspaces::CONTEXTS);
+        let audit = vta_audit::shared_keyspace_sink(ks(crate::keyspaces::AUDIT));
+        let seed_store: Arc<dyn SeedStore> = Arc::new(PlaintextSeedStore::new(dir.path()));
+        seed_store.set(&[7; 32]).await.unwrap();
+        let engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
+        crate::contexts::create_context(&contexts_ks, "ctx", "C")
+            .await
+            .unwrap();
+        let auth = AuthClaims::unsafe_local_cli_super_admin("webvh");
+        let params = ImportKeyParams {
+            owner_handle: None,
+            key_type: KeyType::Ed25519,
+            private_key_bytes: vec![5; 32],
+            label: Some("key".into()),
+            context_id: Some("ctx".into()),
+        };
+        import_key(
+            &keys_ks,
+            &imported_ks,
+            &engine,
+            &audit,
+            &auth,
+            params,
+            "test",
+        )
+        .await
+        .unwrap();
+        crate::keys::seeds::rotate_seed(&keys_ks, &*seed_store, None)
+            .await
+            .unwrap();
+        let new = seed_store.get().await.unwrap().unwrap();
+        vta_keys::imported::reencrypt_all(&imported_ks, &keys_ks, &[7; 32], &new, &[])
+            .await
+            .unwrap();
+        let (secret, ..) = load_key_as_secret(
+            &keys_ks,
+            &imported_ks,
+            &contexts_ks,
+            &engine,
+            &audit,
+            "key",
+            KeyType::Ed25519,
+            &auth,
+            None,
+            "ctx",
+        )
+        .await
+        .unwrap();
+        assert_eq!(secret.get_private_bytes(), [5; 32]);
+    }
+
     /// Pin the post-fetch context-scoping invariant that `delete_did_webvh`
     /// enforces. A context-A admin must not be able to delete a DID record
     /// owned by context B, even when the record exists and the caller has

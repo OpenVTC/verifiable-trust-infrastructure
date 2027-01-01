@@ -330,8 +330,10 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
         uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
         uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_3,
         uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
         uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_3,
         uris::TASK_HCP_DIRECTIVES_SET_0_1,
         uris::TASK_HCP_ENTRIES_GET_0_1,
         uris::TASK_HCP_ENTRIES_REVISE_0_1,
@@ -399,7 +401,8 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
         let served = *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1
             && *uri != uris::TASK_HCP_GRANTS_ISSUED_0_1
             && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
-            && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2;
+            && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+            && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3;
         assert_eq!(
             listed.contains(&format!("\"{uri}\"")),
             served,
@@ -453,6 +456,10 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             format!(
                 "{}#response",
                 uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+            ),
+            format!(
+                "{}#response",
+                uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3
             ),
             uris::TASK_HCP_GRANTS_RENEW_0_1.to_string(),
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
@@ -5208,7 +5215,7 @@ async fn hcp_a_stale_stored_management_client_is_ignored_then_dropped() {
 async fn hcp_request_0_3_without_a_management_client_is_refused_with_the_reason() {
     let vta = vta().await;
     seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
-    let set_with = format!("{}#request", uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2);
+    let set_with = format!("{}#request", uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_3);
 
     let reply = request_grant_at(
         &vta,
@@ -5381,6 +5388,9 @@ async fn hcp_summary_0_2_says_not_owed_for_a_relinquished_grant() {
 
 #[path = "hcp_fetch_tests.rs"]
 mod fetch_tests;
+
+#[path = "hcp_withdraw_tests.rs"]
+mod withdraw_tests;
 
 // ---- context sources (trust-tasks-tf #1503) -----------------------------------
 
@@ -7159,6 +7169,7 @@ fn removal_notices(vta: &Vta) -> Vec<(String, Value)> {
         .filter(|p| {
             p.body["type"] == uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
                 || p.body["type"] == uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+                || p.body["type"] == uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3
         })
         .map(|p| (p.recipient_did, p.body))
         .collect()
@@ -7513,7 +7524,8 @@ async fn hcp_management_client_keys_carry_an_ml_dsa_87_did_key_from_0_2() {
 }
 
 /// A removal notice naming only DIDs 0.1 carries is sent at 0.1, which
-/// every Management Client reads; one naming a longer DID at 0.2.
+/// every Management Client reads; one naming a longer DID at the first version
+/// that carries it.
 #[test]
 fn a_removal_notice_goes_at_0_1_unless_it_names_a_longer_did() {
     let mut payload = json!({
@@ -7531,12 +7543,256 @@ fn a_removal_notice_goes_at_0_1_unless_it_names_a_longer_did() {
     let short = crate::operations::hcp::removal_notice_type(&payload);
     payload["removal"]["did"] = json!(ml_dsa_87_did_key());
     let long = crate::operations::hcp::removal_notice_type(&payload);
+    payload["removal"]["requestedBy"] = json!(format!("did:peer:2.Vz6Mk{}", "k".repeat(5_084)));
+    let longer = crate::operations::hcp::removal_notice_type(&payload);
     assert_eq!(
-        (short, long),
+        (short, long, longer),
         (
             uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
-            uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+            uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
+            uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3
         )
+    );
+}
+
+// ---- the longest DIDs in the list and its answers ----------------------------
+
+/// The versions a current client sends.
+const MANAGEMENT_CLIENT_SET: &str = uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_3;
+const MANAGEMENT_CLIENT_GET: &str = uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_3;
+
+/// A post-quantum client identity as `pnm auth upgrade-pq` mints it, an
+/// administrator unrestricted in scope: over 4,096 characters, the bound of
+/// `hcp/management-client/{get,set}/0.2`.
+async fn long_admin(vta: &Vta) -> vta_sdk::did_secrets::DidSecretsBundle {
+    let peer = vta_sdk::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+    assert!(
+        peer.did.len() > 4_096 && peer.did.len() <= 8_192,
+        "{}",
+        peer.did.len()
+    );
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &peer.did,
+        crate::acl::Role::Admin,
+        Vec::new(),
+    )
+    .await;
+    peer
+}
+
+/// `payload` at `uri` from `peer`, signed as it signs and delivered by it.
+async fn from_peer(
+    vta: &Vta,
+    peer: &vta_sdk::did_secrets::DidSecretsBundle,
+    uri: &str,
+    payload: Value,
+) -> Value {
+    let mut doc = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        uri.parse().unwrap(),
+        payload,
+    );
+    doc.issuer = Some(peer.did.clone());
+    doc.recipient = Some(vta.vta_did.clone());
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
+    let key = vta_sdk::did_peer::pq_client_holder_key(peer).unwrap();
+    vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &key)
+        .await
+        .unwrap();
+    let outcome = transport::with_binding(
+        "didcomm",
+        accept_from_proven_sender(
+            &vta.state,
+            &peer.did,
+            &bytes(&doc),
+            TransportConfidentiality::EndToEnd,
+        ),
+    )
+    .await;
+    serde_json::from_slice(&outcome.body).unwrap_or(Value::Null)
+}
+
+/// Whether the list as recorded holds a removal of `target` asked for by `by`.
+async fn removal_recorded(vta: &Vta, target: &str, by: &str) -> bool {
+    let stores = &vta.state.hcp.stores;
+    let read = stores.management_client_for_update().await.unwrap();
+    read.is_some_and(|r| {
+        r.record
+            .pending
+            .iter()
+            .any(|p| p.did.as_str() == target && p.requested_by.as_str() == by)
+    })
+}
+
+/// Every notice of one event reached exactly `to`, and each is a document its
+/// own type admits.
+fn told(notices: &[(String, Value)], event: &str, to: &[String]) {
+    let mut got: Vec<&str> = notices.iter().map(|(r, _)| r.as_str()).collect();
+    got.sort_unstable();
+    let mut want: Vec<&str> = to.iter().map(String::as_str).collect();
+    want.sort_unstable();
+    assert_eq!(got, want, "who is told of `{event}`");
+    for (_, doc) in notices {
+        assert_eq!(doc["payload"]["event"], event);
+        let uri = doc["type"].as_str().unwrap();
+        let schema = vti_specs::schema_index::schema_for(uri).expect("a pinned type");
+        vta_sdk::schema_cache::check(schema, &doc["payload"])
+            .unwrap_or_else(|e| panic!("the notice is not a {uri}: {e}"));
+    }
+}
+
+/// The sole unrestricted administrator, with a long DID, marks a former key
+/// compromised. The change is recorded, so the key and the target are told.
+#[tokio::test]
+async fn hcp_a_recorded_removal_is_told_when_its_requester_has_a_long_did() {
+    let vta = vta().await;
+    let set = management_client_set(&vta, ADMIN, ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+    seed_admin(&vta, ADMIN, vec!["ctx-a".into()]).await;
+    let peer = long_admin(&vta).await;
+    removal_notices(&vta);
+
+    let asked = from_peer(
+        &vta,
+        &peer,
+        MANAGEMENT_CLIENT_SET,
+        json!({ "action": "remove", "did": did(ADMIN), "compromised": true }),
+    )
+    .await;
+    assert!(removal_recorded(&vta, &did(ADMIN), &peer.did).await);
+    told(
+        &removal_notices(&vta),
+        "requested",
+        &[peer.did.clone(), did(ADMIN)],
+    );
+    assert!(code(&asked).is_none(), "{asked}");
+    assert_eq!(
+        asked["payload"]["keys"],
+        json!([{ "did": peer.did, "addedAt": null, "addedBy": null }]),
+        "no key is stored, so the sole administrator is the list: {asked}"
+    );
+    assert_eq!(
+        asked["payload"]["pendingRemovals"][0]["requestedBy"],
+        peer.did.as_str(),
+        "{asked}"
+    );
+}
+
+/// A listed key was added by an administrator with a long DID. A removal a
+/// key with a short DID then asks for is told to both keys.
+#[tokio::test]
+async fn hcp_a_recorded_removal_is_told_when_a_listed_key_was_added_by_a_long_did() {
+    let vta = vta().await;
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+    let peer = long_admin(&vta).await;
+    let set = from_peer(
+        &vta,
+        &peer,
+        MANAGEMENT_CLIENT_SET,
+        json!({ "did": did(ADMIN) }),
+    )
+    .await;
+    let added = management_client_at(
+        &vta,
+        ADMIN,
+        MANAGEMENT_CLIENT_SET,
+        json!({ "action": "add", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    removal_notices(&vta);
+
+    let asked = management_client_at(
+        &vta,
+        SECOND_ADMIN,
+        MANAGEMENT_CLIENT_SET,
+        json!({ "action": "remove", "did": did(ADMIN) }),
+    )
+    .await;
+    assert!(removal_recorded(&vta, &did(ADMIN), &did(SECOND_ADMIN)).await);
+    told(
+        &removal_notices(&vta),
+        "requested",
+        &[did(ADMIN), did(SECOND_ADMIN)],
+    );
+    for reply in [&set, &added, &asked] {
+        assert!(code(reply).is_none(), "{reply}");
+        assert_eq!(reply["payload"]["keys"][0]["addedBy"], peer.did.as_str());
+    }
+    let got = management_client_at(&vta, SECOND_ADMIN, MANAGEMENT_CLIENT_GET, json!({})).await;
+    assert!(code(&got).is_none(), "{got}");
+    assert_eq!(got["payload"]["keys"][0]["addedBy"], peer.did.as_str());
+
+    // At a version that cannot carry that DID the answer says which one can;
+    // the change stands and is told all the same.
+    let earlier = management_client_at(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+        json!({ "action": "cancelRemoval", "did": did(ADMIN) }),
+    )
+    .await;
+    assert!(!removal_recorded(&vta, &did(ADMIN), &did(SECOND_ADMIN)).await);
+    told(
+        &removal_notices(&vta),
+        "cancelled",
+        &[did(ADMIN), did(SECOND_ADMIN)],
+    );
+    assert_eq!(code(&earlier), Some("taskFailed"), "{earlier}");
+    let text = earlier.to_string();
+    assert!(text.contains("the change is recorded"), "{text}");
+    assert!(
+        text.contains("hcp/management-client/get/0.3"),
+        "where to read the list: {text}"
+    );
+}
+
+/// A removal asked for by a long DID is pending. One that a key with a short
+/// DID then asks for is told all the same, and `get` lists both.
+#[tokio::test]
+async fn hcp_a_recorded_removal_is_told_while_a_long_dids_removal_is_pending() {
+    let vta = vta().await;
+    let set = management_client_set(&vta, ADMIN, ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+    seed_admin(&vta, ADMIN, vec!["ctx-a".into()]).await;
+    let peer = long_admin(&vta).await;
+    from_peer(
+        &vta,
+        &peer,
+        MANAGEMENT_CLIENT_SET,
+        json!({ "action": "remove", "did": did(ADMIN), "compromised": true }),
+    )
+    .await;
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+    seed_admin(&vta, THIRD_ADMIN, Vec::new()).await;
+    for payload in [
+        json!({ "did": did(SECOND_ADMIN) }),
+        json!({ "action": "add", "did": did(THIRD_ADMIN) }),
+    ] {
+        management_client_at(&vta, SECOND_ADMIN, MANAGEMENT_CLIENT_SET, payload).await;
+    }
+    removal_notices(&vta);
+
+    let asked = management_client_at(
+        &vta,
+        THIRD_ADMIN,
+        MANAGEMENT_CLIENT_SET,
+        json!({ "action": "remove", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    assert!(removal_recorded(&vta, &did(SECOND_ADMIN), &did(THIRD_ADMIN)).await);
+    told(
+        &removal_notices(&vta),
+        "requested",
+        &[did(SECOND_ADMIN), did(THIRD_ADMIN)],
+    );
+    assert!(code(&asked).is_none(), "{asked}");
+    let got = management_client_at(&vta, THIRD_ADMIN, MANAGEMENT_CLIENT_GET, json!({})).await;
+    assert!(code(&got).is_none(), "{got}");
+    assert_eq!(
+        got["payload"]["pendingRemovals"].as_array().unwrap().len(),
+        2,
+        "{got}"
     );
 }
 

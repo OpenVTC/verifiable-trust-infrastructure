@@ -1987,6 +1987,13 @@ async fn update_acl_as(
             }
         }
 
+        // What the approval rules were asked about is still what this does.
+        crate::trust_tasks::same_act::require_still(
+            crate::auth::standing::noted(),
+            &before,
+            &entry,
+        )?;
+
         // An update is a policy change, so it moves the version (and the
         // entry's `etag`) as the other policy writers do.
         entry.version = entry.version.saturating_add(1);

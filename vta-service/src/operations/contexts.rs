@@ -3384,6 +3384,7 @@ mod tests {
             valid_until: None,
             received_at: crate::clock::rfc3339_offset(now),
             source: None,
+            accepted: false,
             tags: Default::default(),
             body: b"opaque".to_vec(),
             lifecycle: vti_common::vault::VaultStatus::Active,

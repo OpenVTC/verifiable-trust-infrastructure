@@ -10249,8 +10249,15 @@ fn hcp_pq_did() -> String {
         .to_did_key()
 }
 
+/// A `did:peer:2` as long as a post-quantum client's: past the 4,096 of
+/// `hcp/*` 0.2, within 0.3's 8,192 (trust-tasks-tf #1648).
 #[cfg(feature = "hcp")]
-#[allow(deprecated)] // entries/{get,revise,withdraw}/0.1 and 0.2, create/0.1, import/0.1, management-client/{get,set}/0.1 and grants/fetch-request/0.1: superseded, still served
+fn hcp_long_did() -> String {
+    format!("did:peer:2.Vz6Mk{}", "k".repeat(5_084))
+}
+
+#[cfg(feature = "hcp")]
+#[allow(deprecated)] // entries/{get,revise,withdraw}/0.1 and 0.2, create/0.1, import/0.1, management-client/{get,set}/0.1 and 0.2 and grants/fetch-request/0.1: superseded, still served
 fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::hcp;
     use vta_hcp::stub::fixtures;
@@ -10542,6 +10549,41 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_3,
+            (
+                json!({}),
+                parses::<hcp::management_client::get::v0_3::Payload>,
+                validates::<hcp::management_client::get::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "keys": [
+                        {
+                            "did": "did:example:keyring",
+                            "addedAt": "2026-07-01T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                        {
+                            "did": hcp_long_did(),
+                            "addedAt": "2026-07-02T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                    ],
+                    "maxKeys": 8,
+                    "removalDelaySeconds": 86400,
+                    "maxPendingRemovals": 8,
+                    "pendingRemovals": [],
+                    "formerKeys": [],
+                    "source": "store",
+                    "hcpServed": true,
+                    "reachable": [],
+                    "readiness": { "ready": true, "reason": "notSeen" },
+                }),
+                parses::<hcp::management_client::get::v0_3::Response>,
+            ),
+        ),
+        (
             uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
             (
                 json!({ "action": "add", "did": hcp_pq_did() }),
@@ -10568,6 +10610,35 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "pendingRemovals": [],
                 }),
                 parses::<hcp::management_client::set::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_3,
+            (
+                json!({ "action": "add", "did": hcp_long_did() }),
+                parses::<hcp::management_client::set::v0_3::Payload>,
+                validates::<hcp::management_client::set::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "keys": [
+                        {
+                            "did": "did:example:keyring",
+                            "addedAt": "2026-07-01T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                        {
+                            "did": hcp_long_did(),
+                            "addedAt": "2026-07-02T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                    ],
+                    "source": "store",
+                    "changed": true,
+                    "pendingRemovals": [],
+                }),
+                parses::<hcp::management_client::set::v0_3::Response>,
             ),
         ),
         (

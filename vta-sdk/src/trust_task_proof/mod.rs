@@ -41,7 +41,7 @@ pub use method_key::{
 };
 pub use proof_set::{
     ProofSetError, VerifiedProofSet, accept_all, proof_set, proof_signer_did, require_suites,
-    verify_one, verify_proof_set,
+    unretrievable_signer, verify_one, verify_proof_set,
 };
 pub use purpose::{
     ASSERTION_METHOD_VERSIONS, ATTESTATION_SLUGS, AUTHENTICATION_APPROVAL_VERSIONS, ProofPurpose,

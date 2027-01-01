@@ -36,7 +36,7 @@ use tracing::{info, warn};
 use vta_keys::KeyOrigin;
 use vta_sdk::protocols::backup_management::types::{BackupEnvironment, BackupPayload};
 use vta_support::restore_stage::{self, AnchorBinding, OpenedStage, StageMeta, StageState};
-use vta_support::ties;
+use vta_support::{key_counters, ties};
 use vti_common::error::AppError;
 
 use crate::BackupTarget;
@@ -88,6 +88,10 @@ pub struct RestoreProvenance {
     /// registrations stayed attached.
     #[serde(default)]
     pub moved: bool,
+    /// Counters and ties that could not be read, of the backup or of the store
+    /// it replaced (`ops::damage_note`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged_rows: Vec<String>,
     /// Whether the restore has been written to the audit trail yet. The
     /// trail is part of the state the restore replaced, so the row is written
     /// by the first boot that has an audit sink, not by the restore itself.
@@ -232,8 +236,41 @@ impl ReadyRestore {
             "applying staged restore"
         );
 
+        // Drawn here and not when the restore was staged: a stage applied on
+        // two machines gives two branches. And before anything is touched: a
+        // restore that cannot draw one changes nothing.
+        let mut counters = meta.counters.clone();
+        let mut branches = counters.branches();
+        // Read again: keys may have been made since the restore was staged. A
+        // store under a key this VTA no longer has cannot be read, and then
+        // what was read at the staging stands.
+        match key_counters::carried(
+            &target.keyspace(vta_keyspaces::KEYS)?,
+            &target.keyspace(vta_keyspaces::CONTEXTS)?,
+        )
+        .await
+        {
+            Ok(now) => {
+                branches.extend(now.branches());
+                counters.absorb(now);
+            }
+            Err(e) => warn!(
+                restore_id = %meta.restore_id,
+                error = %e,
+                "the key counters of the store being replaced cannot be read now; using \
+                 those read when the restore was staged. New keys lie below a new branch \
+                 either way"
+            ),
+        }
+        branches.extend(branches_of_backup(payload));
+        let branch = vti_common::store::branch::draw(&branches)?;
+
         wipe(target).await?;
+        #[cfg(test)]
+        crate::fault::at(crate::fault::At::Wiped)?;
         write_state(target, payload, &seed).await?;
+        #[cfg(test)]
+        crate::fault::at(crate::fault::At::StateWritten)?;
         // The DIDs created since the backup are not in it: their slots at the
         // host must not pass for orphans.
         vta_support::restore_gap::widen(
@@ -243,6 +280,13 @@ impl ReadyRestore {
         .await?;
         // What this VTA knew of DIDs and keys is added to, never replaced.
         ties::merge(&target.tied()?, &meta.ties).await?;
+        // No path that this VTA, the backup or a restore of it elsewhere has
+        // handed out is handed out again.
+        let keys = target.keyspace(vta_keyspaces::KEYS)?;
+        let contexts = target.keyspace(vta_keyspaces::CONTEXTS)?;
+        let known = ties::readable_keys(&keys).await?;
+        key_counters::raise(&keys, &contexts, &counters, &known).await?;
+        key_counters::enter_branch(&keys, &contexts, branch).await?;
         let internal_keys_lost = reconcile_internal_keys(target).await?;
         // A copy of another identity must not republish over the source's
         // slots, so its registrations are detached. A move retired the source,
@@ -265,6 +309,7 @@ impl ReadyRestore {
             internal_keys_lost,
             hosted_dids_detached,
             moved: meta.moved,
+            damaged_rows: meta.damaged_rows.clone(),
             audited: false,
         };
         target
@@ -302,6 +347,30 @@ impl ReadyRestore {
         info!(restore_id = %self.stage.meta.restore_id, "staged restore applied");
         Ok(())
     }
+}
+
+/// Every branch the backup's counters name.
+fn branches_of_backup(payload: &BackupPayload) -> std::collections::BTreeSet<u32> {
+    let mut backup = key_counters::CarriedCounters::default();
+    for dump in &payload.keyspaces {
+        let rows = match dump.name.as_str() {
+            vta_keyspaces::KEYS => &mut backup.paths,
+            vta_keyspaces::CONTEXTS => &mut backup.contexts,
+            _ => continue,
+        };
+        for (key, value) in &dump.rows {
+            let (Ok(key), Ok(value)) = (BASE64.decode(key), BASE64.decode(value)) else {
+                continue;
+            };
+            let key = String::from_utf8_lossy(&key).into_owned();
+            if let Ok(value) = <[u8; 4]>::try_from(value.as_slice())
+                && (key.starts_with("path_counter:") || key.starts_with("ctx_counter"))
+            {
+                rows.insert(key, u32::from_le_bytes(value));
+            }
+        }
+    }
+    backup.branches()
 }
 
 /// Remove every row of every keyspace except `bootstrap` (the deployment's own

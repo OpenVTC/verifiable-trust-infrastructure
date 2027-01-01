@@ -46,6 +46,10 @@ impl Nonce {
     /// The inverse of [`Self::to_text`]; `None` for anything but 32 bytes in base58btc.
     #[must_use]
     pub fn from_text(text: &str) -> Option<Self> {
+        // 32 bytes are at most 45 characters; longer texts take long to decode.
+        if text.len() > 64 {
+            return None;
+        }
         let (base, bytes) = multibase::decode(text).ok()?;
         let bytes = Zeroizing::new(bytes);
         if base != multibase::Base::Base58Btc {

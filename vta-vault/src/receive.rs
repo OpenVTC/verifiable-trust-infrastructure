@@ -253,6 +253,7 @@ pub async fn receive_sd_jwt_vc(
         valid_until,
         received_at: crate::time_fmt::rfc3339_offset(SystemTime::now()),
         source,
+        accepted: false,
         tags: std::collections::BTreeMap::new(),
         // Store the credential verbatim as the holder received it, so a later
         // present/refresh re-parses the exact bytes. Opaque to the store.
@@ -417,6 +418,7 @@ pub async fn verify_di_vc(
         valid_until,
         received_at: crate::time_fmt::rfc3339_offset(now),
         source,
+        accepted: false,
         tags: std::collections::BTreeMap::new(),
         body: vc_json.to_vec(),
         lifecycle: vti_common::vault::VaultStatus::Active,
@@ -579,6 +581,7 @@ pub async fn verify_mdoc(
         valid_until: Some(mso.validity_info.valid_until.clone()),
         received_at: crate::time_fmt::rfc3339_offset(now),
         source,
+        accepted: false,
         // The holder-binding key, recorded now because nothing else in the
         // stored envelope says which VTA key can speak for this credential.
         tags: std::collections::BTreeMap::from([(

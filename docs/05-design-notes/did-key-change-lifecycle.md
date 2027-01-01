@@ -555,6 +555,16 @@ is in a backup. An ended change is kept 31 days.
 Nothing here publishes or removes a key: the operation that runs the change
 does, and asks for the next phase once every holder has answered.
 
+### Who may add or retire a key of a held role
+
+`keys/add` and `keys/retire` ask who the caller is, as a rotation does
+(CONVENTIONS §7, §22.8). A caller that holds the keys under
+`context-secrets-release`, and the identity itself, get `permissionDenied`. A
+caller that was given the keys in another way, such as the administrator a
+provisioning made, needs an approval that shows a person was there: a passkey.
+This is for the `operational` and `messaging` roles. The keys of the others never
+leave the VTA.
+
 ### Rotating a key a service holds, as built
 
 `vta/dids/keys/rotate/1.6` runs the phases below for the `operational` and

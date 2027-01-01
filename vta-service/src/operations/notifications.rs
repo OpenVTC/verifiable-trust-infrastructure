@@ -260,7 +260,8 @@ pub async fn holds_live_acl_entry(state: &AppState, party: &str) -> bool {
 /// The credential half of the stated policy (VTI-NTF-030): a membership or relationship
 /// credential in force that `party` issued to the principal, or a relationship credential
 /// naming `party` as its subject — counted in `context`, or in any context when `None`
-/// (a receipt's standing, VTI-TRN-061, which belongs to no one context).
+/// (a receipt's standing, VTI-TRN-061, which belongs to no one context). Only a credential
+/// that the holder accepted counts ([`super::accepted_credentials`]).
 pub async fn credential_standing(
     state: &AppState,
     party: &str,
@@ -285,6 +286,8 @@ pub async fn credential_standing(
         c.purpose == Some(CredentialPurpose::Membership)
             || c.types.iter().any(|t| t.ends_with("MembershipCredential"))
     };
+    // Whether a credential was passed over because it only arrived.
+    let mut arrived = false;
     // A credential `party` issued to the principal: a membership credential (a community, a
     // group or a network the principal belongs to), or one side of a relationship credential.
     for c in
@@ -293,12 +296,17 @@ pub async fn credential_standing(
         if !usable(&c) {
             continue;
         }
-        if is_membership(&c) {
-            return Ok(Some(Standing::MembershipCredential));
+        let standing = if is_membership(&c) {
+            Standing::MembershipCredential
+        } else if is_relationship(&c) {
+            Standing::RelationshipCredential
+        } else {
+            continue;
+        };
+        if super::accepted_credentials::counts_in(&state.vault_ks, &c, context).await? {
+            return Ok(Some(standing));
         }
-        if is_relationship(&c) {
-            return Ok(Some(Standing::RelationshipCredential));
-        }
+        arrived = true;
     }
     // The other side: a relationship credential naming `party` as its subject.
     for c in crate::vault::storage::find_by_index(
@@ -309,8 +317,19 @@ pub async fn credential_standing(
     .await?
     {
         if usable(&c) && c.subject_did.as_deref().map(identity).as_deref() == Some(party.as_str()) {
-            return Ok(Some(Standing::RelationshipCredential));
+            if super::accepted_credentials::counts_in(&state.vault_ks, &c, context).await? {
+                return Ok(Some(Standing::RelationshipCredential));
+            }
+            arrived = true;
         }
+    }
+    if arrived {
+        tracing::info!(
+            %party,
+            "this party is declined: a credential of it arrived, but no client deposited it and \
+             no join request to it stands in this context. Deposit the credential, or name the party \
+             in [notifications] accept_from, to accept it"
+        );
     }
     Ok(None)
 }

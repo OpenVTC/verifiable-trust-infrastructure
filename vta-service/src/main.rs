@@ -844,7 +844,8 @@ enum KeyCliCommands {
     Check,
     /// List seed generations and their status
     Seeds,
-    /// Rotate to a new master seed (retires the current seed)
+    /// Refused: after a seed rotation the VTA cannot open its store when it
+    /// starts again
     RotateSeed {
         /// BIP-39 mnemonic for the new seed (generates random if omitted)
         #[arg(long)]

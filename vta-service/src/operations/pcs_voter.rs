@@ -37,7 +37,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::time::SystemTime;
+use std::{collections::BTreeMap, time::SystemTime};
 use trust_tasks_rs::TrustTask;
 use vti_specs::voting::{ballot::cast::v0_1 as cast, election::register::v0_4 as register};
 use vti_voting::{
@@ -105,6 +105,25 @@ pub(crate) const MAX_OMISSIONS_PER_CAST: usize = 8;
 /// head and a 64-hash path, whatever suite signed it.
 const MAX_OMISSION_BYTES: usize = 64 * 1024;
 
+/// The largest DID document of a ballot box or a trustee that is kept, and the largest receipt kept
+/// unchecked, in canonical bytes.
+const MAX_BALLOT_BOX_DOCUMENT_BYTES: usize = 64 * 1024;
+
+/// The most that is kept of all trustees' DID documents in one election.
+const MAX_TRUSTEE_DOCUMENTS_BYTES: usize = 1024 * 1024;
+
+/// How many different DID documents of a ballot box are kept: the first and the newest ones.
+const MAX_BALLOT_BOX_DOCUMENTS: usize = 4;
+
+/// How many receipts are kept unchecked for one ticket, and for all of a context. Past either one
+/// more is refused and not kept: an unproven receipt must not push out another. The first of a
+/// ticket always has room.
+pub(crate) const MAX_UNCHECKED_PER_TICKET: usize = 8;
+const MAX_UNCHECKED_PER_CONTEXT: usize = 256;
+
+/// How long the ballot box's DID may take to resolve.
+const LOOK_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A voter engine's public record: one per (context, community, election).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +165,103 @@ pub struct VoterRecord {
     pub ticket_held: bool,
     #[serde(with = "affinidi_time::serde_rfc3339")]
     pub created_at: SystemTime,
+    /// The ballot box's DID documents as read with the ticket and at the member's checks after
+    /// close, oldest first. What the ballot box signs is checked against them alone. Empty for a
+    /// DID that holds its own keys, while none could be read, and in a record from before they
+    /// were kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ballot_box_documents: Vec<KeptDocument>,
+    /// By trustee, for each whose DID is hosted: the first DID document this VTA read and the
+    /// newest. Read with the ticket, and after a vote whose ceremony they did not verify; empty
+    /// while none could be read. The trustees' steps are checked against these alone, and nothing
+    /// else is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trustee_documents: BTreeMap<String, Vec<Value>>,
+    /// The manifest's `allowEarlyClose`. None in a record from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_early_close: Option<bool>,
+    /// How many receipts [`VoterCasts`] keeps unchecked, for the limit of the context alone.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unchecked: usize,
+}
+
+/// A DID document of the ballot box, and when it was the one to go by.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptDocument {
+    pub document: Value,
+    /// When it was last read.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub read: SystemTime,
+    /// When another was read in its place: its keys count for what was signed before then.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub replaced: Option<SystemTime>,
+}
+
+impl VoterRecord {
+    /// Keep `document` as the ballot box's newest, read now.
+    fn keep_document(&mut self, document: Value) {
+        let read = crate::clock::now();
+        if let Some(last) = self.ballot_box_documents.last_mut() {
+            if last.document == document {
+                last.read = read;
+                return;
+            }
+            last.replaced = Some(read);
+        }
+        if self.ballot_box_documents.len() >= MAX_BALLOT_BOX_DOCUMENTS {
+            self.ballot_box_documents.remove(1);
+        }
+        self.ballot_box_documents.push(KeptDocument {
+            document,
+            read,
+            replaced: None,
+        });
+    }
+
+    /// Keep what was `read` of trustees as the newest of each, and say whether all of it was read
+    /// and had room.
+    fn keep_of_trustees(&mut self, read: BTreeMap<String, Option<Value>>) -> bool {
+        let size = |d: &Value| jcs(d).map_or(MAX_TRUSTEE_DOCUMENTS_BYTES, |bytes| bytes.len());
+        let mut total: usize = self.trustee_documents.values().flatten().map(size).sum();
+        let mut all = true;
+        for (did, document) in read {
+            let kept = self.trustee_documents.entry(did).or_default();
+            let Some(document) = document else {
+                all = false;
+                continue;
+            };
+            if kept.last() == Some(&document) {
+                continue;
+            }
+            total += size(&document);
+            if total > MAX_TRUSTEE_DOCUMENTS_BYTES {
+                all = false;
+                continue;
+            }
+            kept.truncate(1);
+            if kept.last() != Some(&document) {
+                kept.push(document);
+            }
+        }
+        all
+    }
+
+    /// Whether the ballot box's document was read since voting closed: a receipt still unchecked
+    /// then stays so.
+    fn read_since_close(&self) -> bool {
+        self.ballot_box_documents
+            .last()
+            .is_some_and(|d| d.read >= self.voting_closes)
+    }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The wrapped state: as secret as the key. Discarded once voting closes.
@@ -168,6 +284,14 @@ impl std::fmt::Debug for VoterState {
             .field("ticket", &self.ticket.as_ref().map(|_| "<redacted>"))
             .finish()
     }
+}
+
+/// A receipt kept unchecked, and when it was handed in: it was signed before then.
+#[derive(Serialize, Deserialize)]
+struct Unchecked {
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    received: SystemTime,
+    receipt: Value,
 }
 
 /// What names this voter's casts, wrapped: kept apart from the ticket so it can outlive it by
@@ -193,6 +317,10 @@ struct VoterCasts {
     /// Receipts as received, kept whole: each carries a bearer token for a private board.
     #[serde(default)]
     receipts: Vec<Value>,
+    /// Receipts that do not verify against the ballot box's kept documents, which may lack the key:
+    /// neither proven nor refuted. At most [`MAX_UNCHECKED_PER_TICKET`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unchecked: Vec<Unchecked>,
     /// The evidence behind every `notIncluded` or `revealMismatch` answer (VTI-VOT-053),
     /// oldest first, at most [`MAX_OMISSIONS_PER_CAST`] of each a cast.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -322,6 +450,11 @@ async fn load_casts(state: &AppState, key: &str, seed_id: u32) -> Result<VoterCa
         Err(PcsError::App(AppError::NotFound(_))) => Ok(VoterCasts::default()),
         other => other,
     }
+}
+
+async fn save_casts(state: &AppState, key: &str, seed_id: u32, casts: &VoterCasts) -> Result<()> {
+    let deps = super::pcs::PcsDeps::of(state);
+    store_secret_json(&deps, &casts_key(key), VOTER_CASTS_TYPE, seed_id, casts).await
 }
 
 fn malformed(why: impl Into<String>) -> PcsError {
@@ -776,7 +909,21 @@ pub async fn register(
     let election_id = manifest.election_id.as_str().to_string();
     let key = voter_key(context_id, community, &election_id);
 
+    // Read once, with the first request. A ticket does not depend on it.
+    let (ballot_box_document, trustee_documents) = match record(state, &key).await? {
+        Some(_) => Default::default(),
+        None => {
+            let trustees = manifest.trustees.iter().flat_map(|t| &t.dids);
+            let trustees = trustees.map(|did| did.as_str()).collect();
+            tokio::join!(
+                look_up(state, manifest.ballot_box.as_str(), false),
+                look_up_trustees(state, trustees, false)
+            )
+        }
+    };
+
     let _guard = write_lock().await;
+    crate::auth::standing::recheck(caller.auth).await?;
     if let Some(existing) = record(state, &key).await? {
         // Register 0.6 asks first whether the ticket is held (item 7), the versions before it
         // whether the election is the same.
@@ -879,6 +1026,10 @@ pub async fn register(
         ticket_held: false,
         ticket_documents: Default::default(),
         created_at: crate::clock::now(),
+        ballot_box_documents: Vec::new(),
+        trustee_documents: BTreeMap::new(),
+        allow_early_close: Some(manifest_value["allowEarlyClose"] == true),
+        unchecked: 0,
     };
     store_secret_json(
         &super::pcs::PcsDeps::of(state),
@@ -894,6 +1045,10 @@ pub async fn register(
     let mut answer =
         json!({ "electionId": election_id, "manifestDigest": digest_text, "request": request });
     let mut rec = rec;
+    rec.keep_of_trustees(trustee_documents);
+    if let Some(document) = ballot_box_document {
+        rec.keep_document(document);
+    }
     if let Some(signer) = member {
         let doc = ticket_document(
             signer,
@@ -929,7 +1084,25 @@ pub async fn accept(
         return Err(malformed("the answer is for another election"));
     }
     let key = voter_key(context_id, community, election_id);
+    // Once more if it could not be read when the ticket was asked for.
+    let (ballot_box_document, trustee_documents) = match record(state, &key).await? {
+        Some(rec) if !rec.ticket_held => {
+            let trustees = rec.trustee_documents.iter();
+            let unread = trustees.filter(|(_, documents)| documents.is_empty());
+            let unread = unread.map(|(did, _)| did.as_str()).collect();
+            let ballot_box = async {
+                if rec.ballot_box_documents.is_empty() {
+                    look_up(state, &rec.ballot_box, false).await
+                } else {
+                    None
+                }
+            };
+            tokio::join!(ballot_box, look_up_trustees(state, unread, false))
+        }
+        _ => Default::default(),
+    };
     let _guard = write_lock().await;
+    crate::auth::standing::recheck(caller.auth).await?;
     let mut rec = record(state, &key).await?.ok_or(PcsError::NotFound)?;
     if rec.voting_key != voting_key {
         return Err(PcsError::ParametersInvalid(
@@ -947,8 +1120,8 @@ pub async fn accept(
         return Err(PcsError::NoRequestInFlight);
     };
     let bytes = Zeroizing::new(
-        predicate_credential_system::serialization::from_multibase(&encoded)
-            .map_err(|e| proto(e.into()))?,
+        vti_vetting_pcs::scheme::bytes_from_text(&encoded, vti_vetting_pcs::scheme::MAX_LIST_LEN)
+            .map_err(proto)?,
     );
     let blinding: TicketState = predicate_credential_system::serialization::from_bytes(&bytes)
         .map_err(|e| proto(e.into()))?;
@@ -973,6 +1146,10 @@ pub async fn accept(
         &st,
     )
     .await?;
+    if let Some(document) = ballot_box_document {
+        rec.keep_document(document);
+    }
+    rec.keep_of_trustees(trustee_documents);
     rec.ticket_held = true;
     rec.ticket_documents.clear();
     rec.request = Value::Null;
@@ -1140,14 +1317,7 @@ async fn remember_cast(
     casts
         .cast_digests
         .push(rules::digest_multibase(&Sha256::digest(jcs(cast)?).into()));
-    store_secret_json(
-        &super::pcs::PcsDeps::of(state),
-        &casts_key(key),
-        VOTER_CASTS_TYPE,
-        rec.seed_id,
-        &casts,
-    )
-    .await?;
+    save_casts(state, key, rec.seed_id, &casts).await?;
     // On the disk before the cast is anywhere: a vote counted after a power loss that took this
     // record would have a receipt nothing recognises.
     state.pcs_engine_ks.persist().await?;
@@ -1173,7 +1343,7 @@ pub async fn vote_encrypted(
 ) -> Result<Value> {
     let ballot: cast::Ballot = serde_json::from_value(ballot_value.clone())
         .map_err(|e| malformed(format!("ballot: {e}")))?;
-    let _guard = write_lock().await;
+    let guard = write_lock().await;
     let Voting { key, rec, ticket } = voting(state, context_id, community, manifest_value).await?;
     require_ticket_first(version, ticket.is_some())?;
     // Before the digest: a manifest of another level is `wrongLevel`, whichever election's it is.
@@ -1203,15 +1373,24 @@ pub async fn vote_encrypted(
     let requests = ceremony.as_array().ok_or_else(|| {
         PcsError::ElectionKeyInvalid("the ceremony is not a list of steps".into())
     })?;
-    let resolver = state.trust_task_vm_resolver();
-    let resolver = &resolver;
+    let kept = &rec.trustee_documents;
     let proven = vti_voting::steps::ProvenRequests::prove_requests(requests, |r| async move {
-        vti_common::auth::verify_trust_task_issuer(&r, resolver)
-            .await
-            .ok()
+        step_signer(kept, &r).await
     })
     .await;
-    // The trustees were looked up meanwhile.
+    let dids = trustees.dids.iter().map(|did| did.as_str());
+    let unproven: Vec<&str> = dids
+        .filter(|did| is_hosted(did))
+        .filter(|did| {
+            let mut steps = requests.iter().filter(|r| r["issuer"] == **did);
+            steps.any(|r| proven.signer(r).is_none())
+        })
+        .collect();
+    if !unproven.is_empty() {
+        drop(guard);
+        let closes = manifest.voting_closes_at.system_time();
+        return Err(read_trustees_again(state, caller, &key, unproven, requests, closes).await?);
+    }
     crate::auth::standing::recheck(caller.auth).await?;
     let dids: Vec<&str> = trustees.dids.iter().map(|d| d.as_str()).collect();
     let c = vti_voting::steps::replay(
@@ -1289,15 +1468,318 @@ async fn sign_as_one_time_key(
     Ok(serde_json::to_value(&typed).map_err(|e| AppError::Internal(e.to_string()))?)
 }
 
-/// The issuer a received document's proof verifies as, over the document as received.
-async fn proven_issuer(state: &AppState, doc: &Value) -> std::result::Result<String, String> {
-    let signer = vti_common::auth::verify_trust_task_issuer(doc, &state.trust_task_vm_resolver())
-        .await
-        .map_err(|e| e.to_string())?;
-    if doc["issuer"].as_str() != Some(signer.as_str()) {
-        return Err("the proof is not the issuer's".into());
+/// What a document said to be signed by the ballot box is worth.
+enum BoxProof {
+    Verified,
+    /// It verifies against no kept document that was the one to go by when it was signed. That
+    /// settles nothing: the ballot box may have had a key this VTA never read.
+    Unproven,
+    /// Not the ballot box's, whatever its documents say.
+    Refused(String),
+}
+
+/// Whether `did`'s keys are read from a document someone hosts, rather than from the DID.
+fn is_hosted(did: &str) -> bool {
+    !(did.starts_with("did:key:") || did.starts_with("did:peer:"))
+}
+
+/// Check `doc`, signed at `signed`, as the registered ballot box's, asking the network nothing.
+async fn ballot_box_proof(rec: &VoterRecord, doc: &Value, signed: SystemTime) -> BoxProof {
+    use vti_common::auth::{TrustTaskVmResolver, verify_trust_task_issuer};
+    let ballot_box = rec.ballot_box.as_str();
+    let is_box = |did: &str| vta_sdk::did_scid::same_reference(did, ballot_box);
+    let proofs = match &doc["proof"] {
+        Value::Array(set) => set.iter().collect(),
+        one => vec![one],
+    };
+    let by_the_box = |p: &&Value| {
+        let method = p["verificationMethod"].as_str().unwrap_or_default();
+        method.split_once('#').is_some_and(|(did, _)| is_box(did))
+    };
+    if !doc["issuer"].as_str().is_some_and(is_box)
+        || proofs.is_empty()
+        || !proofs.iter().all(by_the_box)
+    {
+        return BoxProof::Refused("not signed by the registered ballot box".into());
     }
-    Ok(signer)
+    if !is_hosted(ballot_box) {
+        return match verify_trust_task_issuer(doc, &TrustTaskVmResolver::did_key_only()).await {
+            Ok(_) => BoxProof::Verified,
+            Err(e) => BoxProof::Refused(e.to_string()),
+        };
+    }
+    for kept in &rec.ballot_box_documents {
+        if kept.replaced.is_some_and(|at| signed >= at) {
+            continue;
+        }
+        let Ok(document) = serde_json::from_value(kept.document.clone()) else {
+            continue;
+        };
+        let resolver = TrustTaskVmResolver::for_document(ballot_box, document);
+        if verify_trust_task_issuer(doc, &resolver).await.is_ok() {
+            return BoxProof::Verified;
+        }
+    }
+    BoxProof::Unproven
+}
+
+/// The DID document of the ballot box or of a trustee: as this process last read it, or, for
+/// `again`, as its host gives it now. `None` if it cannot be had so, is too large, or `did` holds
+/// its own keys.
+async fn look_up(state: &AppState, did: &str, again: bool) -> Option<Value> {
+    use vta_sdk::did_refresh::{Refreshed, refresh_cached};
+    let resolver = state.did_resolver.as_ref().filter(|_| is_hosted(did))?;
+    let asked = async {
+        let fresh = again
+            && matches!(
+                refresh_cached(resolver, did).await,
+                Refreshed::Fetched | Refreshed::Current
+            );
+        let resolved = resolver.resolve(did).await.ok()?;
+        (!again || fresh || !resolved.cache_hit).then_some(resolved)
+    };
+    let resolved = tokio::time::timeout(LOOK_UP_TIMEOUT, asked).await.ok()??;
+    let document = serde_json::to_value(resolved.doc).ok()?;
+    let size = jcs(&document).ok()?.len();
+    (size <= MAX_BALLOT_BOX_DOCUMENT_BYTES).then_some(document)
+}
+
+/// The DID documents of those `trustees` that are hosted, as [`look_up`] has them.
+async fn look_up_trustees(
+    state: &AppState,
+    trustees: Vec<&str>,
+    again: bool,
+) -> BTreeMap<String, Option<Value>> {
+    let hosted = trustees.into_iter().filter(|did| is_hosted(did));
+    let read = futures_util::future::join_all(
+        hosted.map(|did| async move { (did.to_string(), look_up(state, did, again).await) }),
+    );
+    read.await.into_iter().collect()
+}
+
+/// Read the documents of `trustees` again, a step of each of which in `requests` did not verify, and
+/// give the refusal of the vote. The caller does not hold [`write_lock`]: a host may be slow.
+async fn read_trustees_again(
+    state: &AppState,
+    caller: &Caller<'_>,
+    key: &str,
+    trustees: Vec<&str>,
+    requests: &[Value],
+    closes: SystemTime,
+) -> Result<PcsError> {
+    let read = look_up_trustees(state, trustees.clone(), true).await;
+    let _guard = write_lock().await;
+    crate::auth::standing::recheck(caller.auth).await?;
+    let mut rec = record(state, key).await?.ok_or(PcsError::NotFound)?;
+    let all_read = rec.keep_of_trustees(read);
+    state.pcs_engine_ks.insert(key.to_string(), &rec).await?;
+    let (mut revoked, mut unproven) = (false, false);
+    for step in requests {
+        let by = trustees.iter().find(|did| step["issuer"] == **did);
+        if let Some(documents) = by.and_then(|did| rec.trustee_documents.get(*did)) {
+            revoked |= key_revoked(documents, step);
+            unproven |= step_signer(&rec.trustee_documents, step).await.is_none();
+        }
+    }
+    let now = crate::clock::now();
+    let what = if revoked {
+        "The trustee has revoked the key this step is signed with, so the election's key cannot be \
+         relied on. Ask the election's administrator"
+            .to_string()
+    } else if unproven && !all_read {
+        format!(
+            "The document could not be read again. Try again later: voting closes at {}",
+            minute(closes)
+        )
+    } else if unproven {
+        "It does not verify against the trustee's current document either. Ask the election's \
+         administrator"
+            .to_string()
+    } else {
+        return Ok(vote_again(now, closes));
+    };
+    Ok(PcsError::TrusteeReadAgain {
+        why: format!("{NOTHING_CAST} {what}."),
+        vote_from: None,
+    })
+}
+
+/// Whether the newest of a trustee's `documents` marks the key that signed `step` as revoked. One
+/// it no longer lists is not: the trustee may have a new key.
+fn key_revoked(documents: &[Value], step: &Value) -> bool {
+    let methods = |document: &'_ Value| -> Vec<Value> {
+        let lists = ["verificationMethod", "assertionMethod"];
+        let listed = lists.iter().filter_map(|list| document[*list].as_array());
+        listed
+            .flatten()
+            .filter(|m| m.is_object())
+            .cloned()
+            .collect()
+    };
+    let name = |id: &Value| {
+        id.as_str()
+            .and_then(|id| Some(id.split_once('#')?.1.to_string()))
+    };
+    let proofs = match &step["proof"] {
+        Value::Array(set) => set.iter().collect(),
+        one => vec![one],
+    };
+    let signed: Vec<_> = proofs
+        .iter()
+        .filter_map(|p| name(&p["verificationMethod"]))
+        .collect();
+    let is_named = |m: &Value| name(&m["id"]).is_some_and(|id| signed.contains(&id));
+    // The same key may be listed under another name now.
+    let keys = documents.iter().flat_map(methods).filter(is_named);
+    let keys: Vec<_> = keys.map(|m| m["publicKeyMultibase"].clone()).collect();
+    let newest = documents.last().map(methods).unwrap_or_default();
+    newest.iter().any(|m| {
+        let key = &m["publicKeyMultibase"];
+        !m["revoked"].is_null() && (is_named(m) || key.is_string() && keys.contains(key))
+    })
+}
+
+/// How a refusal begins of a vote for which a trustee was looked up again.
+const NOTHING_CAST: &str = "Nothing was cast: a trustee's step did not verify against the DID \
+     document your VTA had of the trustee.";
+
+/// How long a vote is best kept apart from the look-up of a trustee's document.
+const TRUSTEE_READ_WAIT: std::time::Duration = std::time::Duration::from_mins(10);
+
+/// The refusal of a vote whose trustees' steps verify now that a document was read again, at `now`:
+/// when to vote again, which is at once if voting closes before the wait is over.
+pub(crate) fn vote_again(now: SystemTime, closes: SystemTime) -> PcsError {
+    let later = now + TRUSTEE_READ_WAIT;
+    let (from, when) = if later < closes {
+        (later, format!("Vote again from {} on.", minute(later)))
+    } else {
+        let when = format!(
+            "Voting closes at {}, so do not wait: vote again at once. The host of that document \
+             and the ballot box could then together link your VTA to your ballot by time.",
+            minute(closes)
+        );
+        (now, when)
+    };
+    PcsError::TrusteeReadAgain {
+        why: format!("{NOTHING_CAST} It has read the document again. {when}"),
+        vote_from: Some(crate::clock::rfc3339_secs(from)),
+    }
+}
+
+/// `t` to the minute, as a member reads it.
+fn minute(t: SystemTime) -> String {
+    let at = crate::clock::rfc3339_secs(t);
+    format!("{} {} UTC", &at[..10], &at[11..16])
+}
+
+/// Who signed a trustee's `step`, by the trustee's documents in `kept` or, for a DID that holds its
+/// own keys, by the DID. The network is asked nothing.
+async fn step_signer(kept: &BTreeMap<String, Vec<Value>>, step: &Value) -> Option<String> {
+    use vti_common::auth::{TrustTaskVmResolver, verify_trust_task_issuer};
+    let issuer = step["issuer"].as_str()?;
+    let Some(documents) = kept.get(issuer) else {
+        let resolver = TrustTaskVmResolver::did_key_only();
+        return verify_trust_task_issuer(step, &resolver).await.ok();
+    };
+    if key_revoked(documents, step) {
+        return None;
+    }
+    for document in documents.iter().rev() {
+        let document = serde_json::from_value(document.clone()).ok()?;
+        let resolver = TrustTaskVmResolver::for_document(issuer, document);
+        if let Ok(signer) = verify_trust_task_issuer(step, &resolver).await {
+            return Some(signer);
+        }
+    }
+    None
+}
+
+/// Read the ballot box's document for the member's check after close, and check the unchecked
+/// receipts against it. Done at every such check, whatever is unchecked.
+async fn read_after_close(
+    state: &AppState,
+    auth: &crate::auth::AuthClaims,
+    key: &str,
+    ballot_box: &str,
+) -> Result<()> {
+    let found = look_up(state, ballot_box, true).await;
+    let _guard = write_lock().await;
+    crate::auth::standing::recheck(auth).await?;
+    let mut rec = record(state, key).await?.ok_or(PcsError::NotFound)?;
+    if let Some(document) = found {
+        rec.keep_document(document);
+    }
+    let mut casts = load_casts(state, key, rec.seed_id).await?;
+    if !casts.unchecked.is_empty() {
+        for kept in std::mem::take(&mut casts.unchecked) {
+            match ballot_box_proof(&rec, &kept.receipt, kept.received).await {
+                BoxProof::Verified => casts.receipts.push(kept.receipt),
+                _ => casts.unchecked.push(kept),
+            }
+        }
+        rec.unchecked = casts.unchecked.len();
+        save_casts(state, key, rec.seed_id, &casts).await?;
+    }
+    state.pcs_engine_ks.insert(key.to_string(), &rec).await?;
+    Ok(())
+}
+
+/// Keep `receipt` unchecked for the member's check after close, and say whether it is kept. The
+/// caller holds [`write_lock`].
+async fn keep_unchecked(
+    state: &AppState,
+    key: &str,
+    casts: &mut VoterCasts,
+    receipt: &Value,
+) -> Result<bool> {
+    if casts.unchecked.iter().any(|u| u.receipt == *receipt) {
+        return Ok(true);
+    }
+    if jcs(receipt)?.len() > MAX_BALLOT_BOX_DOCUMENT_BYTES {
+        return Ok(false);
+    }
+    let mut rec = record(state, key).await?.ok_or(PcsError::NotFound)?;
+    if !casts.unchecked.is_empty() {
+        let mut total = 0;
+        for (_, value) in state.pcs_engine_ks.prefix_iter_raw("voter:").await? {
+            total += serde_json::from_slice::<VoterRecord>(&value)
+                .ok()
+                .filter(|r| r.context_id == rec.context_id)
+                .map_or(0, |r| r.unchecked);
+        }
+        if casts.unchecked.len() >= MAX_UNCHECKED_PER_TICKET || total >= MAX_UNCHECKED_PER_CONTEXT {
+            return Ok(false);
+        }
+    }
+    casts.unchecked.push(Unchecked {
+        received: crate::clock::now(),
+        receipt: receipt.clone(),
+    });
+    rec.unchecked = casts.unchecked.len();
+    state.pcs_engine_ks.insert(key.to_string(), &rec).await?;
+    save_casts(state, key, rec.seed_id, casts).await?;
+    Ok(true)
+}
+
+/// The refusal of a receipt that is not proven.
+fn unproven(rec: &VoterRecord, stored: bool, checked: Option<Checked>) -> PcsError {
+    let why = if rec.read_since_close() {
+        "the receipt is signed with a key that is in none of the ballot box's DID documents this \
+         VTA has read, so it cannot be used as evidence"
+    } else if stored {
+        "the receipt does not verify against a DID document of the ballot box that this VTA has \
+         read, so it is not checked yet. It is stored, and checked when you check your vote after \
+         voting closes. Do not cast the vote again because of this"
+    } else {
+        "the receipt does not verify against a DID document of the ballot box that this VTA has \
+         read, and this VTA can store no more such receipts: keep it yourself. Do not cast the \
+         vote again because of this"
+    };
+    PcsError::ReceiptUnchecked {
+        why: why.into(),
+        stored,
+        status: checked.map(Checked::as_str),
+    }
 }
 
 /// Keep the head, proofs and entries that made a `notIncluded` or `revealMismatch` answer, with the
@@ -1343,14 +1825,7 @@ async fn keep_omission(
         casts.omissions.remove(oldest);
     }
     casts.omissions.push(omission);
-    store_secret_json(
-        &super::pcs::PcsDeps::of(state),
-        &casts_key(key),
-        VOTER_CASTS_TYPE,
-        seed_id,
-        &casts,
-    )
-    .await
+    save_casts(state, key, seed_id, &casts).await
 }
 
 /// What a `vta/pcs/voter/receipt` request carries.
@@ -1400,7 +1875,6 @@ fn evidence(why: impl Into<String>) -> PcsError {
 /// `checkpoint`, as a `voting/board/head` answer the registered ballot box signed for this election
 /// (item 7.1).
 async fn signed_head(
-    state: &AppState,
     rec: &VoterRecord,
     checkpoint: &Value,
     version: TaskVersion,
@@ -1413,11 +1887,22 @@ async fn signed_head(
             ));
         }
     }
-    let signer = proven_issuer(state, checkpoint).await.map_err(evidence)?;
-    if signer != rec.ballot_box {
-        return Err(evidence(
-            "the checkpoint is not signed by the registered ballot box",
-        ));
+    // The head says when it was signed; the community may have kept it for long since.
+    let now = crate::clock::now();
+    let signed = checkpoint["payload"]["head"]["issuedAt"]
+        .as_str()
+        .and_then(|at| affinidi_time::parse_rfc3339(at).ok())
+        .map_or(now, |at: SystemTime| at.min(now));
+    match ballot_box_proof(rec, checkpoint, signed).await {
+        BoxProof::Verified => {}
+        BoxProof::Refused(e) => return Err(evidence(e)),
+        BoxProof::Unproven => {
+            return Err(evidence(
+                "the checkpoint does not verify against any of the ballot box's DID documents this \
+                 VTA has read; it reads the document again when the receipts are listed after \
+                 voting closes",
+            ));
+        }
     }
     let head = &checkpoint["payload"]["head"];
     if head["electionId"].as_str() != Some(rec.election_id.as_str()) {
@@ -1510,14 +1995,17 @@ pub async fn receipt(
             ));
         }
     }
-    let signer = proven_issuer(state, receipt)
-        .await
-        .map_err(PcsError::ReceiptInvalid)?;
-    if signer != rec.ballot_box {
-        return Err(PcsError::ReceiptInvalid(
-            "not signed by the registered ballot box".into(),
-        ));
-    }
+    // One already kept as checked was verified then, whatever keys the ballot box has now.
+    let kept = load_casts(state, &key, rec.seed_id)
+        .await?
+        .receipts
+        .contains(receipt);
+    let proven = match ballot_box_proof(&rec, receipt, crate::clock::now()).await {
+        _ if kept => true,
+        BoxProof::Verified => true,
+        BoxProof::Unproven => false,
+        BoxProof::Refused(e) => return Err(PcsError::ReceiptInvalid(e)),
+    };
     let recipient = receipt["recipient"].as_str().unwrap_or_default();
     let payload = &receipt["payload"];
     if payload["electionId"].as_str() != Some(election_id) {
@@ -1536,7 +2024,7 @@ pub async fn receipt(
         Some(e) if e["kind"] == "committedCast" && entry_hash_of(e)? == entry_hash => Some(e),
         _ => None,
     };
-    let casts = {
+    let (casts, stored) = {
         let _guard = write_lock().await;
         let mut casts = load_casts(state, &key, rec.seed_id).await?;
         let own_commitment = committed
@@ -1557,24 +2045,21 @@ pub async fn receipt(
                 "not addressed to the key of any cast this engine built".into(),
             ));
         }
-        if !casts.receipts.contains(receipt) {
+        let stored = proven || keep_unchecked(state, &key, &mut casts, receipt).await?;
+        if proven && !casts.receipts.contains(receipt) {
             casts.receipts.push(receipt.clone());
-            store_secret_json(
-                &super::pcs::PcsDeps::of(state),
-                &casts_key(&key),
-                VOTER_CASTS_TYPE,
-                rec.seed_id,
-                &casts,
-            )
-            .await?;
+            save_casts(state, &key, rec.seed_id, &casts).await?;
         }
-        casts
+        (casts, stored)
     };
 
     let (Some(checkpoint), Some(inclusion)) = (given.checkpoint, given.inclusion) else {
+        if !proven {
+            return Err(unproven(&rec, stored, None));
+        }
         return Ok(json!({ "electionId": election_id, "status": "kept", "leafIndex": leaf_index }));
     };
-    let head = signed_head(state, &rec, checkpoint, version).await?;
+    let head = signed_head(&rec, checkpoint, version).await?;
     // Item 7.2 before 7.3: a head too small to hold the cast omits it, whatever path came with
     // it — the ballot box answers no inclusion read for a leaf past the head. Item 7.4 takes the
     // leaf recorded for the cast the receipt answers, which a dropped revote's does not name.
@@ -1595,6 +2080,10 @@ pub async fn receipt(
         checked = check_reveal(
             &casts, recipient, &head, leaf_index, committed, reveal, path,
         )?;
+    }
+    if !proven {
+        // What the board shows of the cast rests on the head and on what this engine built.
+        return Err(unproven(&rec, stored, Some(checked)));
     }
     if matches!(checked, Checked::NotIncluded | Checked::RevealMismatch) {
         let omission = Omission {
@@ -1708,28 +2197,54 @@ pub(crate) async fn store_casts(
 /// `vta/pcs/voter/receipts/list`: the ballot box recorded at registration and every receipt kept
 /// for the election, whole and in the order kept, so the client can check each against the head
 /// the community kept at close (VTI-VOT-053).
+///
+/// The answer's `ext` says the manifest digest the ticket was taken for, so the client can tell the
+/// election it is shown now from that one (VTI-VOT-011), and its closing time. Once voting is over the
+/// ballot box's DID document is read first; `unchecked` has the receipts that still do not verify,
+/// which are not among `receipts`, and `documentReadAt` says when it was last read.
+///
+/// `documentReadAt` and `unchecked` go beyond item 5 of `vta/pcs/voter/receipts/list/0.1`, which
+/// allows in the answer only what the receipts carry. `ext` is an open object there, so a client
+/// that does not know them reads the rest as before.
 pub async fn receipts(
     state: &AppState,
+    auth: &crate::auth::AuthClaims,
     context_id: &str,
     community: &str,
     election_id: &str,
 ) -> Result<Value> {
     let key = voter_key(context_id, community, election_id);
-    let rec = record(state, &key)
+    let mut rec = record(state, &key)
         .await?
         .filter(|r| r.ticket_held)
         .ok_or(PcsError::NotFound)?;
+    // Only then: a client also reads this list to see whether the ticket is held.
+    if crate::clock::now() >= rec.voting_closes {
+        read_after_close(state, auth, &key, &rec.ballot_box).await?;
+        rec = record(state, &key).await?.ok_or(PcsError::NotFound)?;
+    }
     let casts = load_casts(state, &key, rec.seed_id).await?;
-    // The election the ticket was taken for, so that a check of the vote is held to it.
-    let mut registered = json!({ "manifestDigest": rec.manifest_digest });
+    let mut ext = json!({
+        "manifestDigest": rec.manifest_digest,
+        "votingClosesAt": crate::clock::rfc3339_secs(rec.voting_closes),
+    });
+    if let Some(allowed) = rec.allow_early_close {
+        ext["allowEarlyClose"] = json!(allowed);
+    }
+    if let Some(last) = rec.ballot_box_documents.last() {
+        ext["documentReadAt"] = json!(crate::clock::rfc3339_secs(last.read));
+    }
+    if !casts.unchecked.is_empty() {
+        ext["unchecked"] = casts.unchecked.iter().map(|u| u.receipt.clone()).collect();
+    }
     if let Some(floor) = rec.shown_crowd_floor {
-        registered["crowdFloor"] = json!(floor);
+        ext["crowdFloor"] = json!(floor);
     }
     Ok(json!({
         "electionId": election_id,
         "ballotBox": rec.ballot_box,
         "receipts": casts.receipts,
-        "ext": { ELECTIONS_EXT: registered },
+        "ext": { ELECTIONS_EXT: ext },
     }))
 }
 

@@ -302,6 +302,11 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
         "kept whole, exactly as received"
     );
     assert_eq!(
+        kept["ext"]["org.openvtc.elections"]["manifestDigest"],
+        digest_multibase(&digest),
+        "the election the ticket was taken for"
+    );
+    assert_eq!(
         code(&handle_voter_receipts_list(&state, &auth, list_doc("agm-2099")).await),
         "vta/pcs/voter/receipts/list:notFound"
     );
@@ -1099,6 +1104,7 @@ async fn held_membership(state: &AppState, id: &str, issuer: &str, subject: &str
         valid_until: None,
         received_at: "2026-01-01T00:00:00Z".into(),
         source: None,
+        accepted: false,
         tags: Default::default(),
         body: serde_json::to_vec(&vc).unwrap(),
         lifecycle: vti_common::vault::VaultStatus::Active,
@@ -1526,3 +1532,6 @@ async fn vti_vot_053_a_malformed_proof_blames_nobody_and_an_omission_keeps_its_e
     );
     assert_eq!(c.kept(&state).await.len(), max);
 }
+
+#[path = "pcs_voter_look_up_tests.rs"]
+mod look_up;

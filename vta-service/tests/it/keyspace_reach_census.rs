@@ -42,6 +42,8 @@ const REACH: &[(&str, &[&str])] = &[
             // A notice is sent only while its holder still owes the answer (VTI-KEY-228).
             "vta-service/src/messaging/push.rs",
             "vta-service/src/messaging/router.rs",
+            // Whether a message's sender is known, for its place among the inbound.
+            "vta-service/src/messaging/service.rs",
             "vta-service/src/operations/attestation.rs",
             "vta-service/src/operations/calendar.rs",
             "vta-service/src/operations/calendar_connectors/mod.rs",
@@ -96,6 +98,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/room_owner_group.rs",
             "vta-service/src/trust_tasks/room_owner_retire.rs",
             "vta-service/src/trust_tasks/room_owner_revoke.rs",
+            // The gate asks whether a request gives an entry more rights.
+            "vta-service/src/trust_tasks/same_act.rs",
             "vta-service/src/trust_tasks/step_up.rs",
             "vta-service/src/trust_tasks/task_consent.rs",
             "vta-service/src/trust_tasks/vault.rs",
@@ -312,7 +316,6 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/room_issuance.rs",
-            "vta-service/src/operations/seeds.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/keys.rs",
@@ -378,7 +381,6 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
-            "vta-service/src/operations/seeds.rs",
             "vta-service/src/operations/subject_exposure.rs",
             // Whose key a revocation ends, for its audit row.
             "vta-service/src/operations/subject_authority.rs",
@@ -585,6 +587,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/witness.rs",
             "vta-service/src/trust_tasks/cred_vault.rs",
             "vta-service/src/trust_tasks/credential_exchange.rs",
+            // A signed join request is remembered beside the credentials it asks for.
+            "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/persona.rs",
             "vta-service/src/trust_tasks/vault.rs",
         ],
@@ -626,6 +630,8 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/holder_guard.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
+            // Who is a party to a held-key change, asked before an approval counts.
+            "vta-service/src/operations/did_webvh/key_roles_held.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/did_webvh/own_raise.rs",
             "vta-service/src/operations/dids/mod.rs",

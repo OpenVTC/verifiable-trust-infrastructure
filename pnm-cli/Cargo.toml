@@ -43,7 +43,7 @@ affinidi-did-common = { workspace = true, features = ["post-quantum"] }
 # `pnm health`'s TSP leg: `vid::vid_keys` and `vid::sender_signing_scheme`, the
 # key choice the messaging SDK's TSP send makes (affinidi-messaging-sdk 0.59,
 # hybrid post-quantum TSP). Already in the tree through `vta-sdk/tsp`.
-affinidi-tsp = { version = "0.7.5", optional = true, features = ["pq"] }
+affinidi-tsp = { version = "0.7.8", optional = true, features = ["pq"] }
 reqwest = { workspace = true }
 # `agent-names` powers the global `--resolve-agent-names` flag; without it
 # the flag parses but can never resolve anything.
@@ -64,8 +64,8 @@ dialoguer = { workspace = true }
 # 0.71.1 is on `affinidi-messaging-sdk` 0.59 and has the redesigned live monitor.
 # 0.72.0 is on `affinidi-messaging-sdk` 0.60 / `affinidi-tdk` 0.62.
 # 0.74.0 is on 0.62 / 0.64 and `trust-tasks-rs` 0.49.
-affinidi-messaging-mediator-admin = "0.74.0"
-affinidi-messaging-mediator-tui = "0.74.0"
+affinidi-messaging-mediator-admin = "0.74.1"
+affinidi-messaging-mediator-tui = "0.74.1"
 affinidi-secrets-resolver = { workspace = true }
 async-trait = { workspace = true }
 ratatui = { workspace = true }

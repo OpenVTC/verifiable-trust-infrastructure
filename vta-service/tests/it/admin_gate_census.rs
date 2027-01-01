@@ -296,12 +296,6 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         "the retirement of a DID that is not only a data room",
     ),
     (
-        "routes/passkey_vms.rs",
-        1,
-        0,
-        "asked again in the operation",
-    ),
-    (
         "trust_tasks/acl.rs",
         2,
         0,
@@ -381,6 +375,12 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         1,
         0,
         "asked again in the operation",
+    ),
+    (
+        "trust_tasks/rest_gate.rs",
+        2,
+        0,
+        "a REST route that does a task's work; asked again in the operation",
     ),
     (
         "trust_tasks/services.rs",

@@ -832,3 +832,68 @@ async fn recover_never_hands_another_engines_key_to_the_vetter() {
         body(&out)
     );
 }
+
+/// A key made after a restore lies below its branch, and is found there too.
+#[tokio::test]
+async fn recover_finds_a_key_below_a_restores_branch() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let mut rng = StdRng::seed_from_u64(0xCB);
+    let mut vtc = Vtc::new(COMMUNITY, "2026-10", requirements(), &mut rng).unwrap();
+    crate::contexts::create_context(&state.contexts_ks, "vetter-a", "vetter-a")
+        .await
+        .unwrap();
+    burn_paths(&state, "vetter-a", 3).await;
+    let branch = vti_common::store::branch::FIRST + 3;
+    state
+        .keys_ks
+        .insert_raw(
+            vti_common::store::branch::KEY_BRANCH_ROW,
+            branch.to_le_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+    let member = "did:key:z6MkAlice";
+    vtc.grant(member);
+    let alice = claims(member, Role::Admin, "vetter-a");
+    let base = crate::contexts::get_context(&state.contexts_ks, "vetter-a")
+        .await
+        .unwrap()
+        .unwrap()
+        .base_path;
+    burn_paths(&state, "vetter-a", 1).await;
+    let path = vta_keys::paths::allocate_path(&state.keys_ks, &base)
+        .await
+        .unwrap();
+    assert_eq!(path, format!("{base}/{branch}'/1'"));
+    let seed = crate::operations::key_custody::derive_pcs_member_seed(
+        &state.contexts_ks,
+        &state.keys_ks,
+        &state.key_engine,
+        &state.audit_sink,
+        &alice.did,
+        "vetter-a",
+        &path,
+        None,
+        "test",
+    )
+    .await
+    .unwrap();
+    let wanted = *seed;
+    let found = crate::operations::key_custody::search_pcs_member_keys(
+        &state.contexts_ks,
+        &state.keys_ks,
+        &state.key_engine,
+        &state.audit_sink,
+        &alice.did,
+        "vetter-a",
+        &Default::default(),
+        move |seed| *seed == wanted,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&found, vta_keys::custody::PcsSearchOutcome::Found { path: p, .. } if *p == path),
+        "{found:?}"
+    );
+}

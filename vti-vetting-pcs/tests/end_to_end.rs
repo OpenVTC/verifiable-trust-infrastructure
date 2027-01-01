@@ -14,10 +14,11 @@ use vti_vetting_pcs::{
     ProtoError,
     applicant::{ApplicantEngine, ApplicantRef},
     meta::StatementMeta,
-    scheme::{member_id, member_key_from_seed, point_text},
+    scheme::{MAX_LIST_LEN, member_id, member_key_from_seed, point_text},
     token::TokenWallet,
     vetter::{HiddenAttestation, VetterEngine},
     vtc::{Decision, MAX_ATTESTATIONS, Vtc},
+    wire::SubmissionWire,
 };
 
 const COMMUNITY: &str = "did:example:kernel-vtc";
@@ -618,7 +619,14 @@ fn a_submission_over_the_attestation_limit_is_refused_before_verification() {
         .unwrap();
     let one = sub.request.attestations[0].clone();
     let statement = sub.statements[0].clone();
-    for _ in 0..MAX_ATTESTATIONS {
+    for n in 1..=MAX_ATTESTATIONS {
+        if n == MAX_ATTESTATIONS {
+            // As many as the community takes also fit the length to which their text is held.
+            let wire = SubmissionWire::from_submission(&sub).unwrap();
+            assert_eq!(wire.statements.len(), MAX_ATTESTATIONS);
+            assert!(wire.proof.len() <= MAX_LIST_LEN, "{}", wire.proof.len());
+            wire.to_submission().unwrap();
+        }
         sub.request.attestations.push(one.clone());
         sub.statements.push(statement.clone());
     }

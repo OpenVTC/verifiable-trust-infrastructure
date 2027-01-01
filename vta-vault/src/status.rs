@@ -975,6 +975,7 @@ mod tests {
             valid_until: None,
             received_at: "2026-06-03T00:00:00Z".into(),
             source: None,
+            accepted: false,
             tags: BTreeMap::new(),
             body: serde_json::to_vec(&body).unwrap(),
             lifecycle: vti_common::vault::VaultStatus::Active,
