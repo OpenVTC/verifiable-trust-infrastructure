@@ -45,6 +45,8 @@
 //! - an abort marks the change first, then destroys its keys: a crash between
 //!   leaves them to [`destroy_orphans`].
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use vta_key_roles::plan::{
     DEFAULT_PLAN_TTL_SECS, Plan, PlanDraft, PlanState, PlanSubject, bare, new_preview_id,
@@ -617,10 +619,15 @@ pub enum Step {
 pub async fn run(state: &AppState, deps: &AppendDeps<'_>) -> Result<Vec<(String, Step)>, AppError> {
     let mut out = Vec::new();
     let plans = PlanStore::new(deps.plans_ks);
-    for row in role_keys::unpublished_successors(deps.keys_ks).await? {
-        let _guard = DID_UPDATE_LOCKS.acquire(&row.did).await;
-        if let Err(e) = settle_listed(deps, &row).await {
-            tracing::warn!(did = %row.did, key_id = %row.key_id, error = %e,
+    let staged: BTreeSet<_> = role_keys::unpublished_successors(deps.keys_ks)
+        .await?
+        .into_iter()
+        .map(|row| (row.did, row.rotation_id))
+        .collect();
+    for (did, rotation_id) in staged {
+        let _guard = DID_UPDATE_LOCKS.acquire(&did).await;
+        if let Err(e) = settle_listed(deps, &did, &rotation_id).await {
+            tracing::warn!(%did, rotation_id, error = %e,
                 "whether a staged key is published already could not be settled; it is tried \
                  again");
         }
@@ -1221,14 +1228,6 @@ async fn removal(
 
 // ── A publication whose records were lost ───────────────────────────────────
 
-/// The identity of the staged key `row`, where its document lists the key.
-async fn lists(deps: &AppendDeps<'_>, row: &KeySchedule) -> Result<Option<IdentityHead>, AppError> {
-    let Some(head) = read_head(deps.webvh_ks, &row.did).await? else {
-        return Ok(None);
-    };
-    Ok(names(&head.document, &row.did, &row.key_id).then_some(head))
-}
-
 /// Whether `document` of `did` lists `key_id`, not revoked.
 fn names(document: &Value, did: &str, key_id: &str) -> bool {
     document["verificationMethod"]
@@ -1259,60 +1258,73 @@ fn listed_since(head: &IdentityHead, key_id: &str) -> Option<(String, Option<i64
     since
 }
 
-/// Settle the staged key `row` if its identity's document lists it already: its
-/// publication happened, and the records of it were lost. Its change goes on as
-/// `publishing`, and the key gets its schedule. Called under the identity's
-/// update lock.
-async fn settle_listed(deps: &AppendDeps<'_>, row: &KeySchedule) -> Result<(), AppError> {
-    let Some(head) = lists(deps, row).await? else {
+/// Settle the staged keys of the rotation `rotation_id` that `log_did`'s document
+/// lists already: their publication happened, and the records of it were lost.
+/// The change goes on as `publishing`, and the keys get their schedule, all in
+/// one batch as at an activation. Called under the identity's update lock.
+async fn settle_listed(
+    deps: &AppendDeps<'_>,
+    log_did: &str,
+    rotation_id: &str,
+) -> Result<(), AppError> {
+    let Some(head) = read_head(deps.webvh_ks, log_did).await? else {
         return Ok(());
     };
-    holder_record::refuse_other_owner(deps.webvh_ks, &row.did).await?;
-    let subject = PlanSubject::Identity {
-        did: row.did.clone(),
+    let rows: Vec<KeySchedule> = role_keys::unpublished_successors(deps.keys_ks)
+        .await?
+        .into_iter()
+        .filter(|r| r.did == log_did && r.rotation_id == rotation_id)
+        .filter(|r| names(&head.document, log_did, &r.key_id))
+        .collect();
+    let Some((version, started_at)) = rows.first().and_then(|r| listed_since(&head, &r.key_id))
+    else {
+        return Ok(());
     };
-    // Its own entry's plan, if it is still here, writes the same.
+    holder_record::refuse_other_owner(deps.webvh_ks, log_did).await?;
+    let subject = PlanSubject::Identity {
+        did: log_did.to_string(),
+    };
+    // Their own entry's plan, if it is still here, writes the same.
     if PlanStore::new(deps.plans_ks)
         .for_subject(&subject)
         .await?
         .iter()
-        .any(|p| p.is_in_flight() && adds(p, row))
+        .any(|p| p.is_in_flight() && rows.iter().any(|r| adds(p, r)))
     {
         return Ok(());
     }
-    let Some((version, started_at)) = listed_since(&head, &row.key_id) else {
-        return Ok(());
-    };
-    let terms = held_change::found_published(deps.webvh_ks, &row.did, &row.rotation_id).await?;
-    let asked = terms.and_then(|t| {
-        t.successors
-            .into_iter()
-            .filter_map(|k| k.switch)
-            .find(|s| s.replaces == row.counterpart)
-    });
-    let switch = Switch {
-        replaces: row.counterpart.clone(),
-        activates_at: asked.as_ref().and_then(|s| s.activates_at),
-        overlap_until: asked.as_ref().and_then(|s| s.overlap_until),
-        horizon_secs: horizon_secs(head.ttl),
-        auto_retire: row.auto_retire,
-    };
-    let replaced = names(&head.document, &row.did, &row.counterpart)
-        && record(deps, &row.counterpart)
-            .await?
-            .is_some_and(|r| r.status == KeyStatus::Active);
+    let terms = held_change::found_published(deps.webvh_ks, log_did, rotation_id).await?;
+    let mut settled = Vec::new();
+    for row in rows {
+        let replaced_in_force = names(&head.document, log_did, &row.counterpart)
+            && record(deps, &row.counterpart)
+                .await?
+                .is_some_and(|r| r.status == KeyStatus::Active);
+        settled.push((row, replaced_in_force));
+    }
     role_keys::settle_staged(
         deps.keys_ks,
-        row,
+        &settled,
         &version,
         started_at,
-        &switch,
-        replaced,
+        &Switch {
+            // Each row names its own.
+            replaces: String::new(),
+            activates_at: terms.as_ref().and_then(|t| t.activates_at),
+            overlap_until: terms.as_ref().and_then(|t| t.overlap_until),
+            horizon_secs: horizon_secs(head.ttl),
+            auto_retire: settled.iter().any(|(row, _)| row.auto_retire),
+        },
         crate::clock::now_secs(),
     )
     .await?;
-    tracing::warn!(did = %row.did, key_id = %row.key_id, version,
-        "a key delivered to a holder is published already, and its record was lost: settled");
+    tracing::warn!(
+        did = log_did,
+        rotation_id,
+        version,
+        keys = settled.len(),
+        "keys delivered to a holder are published already, and the record was lost: settled"
+    );
     Ok(())
 }
 
@@ -1328,7 +1340,8 @@ fn adds(plan: &Plan, row: &KeySchedule) -> bool {
 
 /// Destroy the staged key `row`, unless its identity's document lists it.
 async fn destroy_staged_key(deps: &AppendDeps<'_>, row: &KeySchedule) -> Result<(), AppError> {
-    if lists(deps, row).await?.is_some() {
+    let head = read_head(deps.webvh_ks, &row.did).await?;
+    if head.is_some_and(|h| names(&h.document, &row.did, &row.key_id)) {
         return Err(AppError::Conflict(format!(
             "{} is published: it is not destroyed",
             row.key_id
@@ -1379,12 +1392,8 @@ pub(crate) async fn abort(
     reason: Option<&str>,
 ) -> Result<HeldChange, StepRefusal> {
     let _guard = DID_UPDATE_LOCKS.acquire(log_did).await;
-    for key in &change.add {
-        if let Some(row) = schedule(deps.keys_ks, &under(log_did, &key.key_id)).await?
-            && row.is_unpublished()
-        {
-            settle_listed(deps, &row).await?;
-        }
+    if let Some(terms) = &change.terms {
+        settle_listed(deps, log_did, &terms.rotation_id).await?;
     }
     let unsigned = !is_signed(deps, log_did, change).await?;
     let id = change.change_id.as_str();

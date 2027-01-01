@@ -1950,32 +1950,23 @@ pub async fn destroy_unpublished(
     }
 }
 
-/// Give `staged`, whose key the version `version` of its identity's log
-/// published, the row an activation would have written: its record was lost
-/// (`key_roles_held::settle_listed`). Its times count from `now`. The key it
-/// replaces retires from the switch where it is `replaced_in_force`; otherwise
-/// the new one is in use at once.
+/// Give the `staged` successors of one rotation, whose keys the version
+/// `version` of their identity's log published, the rows an activation would
+/// have written: the record of it was lost (`key_roles_held::settle_listed`).
+/// Each comes with whether the key it replaces is still in force; such a key
+/// retires from the switch. The times are `switch`'s, counted from `now`. Where
+/// no replaced key is left, the new ones are in use at once.
 pub async fn settle_staged(
     keys_ks: &KeyspaceHandle,
-    staged: &KeySchedule,
+    staged: &[(KeySchedule, bool)],
     version: &str,
     started_at: Option<i64>,
     switch: &vta_key_roles::rotate::Switch,
-    replaced_in_force: bool,
     now: i64,
 ) -> Result<(), AppError> {
-    let changed = || {
-        AppError::Conflict(format!(
-            "the schedule of {} changed while it was being settled",
-            staged.key_id
-        ))
-    };
-    let row = schedule_key(&staged.key_id);
-    let raw = keys_ks.get_raw(row.clone()).await?.ok_or_else(changed)?;
-    if serde_json::from_slice::<KeySchedule>(&raw).ok().as_ref() != Some(staged) {
-        return Err(changed());
-    }
-    let (horizon, switch_at, overlap_until) = if replaced_in_force {
+    let changed =
+        || AppError::Conflict("a staged key's schedule changed while it was being settled".into());
+    let (horizon, switch_at, overlap_until) = if staged.iter().any(|(_, in_force)| *in_force) {
         let switch_at = switch.effective_activation(now);
         (
             now.saturating_add(switch.horizon_secs),
@@ -1985,38 +1976,46 @@ pub async fn settle_staged(
     } else {
         (now, now, now)
     };
-    let successor = KeySchedule {
-        started_in_version_id: version.to_string(),
-        cache_horizon_at: horizon,
-        switch_at,
-        overlap_until,
-        ..staged.clone()
-    };
-    let mut rows = vec![successor.clone()];
+    let mut rows = Vec::new();
     let mut batch = Batch::new();
-    batch.require_unchanged(row.clone(), raw);
-    batch.insert(row, &successor)?;
-    if replaced_in_force {
-        let row = schedule_key(&staged.counterpart);
-        match keys_ks.get_raw(row.clone()).await? {
-            Some(raw) => batch.require_unchanged(row.clone(), raw),
-            None => batch.require_absent(row.clone()),
+    for (row, replaced_in_force) in staged {
+        let key = schedule_key(&row.key_id);
+        let raw = keys_ks.get_raw(key.clone()).await?.ok_or_else(changed)?;
+        if serde_json::from_slice::<KeySchedule>(&raw).ok().as_ref() != Some(row) {
+            return Err(changed());
+        }
+        let successor = KeySchedule {
+            started_in_version_id: version.to_string(),
+            cache_horizon_at: horizon,
+            switch_at,
+            overlap_until,
+            ..row.clone()
         };
-        let predecessor = KeySchedule {
-            key_id: staged.counterpart.clone(),
-            side: ScheduleSide::Predecessor,
-            counterpart: staged.key_id.clone(),
-            ..successor
-        };
-        batch.insert(row, &predecessor)?;
-        rows.push(predecessor);
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &successor)?;
+        if *replaced_in_force {
+            let key = schedule_key(&row.counterpart);
+            match keys_ks.get_raw(key.clone()).await? {
+                Some(raw) => batch.require_unchanged(key.clone(), raw),
+                None => batch.require_absent(key.clone()),
+            };
+            let predecessor = KeySchedule {
+                key_id: row.counterpart.clone(),
+                side: ScheduleSide::Predecessor,
+                counterpart: row.key_id.clone(),
+                ..successor.clone()
+            };
+            batch.insert(key, &predecessor)?;
+            rows.push(predecessor);
+        }
+        rows.push(successor);
     }
-    let record_row = rotation_record_key(&staged.did, &staged.rotation_id);
-    if keys_ks.get_raw(record_row.clone()).await?.is_none()
-        && let Some(record) = KeyRotationRecord::from_rows(&rows, started_at)
-    {
-        batch.require_absent(record_row.clone());
-        batch.insert(record_row, &record)?;
+    if let Some(record) = KeyRotationRecord::from_rows(&rows, started_at) {
+        let key = rotation_record_key(&record.did, &record.rotation_id);
+        if keys_ks.get_raw(key.clone()).await?.is_none() {
+            batch.require_absent(key.clone());
+            batch.insert(key, &record)?;
+        }
     }
     if keys_ks.apply_batch(batch).await?.is_applied() {
         Ok(())

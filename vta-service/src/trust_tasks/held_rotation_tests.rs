@@ -189,6 +189,13 @@ impl Service {
             .unwrap();
     }
 
+    async fn rotation_record(&self, rotation_id: &str) -> Value {
+        let row =
+            crate::operations::dids::role_keys::rotation_record_key(&self.held.did, rotation_id);
+        let ks = &self.state().keys_ks;
+        ks.get(row).await.unwrap().expect("a rotation record")
+    }
+
     async fn schedule(&self, key_id: &str) -> Option<KeySchedule> {
         crate::operations::dids::role_keys::schedule(&self.state().keys_ks, key_id)
             .await
@@ -561,12 +568,25 @@ async fn a_pass_goes_on_from_wherever_the_last_one_died() {
 /// the key it replaces is still published or gone, and whoever asks first.
 #[tokio::test]
 async fn a_publication_whose_records_were_lost_goes_on() {
-    for (old_is_gone, ended_first) in [(false, false), (true, false), (false, true)] {
+    for (old_is_gone, ended_first, n) in [
+        (false, false, 1),
+        (true, false, 1),
+        (false, true, 1),
+        (false, false, 2),
+    ] {
         let s = Service::new().await;
+        for _ in 1..n {
+            s.add_key("messaging", "x25519").await;
+        }
         let (change, _) = s.rotate("messaging").await;
         let cid = change["changeId"].as_str().unwrap().to_string();
         let rotation = change["rotationId"].as_str().unwrap().to_string();
-        let (new, old) = (id(&change, "successors"), id(&change, "predecessors"));
+        let ids = |member: &str| -> Vec<String> {
+            serde_json::from_value(change[member].clone()).unwrap()
+        };
+        let (news, olds) = (ids("successors"), ids("predecessors"));
+        assert_eq!((news.len(), olds.len()), (n, n));
+        let (new, old) = (news[0].clone(), olds[0].clone());
         let changes = format!("{}{}", held_change::CHANGES_PREFIX, s.held.did);
         let state = s.state();
         let stored = async |ks: &vti_common::store::KeyspaceHandle| -> Rows {
@@ -581,6 +601,7 @@ async fn a_publication_whose_records_were_lost_goes_on() {
         s.holder_answers(&cid, "loaded").await;
         step!(s, Step::Published { .. });
         let version = s.head().await.version_id;
+        let record = s.rotation_record(&rotation).await;
         if old_is_gone {
             s.pass_time(&rotation, DAY + 60).await;
             step!(s, Step::Asked(_));
@@ -602,6 +623,19 @@ async fn a_publication_whose_records_were_lost_goes_on() {
         let row = change_row.unwrap().to_vec();
         state.webvh_ks.insert_raw(changes, row).await.unwrap();
         assert!(s.schedule(&new).await.unwrap().is_unpublished());
+        if old_is_gone {
+            use crate::operations::did_webvh::key_recovery::{LOOK_AHEAD, Stores, look, recover};
+            let stores = Stores {
+                webvh_ks: &state.webvh_ks,
+                keys_ks: &state.keys_ks,
+                contexts_ks: &state.contexts_ks,
+                plans_ks: &state.dids_plans_ks,
+            };
+            let engine = &state.key_engine;
+            let found = look(stores, engine, &s.held.did, LOOK_AHEAD).await.unwrap();
+            assert_eq!(found.gone, std::slice::from_ref(&old));
+            recover(&state.keys_ks, &found).await.unwrap();
+        }
 
         if ended_first {
             let end = json!({ "did": s.held.did, "changeId": cid });
@@ -609,11 +643,24 @@ async fn a_publication_whose_records_were_lost_goes_on() {
             assert_eq!(code(&b), "vta/dids/changes/abort:alreadyPublished", "{b}");
         }
         step!(s, Step::Published { .. });
-        let row = s.schedule(&new).await.unwrap();
-        assert_eq!(row.started_in_version_id, version);
         let now = crate::clock::now_secs();
-        assert_eq!(row.switch_at <= now, old_is_gone, "{row:?}");
-        assert_eq!(s.schedule(&old).await.is_some(), !old_is_gone);
+        let first = s.schedule(&new).await.unwrap();
+        for (new, old) in news.iter().zip(&olds) {
+            let row = s.schedule(new).await.unwrap();
+            assert_eq!(row.started_in_version_id, version);
+            assert_eq!(row.switch_at <= now, old_is_gone, "{row:?}");
+            assert_eq!(row.switch_at, first.switch_at);
+            assert_eq!(s.schedule(old).await.is_some(), !old_is_gone);
+        }
+        let again = s.rotation_record(&rotation).await;
+        for m in [
+            "predecessors",
+            "successors",
+            "startedInVersionId",
+            "startedAt",
+        ] {
+            assert_eq!(again[m], record[m], "{m}: {again}");
+        }
         let c = s.change(&cid).await;
         assert_eq!(c["state"], "waitingForTime", "{c}");
         assert_eq!(c["publishedInVersionId"], json!(version));
@@ -621,8 +668,11 @@ async fn a_publication_whose_records_were_lost_goes_on() {
         assert_eq!(key(&s.held.h, &new).await.status, active);
         if !old_is_gone {
             s.pass_time(&rotation, DAY + 60).await;
-            step!(s, Step::Asked(Phase::Switch));
-            s.holder_answers(&cid, "switched").await;
+        }
+        step!(s, Step::Asked(Phase::Switch));
+        s.holder_answers(&cid, "switched").await;
+        if old_is_gone {
+            step!(s, Step::Asked(Phase::Retire));
         }
     }
 }

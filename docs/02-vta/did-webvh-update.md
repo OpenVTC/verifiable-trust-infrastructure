@@ -647,7 +647,10 @@ The audit row is `did.keys-recovered`.
 
 A new key that was delivered to the service holding the role, and whose publication was
 lost here, still has its record. The VTA sees at its next start that the restored log lists
-the key, and goes on with the rotation from there.
+the key, and goes on with the rotation from there. Keep to the order above: before the log
+is put back, the VTA does not know that the key is published, so do not end the rotation
+(`vta/dids/changes/abort`) before that. And if the old key has left the document already,
+the rotation ends only once `recover-keys` has revoked that key here.
 
 ### Which stored logs a start uses
 
