@@ -47,6 +47,7 @@
 //! until then the store is reached by the bound step-up's answer
 //! (`trust_tasks::step_up`) and the sweep.
 
+#[cfg(feature = "webvh")]
 use crate::operations::did_webvh::holder_guard::AcknowledgedBreak;
 use crate::operations::dids::role_keys::is_compromise_plan;
 use std::collections::BTreeMap;
@@ -975,6 +976,7 @@ impl<'a> PlanStore<'a> {
 
     /// Keep the acknowledged break that applying `preview_id` is, before its
     /// `pending` audit row is written.
+    #[cfg(feature = "webvh")]
     pub async fn keep_holder_break(
         &self,
         preview_id: &str,
@@ -984,6 +986,7 @@ impl<'a> PlanStore<'a> {
     }
 
     /// The break kept for `preview_id`, its outcome not yet recorded.
+    #[cfg(feature = "webvh")]
     pub async fn holder_break(
         &self,
         preview_id: &str,
