@@ -4631,8 +4631,8 @@ pub(crate) enum DidMgmtCommands {
 /// `pnm did-mgmt key-changes {…}`.
 #[derive(Subcommand)]
 pub(crate) enum DidMgmtKeyChangeCommands {
-    /// Replace the key of one role of a key-role identity
-    /// (`vta/dids/keys/rotate/1.6`). The preview is shown first; nothing
+    /// Replace the keys of one role of a key-role identity, or only those you
+    /// name with `--key` (`vta/dids/keys/rotate/1.6`). The preview is shown first; nothing
     /// changes until you confirm and approve.
     Rotate {
         /// The DID (a level-2 key-role identity).
@@ -4641,10 +4641,15 @@ pub(crate) enum DidMgmtKeyChangeCommands {
         /// The role whose key is replaced.
         #[arg(value_parser = ["attestation", "operational", "messaging"])]
         role: String,
+        /// Replace only this key: its full id in the DID document
+        /// (did:…#key-…). Give it again for each further key. Left out, every
+        /// active key of the role is replaced.
+        #[arg(long = "key", value_name = "KEY")]
+        keys: Vec<String>,
         /// The algorithm of every new key (e.g. ed25519, mldsa65, x25519,
-        /// mlkem1024). All keys of the role are replaced, and each keeps its
-        /// algorithm when this is left out. Leave it out where the role has
-        /// keys of several algorithms: naming one turns them all into it.
+        /// mlkem1024). Each key that is replaced keeps its algorithm when this
+        /// is left out. Leave it out where keys of several algorithms are
+        /// replaced: naming one turns them all into it.
         #[arg(long)]
         key_type: Option<String>,
         /// Keep the old key published until you retire it, rather than have

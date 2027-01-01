@@ -1559,6 +1559,28 @@ async fn replace_naming_one_key_twice_is_malformed() {
     assert_eq!(code(&b), "malformedRequest", "{b}");
 }
 
+/// `replace` naming one key of a role that has two: only that one gets a
+/// successor and is on its way out; the other stays in use, untouched.
+#[tokio::test]
+async fn replace_naming_one_key_leaves_the_roles_other_key_in_use() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let old = role_ids(&h.head(&did).await.document, "attestation");
+    assert_eq!(old.len(), 2, "{old:?}");
+    let (_, applied) = h
+        .rotate(
+            &sa,
+            ROTATE,
+            json!({ "did": did, "role": "attestation", "replace": [old[1]] }),
+        )
+        .await;
+    assert_eq!(applied["rotation"]["state"], "staged", "{applied}");
+    let now = role_ids(&h.head(&did).await.document, "attestation");
+    assert_eq!(now.len(), 3, "one successor: {now:?}");
+    assert_eq!(now[..2], old[..], "both old keys are published still");
+}
+
 /// Every door through which a stored key is used, or its material reached,
 /// walked with `key_id`: each must refuse. `did` is the identity the key was
 /// published in. The census of VTI-KEY-122 / VTI-KEY-125 ("when a key has

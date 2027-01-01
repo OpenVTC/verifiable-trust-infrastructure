@@ -793,6 +793,35 @@ mod tests {
         assert!(!parses(&["rotate", "--did", DID, "update"]));
     }
 
+    /// `key-changes rotate --key`: none by default, which replaces every key
+    /// of the role, and each one that is named.
+    #[test]
+    fn key_changes_rotate_names_the_keys_to_replace() {
+        use crate::cli::{DidMgmtCommands, DidMgmtKeyChangeCommands};
+        let named = |extra: &[&str]| {
+            let base = ["pnm", "did-mgmt", "key-changes", "rotate", "--did"];
+            let mut argv = base.to_vec();
+            argv.extend(["did:webvh:x:h.example", "operational"]);
+            argv.extend(extra);
+            let Commands::DidMgmt {
+                command:
+                    DidMgmtCommands::KeyChanges {
+                        command: DidMgmtKeyChangeCommands::Rotate { keys, .. },
+                    },
+            } = parse(&argv).command
+            else {
+                panic!("not `did-mgmt key-changes rotate`");
+            };
+            keys
+        };
+        assert!(named(&[]).is_empty());
+        assert_eq!(named(&["--key", "did:x#a"]), ["did:x#a"]);
+        assert_eq!(
+            named(&["--key", "did:x#a", "--key", "did:x#b"]),
+            ["did:x#a", "did:x#b"]
+        );
+    }
+
     /// `dids posture --acknowledge-holder-break`, off unless given.
     #[test]
     fn dids_posture_takes_the_holder_break_acknowledgement() {
