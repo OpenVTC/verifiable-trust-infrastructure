@@ -3032,6 +3032,46 @@ pub async fn delete_did_webvh_with(
         )
     })?;
 
+    // On record before anything goes. Within a context deletion the context's own
+    // row, written before the first step, names this DID, and refusing here would
+    // leave that deletion half done.
+    let removal = vta_audit::Removal {
+        sink: deps.audit,
+        action: DID_DELETED_ACTION,
+        actor: &auth.did,
+        resource: did,
+        channel,
+        context_id: Some(&record.context_id),
+        detail: None,
+    };
+    let recorded = removal.requested().await;
+    if !options.host_copy_settled {
+        recorded?;
+    }
+    let result = Box::pin(delete_judged(
+        deps, cascade, auth, &record, did, vta_did, channel, options,
+    ))
+    .await;
+    removal.ended(result.is_ok()).await;
+    result
+}
+
+/// The audit action of [`delete_did_webvh`].
+pub const DID_DELETED_ACTION: &str = "did.delete.webvh";
+
+/// Delete `did`, which [`delete_did_webvh_with`] found deletable and put on
+/// record.
+#[allow(clippy::too_many_arguments)]
+async fn delete_judged(
+    deps: &WebvhDeps<'_>,
+    cascade: &DeleteCascadeDeps<'_>,
+    auth: &AuthClaims,
+    record: &WebvhDidRecord,
+    did: &str,
+    vta_did: Option<&str>,
+    channel: &str,
+    options: DeleteDidOptions<'_>,
+) -> Result<DeleteDidWebvhResultBody, AppError> {
     // ---- Revoke before deleting -------------------------------------------
     //
     // Credentials the VTA issued naming this DID cannot be cleaned up: third
@@ -3152,7 +3192,7 @@ pub async fn delete_did_webvh_with(
     //
     // A key named for the DID and kept in another context is that context's,
     // whoever has the DID's record: it stays.
-    for (key_id, context) in keys_named_for(deps.keys_ks, &record).await? {
+    for (key_id, context) in keys_named_for(deps.keys_ks, record).await? {
         if context.as_deref() != Some(record.context_id.as_str()) {
             info!(
                 channel, did = %did, key_id = %key_id,

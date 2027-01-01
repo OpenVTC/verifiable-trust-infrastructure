@@ -385,10 +385,7 @@ pub async fn run_vault_wipe(args: VaultWipeArgs) -> Result<(), Box<dyn std::erro
     }
 
     let target = to_delete.len();
-    for key in to_delete {
-        vault_ks.remove(key).await?;
-    }
-    cs.persist().await?;
+    wipe_rows(&cs, &vault_ks, to_delete, args.context.as_deref()).await?;
 
     eprintln!(
         "Wiped {} vault row(s){}.",
@@ -407,4 +404,68 @@ pub async fn run_vault_wipe(args: VaultWipeArgs) -> Result<(), Box<dyn std::erro
         "Restart the VTA daemon to make the empty (or trimmed) keyspace visible via vault/list/0.1."
     );
     Ok(())
+}
+
+/// Remove `rows` of the vault, which no one can read back: on record first, and
+/// not at all where the audit trail refuses the row.
+async fn wipe_rows(
+    cs: &CliStore,
+    vault_ks: &vti_common::store::KeyspaceHandle,
+    rows: Vec<Vec<u8>>,
+    context: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let detail = format!("rows={}", rows.len());
+    let sink = cs.audit_sink()?;
+    let removal = vta_audit::Removal {
+        sink: &sink,
+        action: "vault.wipe",
+        actor: crate::cli_store::BREAK_GLASS_ACTOR,
+        resource: "vault",
+        channel: crate::cli_store::BREAK_GLASS_CHANNEL,
+        context_id: context,
+        detail: Some(&detail),
+    };
+    removal.requested().await?;
+    let mut wiped = Ok(());
+    for key in rows {
+        wiped = vault_ks.remove(key).await;
+        if wiped.is_err() {
+            break;
+        }
+    }
+    removal.ended(wiped.is_ok()).await;
+    wiped?;
+    cs.persist().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unrecorded_wipe_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let rows = || vec![b"vault:one".to_vec(), b"vault:two".to_vec()];
+        let mut cs = CliStore::from_store(store, None).unwrap();
+        let vault_ks = cs.keyspace(crate::keyspaces::VAULT).unwrap();
+        for key in rows() {
+            vault_ks.insert_raw(key, b"{}".to_vec()).await.unwrap();
+        }
+        let recording = cs.audit_sink().unwrap();
+        let sink = vta_service::test_support::refusing_audit_sink();
+        cs.record_through(sink.clone());
+        wipe_rows(&cs, &vault_ks, rows(), None).await.unwrap_err();
+        assert_eq!(sink.refused(), ["vault.wipe requested"]);
+        assert_eq!(vault_ks.prefix_keys("vault:").await.unwrap().len(), 2);
+
+        cs.record_through(recording);
+        wipe_rows(&cs, &vault_ks, rows(), None).await.unwrap();
+        assert!(vault_ks.prefix_keys("vault:").await.unwrap().is_empty());
+    }
 }

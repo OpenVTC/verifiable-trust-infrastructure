@@ -1621,6 +1621,26 @@ async fn what_a_did_webs_listed_before_is_kept() {
     }
 }
 
+/// The end of a DID is on record first, or does not happen.
+#[tokio::test]
+async fn an_unrecorded_deletion_ends_nothing() {
+    let mut f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let c = created(&f, &host).await;
+    let published = host.publications();
+    let sink = crate::test_support::refusing_audit_sink();
+    f.audit = sink.clone();
+
+    let auth = admin_claims_for_context("acme");
+    delete_did_webs(&f.deps(), &auth, &c.did, None, &host, "test")
+        .await
+        .expect_err("not recorded");
+    assert_eq!(sink.refused(), ["did.delete.webs requested"]);
+    assert_eq!(host.publications(), published);
+    assert!(host.deleted.lock().unwrap().is_empty());
+    assert!(!record(&f, &c.did).await.deactivated);
+}
+
 #[tokio::test]
 async fn a_deletion_deactivates_removes_the_slot_and_keeps_the_record() {
     let f = Fixture::new().await;

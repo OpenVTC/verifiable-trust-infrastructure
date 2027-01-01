@@ -968,34 +968,30 @@ pub async fn retire_orphan_slot(
     }
     // The host was read; what it says is acted on for a caller who still may.
     crate::auth::standing::recheck(auth).await?;
-    client
-        .delete_did(&body.slot_id, domain.as_deref())
-        .await
-        .map_err(|e| {
-            AppError::Internal(format!(
-                "host refused to retire slot `{}`: {e}",
-                body.slot_id
-            ))
-        })?;
-
+    // The slot will not exist to be asked about afterwards, so the audit row is
+    // the only account of what happened — including why, when the operator said.
+    // It comes first: a slot is not removed unrecorded.
+    //
     // Transport literal rather than the const: `trust_tasks::webvh` is private
     // to the dispatcher, and an operation should not reach into it.
-    // The slot will not exist to be asked about afterwards, so this row is the
-    // only account of what happened — including why, when the operator said.
-    crate::audit::record_with_detail(
-        deps.audit,
-        "webvh.slot.retire_orphan",
-        &auth.did,
-        Some(&body.slot_id),
-        "success",
-        Some("trust-task"),
-        None,
-        body.reason.as_deref(),
-    )
-    .await
-    .unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "retire-orphan audit record failed");
-    });
+    let removal = crate::audit::Removal {
+        sink: deps.audit,
+        action: "webvh.slot.retire_orphan",
+        actor: &auth.did,
+        resource: &body.slot_id,
+        channel: "trust-task",
+        context_id: None,
+        detail: body.reason.as_deref(),
+    };
+    removal.requested().await?;
+    let removed = client.delete_did(&body.slot_id, domain.as_deref()).await;
+    removal.ended(removed.is_ok()).await;
+    removed.map_err(|e| {
+        AppError::Internal(format!(
+            "host refused to retire slot `{}`: {e}",
+            body.slot_id
+        ))
+    })?;
 
     info!(
         caller = %auth.did,

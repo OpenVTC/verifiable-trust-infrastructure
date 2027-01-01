@@ -1458,6 +1458,18 @@ pub(super) async fn handle_delete(
 
     // Forced hard delete (== purge): irreversible, zeroises the secret.
     if req.force {
+        if let Err(e) = removal_on_record(
+            state,
+            auth,
+            &doc,
+            "vault.delete",
+            &req.id,
+            Some(&existing.entry.context_id),
+        )
+        .await
+        {
+            return app_error_to_reject(&doc, e);
+        }
         if let Err(e) = delete_vault_entry(&state.vault_ks, &req.id).await {
             return app_error_to_reject(&doc, e);
         }
@@ -1579,6 +1591,30 @@ async fn handle_lifecycle_transition(
     success_response(&doc, lifecycle_response(&existing.entry))
 }
 
+/// Put a removal from the vault for good on record before it: the secret is not
+/// there to be asked about afterwards. How it ended is the row the dispatch spine
+/// writes (`DispatchAudit`).
+pub(super) async fn removal_on_record(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    action: &str,
+    id: &str,
+    context_id: Option<&str>,
+) -> Result<(), AppError> {
+    crate::audit::Removal {
+        sink: &state.audit_sink,
+        action,
+        actor: &auth.did,
+        resource: id,
+        channel: super::helpers::TRANSPORT_TRUST_TASK,
+        context_id,
+        detail: doc.payload.get("reason").and_then(Value::as_str),
+    }
+    .requested()
+    .await
+}
+
 /// Handler for `spec/vault/purge/0.1` — irreversibly hard-delete an entry
 /// (typically an already-`Deleted` tombstone, but valid on any entry),
 /// skipping the grace window. The secret bytes are zeroised on removal.
@@ -1607,6 +1643,18 @@ pub(super) async fn handle_purge(
         check_expected_version(&doc, "purge", existing.entry.version, req.expected_version)
     {
         return r;
+    }
+    if let Err(e) = removal_on_record(
+        state,
+        auth,
+        &doc,
+        "vault.purge",
+        &req.id,
+        Some(&existing.entry.context_id),
+    )
+    .await
+    {
+        return app_error_to_reject(&doc, e);
     }
     if let Err(e) = delete_vault_entry(&state.vault_ks, &req.id).await {
         return app_error_to_reject(&doc, e);

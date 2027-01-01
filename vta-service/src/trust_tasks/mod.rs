@@ -111,6 +111,8 @@ mod credentials;
 mod device;
 mod did_resolve;
 #[cfg(test)]
+mod removal_audit_tests;
+#[cfg(test)]
 mod vault_sign_audit_tests;
 pub use did_resolve::ResolveRateLimiter;
 mod did_templates;

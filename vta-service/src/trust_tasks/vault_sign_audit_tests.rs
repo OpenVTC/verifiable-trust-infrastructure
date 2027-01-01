@@ -22,7 +22,7 @@ use crate::server::AppState;
 use crate::test_support::{build_signing_test_app_state_with_sink, super_admin_claims};
 
 const CONTEXT: &str = "wallet";
-const ENTRY: &str = "persona-1";
+pub(super) const ENTRY: &str = "persona-1";
 const SIGN_TT: &str = "https://trusttasks.org/spec/vault/sign-trust-task/0.2";
 const KEYS_CREATE: &str = "https://trusttasks.org/spec/keys/create/0.1";
 
@@ -80,7 +80,7 @@ async fn dispatch(state: &AppState, uri: &str, payload: Value) -> (bool, Value) 
 }
 
 /// A persona entry whose principal is a `did:key` minted in [`CONTEXT`].
-async fn seed_entry(state: &AppState) -> String {
+pub(super) async fn seed_entry(state: &AppState) -> String {
     crate::contexts::create_context(&state.contexts_ks, CONTEXT, "Wallet personas")
         .await
         .expect("context");

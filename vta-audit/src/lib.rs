@@ -282,6 +282,59 @@ pub fn audit_unavailable(action: &str) -> AppError {
     ))
 }
 
+/// The audit rows of an act that cannot be undone: `requested` before it, which
+/// a sink that refuses withholds, then how it ended.
+///
+/// For a removal (a published log, a stored secret, a context): what it takes is
+/// not there to be asked about afterwards, so the row comes first, and nothing is
+/// removed unrecorded. The row says `requested`, not `success`, because nothing
+/// has happened yet; one with no row after it is an act that was cut short.
+///
+/// Not for an act that withdraws authority (a revocation, a wipe): refusing that
+/// because the trail is full protects nobody. See [`record_best_effort`].
+#[derive(Clone, Copy)]
+pub struct Removal<'a> {
+    pub sink: &'a SharedAuditSink,
+    pub action: &'a str,
+    pub actor: &'a str,
+    pub resource: &'a str,
+    pub channel: &'a str,
+    pub context_id: Option<&'a str>,
+    pub detail: Option<&'a str>,
+}
+
+impl Removal<'_> {
+    /// Record the act before it. On an error nothing may be removed.
+    pub async fn requested(&self) -> Result<(), AppError> {
+        record_with_detail_or_withhold(
+            self.sink,
+            self.action,
+            self.actor,
+            Some(self.resource),
+            "requested",
+            Some(self.channel),
+            self.context_id,
+            self.detail,
+        )
+        .await
+    }
+
+    /// Record how it ended. Best effort: the act is on record already.
+    pub async fn ended(&self, done: bool) {
+        record_with_detail_best_effort(
+            self.sink,
+            self.action,
+            self.actor,
+            Some(self.resource),
+            if done { "success" } else { "failure" },
+            Some(self.channel),
+            self.context_id,
+            self.detail,
+        )
+        .await;
+    }
+}
+
 /// How much operator-supplied `detail` an audit row keeps.
 ///
 /// Framework 0.5.0 requires every free-text member to carry a bound, on the
