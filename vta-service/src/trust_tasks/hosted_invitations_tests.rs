@@ -297,6 +297,7 @@ async fn vti_pev_012_revoking_withdraws_and_cancelling_withdraws_the_rest() {
     )
     .await);
     assert_eq!(out["invitation"]["status"], "revoked");
+    hi::settled(&f.state, &id).await;
     let e = event_of(&f, &id).await;
     let g = hi::invitation_for(&f.state.calendar_ks, &e, GRACE)
         .await
@@ -317,6 +318,7 @@ async fn vti_pev_012_revoking_withdraws_and_cancelling_withdraws_the_rest() {
         ),
     )
     .await);
+    hi::settled(&f.state, &id).await;
     let e = event_of(&f, &id).await;
     let a = hi::invitation_for(&f.state.calendar_ks, &e, ALAN)
         .await
@@ -676,4 +678,146 @@ async fn vti_pev_031_mine_lists_the_signers_registrations_at_this_host_alone() {
     )
     .await;
     assert_eq!(code(&out), "vta/events/invitee/mine/list:rangeInvalid");
+}
+
+// ─── telling the invitees ────────────────────────────────────────────────
+
+use super::super::told_invitees::{Answers, Invitees, in_time};
+
+/// The fixture, an event of it, and one contact the host can reach.
+async fn event_and_invitee() -> (Fixture, String, Invitees) {
+    let mut f = fixture().await;
+    let invitees = Invitees::known_to(&mut f.state, 1).await;
+    vta_persona::PersonaStore::new(f.state.persona_ks.clone(), f.state.persona_correlation_key)
+        .file_contact(
+            CTX,
+            &invitees.dids[0],
+            &f.host,
+            vta_persona::contact::ContactDocument {
+                publisher: Some(invitees.dids[0].clone()),
+                card_version: None,
+                claims: Vec::new(),
+            },
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let id = published(&f, json!({ "mode": "open" }), "visible").await;
+    (f, id, invitees)
+}
+
+/// Invite `who` without waiting for them; the invitation's identifier.
+async fn invited_in_time(f: &Fixture, id: &str, who: &str) -> String {
+    let out = ok(&in_time(invite(f, id, &[who])).await);
+    let id = out["invitations"][0]["invitationId"].as_str().unwrap();
+    id.to_string()
+}
+
+async fn revoke(f: &Fixture, id: &str, invitation: &str) {
+    let doc = task(
+        uris::TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1,
+        json!({ "eventId": id, "invitationId": invitation }),
+    );
+    ok(&in_time(handle_invitations_revoke(&f.state, &f.auth, doc)).await);
+}
+
+/// Inviting, revoking and inviting again are answered while the invitee has yet to answer the
+/// first notification; the withdrawal of that one is sent all the same.
+#[tokio::test]
+async fn an_invitation_revoked_and_made_again_while_it_is_being_sent_is_withdrawn() {
+    let (f, id, invitees) = event_and_invitee().await;
+    let who = invitees.dids[0].clone();
+    invitees.answer(Answers::NotYet);
+    let invitation = invited_in_time(&f, &id, &who).await;
+    invitees.told_of(1).await;
+    revoke(&f, &id, &invitation).await;
+    assert_eq!(invited_in_time(&f, &id, &who).await, invitation);
+
+    invitees.answer(Answers::Accepted);
+    invitees.told_of(3).await;
+    hi::settled(&f.state, &id).await;
+    let told = invitees.told();
+    let revisions: Vec<_> = told.iter().map(|t| (t.2, t.3.as_str())).collect();
+    assert_eq!(
+        revisions,
+        [(1, "available"), (2, "withdrawn"), (1, "available")]
+    );
+    assert_eq!(told[0].1, told[1].1, "the first is withdrawn");
+    assert_ne!(told[0].1, told[2].1, "a fresh one");
+    let e = event_of(&f, &id).await;
+    let held = hi::invitation_for(&f.state.calendar_ks, &e, &who).await;
+    let held = held.unwrap().unwrap();
+    assert_eq!((held.owed.len(), held.notice.sent_revision), (0, 1));
+}
+
+/// Revoked while the first notification is on its way: withdrawn once that is sent.
+#[tokio::test]
+async fn an_invitation_revoked_while_it_is_being_sent_is_withdrawn() {
+    let (f, id, invitees) = event_and_invitee().await;
+    invitees.answer(Answers::NotYet);
+    let invitation = invited_in_time(&f, &id, &invitees.dids[0]).await;
+    invitees.told_of(1).await;
+    revoke(&f, &id, &invitation).await;
+    invitees.answer(Answers::Accepted);
+    invitees.told_of(2).await;
+    hi::settled(&f.state, &id).await;
+    let told = invitees.revisions();
+    assert_eq!(told, [(1, "available".into()), (2, "withdrawn".into())]);
+}
+
+/// Publishing, changing and cancelling an event wait for no invitee.
+#[tokio::test]
+async fn an_event_is_changed_and_cancelled_while_an_invitee_does_not_answer() {
+    use crate::trust_tasks::hosted_events::{handle_cancel, handle_update};
+    let (f, id, invitees) = event_and_invitee().await;
+    invitees.answer(Answers::NotYet);
+    invited_in_time(&f, &id, &invitees.dids[0]).await;
+    invitees.told_of(1).await;
+    let moved = task(
+        uris::TASK_VTA_EVENTS_UPDATE_0_1,
+        json!({ "eventId": id, "when": {
+            "start": start_in(4), "timeZone": "Europe/London", "duration": "PT3H" } }),
+    );
+    ok(&in_time(handle_update(&f.state, &f.auth, moved)).await);
+    let cancel = task(uris::TASK_VTA_EVENTS_CANCEL_0_1, json!({ "eventId": id }));
+    ok(&in_time(handle_cancel(&f.state, &f.auth, cancel)).await);
+    invitees.answer(Answers::Accepted);
+    invitees.told_of(2).await;
+    hi::settled(&f.state, &id).await;
+    let told = invitees.told();
+    assert_eq!(told.last().unwrap().3, "withdrawn");
+    assert!(told.iter().all(|t| t.1 == told[0].1));
+}
+
+/// The withdrawals kept for an invitee who cannot be told are bounded: they are not invited
+/// again until one is sent, and nothing owed is dropped.
+#[tokio::test]
+async fn an_invitee_owed_too_many_withdrawals_is_not_invited_again() {
+    let (f, id, invitees) = event_and_invitee().await;
+    let who = invitees.dids[0].clone();
+    invitees.answer(Answers::Refused);
+    for _ in 0..=hi::MAX_OWED {
+        let invitation = invited_in_time(&f, &id, &who).await;
+        revoke(&f, &id, &invitation).await;
+        hi::settled(&f.state, &id).await;
+    }
+    let owed = async || {
+        let e = event_of(&f, &id).await;
+        let held = hi::invitation_for(&f.state.calendar_ks, &e, &who).await;
+        held.unwrap().unwrap().owed.len()
+    };
+    assert_eq!(owed().await, hi::MAX_OWED);
+    // One of several: nobody is invited.
+    let out = in_time(invite(&f, &id, &[GRACE, &who])).await;
+    assert!(!out.status.is_success(), "{:#}", body(&out));
+    assert_eq!(owed().await, hi::MAX_OWED);
+    let e = event_of(&f, &id).await;
+    let grace = hi::invitation_for(&f.state.calendar_ks, &e, GRACE).await;
+    assert!(grace.unwrap().is_none());
+
+    invitees.answer(Answers::Accepted);
+    hi::settled(&f.state, &id).await;
+    assert_eq!(owed().await, 0);
+    invited_in_time(&f, &id, &who).await;
 }

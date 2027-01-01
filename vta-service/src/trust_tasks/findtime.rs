@@ -85,13 +85,6 @@ async fn audit(state: &AppState, action: &str, actor: &str, ctx: &str, what: &st
     .await;
 }
 
-/// Send the request's notifications now; a failure is left for the sweeper's next pass.
-async fn settle_now(state: &AppState, ctx: &str, id: &str) {
-    if let Err(e) = ft::settle(state, ctx, id).await {
-        tracing::warn!(request = %id, error = %e, "a request's notifications were not settled; the sweeper retries");
-    }
-}
-
 /// The request `doc` names in a context the caller has standing in.
 async fn find(
     state: &AppState,
@@ -209,12 +202,7 @@ pub(super) async fn handle_create(
         )
         .await;
     }
-    settle_now(state, &ctx, &r.request_id).await;
-    let r = match ft::get(&state.calendar_ks, &ctx, &r.request_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => r,
-        Err(e) => return app_error_to_reject(&doc, e),
-    };
+    ft::settle_soon(state, &ctx, &r.request_id);
     respond::<t::Response>(&doc, json!({ "request": r.host_view() }))
 }
 
@@ -326,12 +314,7 @@ pub(super) async fn handle_close(
         },
     )
     .await;
-    settle_now(state, &r.context_id, &r.request_id).await;
-    let r = ft::get(&state.calendar_ks, &r.context_id, &r.request_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(r);
+    ft::settle_soon(state, &r.context_id, &r.request_id);
     respond::<t::Response>(&doc, json!({ "request": r.host_view() }))
 }
 
@@ -350,19 +333,13 @@ pub(super) async fn handle_delete(
             Ok(r) => r,
             Err(o) => return o,
         };
-        if let Err(e) = ft::remove(&state.calendar_ks, &r).await {
+        // Item 3: gone at once; the withdrawals it owes are kept with nothing else of it.
+        if let Err(e) = ft::delete(&state.calendar_ks, &r, crate::clock::now()).await {
             return app_error_to_reject(&doc, e);
         }
         r
     };
-    // A deleted request's open notifications are withdrawn: closed first, sent, then gone.
-    if r.open() {
-        let mut closing = r.clone();
-        ft::close(&mut closing, None, crate::clock::now());
-        let _ = ft::put(&state.calendar_ks, &closing).await;
-        settle_now(state, &r.context_id, &r.request_id).await;
-        let _ = ft::remove(&state.calendar_ks, &closing).await;
-    }
+    ft::settle_soon(state, &r.context_id, &r.request_id);
     audit(
         state,
         "findtime.delete",

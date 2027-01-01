@@ -156,22 +156,36 @@ async fn vti_ntf_086_a_collected_notification_is_held_and_answered_as_the_person
 
     // Held in the persona's context, as a deposit would be.
     let auth = admin_claims_for_context(CTX);
-    let page = crate::operations::notifications::list(
-        &state,
-        &auth,
-        CTX,
-        &Default::default(),
-        None,
-        None,
-        crate::clock::now(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(page.items.len(), 1);
+    let held = async || {
+        crate::operations::notifications::list(
+            &state,
+            &auth,
+            CTX,
+            &Default::default(),
+            None,
+            None,
+            crate::clock::now(),
+        )
+        .await
+        .unwrap()
+        .items
+        .len()
+    };
+    assert_eq!(held().await, 1);
 
     // A repeat is answered with the same receipt and holds nothing more.
     let again = answer(&state, &me, COMMUNITY, &doc).await;
     assert_eq!(again["payload"], reply["payload"]);
+    // So is the same revision in a document of its own.
+    let doc = signed(
+        uris::TASK_NOTIFICATIONS_NOTIFY_0_1,
+        COMMUNITY,
+        &me.identifier,
+        json!({ "notification": notification() }),
+    );
+    let again = answer(&state, &me, COMMUNITY, &doc).await;
+    assert_eq!(again["payload"], reply["payload"]);
+    assert_eq!(held().await, 1);
 }
 
 #[tokio::test]

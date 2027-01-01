@@ -2342,6 +2342,8 @@ pub async fn remind_once(state: &AppState, now: SystemTime) -> Result<usize, App
 /// A store failure.
 pub async fn purge_context(ks: &KeyspaceHandle, context: &str) -> Result<usize, AppError> {
     let _g = WRITE_LOCK.lock().await;
+    // Nothing is written back to a request that is being settled.
+    let _requests = super::findtime::lock().await;
     let mut removed = 0;
     let mut keys: Vec<Vec<u8>> = vec![set_key(context).into_bytes()];
     for prefix in [

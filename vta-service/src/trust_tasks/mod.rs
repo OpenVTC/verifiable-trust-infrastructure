@@ -235,6 +235,8 @@ pub(crate) mod hosting_account;
 mod invited_events;
 pub(crate) mod notifications;
 pub(crate) mod step_up;
+#[cfg(test)]
+mod told_invitees;
 pub(crate) use step_up::wake_devices_in_context;
 // The pre-dispatch gate's decision for a request the VTA makes itself on
 // another's authority (`key_roles_auto_retire`, #3275 review M1).
