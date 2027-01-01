@@ -282,9 +282,7 @@ pub(super) async fn release_key_secret(
         }
         KeyOrigin::Imported => {
             // Decrypt from imported_secrets keyspace
-            let seed = load_seed_bytes(keys_ks, &**seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
+            let seed = imported_key_seed(keys_ks, &**seed_store).await?;
             let mut secret_bytes =
                 vta_keys::stored_secret::load_imported(imported_ks, keys_ks, &seed, &record)
                     .await?;
@@ -549,9 +547,7 @@ pub async fn get_key_secret_internal(
             )));
         }
         KeyOrigin::Imported => {
-            let seed = load_seed_bytes(keys_ks, seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
+            let seed = imported_key_seed(keys_ks, seed_store).await?;
             let mut secret_bytes =
                 vta_keys::stored_secret::load_imported(imported_ks, keys_ks, &seed, &record)
                     .await?;

@@ -229,9 +229,7 @@ pub(super) async fn sign_payload_bytes(
         }
         KeyOrigin::Imported => {
             // Decrypt imported secret and sign
-            let seed = load_seed_bytes(keys_ks, &**seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
+            let seed = imported_key_seed(keys_ks, &**seed_store).await?;
             let mut secret_bytes =
                 vta_keys::stored_secret::load_imported(imported_ks, keys_ks, &seed, &record)
                     .await?;

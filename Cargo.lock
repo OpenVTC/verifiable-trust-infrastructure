@@ -155,9 +155,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.9.2"
+version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcdc474937c2cd17e1c67cfdfb6d81c8d31532bef05f06a96a385834d7ccfbe0"
+checksum = "16dcbe3a4a0e1af42bb92db15cc8d8ba8f2a71a51ed2ac2e513bbd106c099756"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -206,9 +206,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d107edbe0ceda41910f90abbd44d1aaa7f05c7e6d36537cb26c8670bd2bfa73e"
+checksum = "3a179168015f2faca6a753e72a23642e9a9fae62cd696be4e127ad36f1787dcf"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -223,9 +223,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b019414f15e3bcc9c5eb598ef2eb55bed7683a8663bb37f461e2d16c3e8c5b6"
+checksum = "b67d43ab1293d0769ecee669a220ec802c909acf9583903a611dc0af70452073"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -310,10 +310,11 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.0"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "508445ae5a01caf7b056abd40db7557b770b4277bb02ab82e443218e767775ba"
+checksum = "6eff859f899f63083b57a1a9bbcdce3b067acfe4a64b205a286f2d215a2df458"
 dependencies = [
+ "base64 0.23.1",
  "bs58",
  "serde",
  "thiserror 2.0.21",
@@ -439,9 +440,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-delivery"
-version = "0.3.4"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c01a47ca317831524db93a00127edca550e124a7479accdbca5c93c2bf30929"
+checksum = "0f8c25893b71018d8b09757d2c232c0f1fdaed4c1a12297ad4764df805352f6f"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -657,9 +658,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.51.0"
+version = "0.51.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58637d2756c3b55a089f375166e41d514e8112ccd04a151e4be4383e3cd5341a"
+checksum = "5c364f54a02efe2e982523c55dd299ef2ad1b40353652a15d4026f34dbd55326"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -940,9 +941,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41627bd410f26e6d72071af32f484aa41146fd107ecf95b5b733a5ccfe83bd7b"
+checksum = "978f262fe391174bceb599cbf8ae701110a68c0941cdbae29d485b752d68a6c4"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -3602,7 +3603,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -7947,7 +7948,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "aes-kw",
  "argon2 0.5.3",
- "base64 0.21.7",
+ "base64 0.22.1",
  "bitfields",
  "block-padding 0.3.3",
  "blowfish",
@@ -9676,7 +9677,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43fb82d550b07e6f929a58d7d0935182602f48ddead875f5ee313c41c8f07fe"
 dependencies = [
  "annotate-snippets",
- "base64 0.21.7",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -10459,7 +10460,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -12091,6 +12092,7 @@ dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-did-resolver-traits",
+ "affinidi-encoding",
  "affinidi-messaging-core",
  "affinidi-messaging-delivery",
  "affinidi-messaging-didcomm",

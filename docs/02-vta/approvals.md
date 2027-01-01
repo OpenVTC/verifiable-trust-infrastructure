@@ -47,15 +47,85 @@ pnm approvals require https://trusttasks.org/spec/vta/webvh/dids/update/1.0 \
     --consent --set webvh-approvers --min 2 --exclude-requester
 ```
 
-A rule naming a version holds every version served that `extends` it through
-the same handler: `vta/webvh/dids/update/1.1` is decided as itself **and** as
-`update/1.0`, the stricter answer winning (`policy_gate::GATED_AS`). So the
-1.0 rule above also holds a 1.1 request, and a rule naming 1.1 alone still
-holds 1.1.
+### A rule holds every version of its task
+
+A rule names one version, and holds them all: the rule above holds
+`update/1.0`, `1.1` and every other, served today, withdrawn, or added by a later
+release. It is the same operation whichever version a caller names.
+
+The exceptions are `policy/upsert` and `policy/delete`: a rule for one of them
+holds the version it names and no other, so that nothing written for another
+version can come between you and the policies.
+
+Where several rules hold one task, the strictest applies: consent over
+re-authentication, and of two consent rules the one whose approvals would meet
+the other as well. That is the one asking for at least as many approvals from the
+same set or from a set inside the other's; the requester is excluded if either
+rule says so. Two rules neither of which covers the other (two sets that merely
+overlap, or the smaller set asking for fewer approvals) cannot both be met by one
+approval, so **the task is refused**. The refusal names both. `pnm approvals`
+refuses a change that would bring such a pair about, and the VTA logs a `WARN`
+naming each one when it starts. Remove one of the two, or give both the same set.
+
+Where one rule asks for re-authentication and another for consent, an approval by
+somebody else stands in for the re-authentication. The caller's own approval does
+not: it is not counted, or, where too few others are in the set, the caller has to
+approve **and** re-authenticate.
+
+You cannot write approval rules that differ by version. To treat versions
+differently, use a [hand-authored policy](#hand-authored-policy).
 
 Rules can be scoped to contexts with `--context a,b`. An unscoped rule applies
 everywhere; a scoped rule wins over an unscoped one for the same task in the
 contexts it names.
+
+### A rule holds the same act under another name
+
+Some tasks do what another task is named for. A rule for one of the names holds
+the act under the others too:
+
+| Tasks | When |
+|---|---|
+| `acl/grant` is also asked as `acl/update` | the entry exists already |
+| `acl/update` is also asked as `acl/grant` | the change adds rights |
+| `acl/change-role` is also asked as `acl/grant` and `acl/update` | the new role has more rights |
+| `vault/delete` is also asked as `vault/purge` | `force` is set |
+| `vault/purge` is also asked as `vault/delete` | always |
+| `vault/credentials/delete` and `vault/credentials/purge` | as for the vault |
+| `vta/contexts/update` is also asked as `vta/contexts/update-did` | it states a `did` |
+| `vta/contexts/update-did` is also asked as `vta/contexts/update` | always |
+| `vta/app-state/put` and `vta/app-state/put-many` | always |
+
+A change adds rights when the entry may do anything afterwards that it may not do
+now: more contexts, keys, capabilities, purposes or approve authority, a later
+expiry, or less step-up. If the entry changes between the decision and the
+write, so that the update would now add rights, it is refused; send it again.
+
+An `allow` for one of the names loosens nothing under the other. No rule for
+another task holds `policy/upsert` or `policy/delete`, so whoever may change the
+rules can always take one back.
+
+The strictest of the rules applies, as for versions, and the approval stays bound
+to the request that was sent. `explain` lists the rules that hold a task only in
+some cases, with the case.
+
+A task that does another one's work **on the way to its own** is not held by the
+rule for that other task: `device/wipe` also disables the device, enrolling a
+passkey changes a DID document, and the import of a backup
+(`vta/backup/finalize-import`) puts its access entries in the place of the
+present ones. The VTA logs a `WARN` at start, and `explain` says so. Write a rule
+for that task too if you need it.
+
+### REST routes
+
+A few routes stay REST because a browser drives them: enrolling, listing and
+removing the passkeys of a DID (`/did/verification-methods/passkey…`). Each does
+what a task does (`vta/passkey-vms/*`), and the rules for that task hold it, with
+the same refusal: `403` with `auth:step_up_required` or `auth:consent_required`
+and the same details. Once approved, repeat the same request. An approval is for
+exactly what was sent, so a rule on `enroll-submit` needs the same answer of the
+authenticator sent again while its ceremony is open; a rule on
+`enroll-challenge` asks before the ceremony starts and is easier to live with.
 
 ## Reading it back
 
@@ -75,6 +145,12 @@ https://trusttasks.org/spec/vta/webvh/dids/update/1.0
   requires: consent — 2 approval(s) from set `webvh-approvers`, requester excluded
   approvers: 1 member(s) — fewer than the 2 required, so this task can never run
 ```
+
+When a rule for another version, or for another name of the same act, is what
+holds the task, `explain` lists that rule too. It also names each hand-authored
+policy that names the task in this version: where such a policy decides a request,
+it is taken at its word, and nothing below it is asked. A VTA from before this behaviour may hold only the version a rule names;
+`pnm approvals` cannot tell which one it is talking to.
 
 On a VTA that has never had an approval rule there is no `approvals` policy row,
 and both commands print an empty model — that is the shipping default, not an
@@ -97,15 +173,17 @@ A rule that could never be satisfied is refused at the point you create it:
 - `--set` / `--min` / `--exclude-requester` on a `--reauth` rule (there is no
   third party to configure)
 - two rules for the same task type whose context scopes overlap
-- a task type naming a version this VTA no longer serves — a rule matches the
-  exact versioned Type URI, so it would never fire; the refusal names the
-  version that replaced it
+- a task type naming a version this VTA is known to have withdrawn — the rule
+  would hold the task all the same, but `pnm approvals list` would name a version
+  there no longer is; the refusal names the one that replaced it
+- a rule, or a change to an approver set, that leaves two rules for one task
+  which no one approval can satisfy
 
-A rule written before an upgrade retired its task's version is moved to the
-successor when the VTA boots (and logged), so the gate keeps firing: rules for
-`policy/upsert/0.2`, for instance, become rules for `policy/upsert/0.3`. If both
-versions already had rules the move cannot be made; the VTA logs it as a
-security alert and the rules must be edited by hand.
+A rule written before an upgrade withdrew its version goes on holding the task.
+Where the VTA knows the successor it moves the rule there at boot and logs it, so
+rules for `policy/upsert/0.2`, for instance, become rules for
+`policy/upsert/0.3`. If both versions already had rules it leaves them as they
+are, and both apply (for `policy/upsert`, only the one for the version served).
 
 This is deliberate. The failure that motivated this design was a step-up floor
 in `delegated` mode with no approver registered anywhere — perfectly acceptable
@@ -189,6 +267,52 @@ priority order. They do not overlap: `pnm approvals` owns one reserved row
 refuses to create a second row claiming to carry approval rules. That way the
 rules `pnm approvals list` shows are always the rules that actually decide.
 
+### Hand-authored policies and versions
+
+A policy that compares `input.request.typeUri` with one version holds the others
+too, in one direction only: what it says of a version it names can make another
+version stricter, never laxer.
+
+- A **refusal** or a requirement for `acl/grant/0.3` also holds `acl/grant/0.4`,
+  also when the same policy allows everything it does not name. To block one
+  version and leave another open, name both:
+
+  ```rego
+  decision := {"decision": "deny"} if {
+  	input.request.typeUri == "https://trusttasks.org/spec/acl/grant/0.3"
+  }
+
+  decision := {"decision": "allow"} if {
+  	input.request.typeUri == "https://trusttasks.org/spec/acl/grant/0.4"
+  }
+  ```
+
+  A policy that decides the requested version *by name* is taken at its word, over
+  the policies below it as well, and over the approval rules if its priority is above
+  200. A policy names a version for this purpose wherever it compares with it, also
+  in a branch for another context or payload; in a sentence, such as an
+  explanation, it does not. The refusal a caller sees, and a `WARN` when the
+  VTA starts, name the policy, the version it was written for and the versions it
+  now holds.
+- An approval rule for one version does not hide what a policy with a lower
+  priority asks of another: both apply, unless that policy names the requested
+  version too.
+- An **`allow`** for one version covers that version alone.
+- A policy that **cannot be evaluated** for a version it names, for example
+  because two of its rules contradict each other, leaves open what that version
+  requires. Every version of that one task is then refused, and the refusal says
+  which policy to correct. Other tasks are not affected.
+
+A version counts as named when it is written out in a string of the policy
+together with its task: as a whole Type URI, or as the end of one from a whole
+segment on (`endswith(…, "/acl/grant/0.3")`, `"/acl/grant/0\\.3$"`). Not seen, so
+that the policy speaks for that version alone:
+
+- a version without a task before it: `endswith(…, "/0.3")`, `acl/*/0.3`. Such a
+  policy applies to every task at that version and to no other version;
+- a version a pattern describes (`0\\.[34]`), one put together during evaluation
+  (`sprintf`, `concat`), a comparison of numbers, and anything in a comment.
+
 ## If you lock yourself out
 
 Approval rules apply to policy management too, which is a feature: a `consent`
@@ -208,7 +332,8 @@ the machine, which is the point.
 # an empty rule list does not mean nothing is gating you)
 vta approvals list
 
-# Drop the one rule that wedged you, keeping every other control.
+# Drop the one rule that wedged you, keeping every other control. A rule for
+# another version holds the task too: the command says so if there is one.
 vta approvals remove https://trusttasks.org/spec/policy/upsert/0.3
 
 # Or, when no single rule is identifiable: delete the whole row.

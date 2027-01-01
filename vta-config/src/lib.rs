@@ -388,7 +388,9 @@ pub struct AppConfig {
     pub secrets: SecretsConfig,
     /// Verifier DIDs the holder **auto-consents** to when answering a
     /// `credential-exchange/query` (`present_or_defer`'s `ConsentPolicy`). Any
-    /// verifier not listed **defers** to an out-of-band approval. Default empty
+    /// verifier not listed **defers** to an out-of-band approval, and so does a
+    /// listed one where only a credential that nobody accepted would answer
+    /// (one that an issuer sent and no client deposited). Default empty
     /// (defer everything) — a safe default; operators trust specific verifiers.
     #[serde(default)]
     pub trusted_presentation_verifiers: Vec<String>,

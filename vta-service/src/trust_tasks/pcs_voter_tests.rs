@@ -20,6 +20,28 @@ use vti_voting::{
 const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
 const B58: &str = "z3ZeMb8yW1fRq2Rr5b6tHn7Kx9Lp2Vd";
 
+/// A handler that asks about its caller, run for the task's sender as a dispatch
+/// runs it.
+macro_rules! dispatched {
+    ($($handler:ident),+ $(,)?) => {$(
+        async fn $handler(
+            state: &AppState,
+            auth: &AuthClaims,
+            doc: TrustTask<Value>,
+        ) -> TrustTaskOutcome {
+            use crate::auth::standing::{ClaimsSource, with_dispatch};
+            let handled = super::$handler(state, auth, doc);
+            with_dispatch(state, ClaimsSource::Sender, auth, Vec::new(), handled).await
+        }
+    )+};
+}
+
+dispatched!(
+    handle_voter_register,
+    handle_voter_accept,
+    handle_voter_receipts_list,
+);
+
 fn claims(did: &str, role: Role, ctx: &str) -> AuthClaims {
     AuthClaims {
         did: did.to_string(),
@@ -272,6 +294,11 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
         kept["receipts"],
         json!([receipt]),
         "kept whole, exactly as received"
+    );
+    assert_eq!(
+        kept["ext"]["org.openvtc.elections"]["manifestDigest"],
+        digest_multibase(&digest),
+        "the election the ticket was taken for"
     );
     assert_eq!(
         code(&handle_voter_receipts_list(&state, &auth, list_doc("agm-2099")).await),
@@ -1038,3 +1065,6 @@ async fn vti_vot_016_a_read_presents_only_a_credential_memberof_issued() {
     assert_eq!(vp["verifiableCredential"][0]["issuer"], party);
     assert_eq!(d["payload"]["electionId"], "party-2027");
 }
+
+#[path = "pcs_voter_look_up_tests.rs"]
+mod look_up;

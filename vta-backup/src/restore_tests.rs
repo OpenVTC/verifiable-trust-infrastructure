@@ -1180,8 +1180,11 @@ async fn a_v1_backup_restores_with_its_fidelity() {
 
     let keys = after.keyspace(vta_keyspaces::KEYS).unwrap();
     assert_eq!(
-        vta_keys::paths::allocate_path(&keys, base).await.unwrap(),
-        format!("{base}/2'"),
+        keys.get_raw(format!("path_counter:{base}"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(2u32.to_le_bytes().as_slice()),
         "the recomputed counter must skip both in-use indices"
     );
     let restored: AclEntry = after
@@ -1360,4 +1363,355 @@ async fn replacing_an_identity_detaches_hosted_webs_dids() {
         Some(WEBS_DID.as_bytes())
     );
     assert_eq!(config.vta_did.as_deref(), Some(WEBS_DID));
+}
+
+// ─── Keys made after a restore ───────────────────────────────────────────────
+
+const CTX_BASE: &str = "m/26'/2'/0'";
+
+struct Handles {
+    keys: KeyspaceHandle,
+    contexts: KeyspaceHandle,
+}
+
+fn handles(target: &BackupTarget<'_>) -> Handles {
+    Handles {
+        keys: target.keyspace(vta_keyspaces::KEYS).unwrap(),
+        contexts: target.keyspace(vta_keyspaces::CONTEXTS).unwrap(),
+    }
+}
+
+impl Handles {
+    async fn new_key(&self) -> String {
+        vta_keys::paths::allocate_path(&self.keys, CTX_BASE)
+            .await
+            .unwrap()
+    }
+
+    /// A child of the context `acme`, whose base is [`CTX_BASE`].
+    async fn new_child(&self) -> String {
+        vta_support::contexts::allocate_context_index(&self.contexts, CTX_BASE, "ctx_counter:acme")
+            .await
+            .unwrap()
+            .1
+    }
+
+    async fn new_context(&self) -> String {
+        let base = vta_support::contexts::CONTEXT_KEY_BASE;
+        vta_support::contexts::allocate_context_index(&self.contexts, base, "ctx_counter")
+            .await
+            .unwrap()
+            .1
+    }
+
+    async fn branch(&self) -> Option<u32> {
+        use vti_common::store::branch::{CONTEXT_BRANCH_ROW, KEY_BRANCH_ROW, in_force};
+        let keys = in_force(&self.keys, KEY_BRANCH_ROW).await.unwrap();
+        let contexts = in_force(&self.contexts, CONTEXT_BRANCH_ROW).await.unwrap();
+        assert_eq!(keys, contexts, "keys and contexts are in the same branch");
+        keys
+    }
+
+    async fn count(&self, row: &str) -> u32 {
+        let ks = if row.starts_with("ctx") {
+            &self.contexts
+        } else {
+            &self.keys
+        };
+        vti_common::store::counter::peek_u32(ks, row).await.unwrap()
+    }
+}
+
+/// The same backup restored over the VTA that went on, and on two fresh
+/// machines: no path is handed out twice, by any of them.
+#[tokio::test]
+async fn a_restore_never_hands_out_a_path_again() {
+    let source = open_test_store().await;
+    let config = test_app_config(source.data_dir.clone());
+    let live = target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED);
+    handles(&live).new_key().await;
+    handles(&live).new_child().await;
+    let backup = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+    let mut keys = Vec::new();
+    let mut children = Vec::new();
+    let mut contexts = Vec::new();
+    for _ in 0..3 {
+        keys.push(handles(&live).new_key().await);
+        children.push(handles(&live).new_child().await);
+        contexts.push(handles(&live).new_context().await);
+    }
+    let mut branches = std::collections::BTreeSet::new();
+    let (first, second) = (open_test_store().await, open_test_store().await);
+    for store in [&source, &first, &second] {
+        let (after, _, _) = restore_into(
+            store,
+            BackupEnvironment::Plain,
+            clone_payload(&backup),
+            None,
+            false,
+        )
+        .await;
+        let after = handles(&after);
+        branches.insert(after.branch().await.expect("a restore draws a branch"));
+        for _ in 0..3 {
+            keys.push(after.new_key().await);
+            children.push(after.new_child().await);
+            contexts.push(after.new_context().await);
+        }
+    }
+    assert_eq!(branches.len(), 3, "each restore has its own: {branches:?}");
+    for paths in [&keys, &children, &contexts] {
+        let distinct: std::collections::BTreeSet<_> = paths.iter().collect();
+        assert_eq!(distinct.len(), paths.len(), "{paths:?}");
+    }
+}
+
+/// The counters come back at the highest value known: the backup's, this
+/// VTA's own, or what a kept key's path shows.
+#[tokio::test]
+async fn a_restore_never_puts_a_counter_back() {
+    let source = open_test_store().await;
+    let config = test_app_config(source.data_dir.clone());
+    let row = |n: u8| format!("path_counter:m/26'/2'/{n}'");
+    let set = |ks: KeyspaceHandle, row: String, n: u32| async move {
+        ks.insert_raw(row, n.to_le_bytes().to_vec()).await.unwrap()
+    };
+    let of_backup = handles(&target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED));
+    set(of_backup.keys.clone(), row(0), 9).await;
+    set(of_backup.keys.clone(), row(1), 2).await;
+    set(of_backup.contexts.clone(), "ctx_counter".into(), 3).await;
+    set(of_backup.contexts.clone(), "ctx_counter:acme".into(), 6).await;
+    let backup = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+    let target = open_test_store().await;
+    let own = handles(&target_for(&target, BackupEnvironment::Plain, &TARGET_SEED));
+    set(own.keys.clone(), row(0), 4).await;
+    set(own.keys.clone(), row(1), 7).await;
+    set(own.contexts.clone(), "ctx_counter".into(), 8).await;
+    set(own.contexts.clone(), "ctx_counter:acme".into(), 1).await;
+    // Of a deleted key whose counter is lost, and of one at a path that was
+    // chosen by hand, far above every counter.
+    let tie = |id: &str, path: &str| serde_json::json!({ "keyId": id, "publicKey": "z6Mk", "derivationPath": path });
+    for (id, path) in [
+        ("a", "m/26'/2'/2'/11'"),
+        ("b", "m/26'/2'/2'/900000'"),
+        ("c", "m/26'/2'/2'/2000000000'"),
+    ] {
+        own.keys
+            .insert(format!("ties:key:{id}"), &tie(id, path))
+            .await
+            .unwrap();
+    }
+
+    let (after, _, _) = restore_into(&target, BackupEnvironment::Plain, backup, None, false).await;
+    let after = handles(&after);
+    assert_eq!(after.count(&row(0)).await, 9, "the backup's");
+    assert_eq!(after.count(&row(1)).await, 7, "this VTA's");
+    assert_eq!(after.count(&row(2)).await, 12, "a kept key's");
+    assert_eq!(after.count("ctx_counter").await, 8);
+    assert_eq!(after.count("ctx_counter:acme").await, 6);
+}
+
+/// A row that cannot be read stops neither the import nor, once the store is
+/// emptied, the restore: not one of this VTA's own, nor one of the backup.
+#[tokio::test]
+async fn a_restore_passes_over_counters_that_cannot_be_read() {
+    let source = open_test_store().await;
+    let config = test_app_config(source.data_dir.clone());
+    let live = handles(&target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED));
+    live.new_key().await;
+    let bad = |ks: &KeyspaceHandle, row: &'static str| {
+        let ks = ks.clone();
+        async move { ks.insert_raw(row, vec![1, 2, 3]).await.unwrap() }
+    };
+    bad(&live.keys, "path_counter:m/26'/2'/7'").await;
+    bad(&live.keys, "ties:key:broken").await;
+    bad(&live.contexts, "ctx_counter:lost").await;
+    // One name, as its digest is one: the VTA's own can be read.
+    bad(&live.keys, "ties:key:both").await;
+    let backup = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+    let target = open_test_store().await;
+    let own = handles(&target_for(&target, BackupEnvironment::Plain, &TARGET_SEED));
+    own.new_key().await;
+    own.new_key().await;
+    bad(&own.keys, "path_counter:m/26'/2'/8'").await;
+    bad(&own.contexts, "ctx_counter").await;
+    bad(&own.keys, "ties:key:own").await;
+    let tie = serde_json::json!({ "keyId": "k", "publicKey": "z6Mk" });
+    own.keys.insert("ties:key:both", &tie).await.unwrap();
+
+    // The person who restores is told, in the preview and in the answer.
+    let before = target_for(&target, BackupEnvironment::Plain, &TARGET_SEED);
+    let rows = crate::ops::damaged_rows(&before, &backup).await.unwrap();
+    let of_backup = crate::ops::damaged_rows_of_backup(&backup);
+    let note = crate::ops::damage_note(&rows);
+    for row in [
+        "path_counter:m/26'/2'/7'",
+        "ctx_counter:lost",
+        "ties:key:broken",
+        "ties:key:both",
+    ] {
+        let named = format!("`{}` of the backup", row.escape_debug());
+        assert!(of_backup.contains(&named), "{of_backup:?}");
+        assert!(note.contains(&named), "{note}");
+    }
+    for row in ["path_counter:m/26'/2'/8'", "ctx_counter", "ties:key:own"] {
+        let named = format!("`{}` of this VTA", row.escape_debug());
+        assert!(note.contains(&named), "{note}");
+    }
+    assert!(note.contains("refuses to release any private key"));
+    assert_eq!(crate::ops::damage_note(&[]), "");
+    // The answer itself, from a VTA of its own.
+    let fresh = open_test_store().await;
+    let config = tokio::sync::RwLock::new(test_app_config(fresh.data_dir.clone()));
+    let answer = stage_import(
+        clone_payload(&backup),
+        StageRequest {
+            target: &target_for(&fresh, BackupEnvironment::Plain, &TARGET_SEED),
+            config: &config,
+            committer: &SeedStoreCommitter {
+                seed_store: &MemSeedStore::new(&TARGET_SEED),
+            },
+            auth: &super_admin_claims(),
+            replace_identity: false,
+        },
+    )
+    .await
+    .unwrap();
+    let told = crate::ops::damage_note(&crate::ops::some_of_each(of_backup));
+    assert!(answer.message.unwrap().ends_with(&told));
+    // Many of one kind hide neither the other nor their number.
+    let mut many = vec!["`path_counter:x` of the backup".to_string(); 30];
+    many.push("`ties:key:x` of the backup".into());
+    let some = crate::ops::some_of_each(many);
+    assert_eq!(some.len(), 12, "{some:?}");
+    assert_eq!(some[11], "20 more");
+    assert!(crate::ops::damage_note(&some).contains("refuses to release any private key"));
+
+    let (after, _, applied) =
+        restore_into(&target, BackupEnvironment::Plain, backup, None, false).await;
+    let kept = restore::damaged_rows(&after, &applied.provenance).await;
+    assert_eq!(kept.unwrap(), rows, "for the audit row");
+    let after = handles(&after);
+    // Kept, so that whoever asks whose a key was is still refused.
+    for (row, readable) in [("broken", false), ("own", false), ("both", true)] {
+        let value = after.keys.get_raw(format!("ties:key:{row}")).await.unwrap();
+        let value = value.expect("no row is dropped");
+        let read = serde_json::from_slice::<vta_support::ties::KeyTie>(&value);
+        assert_eq!(read.is_ok(), readable, "{row}");
+    }
+    assert!(vta_support::ties::all_keys(&after.keys).await.is_err());
+    let branch = after.branch().await.expect("a branch is in force");
+    assert_eq!(after.count(&format!("path_counter:{CTX_BASE}")).await, 2);
+    // Written anew, so that nothing trips over them later.
+    assert_eq!(after.count("path_counter:m/26'/2'/7'").await, 0);
+    // Every plain index counts as a child's.
+    let all = vti_common::store::branch::FIRST;
+    assert_eq!(after.count("ctx_counter:lost").await, all);
+    assert_eq!(after.count("ctx_counter").await, all);
+    assert_eq!(after.new_key().await, format!("{CTX_BASE}/{branch}'/0'"));
+}
+
+/// A restore that stops after the wipe, or before the branch is written, is
+/// applied again at the next start and ends the same way as one that did not
+/// stop: a branch in force, no counter put back.
+#[tokio::test]
+async fn a_restore_cut_off_is_finished_by_the_next_start() {
+    for stops in [crate::fault::At::Wiped, crate::fault::At::StateWritten] {
+        for env in [BackupEnvironment::Plain, BackupEnvironment::Hardened] {
+            let source = open_test_store().await;
+            let config = test_app_config(source.data_dir.clone());
+            let live = target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED);
+            handles(&live).new_key().await;
+            let backup = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+            let target = open_test_store().await;
+            let before = target_for(&target, env, &TARGET_SEED);
+            for _ in 0..4 {
+                handles(&before).new_key().await;
+                handles(&before).new_child().await;
+            }
+            let seed_store = MemSeedStore::new(&TARGET_SEED);
+            let config_lock = tokio::sync::RwLock::new(test_app_config(target.data_dir.clone()));
+            stage_import(
+                backup,
+                StageRequest {
+                    target: &before,
+                    config: &config_lock,
+                    committer: &SeedStoreCommitter {
+                        seed_store: &seed_store,
+                    },
+                    auth: &super_admin_claims(),
+                    replace_identity: false,
+                },
+            )
+            .await
+            .unwrap();
+            let seed = seed_store.current();
+            let after = target_for(&target, env, &seed);
+            let mut config = config_lock.into_inner();
+            let ready = || async {
+                match restore::load_pending(&after, &seed).await.unwrap() {
+                    PendingRestore::Ready(ready) => ready,
+                    _ => panic!("{stops:?}/{env:?}: the restore must still be pending"),
+                }
+            };
+            let first = ready().await;
+            let cut = crate::fault::FAILS
+                .scope(stops, first.apply(&after, &mut config))
+                .await;
+            assert!(cut.is_err(), "{stops:?}/{env:?}");
+
+            let second = ready().await;
+            second.apply(&after, &mut config).await.unwrap();
+            second.finish(&after).await.unwrap();
+            let h = handles(&after);
+            let branch = h.branch().await.expect("a branch is in force");
+            assert_eq!(h.count(&format!("path_counter:{CTX_BASE}")).await, 4);
+            assert_eq!(h.count("ctx_counter:acme").await, 4);
+            assert_eq!(h.new_key().await, format!("{CTX_BASE}/{branch}'/0'"));
+        }
+    }
+}
+
+/// Two restores in a row: each draws its own branch, and the counters of the
+/// first stay known, for a search.
+#[tokio::test]
+async fn a_second_restore_keeps_what_the_first_branch_counted() {
+    let store = open_test_store().await;
+    let config = test_app_config(store.data_dir.clone());
+    let live = target_for(&store, BackupEnvironment::Plain, &SOURCE_SEED);
+    handles(&live).new_key().await;
+    let backup = export_from(&store, BackupEnvironment::Plain, &config).await;
+
+    let mut seen = Vec::new();
+    for turn in 0..2 {
+        let (after, _, _) = restore_into(
+            &store,
+            BackupEnvironment::Plain,
+            clone_payload(&backup),
+            None,
+            false,
+        )
+        .await;
+        let h = handles(&after);
+        for _ in 0..=turn {
+            h.new_key().await;
+            h.new_child().await;
+        }
+        seen.push(h.branch().await.unwrap());
+    }
+    assert_ne!(seen[0], seen[1]);
+    let h = handles(&live);
+    let bases = vta_keys::paths::counted_bases(&h.keys, CTX_BASE)
+        .await
+        .unwrap();
+    let next = |branch| bases.iter().find(|b| b.branch == branch).map(|b| b.next);
+    assert_eq!(next(None), Some(1));
+    assert_eq!(next(Some(seen[0])), Some(1));
+    assert_eq!(next(Some(seen[1])), Some(2));
+    assert_eq!(h.count(&format!("ctx_counter:acme~{}", seen[0])).await, 1);
+    assert_eq!(h.count(&format!("ctx_counter:acme~{}", seen[1])).await, 2);
 }

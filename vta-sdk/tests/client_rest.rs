@@ -698,20 +698,19 @@ async fn list_seeds_returns_active() {
 }
 
 #[tokio::test]
-async fn rotate_seed_with_mnemonic() {
+async fn rotate_seed_is_refused_and_sends_nothing() {
+    use vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED;
     let server = MockServer::start().await;
-    let _g = mount_json(
-        &server,
-        "POST",
-        "/keys/seeds/rotate",
-        200,
-        json!({"previousSeedId": 1, "newSeedId": 2}),
-    )
-    .await;
     let c = client(&server).await;
-    let r = c.rotate_seed(Some("word ".repeat(24))).await.unwrap();
-    assert_eq!(r.previous_seed_id, 1);
-    assert_eq!(r.new_seed_id, 2);
+    let before = server.received_requests().await.unwrap().len();
+    for mnemonic in [None, Some("word ".repeat(24))] {
+        let refused = c.rotate_seed(mnemonic).await.unwrap_err();
+        assert!(
+            matches!(&refused, vta_sdk::error::VtaError::Conflict(why) if why == SEED_ROTATION_REFUSED),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), before);
 }
 
 // ── ACL ─────────────────────────────────────────────────────────────

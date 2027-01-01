@@ -111,7 +111,7 @@ impl PublicKey {
         let multibase_text = did_or_multibase
             .strip_prefix("did:key:")
             .unwrap_or(did_or_multibase);
-        let (_, raw) = multibase::decode(multibase_text)
+        let (_, raw) = crate::bounded_multibase::decode(multibase_text)
             .map_err(|e| KeyParseError::Multibase(e.to_string()))?;
         match raw.get(..2) {
             Some(prefix) if prefix == ED25519_PUB_CODEC => {
@@ -142,7 +142,8 @@ impl PublicKey {
 /// [`PublicKey::from_did_key`], which requires the prefix; this exists for the
 /// documents that publish a bare key.
 pub fn decode_ed25519_public_key_multibase(mb: &str) -> Result<[u8; 32], KeyParseError> {
-    let (_, raw) = multibase::decode(mb).map_err(|e| KeyParseError::Multibase(e.to_string()))?;
+    let (_, raw) = crate::bounded_multibase::decode(mb)
+        .map_err(|e| KeyParseError::Multibase(e.to_string()))?;
     let key = if raw.len() == 34 && raw[..2] == ED25519_PUB_CODEC {
         &raw[2..]
     } else {

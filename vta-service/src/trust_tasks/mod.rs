@@ -150,6 +150,9 @@ mod room_owner_revoke;
 mod room_profile;
 mod room_read;
 mod room_read_marker;
+pub(crate) mod same_act;
+#[cfg(test)]
+mod same_act_tests;
 mod seeds;
 #[cfg(test)]
 mod spec_pin_census;
@@ -173,6 +176,10 @@ pub(crate) mod transport;
 pub(crate) mod collection;
 pub(crate) mod notifications;
 pub(crate) mod step_up;
+pub(crate) use policy_gate::version_warnings;
+/// Where a REST route that does a Trust Task's work asks that task's gate.
+#[cfg(feature = "webvh")]
+pub(crate) mod rest_gate;
 mod vault;
 #[cfg(feature = "webs")]
 mod webs;
@@ -190,11 +197,11 @@ pub(crate) use helpers::TrustTaskOutcome;
 /// transport tests that assert a refusal is one (Keyring VTI-27).
 #[cfg(test)]
 pub(crate) use helpers::framework_error_type_uri;
-/// Only the TSP binding refuses a payload whose *carriage* is wrong while its
-/// document would have parsed — so this is gated with its one consumer. Without
-/// the gate the default build re-exports something nothing uses, which is a
-/// `-D warnings` failure rather than a lint nobody sees.
-#[cfg(feature = "tsp")]
+/// Used by the TSP binding, for a payload whose *carriage* is wrong while its
+/// document would have parsed, and by [`dispatch_auth_family_from_peer`]. Gated
+/// with these: without the gate a build with neither transport re-exports
+/// something nothing uses, which is a `-D warnings` failure.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
 pub(crate) use helpers::malformed_request_response;
 use helpers::{body_parse_error_response, method_not_found, reject_with};
 // Used unconditionally by the replay-dedup reject + `reject_trust_task`, not just
@@ -1575,6 +1582,14 @@ pub(crate) async fn dispatch_auth_family_from_peer(
         .operation_budget
         .charge(operation_budget::Caller::Unauthenticated, &type_uri)
     {
+        // The size an unauthenticated caller is held to over HTTPS, decided
+        // before the document's proof is read.
+        Ok(()) if body.len() > PUBLIC_TASK_BODY_LIMIT => {
+            let refusal = malformed_request_response(format!(
+                "a sign-in document is limited to {PUBLIC_TASK_BODY_LIMIT} bytes"
+            ));
+            sign_response(state, refusal).await
+        }
         Ok(()) => dispatch_auth_family(state, body).await,
         Err(refused) => over_budget(state, body, refused).await,
     }
@@ -2347,6 +2362,12 @@ async fn dispatch_claimed(
         Err(e) => return no_longer_admitted(&doc, e),
     };
 
+    // Refused whoever asks, so it asks for no approval and uses none up: the
+    // gate below would do so before the handler refuses.
+    if type_uri == vta_sdk::trust_tasks::TASK_SEEDS_ROTATE_1_0 {
+        return boxed_task(move || seeds::handle_rotate(state, auth, doc)).await;
+    }
+
     // Idempotency claim. Only bites when the document carries an
     // `idempotencyKey` *and* the task is one where a second execution leaves a
     // second durable artefact (`vta_sdk::retry_safety`) — everything else
@@ -2381,32 +2402,41 @@ async fn dispatch_claimed(
     // unprivileged requester execute a task an approver blessed; the widening is
     // never written back to the session.
     let mut delegated_contexts: Vec<String> = Vec::new();
-    let outcome =
-        match policy_gate::policy_gate(state, auth, &type_uri, &doc, &mut delegated_contexts).await
-        {
-            Some(reject_outcome) => reject_outcome,
-            // Read once more: the gate may have planned the task, and the handler
-            // decides on these claims.
-            None => match standing::reread(state, source, auth).await {
-                Err(e) => no_longer_admitted(&doc, e),
-                Ok(now) => {
-                    let auth = &now.with_delegated_authority(&delegated_contexts);
-                    standing::with_dispatch(state, source, auth, delegated_contexts, async {
-                        let mut doc = doc;
-                        let head = head_of(&mut doc);
-                        let outcome = if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
-                            wire_v0_2::downconvert_request(&mut doc.payload, spec);
-                            let outcome = dispatch_typed(state, auth, doc).await;
-                            wire_v0_2::upconvert_response(outcome, spec)
-                        } else {
-                            dispatch_typed(state, auth, doc).await
-                        };
-                        answer_for(auth, &head, &type_uri, outcome).await
+    let note = same_act::Note::default();
+    let outcome = match same_act::NOTE
+        .scope(
+            std::sync::Arc::clone(&note),
+            policy_gate::policy_gate(state, auth, &type_uri, &doc, &mut delegated_contexts),
+        )
+        .await
+    {
+        Some(reject_outcome) => reject_outcome,
+        // Read once more: the gate may have planned the task, and the handler
+        // decides on these claims.
+        None => match standing::reread(state, source, auth).await {
+            Err(e) => no_longer_admitted(&doc, e),
+            Ok(now) => {
+                let auth = &now.with_delegated_authority(&delegated_contexts);
+                let run = async {
+                    let mut doc = doc;
+                    let head = head_of(&mut doc);
+                    let outcome = if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
+                        wire_v0_2::downconvert_request(&mut doc.payload, spec);
+                        let outcome = dispatch_typed(state, auth, doc).await;
+                        wire_v0_2::upconvert_response(outcome, spec)
+                    } else {
+                        dispatch_typed(state, auth, doc).await
+                    };
+                    answer_for(auth, &head, &type_uri, outcome).await
+                };
+                same_act::NOTE
+                    .sync_scope(note, || {
+                        standing::with_dispatch(state, source, auth, delegated_contexts, run)
                     })
                     .await
-                }
-            },
-        };
+            }
+        },
+    };
 
     // Record what happened, so a retry carrying the same key converges on it.
     // A failed outcome *releases* the claim instead of recording it — the
@@ -3647,8 +3677,8 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0 => webvh::handle_dids_update
         [ Destructive None false ],
-    // 1.1 extends 1.0 (`scidAlsoKnownAs`) and is the same handler, the same
-    // class and — through `gated_as` — the same approval rules. Listing or
+    // 1.1 extends 1.0 (`scidAlsoKnownAs`) and is the same handler and the same
+    // class. Listing or
     // removing the did:scid alias is a document change, so it rotates the
     // update key exactly as 1.0's `document` does.
     #[cfg(feature = "webvh")]

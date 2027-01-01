@@ -57,7 +57,7 @@ pub(crate) fn defined_methods(document: &Value) -> impl Iterator<Item = &Value> 
 pub(crate) fn same_multikey(a: &str, b: &str) -> bool {
     a == b
         || matches!(
-            (multibase::decode(a), multibase::decode(b)),
+            (vta_sdk::bounded_multibase::decode(a), vta_sdk::bounded_multibase::decode(b)),
             (Ok((_, a)), Ok((_, b))) if a == b
         )
 }

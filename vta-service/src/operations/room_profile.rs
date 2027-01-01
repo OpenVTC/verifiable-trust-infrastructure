@@ -139,11 +139,42 @@ pub struct Rejected {
 }
 
 impl Rejected {
-    fn new(reason: Rejection, author: Option<&str>) -> Self {
+    pub(crate) fn new(reason: Rejection, author: Option<&str>) -> Self {
         Self {
             reason,
             author: author.map(str::to_string),
         }
+    }
+}
+
+/// Why [`judge_statement`] accepts no profile from a body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotAccepted {
+    /// It is not the room's profile.
+    Rejected(Rejected),
+    /// It does not hold now, and the one thing against it is a signature, the author's own
+    /// ([`Rejection::Signature`]) or that of an issuer in their chain
+    /// ([`Rejection::NoAuthority`]), by a DID whose keys can change. It may be the room's
+    /// profile from before that party changed keys: a record that cannot be checked is not
+    /// taken as absent, so nothing older is carried over it.
+    MaybeOlderKey {
+        rejected: Rejected,
+        /// The author the body **names**, which nothing has shown: for saying whose keys are
+        /// in question, never for deciding by.
+        names_author: String,
+    },
+    /// Not a verdict, and never in a response: every check that could be made holds, and the
+    /// keys of its author, or of an issuer in its chain, could not be retrieved. It may be the
+    /// room's profile, so none before it is taken in its place.
+    Unread {
+        /// The author the body names, which nothing has shown.
+        names_author: String,
+    },
+}
+
+impl NotAccepted {
+    fn new(reason: Rejection, author: Option<&str>) -> Self {
+        Self::Rejected(Rejected::new(reason, author))
     }
 }
 
@@ -179,35 +210,231 @@ pub struct Accepted {
 /// `resolver` resolves the author's key for the body's proof; `keys` resolves each link's
 /// issuer key for the authority chain. Item 5 (revocation) applies only to a reader holding a
 /// `RevocationList` for the room, and this VTA holds none, so it never refuses as `revoked`.
+///
+/// A body that cannot be decided now is never accepted: it is refused as [`Rejection::Signature`], with the author
+/// the host recorded. The caller cannot tell it from a body that is not its author's, so this
+/// VTA's own reading asks `judge_statement`, which can.
 pub async fn check_statement(
     plaintext: &[u8],
     at: &ReadAt<'_>,
     resolver: &(dyn vta_sdk::trust_task_proof::PurposeVmResolver + '_),
     keys: &dyn vti_rooms_dtg::VerificationKeys,
 ) -> Result<Accepted, Rejected> {
+    judge_statement(plaintext, at, resolver, keys)
+        .await
+        .map_err(|e| match e {
+            NotAccepted::Rejected(rejected) | NotAccepted::MaybeOlderKey { rejected, .. } => {
+                rejected
+            }
+            NotAccepted::Unread { .. } => Rejected::new(Rejection::Signature, at.host_author),
+        })
+}
+
+/// [`check_statement`], telling apart what is refused and what cannot be decided now.
+///
+/// Where keys cannot be retrieved the other checks are made all the same, and only a body that
+/// passes them is [`NotAccepted::Unread`].
+pub(crate) async fn judge_statement(
+    plaintext: &[u8],
+    at: &ReadAt<'_>,
+    resolver: &(dyn vta_sdk::trust_task_proof::PurposeVmResolver + '_),
+    keys: &dyn vti_rooms_dtg::VerificationKeys,
+) -> Result<Accepted, NotAccepted> {
     let host_author = at.host_author;
     // Rule (1): a `SealedRecordBody`, no unknown member.
     let signed: Value = serde_json::from_slice(plaintext)
-        .map_err(|_| Rejected::new(Rejection::Malformed, host_author))?;
+        .map_err(|_| NotAccepted::new(Rejection::Malformed, host_author))?;
     let Some(obj) = signed.as_object() else {
-        return Err(Rejected::new(Rejection::Malformed, host_author));
+        return Err(NotAccepted::new(Rejection::Malformed, host_author));
     };
     if obj.keys().any(|k| !BODY_MEMBERS.contains(&k.as_str())) {
-        return Err(Rejected::new(Rejection::Malformed, host_author));
+        return Err(NotAccepted::new(Rejection::Malformed, host_author));
     }
     let author = obj.get("author").and_then(Value::as_str);
-    let (Some(author), Some(room_id), Some(key), Some(version)) = (
+    let (Some(author), Some(_), Some(_), Some(_)) = (
         author.filter(|a| a.starts_with("did:")),
         obj.get("roomId").and_then(Value::as_str),
         obj.get("key").and_then(Value::as_str),
         obj.get("version").and_then(Value::as_u64),
     ) else {
-        return Err(Rejected::new(Rejection::Malformed, host_author));
+        return Err(NotAccepted::new(Rejection::Malformed, host_author));
     };
 
-    // Rule (2): the author's proof, for `assertionMethod`, in an accepted suite.
-    let verified = vta_sdk::trust_task_proof::verify_proof_set(
+    // Rule (2): the author's proof, for `assertionMethod`, in an accepted suite — unless their
+    // keys cannot be retrieved now. Asked first, so the verification below reads what this did.
+    let unread = vta_sdk::trust_task_proof::unretrievable_signer(
         &signed,
+        author,
+        resolver,
+        vta_sdk::trust_task_proof::ProofPurpose::AssertionMethod,
+    )
+    .await
+    .is_some();
+    if unread {
+        let rest = judge_unproven(obj, at, author, host_author, resolver, keys);
+        rest.await?;
+        return Err(NotAccepted::Unread {
+            names_author: author.to_string(),
+        });
+    }
+    if let Err(rejected) = prove_author(&signed, author, host_author, resolver).await {
+        let undecided = keys_can_change(author)
+            && !matches!(
+                judge_unproven(obj, at, author, host_author, resolver, keys).await,
+                Err(NotAccepted::Rejected(_))
+            );
+        return Err(match undecided {
+            true => NotAccepted::MaybeOlderKey {
+                rejected,
+                names_author: author.to_string(),
+            },
+            false => NotAccepted::Rejected(rejected),
+        });
+    }
+    // From here the author is proven, so it is the one a rejection names.
+    judge_unproven(obj, at, author, Some(author), resolver, keys).await
+}
+
+/// Every rule but the author's own proof: what `obj`, naming `author`, comes to **if** that
+/// proof holds, which the caller has to have settled. A rejection names `named`.
+async fn judge_unproven(
+    obj: &serde_json::Map<String, Value>,
+    at: &ReadAt<'_>,
+    author: &str,
+    named: Option<&str>,
+    resolver: &(dyn vta_sdk::trust_task_proof::PurposeVmResolver + '_),
+    keys: &dyn vti_rooms_dtg::VerificationKeys,
+) -> Result<Accepted, NotAccepted> {
+    let (Some(room_id), Some(key), Some(version)) = (
+        obj.get("roomId").and_then(Value::as_str),
+        obj.get("key").and_then(Value::as_str),
+        obj.get("version").and_then(Value::as_u64),
+    ) else {
+        return Err(NotAccepted::new(Rejection::Malformed, named));
+    };
+    // Rule (3): signed for where it was read from.
+    if room_id != at.room_id || key != at.key || version != at.version {
+        return Err(NotAccepted::new(Rejection::Location, named));
+    }
+    // Rule (4): on a tier where the host records an author, the same one.
+    if let Some(recorded) = at.host_author
+        && recorded != author
+    {
+        return Err(NotAccepted::new(Rejection::AuthorMismatch, named));
+    }
+
+    // Item 1: a profile, and nothing a record carries.
+    let Some(statement) = obj.get("roomProfile") else {
+        return Err(NotAccepted::new(Rejection::NotProfile, named));
+    };
+    if RECORD_MEMBERS.iter().any(|m| obj.contains_key(*m)) {
+        return Err(NotAccepted::new(Rejection::NotProfile, named));
+    }
+    let Some(st) = statement.as_object() else {
+        return Err(NotAccepted::new(Rejection::Malformed, named));
+    };
+    if st.keys().any(|k| !STATEMENT_MEMBERS.contains(&k.as_str())) {
+        return Err(NotAccepted::new(Rejection::Malformed, named));
+    }
+    let Some(profile) = st.get("profile") else {
+        return Err(NotAccepted::new(Rejection::Malformed, named));
+    };
+    // The profile against its own schema, through the generated type — and through the
+    // schema itself, which states bounds the type does not carry (`recordMembers` is a
+    // non-empty set).
+    if serde_json::from_value::<vti_specs::rooms::keys::profile::read::v0_1::RoomProfile>(
+        profile.clone(),
+    )
+    .is_err()
+        || !profile_meets_its_schema(profile)
+    {
+        return Err(NotAccepted::new(Rejection::Malformed, named));
+    }
+    let Some(issued_at) = st
+        .get("issuedAt")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+    else {
+        return Err(NotAccepted::new(Rejection::Malformed, named));
+    };
+    let authority: Option<Vec<String>> = st.get("authority").and_then(Value::as_array).map(|a| {
+        a.iter()
+            .filter_map(|l| l.as_str().map(str::to_string))
+            .collect()
+    });
+    let Some(authority) = authority.filter(|a| {
+        !a.is_empty()
+            && Some(a.len()) == st["authority"].as_array().map(Vec::len)
+            && a.len() <= vti_rooms::profile::MAX_AUTHORITY_LINKS
+    }) else {
+        return Err(NotAccepted::new(Rejection::Malformed, named));
+    };
+    if st.get("padding").is_some_and(|p| {
+        p.as_str()
+            .is_none_or(|s| s.len() > vti_rooms::profile::MAX_PADDING)
+    }) {
+        return Err(NotAccepted::new(Rejection::Malformed, named));
+    }
+
+    // Item 2: on a sealed tier, sealed under the epoch whose key located it.
+    if at.located_at != at.sealed_epoch {
+        return Err(NotAccepted::new(Rejection::EpochMismatch, named));
+    }
+
+    // Item 4: `issuedAt` within the window the host's `updatedAt` allows, so the statement
+    // cannot be back-dated into a grant its author no longer holds.
+    let Some(updated) = DateTime::parse_from_rfc3339(at.updated_at)
+        .ok()
+        .map(|d| d.timestamp())
+    else {
+        return Err(NotAccepted::new(Rejection::Timing, named));
+    };
+    if !vti_rooms::profile::issued_within_window(issued_at.timestamp(), updated) {
+        return Err(NotAccepted::new(Rejection::Timing, named));
+    }
+
+    match read_chain(&authority, at.room_id, author, issued_at, resolver, keys).await {
+        Chain::Judge => {}
+        Chain::Unread => {
+            return Err(NotAccepted::Unread {
+                names_author: author.to_string(),
+            });
+        }
+        Chain::MaybeOlderKey => {
+            return Err(NotAccepted::MaybeOlderKey {
+                rejected: Rejected::new(Rejection::NoAuthority, named),
+                names_author: author.to_string(),
+            });
+        }
+    }
+    // Item 3: the chain confers `curate` or `admin` on the author, rooted in the room, every
+    // link valid at `issuedAt`.
+    if vti_rooms_dtg::profile::verify_profile_authority(
+        &authority, at.room_id, author, issued_at, keys,
+    )
+    .await
+    .is_err()
+    {
+        return Err(NotAccepted::new(Rejection::NoAuthority, named));
+    }
+
+    Ok(Accepted {
+        profile: profile.clone(),
+        author: author.to_string(),
+        issued_at: issued_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+    })
+}
+
+/// Rule (2): `signed` carries `author`'s proof, for `assertionMethod`, in an accepted suite.
+async fn prove_author(
+    signed: &Value,
+    author: &str,
+    host_author: Option<&str>,
+    resolver: &(dyn vta_sdk::trust_task_proof::PurposeVmResolver + '_),
+) -> Result<(), Rejected> {
+    let verified = vta_sdk::trust_task_proof::verify_proof_set(
+        signed,
         vta_sdk::trust_task_proof::ProofPurpose::AssertionMethod,
         resolver,
     )
@@ -222,107 +449,78 @@ pub async fn check_statement(
     if !suites_ok || verified.signer() != author {
         return Err(Rejected::new(Rejection::Signature, host_author));
     }
-    // From here the author is proven, so it is the one a rejection names.
-    let named = Some(author);
+    Ok(())
+}
 
-    // Rule (3): signed for where it was read from.
-    if room_id != at.room_id || key != at.key || version != at.version {
-        return Err(Rejected::new(Rejection::Location, named));
-    }
-    // Rule (4): on a tier where the host records an author, the same one.
-    if let Some(recorded) = host_author
-        && recorded != author
-    {
-        return Err(Rejected::new(Rejection::AuthorMismatch, named));
-    }
+/// Whether `did`'s keys can change under it.
+fn keys_can_change(did: &str) -> bool {
+    !(did.starts_with("did:key:") || did.starts_with("did:peer:"))
+}
 
-    // Item 1: a profile, and nothing a record carries.
-    let Some(statement) = obj.get("roomProfile") else {
-        return Err(Rejected::new(Rejection::NotProfile, named));
-    };
-    if RECORD_MEMBERS.iter().any(|m| obj.contains_key(*m)) {
-        return Err(Rejected::new(Rejection::NotProfile, named));
-    }
-    let Some(st) = statement.as_object() else {
-        return Err(Rejected::new(Rejection::Malformed, named));
-    };
-    if st.keys().any(|k| !STATEMENT_MEMBERS.contains(&k.as_str())) {
-        return Err(Rejected::new(Rejection::Malformed, named));
-    }
-    let Some(profile) = st.get("profile") else {
-        return Err(Rejected::new(Rejection::Malformed, named));
-    };
-    // The profile against its own schema, through the generated type — and through the
-    // schema itself, which states bounds the type does not carry (`recordMembers` is a
-    // non-empty set).
-    if serde_json::from_value::<vti_specs::rooms::keys::profile::read::v0_1::RoomProfile>(
-        profile.clone(),
-    )
-    .is_err()
-        || !profile_meets_its_schema(profile)
-    {
-        return Err(Rejected::new(Rejection::Malformed, named));
-    }
-    let Some(issued_at) = st
-        .get("issuedAt")
-        .and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc))
+/// Whether a chain can be judged now.
+enum Chain {
+    /// It can: whatever `verify_profile_authority` says of it is a verdict.
+    Judge,
+    /// The keys of an issuer in it could not be retrieved.
+    Unread,
+    /// An issuer's signature does not hold by keys that can have changed since.
+    MaybeOlderKey,
+}
+
+/// Whether `authority` (leaf first) can be judged now. What its links say has to make
+/// `author` one who may name the room, and read from the room down every link has to hold,
+/// until one whose issuer's keys cannot be retrieved, or may have changed. Anything else is a
+/// verdict, whatever the DIDs it names do: a chain nobody granted leaves nothing open.
+async fn read_chain(
+    authority: &[String],
+    room_id: &str,
+    author: &str,
+    issued_at: chrono::DateTime<chrono::Utc>,
+    resolver: &(dyn vta_sdk::trust_task_proof::PurposeVmResolver + '_),
+    keys: &dyn vti_rooms_dtg::VerificationKeys,
+) -> Chain {
+    let Ok(chain) = authority
+        .iter()
+        .map(|encoded| vti_rooms_dtg::read_unverified(encoded, "authority credential"))
+        .collect::<Result<Vec<_>, _>>()
     else {
-        return Err(Rejected::new(Rejection::Malformed, named));
+        return Chain::Judge;
     };
-    let authority: Option<Vec<String>> = st.get("authority").and_then(Value::as_array).map(|a| {
-        a.iter()
-            .filter_map(|l| l.as_str().map(str::to_string))
-            .collect()
-    });
-    let Some(authority) = authority.filter(|a| {
-        !a.is_empty()
-            && Some(a.len()) == st["authority"].as_array().map(Vec::len)
-            && a.len() <= vti_rooms::profile::MAX_AUTHORITY_LINKS
-    }) else {
-        return Err(Rejected::new(Rejection::Malformed, named));
-    };
-    if st.get("padding").is_some_and(|p| {
-        p.as_str()
-            .is_none_or(|s| s.len() > vti_rooms::profile::MAX_PADDING)
-    }) {
-        return Err(Rejected::new(Rejection::Malformed, named));
+    if vti_rooms_dtg::profile::names_the_room(&chain, room_id, author, issued_at).is_err() {
+        return Chain::Judge;
     }
-
-    // Item 2: on a sealed tier, sealed under the epoch whose key located it.
-    if at.located_at != at.sealed_epoch {
-        return Err(Rejected::new(Rejection::EpochMismatch, named));
+    for (link, encoded) in chain.iter().zip(authority).rev() {
+        let Some(proof) = link.credential().proof.as_ref() else {
+            return Chain::Judge;
+        };
+        let method = &proof.verification_method;
+        if vti_common::auth::check_issuer_binding(method, link.issuer()).is_err() {
+            return Chain::Judge;
+        }
+        let refused = match keys_can_change(link.issuer()) {
+            true => Chain::MaybeOlderKey,
+            false => Chain::Judge,
+        };
+        if let Err(e) = resolver
+            .resolve_vm_for_purpose(
+                method,
+                vta_sdk::trust_task_proof::ProofPurpose::AssertionMethod,
+            )
+            .await
+        {
+            return match vta_sdk::trust_task_proof::is_unretrievable(&e) {
+                true => Chain::Unread,
+                false => refused,
+            };
+        }
+        if vti_rooms_dtg::open_credential(encoded, "authority credential", keys)
+            .await
+            .is_err()
+        {
+            return refused;
+        }
     }
-
-    // Item 4: `issuedAt` within the window the host's `updatedAt` allows, so the statement
-    // cannot be back-dated into a grant its author no longer holds.
-    let Some(updated) = DateTime::parse_from_rfc3339(at.updated_at)
-        .ok()
-        .map(|d| d.timestamp())
-    else {
-        return Err(Rejected::new(Rejection::Timing, named));
-    };
-    if !vti_rooms::profile::issued_within_window(issued_at.timestamp(), updated) {
-        return Err(Rejected::new(Rejection::Timing, named));
-    }
-
-    // Item 3: the chain confers `curate` or `admin` on the author, rooted in the room, every
-    // link valid at `issuedAt`.
-    if vti_rooms_dtg::profile::verify_profile_authority(
-        &authority, at.room_id, author, issued_at, keys,
-    )
-    .await
-    .is_err()
-    {
-        return Err(Rejected::new(Rejection::NoAuthority, named));
-    }
-
-    Ok(Accepted {
-        profile: profile.clone(),
-        author: author.to_string(),
-        issued_at: issued_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-    })
+    Chain::Judge
 }
 
 /// Whether `profile` meets `RoomProfile`'s JSON Schema, checked inside the one payload that
@@ -482,6 +680,61 @@ impl Resolution {
     }
 }
 
+/// A [`Resolution`], and what of it is not settled.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Resolved {
+    pub(crate) found: Resolution,
+    /// The newest record passed over that may be the room's profile all the same
+    /// ([`NotAccepted::MaybeOlderKey`]): what was found is then not written again, by anyone,
+    /// as the room's present profile.
+    pub(crate) newer_in_doubt: Option<InDoubt>,
+}
+
+/// A record passed over that may be the room's profile: where it is, and the author it names,
+/// which nothing has shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InDoubt {
+    pub(crate) epoch: Option<u32>,
+    pub(crate) version: u64,
+    pub(crate) names_author: String,
+}
+
+impl Resolved {
+    /// Pass over the record at `epoch` and `version`, newest first.
+    pub(crate) fn pass_over(&mut self, epoch: Option<u32>, version: u64, rejected: Rejected) {
+        self.found.rejected.push((epoch, version, rejected));
+    }
+
+    /// [`Self::pass_over`] one that may be the room's profile, naming `names_author`.
+    pub(crate) fn doubt(
+        &mut self,
+        epoch: Option<u32>,
+        version: u64,
+        rejected: Rejected,
+        names_author: String,
+    ) {
+        self.newer_in_doubt.get_or_insert(InDoubt {
+            epoch,
+            version,
+            names_author,
+        });
+        self.pass_over(epoch, version, rejected);
+    }
+
+    /// [`Resolution::to_payload`], with a newer record in doubt in
+    /// `ext["org.openvtc.rooms"].newerInDoubt` and the author it names in `newerNamesAuthor`:
+    /// what the record says, not what was shown.
+    pub(crate) fn to_payload(&self, room_id: &str) -> Value {
+        let mut out = self.found.to_payload(room_id);
+        if let Some(newer) = &self.newer_in_doubt {
+            out["ext"] = serde_json::json!({ "org.openvtc.rooms": {
+                "newerInDoubt": true, "newerNamesAuthor": newer.names_author,
+            }});
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +849,28 @@ mod tests {
             &DidKeys,
         )
         .await
+    }
+
+    async fn judge(_f: &Fx, plaintext: &[u8], at: &ReadAt<'_>) -> Result<Accepted, NotAccepted> {
+        judge_statement(
+            plaintext,
+            at,
+            &TrustTaskVmResolver::did_key_only(),
+            &DidKeys,
+        )
+        .await
+    }
+
+    /// The reason and the author a refusal gives, and the author a body in doubt names.
+    fn told(got: NotAccepted) -> (Option<Rejection>, Option<String>, Option<String>) {
+        match got {
+            NotAccepted::Rejected(r) => (Some(r.reason), r.author, None),
+            NotAccepted::MaybeOlderKey {
+                rejected: r,
+                names_author,
+            } => (Some(r.reason), r.author, Some(names_author)),
+            NotAccepted::Unread { names_author } => (None, None, Some(names_author)),
+        }
     }
 
     fn now_s() -> String {
@@ -988,5 +1263,256 @@ mod tests {
                 .len(),
             8
         );
+    }
+
+    // --- Keys that cannot be read (the did_key_only resolver retrieves no document) ---
+
+    /// `party`, named by a DID whose document nothing here can retrieve.
+    fn elsewhere(party: &Party, did: &str) -> (String, vta_sdk::trust_task_sign::HolderKey) {
+        let key = vta_sdk::trust_task_sign::HolderKey::new(
+            format!("{did}#key-0"),
+            party.secret_multibase.clone(),
+        )
+        .expect("a holder key");
+        (did.to_string(), key)
+    }
+
+    async fn signed_with(key: &vta_sdk::trust_task_sign::HolderKey, mut body: Value) -> Vec<u8> {
+        vta_sdk::trust_task_sign::sign_object_for_assertion(&mut body, key)
+            .await
+            .expect("signs");
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    /// A profile whose author's keys cannot be read is not rejected as badly signed, which
+    /// would hand the room to the one before it — but only where everything else holds.
+    #[tokio::test]
+    async fn an_author_whose_keys_cannot_be_read_is_undecided_only_if_all_else_holds() {
+        let f = fx().await;
+        let now = now_s();
+        let (did, key) = elsewhere(&f.curator, "did:web:curator.example");
+        let read = |chain: Vec<String>, location: &'static str, body_name: Value| {
+            let body = statement_body(
+                &f.room.did,
+                location,
+                7,
+                &did,
+                &body_name,
+                Utc::now(),
+                chain,
+            );
+            let (f, key, now) = (&f, &key, &now);
+            async move {
+                let bytes = signed_with(key, body).await;
+                let old = check(f, &bytes, &at(f, None, now)).await.unwrap_err();
+                (
+                    told(judge(f, &bytes, &at(f, None, now)).await.unwrap_err()),
+                    old,
+                )
+            }
+        };
+        let naming = vec![grant(&f.room, &did, &["write", "curate"]).await];
+        let writing = vec![grant(&f.room, &did, &["write"]).await];
+
+        let (undecided, old) = read(naming.clone(), KEY, name("Board")).await;
+        assert_eq!(undecided, (None, None, Some(did.clone())));
+        // Where that cannot be said, it is refused, never accepted.
+        assert_eq!(old, Rejected::new(Rejection::Signature, None));
+
+        for (chain, location, profile, reason) in [
+            (writing, KEY, name("Board"), Rejection::NoAuthority),
+            (
+                f.curator_chain.clone(),
+                KEY,
+                name("Board"),
+                Rejection::NoAuthority,
+            ),
+            (
+                naming.clone(),
+                "elsewhere",
+                name("Board"),
+                Rejection::Location,
+            ),
+            (naming, KEY, serde_json::json!({}), Rejection::Malformed),
+        ] {
+            // A private room's host names nobody, nor do we.
+            let (got, old) = read(chain, location, profile).await;
+            assert_eq!(got, (Some(reason), None, None));
+            assert_eq!(old, Rejected::new(reason, None));
+        }
+    }
+
+    /// A link whose issuer's keys cannot be read leaves the chain undecided only where the
+    /// links above it hold and could name the room.
+    #[tokio::test]
+    async fn an_unread_link_is_undecided_only_where_it_could_name_the_room() {
+        let f = fx().await;
+        let now = now_s();
+        let (did, _) = elsewhere(&f.curator, "did:web:curator.example");
+        // `actions` from `root` to `did`, passed on whole to the helper, who writes.
+        let chain = |root: &Party, actions: &[&str]| {
+            let actions: Vec<String> = actions.iter().map(|a| a.to_string()).collect();
+            let (room, did, helper) = (f.room.did.clone(), did.clone(), f.writer.did.clone());
+            let mut web = f.curator.secret.clone();
+            web.id = format!("{did}#key-0");
+            let signer = root.secret.clone();
+            async move {
+                let now = Utc::now();
+                let mut above = DTGCredential::new_vac(
+                    room.clone(),
+                    IssuerScope::Public,
+                    did,
+                    room,
+                    actions.clone(),
+                    now - chrono::Duration::days(1),
+                    now + chrono::Duration::days(1),
+                )
+                .unwrap();
+                above.sign(&signer, None).await.unwrap();
+                let mut leaf = above
+                    .attenuate(
+                        IssuerScope::Directed,
+                        helper,
+                        actions,
+                        now - chrono::Duration::hours(23),
+                        now + chrono::Duration::hours(23),
+                        None,
+                    )
+                    .unwrap();
+                leaf.sign(&web, None).await.unwrap();
+                vec![
+                    serde_json::to_string(&leaf).unwrap(),
+                    serde_json::to_string(&above).unwrap(),
+                ]
+            }
+        };
+        let read = |chain: Vec<String>| {
+            let body = statement_body(
+                &f.room.did,
+                KEY,
+                7,
+                &f.writer.did,
+                &name("Board"),
+                Utc::now(),
+                chain,
+            );
+            let (f, now) = (&f, &now);
+            async move {
+                let got = judge(f, &signed(&f.writer, body).await, &at(f, None, now)).await;
+                told(got.unwrap_err()).0
+            }
+        };
+        assert_eq!(read(chain(&f.room, &["write", "curate"]).await).await, None);
+        assert_eq!(
+            read(chain(&f.room, &["write"]).await).await,
+            Some(Rejection::NoAuthority),
+            "nothing in it names the room"
+        );
+        assert_eq!(
+            read(chain(&f.writer, &["write", "curate"]).await).await,
+            Some(Rejection::NoAuthority),
+            "the room did not sign the grant above it"
+        );
+    }
+
+    /// A link that does not verify by its issuer's present keys is no verdict on what the author
+    /// was let do, but only where the links above it hold.
+    #[tokio::test]
+    async fn a_link_that_does_not_verify_now_is_undecided_only_where_those_above_it_hold() {
+        let f = fx().await;
+        let now = now_s();
+        for (grantor, by_room, older) in [
+            ("did:nosuchmethod:curator", true, true),
+            ("did:nosuchmethod:curator", false, false),
+            (f.curator.did.as_str(), true, false),
+        ] {
+            let root = if by_room { &f.room } else { &f.writer };
+            let hour = chrono::Duration::hours(1);
+            let (from, until) = (Utc::now() - hour, Utc::now() + hour);
+            let actions = vec!["write".to_string(), "curate".to_string()];
+            let mut above = DTGCredential::new_vac(
+                f.room.did.clone(),
+                IssuerScope::Public,
+                grantor.into(),
+                f.room.did.clone(),
+                actions.clone(),
+                from,
+                until,
+            )
+            .unwrap();
+            above.sign(&root.secret, None).await.unwrap();
+            let mut leaf = above
+                .attenuate(
+                    IssuerScope::Directed,
+                    f.writer.did.clone(),
+                    actions,
+                    from,
+                    until - chrono::Duration::minutes(1),
+                    None,
+                )
+                .unwrap();
+            // The grantor's name on it, another key under it.
+            let mut other = f.writer.secret.clone();
+            other.id = match grantor.strip_prefix("did:key:") {
+                Some(key) => format!("{grantor}#{key}"),
+                None => format!("{grantor}#key-0"),
+            };
+            leaf.sign(&other, None).await.unwrap();
+            let body = statement_body(
+                &f.room.did,
+                KEY,
+                7,
+                &f.writer.did,
+                &name("Board"),
+                Utc::now(),
+                vec![
+                    serde_json::to_string(&leaf).unwrap(),
+                    serde_json::to_string(&above).unwrap(),
+                ],
+            );
+            let got = judge(&f, &signed(&f.writer, body).await, &at(&f, None, &now)).await;
+            let (reason, _, named) = told(got.unwrap_err());
+            assert_eq!(reason, Some(Rejection::NoAuthority), "{grantor} {by_room}");
+            let doubted = older.then_some(f.writer.did.as_str());
+            assert_eq!(named.as_deref(), doubted, "{grantor} {by_room}");
+        }
+    }
+
+    /// A signature that does not verify is a verdict, unless every other rule holds and the
+    /// author's keys can change.
+    #[tokio::test]
+    async fn a_signature_that_does_not_verify_now_is_undecided_only_where_all_else_holds() {
+        let f = fx().await;
+        let now = now_s();
+        // A method this build does not resolve: refused as a verdict, not as unretrievable.
+        let (did, key) = elsewhere(&f.curator, "did:nosuchmethod:curator");
+        for (actions, older) in [(&["write", "curate"][..], true), (&["write"][..], false)] {
+            let chain = vec![grant(&f.room, &did, actions).await];
+            let body = statement_body(&f.room.did, KEY, 7, &did, &name("Board"), Utc::now(), chain);
+            let bytes = signed_with(&key, body).await;
+            let old = check(&f, &bytes, &at(&f, None, &now)).await.unwrap_err();
+            assert_eq!(old, Rejected::new(Rejection::Signature, None));
+            let got = judge(&f, &bytes, &at(&f, None, &now)).await;
+            // Whom the host recorded stays apart from whom the body names.
+            let named = older.then(|| did.clone());
+            let want = (Some(Rejection::Signature), None, named);
+            assert_eq!(told(got.unwrap_err()), want, "{actions:?}");
+        }
+        // A did:key never has another key, so this is a verdict.
+        let chain = f.curator_chain.clone();
+        let body = statement_body(
+            &f.room.did,
+            KEY,
+            7,
+            &f.curator.did,
+            &name("Board"),
+            Utc::now(),
+            chain,
+        );
+        let mut changed: Value = serde_json::from_slice(&signed(&f.curator, body).await).unwrap();
+        changed["roomProfile"]["profile"]["name"] = "Another".into();
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        let got = judge(&f, &bytes, &at(&f, None, &now)).await.unwrap_err();
+        assert_eq!(told(got), (Some(Rejection::Signature), None, None));
     }
 }

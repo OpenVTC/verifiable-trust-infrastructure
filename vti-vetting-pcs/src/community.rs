@@ -7,10 +7,7 @@
 //! [`Vtc::params`](crate::vtc::Vtc::params), so the tests drive the same code path a client
 //! does.
 
-use predicate_credential_system::{
-    pcs::{Predicate, PredicateCredentialSystem, SetupParams},
-    serialization::{from_bytes, from_multibase},
-};
+use predicate_credential_system::pcs::{Predicate, PredicateCredentialSystem, SetupParams};
 
 use crate::{
     ProtoError,
@@ -46,8 +43,8 @@ impl CommunityParams {
         token_labels: Vec<String>,
         drip_per_tick: usize,
     ) -> Result<Self, ProtoError> {
-        let hvk: Hvk = from_bytes(&from_multibase(hvk)?)?;
-        let tvk = from_bytes(&from_multibase(tvk)?)?;
+        let hvk: Hvk = crate::scheme::dec(hvk)?;
+        let tvk = crate::scheme::dec(tvk)?;
         Self::new(
             community,
             hvk,

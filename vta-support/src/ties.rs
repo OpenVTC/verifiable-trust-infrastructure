@@ -244,6 +244,22 @@ pub async fn all_keys(keys_ks: &KeyspaceHandle) -> Result<Vec<KeyTie>, AppError>
     read_all(keys_ks).await
 }
 
+/// [`all_keys`] without the rows that cannot be read, for a use that must not
+/// stop at one of them.
+pub async fn readable_keys(keys_ks: &KeyspaceHandle) -> Result<Vec<KeyTie>, AppError> {
+    let mut out = Vec::new();
+    for (key, value) in keys_ks.prefix_iter_raw(TIES_PREFIX).await? {
+        match serde_json::from_slice(&value) {
+            Ok(tie) => out.push(tie),
+            Err(_) => tracing::warn!(
+                row = %String::from_utf8_lossy(&key),
+                "a row kept for a key cannot be read; passed over"
+            ),
+        }
+    }
+    Ok(out)
+}
+
 /// The keyspaces that hold ties, or what they are read from.
 pub struct TiedKeyspaces {
     pub keys: KeyspaceHandle,
@@ -289,10 +305,10 @@ pub async fn carried(of: &TiedKeyspaces) -> Result<Vec<CarriedRow>, AppError> {
             value,
         });
     };
-    for key in all_keys(&of.keys).await? {
-        add(Kept::Keys, key.row()?);
-    }
-    for keyspace in [Kept::Webvh, Kept::Webs] {
+    // As they are: one that cannot be read must neither stop the restore nor be
+    // dropped, since whoever asks for the ties is refused for as long as it is
+    // there.
+    for keyspace in [Kept::Keys, Kept::Webvh, Kept::Webs] {
         for (key, value) in of.of(keyspace).prefix_iter_raw(TIES_PREFIX).await? {
             add(
                 keyspace,
@@ -321,10 +337,21 @@ pub async fn carried(of: &TiedKeyspaces) -> Result<Vec<CarriedRow>, AppError> {
     Ok(out)
 }
 
-/// Add `rows` to what a restore brought back. Run again, it changes nothing.
+/// Add `rows` to what a restore brought back. Run again, it changes nothing. A
+/// row's name holds the digest of its value, so of two with one name the one
+/// that can be read is the true one.
 pub async fn merge(into: &TiedKeyspaces, rows: &[CarriedRow]) -> Result<(), AppError> {
     for row in rows {
-        keep_row(into.of(row.keyspace), (row.key.clone(), row.value.clone())).await?;
+        let ks = into.of(row.keyspace);
+        let readable = |value: &[u8]| match row.keyspace {
+            Kept::Keys => serde_json::from_slice::<KeyTie>(value).is_ok(),
+            Kept::Webvh | Kept::Webs => serde_json::from_slice::<Tie>(value).is_ok(),
+        };
+        let there = ks.get_raw(row.key.clone()).await?;
+        if there.is_some_and(|there| readable(&there) || !readable(&row.value)) {
+            continue;
+        }
+        ks.insert_raw(row.key.clone(), row.value.clone()).await?;
     }
     Ok(())
 }

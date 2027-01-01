@@ -196,7 +196,7 @@ impl HolderKey {
     /// `did:key` (`did:key:zDn…`). Anything else is Ed25519, as before.
     fn is_p256(&self) -> bool {
         const P256_PRIV: [u8; 2] = [0x86, 0x26];
-        if let Ok((_, raw)) = multibase::decode(&self.private_key_multibase)
+        if let Ok((_, raw)) = crate::bounded_multibase::decode(&self.private_key_multibase)
             && raw.len() == 34
         {
             return raw[..2] == P256_PRIV;

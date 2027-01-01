@@ -179,11 +179,16 @@ struct HistogramAcc {
 /// Parse one non-comment exposition line: `name{labels} value [timestamp]`
 /// or `name value [timestamp]`.
 fn parse_sample_line(line: &str) -> Option<Sample> {
+    // Whatever follows the name (or the closing brace) up to the next
+    // whitespace run is the value; an optional timestamp after it is ignored.
+    let after;
     let (head, rest) = if let Some(brace) = line.find('{') {
-        let close = line[brace..].find('}')? + brace;
+        let close = closing_brace(&line[brace..])? + brace;
+        after = &line[close + 1..];
         (&line[..brace], &line[brace + 1..close])
     } else {
         let sp = line.find(char::is_whitespace)?;
+        after = &line[sp..];
         (&line[..sp], "")
     };
     let name = head.trim().to_string();
@@ -194,18 +199,10 @@ fn parse_sample_line(line: &str) -> Option<Sample> {
     if !rest.is_empty() {
         for pair in split_labels(rest) {
             if let Some((k, v)) = pair.split_once('=') {
-                let v = v.trim().trim_matches('"');
-                labels.insert(k.trim().to_string(), v.to_string());
+                labels.insert(k.trim().to_string(), label_value(v.trim()));
             }
         }
     }
-    // Whatever follows the name (or the closing brace) up to the next
-    // whitespace run is the value; an optional timestamp after it is ignored.
-    let after = if let Some(brace) = line.find('}') {
-        &line[brace + 1..]
-    } else {
-        &line[head.len()..]
-    };
     let value_token = after.split_whitespace().next()?;
     let value = parse_le(value_token);
     Some(Sample {
@@ -215,21 +212,62 @@ fn parse_sample_line(line: &str) -> Option<Sample> {
     })
 }
 
+/// The characters of `s` that stand outside its quoted values, with their
+/// positions. A quote inside a value is escaped (`\"`) and does not end it.
+fn outside_quotes(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    s.char_indices().filter(move |(_, c)| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        match c {
+            '\\' if in_quotes => {
+                escaped = true;
+                false
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                false
+            }
+            _ => !in_quotes,
+        }
+    })
+}
+
+/// Where the label list that opens `s` ends. A route's path may hold braces of
+/// its own (`/calendar/feeds/{token}`), inside its quotes.
+fn closing_brace(s: &str) -> Option<usize> {
+    outside_quotes(s).find(|(_, c)| *c == '}').map(|(i, _)| i)
+}
+
+/// A label's value without its quotes and escapes.
+fn label_value(quoted: &str) -> String {
+    let inner = quoted.strip_prefix('"').unwrap_or(quoted);
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some(c) => out.push(c),
+                None => out.push('\\'),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Split a Prometheus label list on top-level commas (commas inside a
 /// quoted value do not split).
 fn split_labels(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut in_quotes = false;
     let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                out.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
+    for (i, _) in outside_quotes(s).filter(|(_, c)| *c == ',') {
+        out.push(&s[start..i]);
+        start = i + 1;
     }
     let tail = s[start..].trim();
     if !tail.is_empty() {
@@ -245,5 +283,40 @@ fn parse_le(s: &str) -> f64 {
         "+Inf" => f64::INFINITY,
         "-Inf" => f64::NEG_INFINITY,
         other => other.parse().unwrap_or(0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_route_with_a_parameter_keeps_its_labels_and_value() {
+        let text = "# TYPE http_requests_total counter\n\
+            http_requests_total{method=\"GET\",path=\"/calendar/feeds/{token}\",status=\"404\"} 7\n\
+            http_requests_total{method=\"GET\",path=\"/{*did_log_path}\",status=\"429\"} 3\n";
+        let snapshot = parse_prometheus_snapshot(text);
+        let counters = snapshot["counters"].as_array().unwrap();
+        assert_eq!(counters.len(), 2);
+        assert_eq!(
+            counters[0],
+            serde_json::json!({
+                "name": "http_requests_total",
+                "value": 7.0,
+                "labels": {"method": "GET", "path": "/calendar/feeds/{token}", "status": "404"},
+            })
+        );
+        assert_eq!(counters[1]["labels"]["path"], "/{*did_log_path}");
+        assert_eq!(counters[1]["value"], 3.0);
+    }
+
+    #[test]
+    fn a_value_with_quotes_commas_and_braces_is_read_whole() {
+        let sample = parse_sample_line(r#"m{a="x\"},y\\",b="2"} 5 1700000000"#).unwrap();
+        assert_eq!(sample.labels["a"], r#"x"},y\"#);
+        assert_eq!(sample.labels["b"], "2");
+        assert_eq!(sample.value, 5.0);
+        let bare = parse_sample_line("up 1").unwrap();
+        assert_eq!((bare.name.as_str(), bare.value), ("up", 1.0));
     }
 }

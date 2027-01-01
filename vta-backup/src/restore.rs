@@ -36,8 +36,10 @@ use tracing::{info, warn};
 
 use vta_keys::KeyOrigin;
 use vta_sdk::protocols::backup_management::types::{BackupEnvironment, BackupPayload};
-use vta_support::restore_stage::{self, AnchorBinding, OpenedStage, StageMeta, StageState};
-use vta_support::ties;
+use vta_support::restore_stage::{
+    self, AnchorBinding, Carried, OpenedStage, StageMeta, StageState,
+};
+use vta_support::{key_counters, ties};
 use vti_common::error::AppError;
 
 use crate::BackupTarget;
@@ -64,6 +66,8 @@ pub const HARDENED_JWT_KEY: &str = "hardened:jwt_key";
 /// Says, beside the provenance and with the restore's id, that what the replaced
 /// store knew of DIDs and keys could not be read ([`ties_lost`]).
 const TIES_LOST_KEY: &str = "restore:ties-lost";
+/// Beside the provenance, with the restore's id: [`damaged_rows`].
+const DAMAGED_ROWS_KEY: &str = "restore:damaged-rows";
 /// In `bootstrap`, which a restore leaves alone, while one is applied that must
 /// read the ties from the store it empties: an apply that finds it follows one
 /// that was cut short, and the store is no longer whole.
@@ -156,9 +160,8 @@ pub enum PendingRestore {
 /// A committed restore waiting to be applied.
 pub struct ReadyRestore {
     stage: OpenedStage,
-    /// What the replaced store knew of DIDs and keys; `None` where the stage
-    /// does not say.
-    ties: Option<Vec<ties::CarriedRow>>,
+    /// What the stage says of the store it replaces.
+    carried: Carried,
 }
 
 /// Look for a staged restore that opens under `seed`. An uncommitted one is
@@ -168,7 +171,7 @@ pub async fn load_pending(
     seed: &[u8],
 ) -> Result<PendingRestore, AppError> {
     let bootstrap = target.bootstrap()?;
-    let (state, ties) = restore_stage::open_stage_with_ties(&bootstrap, seed).await?;
+    let (state, carried) = restore_stage::open_stage_with(&bootstrap, seed).await?;
     match state {
         StageState::None => Ok(PendingRestore::None),
         StageState::Uncommitted { restore_id } => {
@@ -182,7 +185,7 @@ pub async fn load_pending(
         }
         StageState::Committed(stage) => Ok(PendingRestore::Ready(Box::new(ReadyRestore {
             stage: *stage,
-            ties,
+            carried,
         }))),
     }
 }
@@ -240,6 +243,22 @@ pub async fn ties_lost(
     Ok(lost.as_deref() == Some(of.restore_id.as_bytes()))
 }
 
+/// The counters and ties that the restore this node's state derives from could
+/// not read, of the backup or of the store it replaced (`ops::damage_note`).
+pub async fn damaged_rows(
+    target: &BackupTarget<'_>,
+    of: &RestoreProvenance,
+) -> Result<Vec<String>, AppError> {
+    let kept = target
+        .keyspace(vta_keyspaces::KEYS)?
+        .get::<(String, Vec<String>)>(DAMAGED_ROWS_KEY)
+        .await?;
+    Ok(match kept {
+        Some((restore_id, rows)) if restore_id == of.restore_id => rows,
+        _ => Vec::new(),
+    })
+}
+
 /// What applying a restore did, for the caller's follow-up and its log.
 pub struct AppliedRestore {
     pub provenance: RestoreProvenance,
@@ -292,12 +311,45 @@ impl ReadyRestore {
             "applying staged restore"
         );
 
-        let (known, whole) = match &self.ties {
+        // Drawn here and not when the restore was staged: a stage applied on
+        // two machines gives two branches. And before anything is touched: a
+        // restore that cannot draw one changes nothing.
+        let mut counters = self.carried.counters.clone();
+        let mut branches = counters.branches();
+        // Read again: keys may have been made since the restore was staged. A
+        // store under a key this VTA no longer has cannot be read, and then
+        // what was read at the staging stands.
+        match key_counters::carried(
+            &target.keyspace(vta_keyspaces::KEYS)?,
+            &target.keyspace(vta_keyspaces::CONTEXTS)?,
+        )
+        .await
+        {
+            Ok(now) => {
+                branches.extend(now.branches());
+                counters.absorb(now);
+            }
+            Err(e) => warn!(
+                restore_id = %meta.restore_id,
+                error = %e,
+                "the key counters of the store being replaced cannot be read now; using \
+                 those read when the restore was staged. New keys lie below a new branch \
+                 either way"
+            ),
+        }
+        branches.extend(branches_of_backup(payload));
+        let branch = vti_common::store::branch::draw(&branches)?;
+
+        let (known, whole) = match &self.carried.ties {
             Some(ties) => (ties.clone(), true),
             None => still_known(target, &meta.restore_id).await?,
         };
         wipe(target).await?;
+        #[cfg(test)]
+        crate::fault::at(crate::fault::At::Wiped)?;
         write_state(target, payload, &seed).await?;
+        #[cfg(test)]
+        crate::fault::at(crate::fault::At::StateWritten)?;
         // What this VTA knew of DIDs and keys is added to, never replaced.
         ties::merge(&target.tied()?, &known).await?;
         if !whole {
@@ -306,6 +358,13 @@ impl ReadyRestore {
                 .insert_raw(TIES_LOST_KEY, meta.restore_id.clone().into_bytes())
                 .await?;
         }
+        // No path that this VTA, the backup or a restore of it elsewhere has
+        // handed out is handed out again.
+        let keys = target.keyspace(vta_keyspaces::KEYS)?;
+        let contexts = target.keyspace(vta_keyspaces::CONTEXTS)?;
+        let tied = ties::readable_keys(&keys).await?;
+        key_counters::raise(&keys, &contexts, &counters, &tied).await?;
+        key_counters::enter_branch(&keys, &contexts, branch).await?;
         let internal_keys_lost = reconcile_internal_keys(target).await?;
         let hosted_dids_detached = if meta.cross_identity {
             detach_hosted_dids(target).await?
@@ -326,6 +385,10 @@ impl ReadyRestore {
             hosted_dids_detached,
             audited: false,
         };
+        if !self.carried.damaged_rows.is_empty() {
+            let kept = (&meta.restore_id, &self.carried.damaged_rows);
+            keys.insert(DAMAGED_ROWS_KEY, &kept).await?;
+        }
         target
             .keyspace(vta_keyspaces::KEYS)?
             .insert(PROVENANCE_KEY, &provenance)
@@ -363,6 +426,30 @@ impl ReadyRestore {
         info!(restore_id = %self.stage.meta.restore_id, "staged restore applied");
         Ok(())
     }
+}
+
+/// Every branch the backup's counters name.
+fn branches_of_backup(payload: &BackupPayload) -> std::collections::BTreeSet<u32> {
+    let mut backup = key_counters::CarriedCounters::default();
+    for dump in &payload.keyspaces {
+        let rows = match dump.name.as_str() {
+            vta_keyspaces::KEYS => &mut backup.paths,
+            vta_keyspaces::CONTEXTS => &mut backup.contexts,
+            _ => continue,
+        };
+        for (key, value) in &dump.rows {
+            let (Ok(key), Ok(value)) = (BASE64.decode(key), BASE64.decode(value)) else {
+                continue;
+            };
+            let key = String::from_utf8_lossy(&key).into_owned();
+            if let Ok(value) = <[u8; 4]>::try_from(value.as_slice())
+                && (key.starts_with("path_counter:") || key.starts_with("ctx_counter"))
+            {
+                rows.insert(key, u32::from_le_bytes(value));
+            }
+        }
+    }
+    backup.branches()
 }
 
 /// Remove every row of every keyspace except `bootstrap` (the deployment's own

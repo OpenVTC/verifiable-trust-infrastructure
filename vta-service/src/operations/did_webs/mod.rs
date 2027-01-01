@@ -358,7 +358,7 @@ pub(crate) fn ed25519_qb64(public_multibase: &str) -> Result<String, AppError> {
 
 /// The raw 32 bytes of an Ed25519 public key in multibase (`z` + `0xed01`).
 pub(crate) fn ed25519_raw(public_multibase: &str) -> Result<[u8; 32], AppError> {
-    let (_, bytes) = multibase::decode(public_multibase)
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(public_multibase)
         .map_err(|e| AppError::Internal(format!("public key {public_multibase}: {e}")))?;
     bytes
         .strip_prefix(&[0xed, 0x01][..])

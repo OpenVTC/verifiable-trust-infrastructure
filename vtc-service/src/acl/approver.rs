@@ -221,7 +221,7 @@ pub fn ed25519_did_key(did: &str) -> Option<[u8; 32]> {
     if !mb.starts_with("z6Mk") || mb.contains('#') {
         return None;
     }
-    let (base, bytes) = multibase::decode(mb).ok()?;
+    let (base, bytes) = vta_sdk::bounded_multibase::decode(mb).ok()?;
     if base != multibase::Base::Base58Btc || bytes.len() != 34 || bytes[..2] != [0xed, 0x01] {
         return None;
     }
@@ -240,7 +240,7 @@ pub fn ed25519_did_key(did: &str) -> Option<[u8; 32]> {
 async fn subject_keys(state: &AppState, subject: &str) -> Result<Vec<Vec<u8>>, AppError> {
     if subject.starts_with("did:key:") {
         let mb = subject.trim_start_matches("did:key:");
-        let (_, bytes) = multibase::decode(mb)
+        let (_, bytes) = vta_sdk::bounded_multibase::decode(mb)
             .map_err(|e| AppError::Validation(format!("subject did:key: {e}")))?;
         // Multicodec prefix dropped: what is compared is the raw key.
         return Ok(vec![bytes.get(2..).unwrap_or_default().to_vec()]);

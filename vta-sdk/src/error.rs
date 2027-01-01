@@ -294,6 +294,14 @@ pub enum VtaError {
         retry_after: Option<chrono::DateTime<chrono::Utc>>,
     },
 
+    /// The answer depends on another party the VTA could not read just now, a
+    /// DID for one: `unavailable` with `details.reason: notKnownYet`. The
+    /// message says whose, and what can be done besides asking again, so it is
+    /// kept. Not [`Self::Unavailable`]: the VTA is not busy, and asking at once
+    /// changes nothing.
+    #[error("{message}")]
+    NotKnownYet { message: String },
+
     /// A rate limiter refused the request (HTTP 429). Not a server fault, and
     /// not necessarily the VTA's doing.
     ///
@@ -873,6 +881,7 @@ impl VtaError {
             Self::NotFound(_)
             | Self::DidcommRemote { .. }
             | Self::Protocol(_)
+            | Self::NotKnownYet { .. }
             | Self::Rejected { .. }
             | Self::Serialization(_)
             | Self::Other(_) => None,

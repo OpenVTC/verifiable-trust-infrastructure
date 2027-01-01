@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use vta_sdk::agent_session::AgentSession;
 use vta_sdk::error::VtaError;
 use vta_sdk::protocols::key_management::sign::SignAlgorithm;
+use vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED;
 use vti_mcp_common::guard::{Decision, Guard, Risk, classify};
 use vti_mcp_common::observability::{CallRecord, Recorder, redact_call};
 use vti_mcp_common::tool_error::{CallFailure, ToolError};
@@ -199,6 +200,11 @@ fn family_of(type_uri: &str) -> Option<&str> {
         .split('.')
         .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .then_some(family)
+}
+
+/// Whether `operation` is a seed rotation, of any version.
+fn rotates_the_seed(operation: &str) -> bool {
+    vti_mcp_common::guard::slug_of(operation) == Some("vta/seeds/rotate")
 }
 
 /// Check `operation` against what the VTA said it serves (#2594).
@@ -652,6 +658,15 @@ impl VtaMcp {
             args = %guard.args,
             "call start"
         );
+
+        // Before the operator is asked, and whatever the VTA's version: an
+        // earlier one would carry it out and not start again.
+        if operation.is_some_and(rotates_the_seed) {
+            return Err(Box::new(guard.refuse(
+                "denied",
+                ToolError::new("seedRotationRefused", SEED_ROTATION_REFUSED),
+            )));
+        }
 
         match decision {
             Decision::Allow => Ok(guard),
@@ -1644,6 +1659,18 @@ mod tests {
 
         let result = to_tool(VtaError::Conflict("exists".into())).into_call_result();
         assert_eq!(body(&result)["error"], json!("conflict"));
+    }
+
+    #[test]
+    fn a_seed_rotation_is_told_by_its_task_whatever_its_version() {
+        for (uri, rotates) in [
+            (vta_sdk::trust_tasks::TASK_SEEDS_ROTATE_1_0, true),
+            ("https://trusttasks.org/spec/vta/seeds/rotate/2.7", true),
+            (vta_sdk::trust_tasks::TASK_SEEDS_LIST_1_0, false),
+            (vta_sdk::trust_tasks::TASK_KEYS_LIST_0_2, false),
+        ] {
+            assert_eq!(rotates_the_seed(uri), rotates, "{uri}");
+        }
     }
 
     #[test]

@@ -44,6 +44,14 @@ use crate::store::KeyspaceHandle;
 /// submission (status consumer rule 8).
 pub const CLOSED_RECORD_RETENTION: Duration = Duration::hours(1);
 
+/// What a log calls the session `id`: the start of the id's SHA-256, the same on
+/// every line about one session. The id itself is not logged: a wallet's two
+/// routes ask for nothing else.
+pub(crate) fn log_name(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(id.as_bytes())[..8])
+}
+
 const KEY_PREFIX: &str = "session:";
 
 /// When this community began to refuse a W3C credential that is not bound to the
@@ -378,7 +386,7 @@ pub async fn finish(
     let _guard = SESSION_LOCK.lock().await;
     let mut session = get(ks, id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("wallet session {id} vanished")))?;
+        .ok_or_else(|| AppError::NotFound(format!("wallet session {} vanished", log_name(id))))?;
     match outcome {
         Ok(evidence) => {
             session.close(SessionPhase::Presented, now);
@@ -475,6 +483,32 @@ pub async fn sweep(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<(usize, us
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_log_names_a_session_without_its_id() {
+        let id = random_token(24);
+        let name = log_name(&id);
+        assert_eq!(name.len(), 16);
+        assert_eq!(name, log_name(&id));
+        assert_ne!(name, log_name(&random_token(24)));
+        assert!(!id.contains(&name) && !name.contains(&id));
+    }
+
+    /// Every line of this crate that logs a wallet session names it by
+    /// [`log_name`].
+    #[test]
+    fn no_line_logs_a_sessions_id() {
+        let logged = |v: &str| format!("session = %{v}.id");
+        for (file, text) in [
+            ("wallet.rs", include_str!("wallet.rs")),
+            ("orchestrate.rs", include_str!("../join/orchestrate.rs")),
+        ] {
+            for var in ["session", "finished"] {
+                assert!(!text.contains(&logged(var)), "{file} logs {var}.id");
+            }
+            assert!(text.contains("session::log_name("), "{file}");
+        }
+    }
 
     fn session(id: &str, applicant: &str, now: DateTime<Utc>) -> WalletSession {
         WalletSession {

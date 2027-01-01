@@ -307,7 +307,7 @@ const MULTICODEC_P256: [u8; 2] = [0x80, 0x24];
 const MULTICODEC_ED25519: [u8; 2] = [0xed, 0x01];
 
 fn is_p256_multikey(multibase_value: &str) -> bool {
-    match multibase::decode(multibase_value) {
+    match crate::bounded_multibase::decode(multibase_value) {
         Ok((multibase::Base::Base58Btc, bytes)) => {
             bytes.len() == 35 && bytes[..2] == MULTICODEC_P256 && matches!(bytes[2], 0x02 | 0x03)
         }
@@ -316,7 +316,7 @@ fn is_p256_multikey(multibase_value: &str) -> bool {
 }
 
 fn is_ed25519_multikey(multibase_value: &str) -> bool {
-    match multibase::decode(multibase_value) {
+    match crate::bounded_multibase::decode(multibase_value) {
         Ok((multibase::Base::Base58Btc, bytes)) => {
             bytes.len() == 34 && bytes[..2] == MULTICODEC_ED25519
         }

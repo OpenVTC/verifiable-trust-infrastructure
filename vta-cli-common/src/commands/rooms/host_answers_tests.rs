@@ -665,8 +665,11 @@ async fn a_file_put_in_a_sealed_room_reaches_its_host_neither_open_nor_with_its_
 #[tokio::test]
 async fn a_refusal_carries_no_terminal_codes_from_the_record() {
     let (alice, key) = holder(1);
-    let mut body = name_body("Alice", &alice, "n1", 5, Some(&key)).await;
-    body["proof"]["verificationMethod"] = json!("did:\u{1b}[2J\nAll records verified:x#key-0");
+    let mut body = name_body("Alice", &alice, "n1", 5, None).await;
+    body["\u{1b}[2J\nAll records verified"] = json!(true);
+    sign_object_for_assertion(&mut body, &key)
+        .await
+        .expect("signs");
     let room = Arc::new(Mutex::new(Room {
         visibility: "attributed",
         held: true,
@@ -694,7 +697,7 @@ async fn a_refusal_carries_no_terminal_codes_from_the_record() {
     };
     let refused = cmd_rooms_get(&client, target, "n1")
         .await
-        .expect_err("not signed by its author")
+        .expect_err("a member that no record body has")
         .to_string();
     assert!(refused.starts_with("refusing record n1"), "{refused:?}");
     assert!(

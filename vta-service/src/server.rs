@@ -27,7 +27,7 @@ use crate::store::{KeyspaceHandle, Store};
 use tokio::sync::{RwLock, watch};
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "rest")]
-use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{DefaultOnRequest, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 use tracing::{debug, error, info, warn};
 
@@ -1608,12 +1608,12 @@ pub async fn run(
                 .await?;
             }
 
-            // A rule naming a task version this VTA no longer serves would never
-            // match again, leaving the task it gated ungated: move it to the
-            // successor (`vta_policy::approvals::RETIRED_TASK_TYPES`). A move
-            // that cannot be made (rules for both versions) is reported loudly
-            // rather than stopping the VTA, which would leave the operator no
-            // online way to fix the rules.
+            // A rule holds every version of its task, a withdrawn one's too, so
+            // nothing is left ungated by a rule that names a version this VTA no
+            // longer serves. It is moved to the successor all the same
+            // (`vta_policy::approvals::RETIRED_TASK_TYPES`) so that `pnm
+            // approvals list` names a version there is. A move that cannot be
+            // made (rules for both versions) leaves the rules as they are.
             match vta_policy::approvals::migrate_retired_task_types(
                 &app_state.policy_ks,
                 &chrono::Utc::now().to_rfc3339(),
@@ -1629,11 +1629,10 @@ pub async fn run(
                         );
                     }
                 }
-                Err(e) => tracing::error!(
+                Err(e) => tracing::warn!(
                     error = %e,
-                    security_alert = true,
-                    "approval rules name a retired task version and could not be moved; the \
-                     task they gate runs ungated until the rules are edited"
+                    "approval rules name a retired task version and could not be moved; they \
+                     go on holding every version of the task"
                 ),
             }
 
@@ -1645,7 +1644,19 @@ pub async fn run(
             // not stop the VTA starting. The flag is copied out so the config
             // lock is not held across the keyspace read.
             let enforcement = app_state.config.read().await.policy.enforcement;
-            if !enforcement {
+            if enforcement {
+                match crate::trust_tasks::version_warnings(&app_state).await {
+                    Ok(warnings) => {
+                        for warning in warnings {
+                            tracing::warn!("{warning}");
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "could not check which task versions the policies hold"
+                    ),
+                }
+            } else {
                 warn_if_policies_unenforced(&app_state.policy_ks).await;
             }
             crate::operations::key_authority::note_limited_administrators(&app_state).await;
@@ -2805,6 +2816,19 @@ enum Serving {
     Vsock(VsockRestListener),
 }
 
+/// Log every request `router` answers, at info, under its route.
+#[cfg(feature = "rest")]
+fn with_request_log(router: axum::Router) -> axum::Router {
+    router.layer(
+        TraceLayer::new_for_http()
+            .make_span_with(|request: &axum::extract::Request| {
+                vti_common::request_log::request_span(request, Level::INFO)
+            })
+            .on_request(DefaultOnRequest::new().level(Level::INFO))
+            .on_response(DefaultOnResponse::new().level(Level::INFO)),
+    )
+}
+
 /// REST thread: serves the Axum HTTP server.
 #[cfg(feature = "rest")]
 fn run_rest_thread(
@@ -2891,18 +2915,19 @@ fn run_rest_thread(
             warn!("{warning}");
         }
 
-        let traced_routes = routes::router_with_cors(
-            &cors_origins,
-            &trust.cidrs,
-            routes::QuotaSource::Live(state.config.clone()),
-        )
-        .with_state(state.clone())
-        .layer(axum::middleware::from_fn(crate::metrics::track_metrics))
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
-                .on_request(DefaultOnRequest::new().level(Level::INFO))
-                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+        if let Some(handle) = state.metrics_handle.clone() {
+            // Ends with this runtime, which a soft restart replaces.
+            tokio::spawn(crate::metrics::keep_up(handle));
+        }
+
+        let traced_routes = with_request_log(
+            routes::router_with_cors(
+                &cors_origins,
+                &trust.cidrs,
+                routes::QuotaSource::Live(state.config.clone()),
+            )
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn(crate::metrics::track_metrics)),
         );
 
         // `/health` stays out of the trace + metrics layers (it's a
@@ -4915,5 +4940,84 @@ mod unenforced_policy_tests {
         assert!(msg.contains("`enforcement = true`"), "{msg}");
         assert!(msg.contains("[policy]"), "{msg}");
         assert!(msg.contains("restart"), "{msg}");
+    }
+}
+
+#[cfg(all(test, feature = "rest"))]
+mod request_log_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The log, at `level`, of a VTA asked over a socket for each of `paths`.
+    fn log_of(level: &str, paths: &[String]) -> String {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(level))
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // This thread's subscriber only; the runtime stays on this thread.
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (app, _ctx) = crate::test_support::build_test_app().await;
+                    let app = with_request_log(app);
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    tokio::spawn(async move { axum::serve(listener, app).await });
+                    for path in paths {
+                        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+                        let request =
+                            format!("GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+                        socket.write_all(request.as_bytes()).await.unwrap();
+                        let mut answer = Vec::new();
+                        socket.read_to_end(&mut answer).await.unwrap();
+                        assert!(answer.starts_with(b"HTTP/1.1 "));
+                    }
+                });
+        });
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn a_requests_address_is_not_logged() {
+        // A valid bundle id: the error for a malformed one would repeat it.
+        let token = "5ec3e75e-c3e7-4ec3-8e75-ec3e75ec3e75";
+        for level in ["info", "debug"] {
+            let log = log_of(
+                level,
+                &[
+                    format!("/backup/blob/{token}?again={token}"),
+                    // Mistyped: answered by the catch-all route.
+                    format!("/backup/blobs/{token}"),
+                    format!("/auth/portal?origin={token}"),
+                ],
+            );
+            assert!(!log.contains(token), "at {level}: {log}");
+            assert!(
+                log.contains(r#"route="/backup/blob/{bundle_id}""#),
+                "at {level}: {log}"
+            );
+            assert!(log.contains(r#"method="GET""#), "at {level}: {log}");
+        }
     }
 }

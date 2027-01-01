@@ -102,6 +102,22 @@ pub struct Expected<'a> {
     pub domain: &'a str,
 }
 
+/// Whether every proof on `signed` names a key of `did`, read before any is
+/// verified.
+fn names_signer(signed: &Value, did: &str) -> bool {
+    let proofs = match signed.get("proof") {
+        Some(Value::Array(proofs)) => proofs.as_slice(),
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    proofs.iter().all(|proof| {
+        proof
+            .get("verificationMethod")
+            .and_then(Value::as_str)
+            .is_some_and(|vm| vm.split('#').next() == Some(did))
+    })
+}
+
 /// Verify `vp` (see the module docs). The error is a short reason for the
 /// `presentationInvalid` message; it never echoes the presentation.
 pub async fn verify(
@@ -125,6 +141,9 @@ pub async fn verify(
     }
     if vp.get("holder").and_then(Value::as_str) != Some(submitter) {
         return Err("the presentation's `holder` is not the submitting party".into());
+    }
+    if !names_signer(vp, submitter) {
+        return Err("the presentation is not signed by the submitting party".into());
     }
     let holder = verify_proof_set(vp, ProofPurpose::Authentication, resolver)
         .await
@@ -241,6 +260,9 @@ async fn verified_credentials<'v>(
             continue;
         }
         let issuer = issuer_of(vc).ok_or_else(|| format!("credential {index} has no `issuer`"))?;
+        if !names_signer(vc, issuer) {
+            return Err(format!("credential {index} is not signed by its `issuer`"));
+        }
         let signed = verify_proof_set(vc, ProofPurpose::AssertionMethod, resolver)
             .await
             .map_err(|e| format!("credential {index}'s issuer proof did not verify: {e}"))?;
@@ -315,29 +337,33 @@ async fn verify_member_link(
         return Err("the member presentation is not bound to this session's domain".into());
     }
 
+    let counts = |dtg: &DTGCredential| grants_membership(dtg, member, policy);
+    let credentials = verified_credentials(member_vp, counts, policy, resolver, now)
+        .await
+        .map_err(|e| format!("member presentation: {e}"))?;
+    if !credentials
+        .iter()
+        .any(|(_, dtg)| grants_membership(dtg, member, policy))
+    {
+        return Err(
+            "the member presentation carries no valid membership credential from a community \
+             this witness serves, naming its holder"
+                .into(),
+        );
+    }
+
+    // The holder's proof last: its key is looked up only for a member of a
+    // community this witness serves.
+    if !names_signer(member_vp, member) {
+        return Err("the member presentation is not signed by its `holder`".into());
+    }
     let holder = verify_proof_set(member_vp, ProofPurpose::Authentication, resolver)
         .await
         .map_err(|e| format!("the member presentation's proof did not verify: {e}"))?;
     if holder.signer() != member {
         return Err("the member presentation is not signed by its `holder`".into());
     }
-
-    let counts = |dtg: &DTGCredential| grants_membership(dtg, member, policy);
-    let credentials = verified_credentials(member_vp, counts, policy, resolver, now)
-        .await
-        .map_err(|e| format!("member presentation: {e}"))?;
-    if credentials
-        .iter()
-        .any(|(_, dtg)| grants_membership(dtg, member, policy))
-    {
-        Ok(())
-    } else {
-        Err(
-            "the member presentation carries no valid membership credential from a community \
-             this witness serves, naming its holder"
-                .into(),
-        )
-    }
+    Ok(())
 }
 
 fn has_type(doc: &Value, wanted: &str) -> bool {

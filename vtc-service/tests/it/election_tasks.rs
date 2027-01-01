@@ -2116,10 +2116,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     //    under the digest it now has; and not without a yes.
     show_as(relabelled.clone()).await;
     let e = vote(false, naming_now()).await.unwrap_err();
-    assert!(
-        e.contains("electionChanged") || e.contains("manifestMismatch"),
-        "{e}"
-    );
+    assert!(e.contains("another manifest"), "{e}");
     show_as(registered.clone()).await;
     let no: Ask<'static> = Box::new(|_| Ok(String::new()));
     vote(false, VoteConfirmation::new(false, None, Some(no)))

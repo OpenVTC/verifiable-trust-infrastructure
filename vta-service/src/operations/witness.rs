@@ -1156,7 +1156,11 @@ fn vault_entry(
         valid_from: str_of("validFrom"),
         valid_until: str_of("validUntil"),
         received_at: now.to_rfc3339(),
-        source: Some(format!("witness/session {}", record.session_id)),
+        source: Some(format!(
+            "{}{}",
+            vta_vault::model::WITNESS_SOURCE_PREFIX,
+            record.session_id
+        )),
         tags,
         body: serde_json::to_vec(&verified.vwc)
             .map_err(|e| AppError::Internal(format!("encode the VWC: {e}")))?,

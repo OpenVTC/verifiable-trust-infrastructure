@@ -340,7 +340,7 @@ pub async fn start(
     };
     session::insert(&state.oid4vp_sessions_ks, &session).await?;
     info!(
-        session = %session.id,
+        session = %session::log_name(&session.id),
         applicant = %applicant_did,
         criterion = %session.criterion_id,
         identity = %session.identity_id,
@@ -414,14 +414,14 @@ pub async fn receive(
         let _serial = JOIN_HANDOFF.lock().await;
         match crate::join::orchestrate::wallet_evidence_arrived(state, &finished).await {
             Ok(Some(outcome)) => info!(
-                session = %finished.id,
+                session = %session::log_name(&finished.id),
                 request = %outcome.request.id,
                 status = %outcome.request.status,
                 "join request decided again on wallet evidence"
             ),
             Ok(None) => {}
             Err(e) => warn!(
-                session = %finished.id,
+                session = %session::log_name(&finished.id),
                 error = %e,
                 "wallet evidence could not be applied to its join request"
             ),
@@ -429,14 +429,14 @@ pub async fn receive(
     }
     match &finished.evidence {
         Some(evidence) => info!(
-            session = %finished.id,
+            session = %session::log_name(&finished.id),
             applicant = %finished.applicant_did,
             holder = %evidence.holder,
             credentials = evidence.credentials.len(),
             "OpenID4VP wallet presentation verified"
         ),
         None => info!(
-            session = %finished.id,
+            session = %session::log_name(&finished.id),
             applicant = %finished.applicant_did,
             reason = ?finished.reason,
             "OpenID4VP wallet answer refused"
@@ -454,7 +454,7 @@ async fn verify_answer(
     now: DateTime<Utc>,
 ) -> Result<WalletEvidence, RefusalReason> {
     let invalid = |what: &str, detail: &dyn std::fmt::Display| {
-        warn!(session = %session.id, %detail, "wallet response refused: {what}");
+        warn!(session = %session::log_name(&session.id), %detail, "wallet response refused: {what}");
         RefusalReason::PresentationInvalid
     };
 
@@ -477,7 +477,7 @@ async fn verify_answer(
         DirectPostJwt::Response(r) => r,
         DirectPostJwt::Error(e) => {
             info!(
-                session = %session.id,
+                session = %session::log_name(&session.id),
                 error = %e.error,
                 "the wallet answered with an error"
             );
@@ -560,7 +560,7 @@ async fn verify_answer(
         )
         .await;
         if status != CredentialStatus::Valid {
-            warn!(session = %session.id, issuer = %p.issuer_did, ?status,
+            warn!(session = %session::log_name(&session.id), issuer = %p.issuer_did, ?status,
                 "wallet response refused: a credential's status is not valid");
             return Err(RefusalReason::StatusNotValid);
         }
@@ -577,7 +577,7 @@ async fn verify_answer(
         )
         .await
         {
-            warn!(session = %session.id, issuer = %p.issuer_did,
+            warn!(session = %session::log_name(&session.id), issuer = %p.issuer_did,
                 "wallet response refused: an issuer the criterion does not admit");
             return Err(RefusalReason::IssuerNotTrusted);
         }
@@ -603,7 +603,7 @@ async fn verify_answer(
                 &p.issuer_authority_key_ids,
             )
         {
-            warn!(session = %session.id, issuer = %p.issuer_did,
+            warn!(session = %session::log_name(&session.id), issuer = %p.issuer_did,
                 "wallet response refused: no authority the query trusts certifies its issuer");
             return Err(RefusalReason::IssuerNotTrusted);
         }
@@ -614,12 +614,12 @@ async fn verify_answer(
     let mut answered: BTreeMap<String, Vec<CandidateCredential>> = BTreeMap::new();
     for (n, (query_id, format, p)) in verified.iter().enumerate() {
         if crate::credentials::witness::claims_state_witnessed(&p.claims) {
-            warn!(session = %session.id, witness = %p.issuer_did,
+            warn!(session = %session::log_name(&session.id), witness = %p.issuer_did,
                 "presented witness credential does not count here — it answers no query");
             continue;
         }
         if let Some(refusal) = statements.refusal(p.vct.as_deref(), &p.types, &p.claims) {
-            warn!(session = %session.id, issuer = %p.issuer_did, %refusal,
+            warn!(session = %session::log_name(&session.id), issuer = %p.issuer_did, %refusal,
                 "presented credential does not count here — it answers no query");
             continue;
         }
@@ -640,7 +640,7 @@ async fn verify_answer(
             });
     }
     if let Err(e) = query.evaluate_presentation(&answered) {
-        warn!(session = %session.id, error = %e,
+        warn!(session = %session::log_name(&session.id), error = %e,
             "wallet response refused: it does not satisfy the query");
         return Err(RefusalReason::QueryNotSatisfied);
     }

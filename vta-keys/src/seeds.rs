@@ -81,7 +81,7 @@ fn archive_aad(seed_id: u32) -> Vec<u8> {
 
 /// Encrypt retired generation `seed_id`'s bytes under a KEK derived from
 /// `active_seed`. Returns `nonce ‖ ciphertext`.
-fn encrypt_archived_seed(
+pub(crate) fn encrypt_archived_seed(
     active_seed: &[u8],
     salt: &[u8],
     seed_id: u32,
@@ -267,6 +267,24 @@ pub async fn load_seed_bytes(
 
     // Record exists but carries no archive → active generation.
     external().await
+}
+
+/// Every retired generation whose archive opens under `active_seed`, the newest
+/// first. The cipher authenticates each archive with its generation's number; a
+/// plaintext one from before archives were encrypted is left out.
+pub(crate) async fn retired_seeds(
+    keys_ks: &KeyspaceHandle,
+    active_seed: &[u8],
+    salt: &[u8],
+) -> Result<Vec<Zeroizing<Vec<u8>>>, AppError> {
+    let records = list_seed_records(keys_ks)
+        .await
+        .map_err(|e| AppError::Internal(format!("list seed records: {e}")))?;
+    Ok(records
+        .iter()
+        .rev()
+        .filter_map(|r| decrypt_archived_seed(active_seed, salt, r.id, r.seed_enc.as_deref()?))
+        .collect())
 }
 
 /// Rotate to a new seed generation.

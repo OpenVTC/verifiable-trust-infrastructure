@@ -1801,3 +1801,81 @@ fn a_subject_is_known_by_its_did_whatever_form_refers_to_it() {
         );
     }
 }
+
+/// Counts the look-ups a presentation causes; every one fails.
+#[derive(Default)]
+struct CountingResolver(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl vti_common::auth::PurposeVmResolver for CountingResolver {
+    async fn resolve_vm_for_purpose(
+        &self,
+        _vm: &str,
+        _purpose: vti_common::auth::ProofPurpose,
+    ) -> Result<affinidi_data_integrity::ResolvedKey, affinidi_data_integrity::DataIntegrityError>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(affinidi_data_integrity::DataIntegrityError::Resolver(
+            "unreachable".into(),
+        ))
+    }
+}
+
+/// A presentation makes the verifier look up one holder at most: proofs of
+/// different signers, too many proofs and too many credentials are refused
+/// before any look-up.
+#[tokio::test]
+async fn a_presentation_is_refused_before_its_proofs_are_looked_up() {
+    let (aud, nonce) = ("did:web:vtc.example", "count-nonce");
+    let lookups = async |signers: Vec<String>, credentials: usize| {
+        let proofs: Vec<Value> = signers
+            .iter()
+            .map(|did| {
+                json!({
+                    "type": "DataIntegrityProof",
+                    "cryptosuite": "eddsa-jcs-2022",
+                    "created": "2026-01-01T00:00:00Z",
+                    "verificationMethod": format!("{did}#key-0"),
+                    "proofPurpose": "authentication",
+                    "proofValue": multibase::encode(multibase::Base::Base58Btc, [7u8; 64]),
+                })
+            })
+            .collect();
+        let vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "nonce": nonce,
+            "domain": aud,
+            "verifiableCredential": vec![json!({}); credentials],
+            "proof": proofs,
+        });
+        let resolver = CountingResolver::default();
+        super::verify::verify_di_vp_with(&vp, aud, nonce, &resolver, Utc::now())
+            .await
+            .expect_err("nothing here verifies");
+        resolver.0.into_inner()
+    };
+    let one = "did:web:holder.example".to_string();
+
+    // The control: the resolver is asked where a presentation is well formed.
+    assert_eq!(lookups(vec![one.clone()], 1).await, 1);
+    // A proof for each suite, all of one holder.
+    assert_eq!(lookups(vec![one.clone(); 5], 1).await, 5);
+
+    let others: Vec<String> = (0..250).map(|i| format!("did:web:h{i}.example")).collect();
+    assert_eq!(lookups(others[..2].to_vec(), 1).await, 0, "two signers");
+    assert_eq!(lookups(others, 1).await, 0, "many signers");
+    assert_eq!(lookups(vec![one.clone(); 9], 1).await, 0, "too many proofs");
+    assert_eq!(lookups(vec![one], 33).await, 0, "too many credentials");
+}
+
+/// A check ends at its deadline.
+#[tokio::test]
+async fn a_presentation_is_checked_in_time_or_refused() {
+    let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+    let stuck = std::future::pending::<Result<(), AppError>>();
+    let err = super::verify::in_time(soon, stuck)
+        .await
+        .expect_err("a check that never ends is refused");
+    assert!(matches!(&err, AppError::Validation(m) if m.contains("in time")));
+}

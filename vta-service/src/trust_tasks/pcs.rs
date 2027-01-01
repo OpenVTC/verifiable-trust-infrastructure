@@ -1207,6 +1207,21 @@ pub(super) async fn handle_voter_receipts_list(
     }
 }
 
+/// Refuse `doc` with `code`, and what else is `known` under the elections' namespace of `details`.
+fn refuse_telling(
+    doc: &TrustTask<Value>,
+    code: &trust_tasks_rs::DeclaredErrorCode,
+    why: String,
+    known: Option<Value>,
+) -> TrustTaskOutcome {
+    let code = trust_tasks_rs::TrustTaskCode::Extended {
+        slug: code.namespace().to_string(),
+        local: code.local().to_string(),
+    };
+    let details = known.map(|known| json!({ crate::operations::pcs_voter::ELECTIONS_EXT: known }));
+    super::helpers::reject_with_code(doc, code, why, details)
+}
+
 /// `vta/pcs/voter/receipt/0.1`.
 pub(super) async fn handle_voter_receipt(
     state: &AppState,
@@ -1241,6 +1256,17 @@ pub(super) async fn handle_voter_receipt(
             )
             .await;
             respond::<t::Response>(&doc, answer)
+        }
+        Err(PcsError::ReceiptUnchecked {
+            why,
+            stored,
+            on_board,
+        }) => {
+            let mut known = json!({ "stored": stored });
+            if let Some(on_board) = on_board {
+                known["onBoard"] = json!(on_board);
+            }
+            refuse_telling(&doc, &t::error_codes::RECEIPT_INVALID, why, Some(known))
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),
@@ -1294,6 +1320,10 @@ pub(super) async fn handle_vote_encrypted(
             )
             .await;
             respond::<t::Response>(&doc, answer)
+        }
+        Err(PcsError::TrusteeReadAgain { why, vote_from }) => {
+            let known = vote_from.map(|from| json!({ "voteFrom": from }));
+            refuse_telling(&doc, &t::error_codes::ELECTION_KEY_INVALID, why, known)
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),

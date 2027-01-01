@@ -79,8 +79,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-service/src/operations/keys/stored.rs",
-        1,
-        "the imported-key KEK, to find, check and destroy a key's own stored secret; answers a name or an outcome, never a secret",
+        3,
+        "defines imported_key_seed, the imported-key KEK the operations above and below load, and its use here to find, check and destroy a key's own stored secret; answers a name or an outcome, never a secret",
     ),
     (
         "vta-service/src/operations/keys/sign.rs",
@@ -174,6 +174,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
 /// how every call site in the workspace spells it.
 const PATTERNS: &[&str] = &[
     "load_seed_bytes(",
+    "imported_key_seed(",
     "ExtendedSigningKey::from_seed(",
     "seed_store.get()",
 ];

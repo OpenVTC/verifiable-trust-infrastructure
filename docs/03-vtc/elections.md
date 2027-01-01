@@ -157,9 +157,46 @@ ballot box over its own connection, and the VTA answers `included` or `notInclud
 head omits is printed in red and the command fails: the VTA keeps the receipt as the evidence to
 raise with the community. It works until the VTA sweeps the receipts, 30 days after close.
 
+`verify` refuses an election, or the record of a deleted one, whose manifest digest is not the one
+your ticket was taken for. Where your VTA does not say which digest that was, it says that the two
+were not compared. It counts voting as closed from the manifest's closing time on, whatever state the
+community gives. If the community has kept no head from the close by then, ask it for one while your
+VTA still keeps the receipts.
+
+The date and the size of the board's head are those the ballot box signed, and `verify` says the
+date. Where the manifest allows an early close and the community closed the election early, the last
+head is older than the planned closing time; `verify` then says that voting was closed early.
+
+Your VTA reads the ballot box's DID document when you take the ticket and checks receipts against
+that copy. If a receipt does not verify against the copy, the ballot box may have a newer key: your
+VTA stores the receipt, and `vote` says that it is not checked yet. Your vote is with the ballot box,
+and there is no reason to cast it again. If your VTA refuses the receipt for another reason, or could
+not be asked, `vote` fails and prints the receipt for you to save.
+
+In an election with trustees, your VTA also reads the trustees' DID documents when you take the
+ticket, and checks their signed steps against those. If a step does not verify, for example because a
+trustee has a new key, or because you took the ticket before your VTA kept these documents, the vote
+is refused and nothing is cast. Your VTA reads that trustee's document again and says from when to
+vote again. If the trustee has revoked the key, or its current document does not verify the step
+either, voting again does not help: ask the election's administrator.
+
+Each time you run `verify` after the planned closing time, the VTA reads the document again, whether
+or not a receipt needs it, and checks the stored receipts against every document it has read. Run it
+at least once in the 30 days after close. For a receipt that still does not verify, `verify` says
+whether your vote is on the board, and fails: the receipt is no evidence, so raise it with the
+community. If the ballot box has a new key and the election closed early, `verify` works from the
+planned closing time on.
+
+For a deleted election the community's record holds no closing time, so `verify` takes it from your
+VTA. A head from before that time may lack a late cast, and `verify` then says so.
+
+Both `vote` and `verify` wait a random pause of up to 20 seconds before they look up the ballot box
+and ask it anything. `--no-delay` leaves the pause out.
+
 Taking the ticket and voting are separate runs: the community knows when it issued a ticket and
 the ballot box when a cast arrived, so a cast sent straight after its ticket can be paired by
-time. `vote` with no ticket held takes one and stops; `--now` casts in the same run anyway.
+time. `vote` with no ticket held takes one and stops; `--now` casts in the same run anyway. The VTA
+then also reads the DID documents of the ballot box and the trustees moments before the vote.
 
 The VTA signs the community's reads and the ticket request as the member
 (`vta/pcs/voter/read`, `vta/pcs/voter/register` with `member`), unblinds the ticket, and

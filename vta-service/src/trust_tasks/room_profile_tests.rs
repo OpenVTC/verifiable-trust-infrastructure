@@ -351,29 +351,47 @@ fn admin() -> AuthClaims {
     crate::test_support::super_admin_claims()
 }
 
-async fn read(v: &Vta, room: &str, host: &Host) -> Value {
+/// `payload` asked of `v` by `who`, as a message of theirs arrives: signed, with their entry
+/// and session read by the VTA. Its answer.
+async fn ask(v: &Vta, who: &Party, uri: &str, payload: Value) -> Value {
+    let vta_did = v.state.config.read().await.vta_did.clone().expect("a DID");
+    let doc = vta_sdk::trust_task_sign::build_signed(
+        uri,
+        payload,
+        &who.did,
+        &who.secret_multibase,
+        &vta_did,
+    )
+    .await
+    .unwrap();
     body(
-        handle_read(
+        super::super::accept_from_proven_sender(
             &v.state,
-            &admin(),
-            request(READ, json!({ "roomId": room, "host": host.did })),
+            &who.did,
+            doc.as_bytes(),
+            super::super::transport::TransportConfidentiality::EndToEnd,
         )
         .await,
     )
 }
 
+/// [`ask`] by an administrator of `v`, whose entry names no context.
+async fn ask_as_admin(v: &Vta, uri: &str, payload: Value) -> Value {
+    let client = Party::new();
+    let entry = vti_common::acl::AclEntry::new(&client.did, Role::Admin, "test");
+    vti_common::acl::store_acl_entry(&v.state.acl_ks, &entry)
+        .await
+        .unwrap();
+    ask(v, &client, uri, payload).await
+}
+
+async fn read(v: &Vta, room: &str, host: &Host) -> Value {
+    ask_as_admin(v, READ, json!({ "roomId": room, "host": host.did })).await
+}
+
 async fn write_profile(v: &Vta, room: &str, host: &Host, profile: Value) -> Value {
-    body(
-        handle_write(
-            &v.state,
-            &admin(),
-            request(
-                WRITE,
-                json!({ "roomId": room, "host": host.did, "profile": profile }),
-            ),
-        )
-        .await,
-    )
+    let payload = json!({ "roomId": room, "host": host.did, "profile": profile });
+    ask_as_admin(v, WRITE, payload).await
 }
 
 /// A sealed room, its owner holding every action and the room's group, at epoch 1.
@@ -2497,8 +2515,8 @@ async fn issue_authority_0_3_states_the_purposes_asked_within_the_callers() {
 const COMMUNITY_CONTEXT: &str = "vtc";
 
 /// An ACL entry for `did` at `v`, of `role` and (when given) declared `kind`, acting in
-/// [`COMMUNITY_CONTEXT`], and the claims it signs in with.
-async fn entry_for(v: &Vta, did: &str, role: Role, kind: Option<Value>) -> AuthClaims {
+/// [`COMMUNITY_CONTEXT`].
+async fn entry_for(v: &Vta, did: &str, role: Role, kind: Option<Value>) {
     let mut row = json!({
         "did": did, "role": role.to_string(), "label": null,
         "allowed_contexts": [COMMUNITY_CONTEXT], "created_at": 0, "created_by": "test",
@@ -2510,22 +2528,28 @@ async fn entry_for(v: &Vta, did: &str, role: Role, kind: Option<Value>) -> AuthC
     vti_common::acl::store_acl_entry(&v.state.acl_ks, &entry)
         .await
         .unwrap();
-    AuthClaims {
-        did: did.to_string(),
-        role,
-        allowed_contexts: vec![COMMUNITY_CONTEXT.into()],
-        ..crate::test_support::super_admin_claims()
+}
+
+/// `v`'s persona with its own key, as a VTC that signs in as it holds it.
+async fn persona_party(v: &Vta) -> Party {
+    let secret = crate::test_support::did_key_secret(&v.state, &v.persona).await;
+    Party {
+        did: v.persona.clone(),
+        secret_multibase: multibase::encode(multibase::Base::Base58Btc, secret),
+        secret: vta_sdk::did_key::secrets_from_did_key(&v.persona, &secret)
+            .unwrap()
+            .signing,
     }
 }
 
-/// `rooms/keys/profile/write` as `auth`, naming `member` in `ext["org.openvtc.rooms"]` as a
-/// VTC's `write_at_vta` does (or naming nobody).
-async fn write_as(s: &Sealed, auth: &AuthClaims, member: Option<&str>) -> Value {
+/// `rooms/keys/profile/write` asked by `who`, naming `member` in `ext["org.openvtc.rooms"]`
+/// as a VTC's `write_at_vta` does (or naming nobody).
+async fn write_as(s: &Sealed, who: &Party, member: Option<&str>) -> Value {
     let mut payload = json!({ "roomId": s.room.did, "host": s.host.did, "profile": board() });
     if let Some(m) = member {
         payload["ext"] = json!({ "org.openvtc.rooms": { "member": m } });
     }
-    body(handle_write(&s.owner.state, auth, request(WRITE, payload)).await)
+    ask(&s.owner, who, WRITE, payload).await
 }
 
 /// The VTC's case: the community's DID is a persona its VTA holds, and the VTC signs in to
@@ -2536,7 +2560,8 @@ async fn write_as(s: &Sealed, auth: &AuthClaims, member: Option<&str>) -> Value 
 async fn a_delegate_writing_as_its_own_did_is_admitted() {
     let s = sealed_room_with_owner_in(start_host().await, Some(COMMUNITY_CONTEXT)).await;
     let community = s.owner.persona.clone();
-    let vtc = entry_for(&s.owner, &community, Role::Initiator, None).await;
+    entry_for(&s.owner, &community, Role::Initiator, None).await;
+    let vtc = persona_party(&s.owner).await;
 
     let out = write_as(&s, &vtc, Some(&community)).await;
     assert_eq!(out["payload"]["outcome"], "written", "{out}");
@@ -2573,13 +2598,13 @@ async fn a_delegate_writing_as_another_member_is_refused() {
         ),
     ] {
         let agent = Party::new();
-        let auth = entry_for(&s.owner, &agent.did, role.clone(), kind.clone()).await;
-        let out = write_as(&s, &auth, Some(&community)).await;
+        entry_for(&s.owner, &agent.did, role.clone(), kind.clone()).await;
+        let out = write_as(&s, &agent, Some(&community)).await;
         assert_eq!(
             out["payload"]["code"], "permissionDenied",
             "{role} {kind:?}: {out}"
         );
-        let out = write_as(&s, &auth, None).await;
+        let out = write_as(&s, &agent, None).await;
         assert_eq!(
             out["payload"]["code"], "permissionDenied",
             "{role} {kind:?} unnamed: {out}"
@@ -2599,8 +2624,8 @@ async fn an_admin_client_still_writes_as_its_persona() {
     let s = sealed_room_with_owner_in(start_host().await, Some(COMMUNITY_CONTEXT)).await;
     let community = s.owner.persona.clone();
     let client = Party::new();
-    let auth = entry_for(&s.owner, &client.did, Role::Admin, None).await;
-    let out = write_as(&s, &auth, Some(&community)).await;
+    entry_for(&s.owner, &client.did, Role::Admin, None).await;
+    let out = write_as(&s, &client, Some(&community)).await;
     assert_eq!(out["payload"]["outcome"], "written", "{out}");
 }
 
@@ -2690,4 +2715,331 @@ async fn a_rooms_records_and_profile_are_read_only_by_a_caller_who_still_stands(
             }
         }
     }
+}
+
+// ─── A newer profile that cannot be checked ─────────────────────────────
+
+/// A curator whose DID needs a document, at an address nothing answers on: nobody can read
+/// their keys until a test teaches a resolver the document.
+const CURATOR: &str = "did:web:127.0.0.1%3A9";
+
+/// [`CURATOR`]'s document, listing `party`'s key as `#key-0`.
+fn curator_document(party: &Party) -> Value {
+    let vm = format!("{CURATOR}#key-0");
+    json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": CURATOR,
+        "verificationMethod": [{
+            "id": vm, "type": "Multikey", "controller": CURATOR,
+            "publicKeyMultibase": party.did.strip_prefix("did:key:").unwrap(),
+        }],
+        "authentication": [vm],
+        "assertionMethod": [vm],
+    })
+}
+
+/// [`CURATOR`], signing as `party`, names the room at its current epoch: over whatever the
+/// host has there, as a member's own client would.
+async fn curator_names(s: &Sealed, party: &Party, name: &str) {
+    names_as_curator(s, party, name, Some(CURATOR)).await;
+}
+
+/// [`curator_names`], the host recording `author`: none, in a `private` room.
+async fn names_as_curator(s: &Sealed, party: &Party, name: &str, author: Option<&str>) {
+    let mut vac = DTGCredential::new_vac(
+        s.room.did.clone(),
+        dtg_credentials::IssuerScope::Public,
+        CURATOR.into(),
+        s.room.did.clone(),
+        vec!["read".into(), "write".into(), "curate".into()],
+        Utc::now() - Span::minutes(1),
+        Utc::now() + Span::days(30),
+    )
+    .unwrap();
+    vac.sign(&s.room.secret, None).await.unwrap();
+
+    let room = vti_rooms::storage::get_room(s.host.state.rooms(), &s.room.did)
+        .await
+        .unwrap();
+    let owner = Member::new(&s.room.did, &s.owner.persona).unwrap();
+    let groups = &s.owner.state.room_groups_ks;
+    let (key, epoch) = room_groups::profile_location(groups, &owner, None)
+        .await
+        .unwrap();
+    let mut body = profile::statement_body(
+        &s.room.did,
+        &key,
+        room.next_version,
+        CURATOR,
+        &json!({ "name": name }),
+        Utc::now(),
+        vec![serde_json::to_string(&vac).unwrap()],
+    );
+    let signing = vta_sdk::trust_task_sign::HolderKey::new(
+        format!("{CURATOR}#key-0"),
+        party.secret_multibase.clone(),
+    )
+    .unwrap();
+    vta_sdk::trust_task_sign::sign_object_for_assertion(&mut body, &signing)
+        .await
+        .unwrap();
+    let plaintext = serde_json::to_vec(&body).unwrap();
+    let sealed = room_groups::seal_record(groups, &owner, &key, room.next_version, &plaintext)
+        .await
+        .unwrap();
+    assert_eq!(sealed.epoch, epoch);
+    vti_rooms::storage::put_record(
+        s.host.state.rooms(),
+        s.host.state.records(),
+        &s.room.did,
+        vti_rooms::Record {
+            key,
+            version: 0,
+            epoch: Some(epoch),
+            status: vti_rooms::RecordStatus::Active,
+            pinned: false,
+            sealed: Some(sealed.ciphertext),
+            nonce: Some(sealed.nonce),
+            sealed_version: None,
+            cleartext: None,
+            author: author.map(str::to_string),
+            updated_at: 0,
+            created_at: None,
+            created_by: None,
+            body_stored_at: None,
+        },
+        None,
+        Utc::now().timestamp() as u64,
+    )
+    .await
+    .expect("the host stores the record");
+}
+
+/// What an advance's answer says of the room's profile, where it was not written again.
+fn not_carried(answer: &Value) -> Option<&str> {
+    answer
+        .pointer("/payload/ext/org.openvtc.rooms/profileNotCarried")?
+        .as_str()
+}
+
+/// What a client makes of `answer`, read as the SDK reads it off the wire.
+#[cfg(feature = "cli-synthesis")]
+fn as_a_client(answer: &Value) -> Result<Value, vta_sdk::error::VtaError> {
+    let payload = &answer["payload"];
+    match vta_sdk::client::VtaClient::trust_task_error(payload) {
+        Some(e) => Err(e),
+        None => Ok(payload.clone()),
+    }
+}
+
+async fn renew(s: &Sealed) -> Value {
+    let payload = json!({ "roomId": s.room.did, "host": s.host.did });
+    let uri = vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2;
+    ask_as_admin(&s.owner, uri, payload).await
+}
+
+/// The room named by its owner at epoch 1, carried to epoch 2 by a renewal, and renamed there
+/// by [`CURATOR`]. Nobody has read the curator's keys yet.
+async fn renamed_by_the_curator() -> (Sealed, Party) {
+    renamed_by_the_curator_on(start_host().await).await
+}
+
+async fn renamed_by_the_curator_on(host: Host) -> (Sealed, Party) {
+    let s = sealed_room_on(host).await;
+    write_profile(&s.owner, &s.room.did, &s.host, board()).await;
+    let out = renew(&s).await;
+    assert_eq!(out["payload"]["epoch"], 2, "{out}");
+    let curator = Party::new();
+    curator_names(&s, &curator, "Renamed").await;
+    (s, curator)
+}
+
+/// The newest profile's author cannot be read: that is what is answered, not the profile
+/// before it. An advance carries nothing older over it, so the newest is still the room's once
+/// its author can be read.
+#[tokio::test]
+async fn a_profile_whose_author_cannot_be_read_is_not_known_yet() {
+    let (mut s, curator) = renamed_by_the_curator().await;
+
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(got["payload"]["code"], "unavailable", "{got}");
+    let said = got["payload"]["message"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("not known yet") && said.contains(CURATOR),
+        "{got}"
+    );
+    // The operator reads whose keys, and the way on, before and beside setting it.
+    #[cfg(feature = "cli-synthesis")]
+    {
+        use vta_cli_common::commands::rooms_custody::{profile_to_edit, replacing_line};
+        let refused = profile_to_edit(as_a_client(&got)).unwrap_err().to_string();
+        for part in ["not known yet", CURATOR, "--replace"] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        let line = replacing_line(&s.room.did, as_a_client(&got));
+        assert!(
+            line.contains("could not be read") && line.contains(CURATOR),
+            "{line}"
+        );
+    }
+
+    // The advance goes ahead, writes nothing in the newest one's place, and says so.
+    let out = renew(&s).await;
+    assert_eq!(out["payload"]["epoch"], 3, "{out}");
+    assert!(
+        not_carried(&out).is_some_and(|why| why.contains(CURATOR)),
+        "{out}"
+    );
+    #[cfg(feature = "cli-synthesis")]
+    {
+        use vta_cli_common::commands::rooms::profile_not_carried;
+        let line = profile_not_carried(&out["payload"], &s.room.did, &s.host.did).unwrap();
+        assert!(
+            line.contains(CURATOR) && line.contains("--replace"),
+            "{line}"
+        );
+    }
+
+    knows(&mut s.owner, CURATOR, curator_document(&curator)).await;
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(got["payload"]["status"], "found", "{got}");
+    assert_eq!(got["payload"]["profile"], json!({ "name": "Renamed" }));
+    assert_eq!(got["payload"]["epoch"], 2, "{got}");
+    assert_eq!(got["payload"]["stale"], true, "{got}");
+}
+
+/// The way on when that author never answers again: whoever may name the room sets the profile,
+/// or clears it, neither of which needs the one that cannot be read.
+#[tokio::test]
+async fn the_owner_sets_or_clears_a_profile_that_cannot_be_read() {
+    // Cleared where the current epoch has none of its own, so clearing looks for one to carry.
+    let (s, _) = renamed_by_the_curator().await;
+    renew(&s).await;
+    let clear = json!({ "roomId": s.room.did, "host": s.host.did, "clear": true });
+    let out = ask_as_admin(&s.owner, WRITE, clear).await;
+    assert_eq!(out["payload"]["outcome"], "cleared", "{out}");
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(got["payload"]["status"], "cleared", "{got}");
+
+    // Set, over the one that cannot be read.
+    let (s, _) = renamed_by_the_curator().await;
+    let out = write_profile(&s.owner, &s.room.did, &s.host, board()).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(got["payload"]["profile"], board(), "{got}");
+    assert_eq!(got["payload"]["epoch"], 2, "{got}");
+}
+
+/// A record that does not verify by its author's present keys is not taken as absent, so an
+/// advance carries nothing older over it.
+#[tokio::test]
+async fn an_advance_carries_nothing_over_a_profile_that_does_not_verify_now() {
+    let (mut s, _) = renamed_by_the_curator().await;
+    knows(&mut s.owner, CURATOR, curator_document(&Party::new())).await;
+
+    let out = renew(&s).await;
+    assert_eq!(out["payload"]["epoch"], 3, "{out}");
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(
+        got["payload"]["rejected"][0]["reason"], "signature",
+        "{got}"
+    );
+    assert_eq!(got["payload"]["rejected"][0]["epoch"], 2, "{got}");
+    assert_eq!(
+        got["payload"]["epoch"], 1,
+        "nothing was written under epoch 3: {got}"
+    );
+    assert!(not_carried(&out).is_some(), "{out}");
+    assert_eq!(
+        got["payload"]["ext"]["org.openvtc.rooms"],
+        json!({ "newerInDoubt": true, "newerNamesAuthor": CURATOR }),
+        "{got}"
+    );
+    // Nor does the owner's own `set` take the older one's fields for theirs.
+    #[cfg(feature = "cli-synthesis")]
+    {
+        use vta_cli_common::commands::rooms_custody::{profile_to_edit, replacing_line};
+        let refused = profile_to_edit(as_a_client(&got)).unwrap_err().to_string();
+        assert!(refused.contains("--replace"), "{refused}");
+        let line = replacing_line(&s.room.did, as_a_client(&got));
+        assert!(line.contains("could not be checked"), "{line}");
+    }
+}
+
+/// Clearing where the current epoch has no profile signs one to retract: a placeholder, not the
+/// one before a profile in doubt.
+#[tokio::test]
+async fn clearing_takes_nothing_from_an_earlier_profile() {
+    let host = start_host_refusing(false, &[vti_rooms::wire::ROOMS_RECORDS_CURATE_TYPE]).await;
+    let (mut s, _) = renamed_by_the_curator_on(host).await;
+    knows(&mut s.owner, CURATOR, curator_document(&Party::new())).await;
+    renew(&s).await;
+    let clear = json!({ "roomId": s.room.did, "host": s.host.did, "clear": true });
+    let out = ask_as_admin(&s.owner, WRITE, clear).await;
+    assert_ne!(out["payload"]["outcome"], "cleared", "{out}");
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(got["payload"]["profile"], json!({ "name": "-" }), "{got}");
+}
+
+/// A record that cannot be checked yet is not taken as absent, so nothing older is carried over
+/// it. Where the host names no author, as in a `private` room, the owner is still told whom the
+/// record names, apart from what was shown (`rejected[].author`).
+#[tokio::test]
+async fn the_owner_is_told_whom_a_profile_in_doubt_without_a_host_author_names() {
+    let host = start_host().await;
+    let mut s = sealed_room_on(host).await;
+    let out = write_profile(&s.owner, &s.room.did, &s.host, board()).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
+    knows(&mut s.owner, CURATOR, curator_document(&Party::new())).await;
+    names_as_curator(&s, &Party::new(), "Renamed", None).await;
+
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(
+        got["payload"]["ext"]["org.openvtc.rooms"],
+        json!({ "newerInDoubt": true, "newerNamesAuthor": CURATOR }),
+        "{got}"
+    );
+    let rejected = &got["payload"]["rejected"][0];
+    assert_eq!(rejected["reason"], "signature", "{got}");
+    assert!(rejected.get("author").is_none(), "{got}");
+    let out = renew(&s).await;
+    assert_eq!(out["payload"]["epoch"], 2, "{out}");
+    let why = not_carried(&out).unwrap_or_else(|| panic!("the owner is told: {out}"));
+    assert!(
+        why.contains(&format!("names {CURATOR} as its author")),
+        "{why}"
+    );
+
+    // The owner's own word stands, and is carried from then on.
+    let out = write_profile(&s.owner, &s.room.did, &s.host, board()).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
+    let out = renew(&s).await;
+    assert_eq!(not_carried(&out), None, "{out}");
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(got["payload"]["profile"], board(), "{got}");
+    assert_eq!(got["payload"]["epoch"], 3, "{got}");
+}
+
+/// A record whose author the room lets write but not name it is a verdict, not a doubt: the
+/// profile before it is the room's, and is written again.
+#[tokio::test]
+async fn a_record_without_the_authority_does_not_stop_the_re_write() {
+    let s = sealed_room().await;
+    write_profile(&s.owner, &s.room.did, &s.host, board()).await;
+    let writer = admit(&s, &["read", "write"]).await;
+    let resolver = writer.state.did_resolver.clone().unwrap();
+    let auth = admin();
+    let (room, host) = (&s.room.did, &s.host.did);
+    let sp = Speaker::for_caller(&writer.state, &auth, &resolver, room, host, None)
+        .await
+        .unwrap();
+    write(&sp, true, &json!({ "name": "Another name" }))
+        .await
+        .expect("the host stores what `write` permits");
+
+    let out = renew(&s).await;
+    assert_eq!(out["payload"]["epoch"], 3, "{out}");
+    let got = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(got["payload"]["epoch"], 3, "{got}");
+    assert_eq!(got["payload"]["profile"], board(), "{got}");
 }

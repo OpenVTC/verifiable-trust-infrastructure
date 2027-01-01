@@ -31,6 +31,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bounded_multibase;
 pub mod canonical;
 pub mod di;
 pub mod did_methods;

@@ -43,7 +43,8 @@ const P256_PRIV_CODEC: [u8; 2] = [0x86, 0x26]; // 0x1306
 /// Strips known private-key multicodec prefixes (Ed25519, X25519, P256)
 /// before returning the raw key bytes.
 pub fn decode_private_key_multibase(mb: &str) -> Result<[u8; 32], DidKeyError> {
-    let (_, raw) = multibase::decode(mb).map_err(|e| DidKeyError::Multibase(e.to_string()))?;
+    let (_, raw) =
+        crate::bounded_multibase::decode(mb).map_err(|e| DidKeyError::Multibase(e.to_string()))?;
     let key_bytes = if raw.len() == PREFIXED_KEY_LEN
         && matches!(
             [raw[0], raw[1]],

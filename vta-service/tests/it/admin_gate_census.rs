@@ -224,12 +224,6 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         "makes a new DID and gives its keys out: `key-export`; its administrator is written as `acl::validate_entry_write` allows",
     ),
     (
-        "routes/passkey_vms.rs",
-        1,
-        0,
-        "asked again in the operation",
-    ),
-    (
         "trust_tasks/acl.rs",
         2,
         0,
@@ -297,6 +291,12 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         1,
         0,
         "asked again in the operation",
+    ),
+    (
+        "trust_tasks/rest_gate.rs",
+        2,
+        0,
+        "a REST route that does a task's work; asked again in the operation",
     ),
     (
         "trust_tasks/services.rs",

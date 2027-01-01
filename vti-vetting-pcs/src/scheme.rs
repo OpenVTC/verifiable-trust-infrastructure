@@ -14,7 +14,7 @@ use predicate_credential_system::{
     hash::bls12_381::G1Hasher,
     kiprf::DDH,
     pcs::{AllowList, PCS, Predicate},
-    serialization::{from_bytes, from_multibase, to_bytes, to_multibase},
+    serialization::{from_bytes, to_bytes, to_multibase},
 };
 
 use crate::ProtoError;
@@ -64,6 +64,58 @@ pub fn point_text(p: &G1) -> Result<String, ProtoError> {
     Ok(to_multibase(&to_bytes(p)?))
 }
 
+/// The longest text of ONE value (a key, an identifier, a tag, a scalar, an attestation, a request
+/// without attestations) that is decoded. The longest in use has fewer than 1,000 characters.
+pub const MAX_VALUE_LEN: usize = 2_048;
+/// The longest text of a value that holds a LIST (a proof with its attestations)
+/// that is decoded: some 70 attestations.
+pub const MAX_LIST_LEN: usize = 32_768;
+
+/// The bytes of a multibase base58btc text of at most `max` characters. A longer one is refused
+/// unread: base58 takes time in the square of the length.
+///
+/// Every text of this crate and of its callers is decoded here, never by the scheme's own
+/// `from_multibase`, which has no limit (`tests/multibase_census.rs`).
+///
+/// # Errors
+/// [`ProtoError::Serialization`] if the text is longer, [`ProtoError::Pcs`] if it is not multibase
+/// base58btc.
+pub fn bytes_from_text(text: &str, max: usize) -> Result<Vec<u8>, ProtoError> {
+    if text.len() > max {
+        return Err(ProtoError::Serialization(format!(
+            "a value of {} characters is longer than any this scheme uses (at most {max})",
+            text.len()
+        )));
+    }
+    Ok(predicate_credential_system::serialization::from_multibase(
+        text,
+    )?)
+}
+
+/// `value` as a `T` of the scheme, whose own decoder has no limit on the length of a text: one over
+/// [`MAX_VALUE_LEN`] anywhere in `value` is refused unread.
+///
+/// # Errors
+/// [`ProtoError::Serialization`] if a text is longer or `value` is not a `T`.
+pub fn value_from_json<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+) -> Result<T, ProtoError> {
+    fn fits(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => s.len() <= MAX_VALUE_LEN,
+            serde_json::Value::Array(a) => a.iter().all(fits),
+            serde_json::Value::Object(o) => o.values().all(fits),
+            _ => true,
+        }
+    }
+    if !fits(value) {
+        return Err(ProtoError::Serialization(format!(
+            "a member is longer than any this scheme uses (at most {MAX_VALUE_LEN} characters)"
+        )));
+    }
+    serde_json::from_value(value.clone()).map_err(|e| ProtoError::Serialization(e.to_string()))
+}
+
 /// Multibase text of any canonically-encodable value.
 ///
 /// # Errors
@@ -78,7 +130,7 @@ pub fn enc<T: ark_serialize::CanonicalSerialize>(v: &T) -> Result<String, ProtoE
 /// [`ProtoError::Pcs`] if the text is not multibase base58btc, or the bytes are not a valid
 /// encoding of `T`.
 pub fn dec<T: ark_serialize::CanonicalDeserialize>(s: &str) -> Result<T, ProtoError> {
-    Ok(from_bytes(&from_multibase(s)?)?)
+    Ok(from_bytes(&bytes_from_text(s, MAX_VALUE_LEN)?)?)
 }
 
 /// Multibase text of a verification key (`hvk`, `tvk`), as a manifest publishes it.
@@ -95,7 +147,7 @@ pub fn key_text<T: ark_serialize::CanonicalSerialize>(key: &T) -> Result<String,
 /// [`ProtoError::Pcs`] if the text is not multibase base58btc, or the bytes are not a point in
 /// the prime-order subgroup (decoding is validated).
 pub fn point_from_text(text: &str) -> Result<G1, ProtoError> {
-    Ok(from_bytes(&from_multibase(text)?)?)
+    Ok(from_bytes(&bytes_from_text(text, MAX_VALUE_LEN)?)?)
 }
 
 /// Multibase text of a scalar (serials).

@@ -137,7 +137,7 @@ pub(super) async fn handle_receive(
     };
 
     let now = Utc::now();
-    let provenance = Some("vault/credentials/receive/0.1".to_string());
+    let provenance = Some(vta_vault::model::DEPOSIT_SOURCE.to_string());
 
     // Two wire shapes, one per credential family. The format tag decides;
     // absent means Data-Integrity, which is what every existing client sends.

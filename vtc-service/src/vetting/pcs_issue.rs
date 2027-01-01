@@ -597,7 +597,7 @@ pub async fn enrol(
 
     let id = point_from_text(&request.id)
         .map_err(|e| AppError::Validation(format!("PCS identifier: {e}")))?;
-    let parsed = serde_json::from_value(request.request.clone())
+    let parsed = vti_vetting_pcs::scheme::value_from_json(&request.request)
         .map_err(|e| AppError::Validation(format!("root request: {e}")))?;
     let pre = issuer(state, community_did, config)?
         .issue_root(

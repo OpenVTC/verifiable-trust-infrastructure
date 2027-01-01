@@ -721,31 +721,16 @@ pub async fn cmd_seeds_list(client: &VtaClient) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// `keys rotate-seed`: refused here, before anything is asked or sent
+/// (`SEED_ROTATION_REFUSED`). A VTA of an earlier version would carry it out and,
+/// if it is hardened, not start again.
 pub async fn cmd_seeds_rotate(
     client: &VtaClient,
     mnemonic: Option<zeroize::Zeroizing<String>>,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !crate::confirm::confirm_or_cancel(
-        "retire the active seed and derive every new key from a new one",
-        yes,
-    )? {
-        return Ok(());
-    }
-    let resp = client
-        .rotate_seed(mnemonic.as_ref().map(|m| m.to_string()))
-        .await?;
-    drop(mnemonic);
-    if crate::render::is_json_output() {
-        crate::render::print_json(&resp)?;
-        return Ok(());
-    }
-
-    println!("Seed rotated successfully.");
-    println!("  Previous seed ID: {} (retired)", resp.previous_seed_id);
-    println!("  New active seed ID: {}", resp.new_seed_id);
-
-    Ok(())
+    let _ = (client, mnemonic, yes);
+    Err(vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED.into())
 }
 
 pub async fn cmd_key_bundle(
@@ -971,6 +956,24 @@ pub async fn cmd_key_secrets(
 mod tests {
     use super::{CsrSubjectArgs, ImportCarrier, import_carrier, p256_private_scalar};
     use vta_sdk::client::SurfaceTransport;
+
+    /// Refused with or without `--yes`, and nothing is sent: an earlier VTA
+    /// would carry it out.
+    #[tokio::test]
+    async fn a_seed_rotation_is_refused_before_anything_is_sent() {
+        use vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED;
+        let vta = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        vta.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", vta.local_addr().unwrap());
+        let client = vta_sdk::client::VtaClient::new(&url);
+        for yes in [false, true] {
+            let refused = super::cmd_seeds_rotate(&client, None, yes)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.to_string(), SEED_ROTATION_REFUSED);
+        }
+        assert!(vta.accept().is_err(), "the VTA was asked");
+    }
 
     /// The flags become the subject in encoded order (most general first),
     /// whatever order they were given in, and the names only when asked for.

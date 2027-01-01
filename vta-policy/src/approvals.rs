@@ -163,15 +163,12 @@ pub fn declarative_row(
 /// Task types this VTA no longer serves, each with the version that replaced
 /// it.
 ///
-/// An approval rule names a task by its exact versioned Type URI (the
-/// synthesized Rego compares `input.request.typeUri` for equality), so a rule
-/// left naming a version the VTA stopped serving would never match again: the
-/// task it was written to gate would run ungated, with nothing to say so. That
-/// is a gate failing **open** on an upgrade. [`migrate_retired_task_types`]
-/// moves such rules to the successor at boot, and the policy write path refuses
-/// a new rule naming a retired type ([`retired_task_type_in`]).
-///
-/// Extend this table whenever a dispatched task version is retired.
+/// For display: [`migrate_retired_task_types`] moves a rule naming one to its
+/// successor at boot, so `pnm approvals list` names a version there is, and the
+/// policy write path points an operator who writes a new one at it
+/// ([`retired_task_type_in`]). What a rule holds does not depend on this table,
+/// which need not be complete: a rule holds every version of its task
+/// ([`crate::versions`]).
 pub const RETIRED_TASK_TYPES: &[(&str, &str)] = &[
     (
         "https://trusttasks.org/spec/acl/change-role/0.1",
@@ -296,9 +293,7 @@ pub fn retired_task_type_in(model: &DeclarativeModel) -> Option<(&str, &'static 
 /// `(old, new)` pairs moved; empty when nothing named a retired type, in which
 /// case nothing is written.
 ///
-/// Run at boot, after the row is seeded, so neither a stored row nor a config
-/// seed written against an older release leaves a gate that can no longer
-/// fire. The moved model is validated and its module compile-checked before it
+/// Run at boot, after the row is seeded. The moved model is validated and its module compile-checked before it
 /// is written: if the move would make two rules collide (an operator who had
 /// written rules for both versions), the row is left as it is and the error is
 /// returned, so the operator is told at boot rather than discovering it later.

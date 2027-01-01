@@ -6,6 +6,7 @@ use vta_sdk::context_policy::ContextPolicy;
 
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
+use vti_common::store::branch;
 
 fn ctx_key(id: &str) -> String {
     format!("ctx:{id}")
@@ -257,9 +258,28 @@ pub async fn allocate_context_index(
     // Serialised via the shared counter allocator: two concurrent
     // context creations handed the same index would share an entire
     // BIP-32 subtree — identical private keys across trust boundaries.
-    let current = vti_common::store::counter::allocate_u32(ks, counter_key).await?;
+    // Below the branch a restore drew, as keys are (`store::branch`).
+    let (base_prefix, counter_key) = match branch::in_force(ks, branch::CONTEXT_BRANCH_ROW).await? {
+        Some(b) => (
+            format!("{base_prefix}/{b}'"),
+            branched_counter(counter_key, b),
+        ),
+        None => (base_prefix.to_string(), counter_key.to_string()),
+    };
+    let current =
+        vti_common::store::counter::allocate_index_block(ks, &counter_key, 1, None).await?;
     let base_path = format!("{base_prefix}/{current}'");
     Ok((current, base_path))
+}
+
+/// The counter of child contexts below branch `b`, beside `counter_key`:
+/// `ctx_counter:{parent}~{b}`, and `ctx_counter:~{b}` at the top level.
+fn branched_counter(counter_key: &str, b: u32) -> String {
+    if counter_key.contains(':') {
+        format!("{counter_key}~{b}")
+    } else {
+        format!("{counter_key}:~{b}")
+    }
 }
 
 /// Validate a **single** context id segment.

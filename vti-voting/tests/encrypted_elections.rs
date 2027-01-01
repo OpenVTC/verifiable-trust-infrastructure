@@ -126,9 +126,12 @@ impl Run {
     }
 
     fn on_board(secrecy: &str, visibility: &str) -> Self {
+        Self::registered(manifest(secrecy, visibility))
+    }
+
+    fn registered(manifest: Value) -> Self {
         let mut rng = StdRng::seed_from_u64(7);
         let reg = Registrar::generate(COMMUNITY, &mut rng).unwrap();
-        let manifest = manifest(secrecy, visibility);
         let digest = manifest_digest(&manifest).unwrap();
         let journal = Arc::new(MemoryJournal::default());
         let mut bb = BallotBox::with_journal(BOX, journal.clone());
@@ -668,6 +671,76 @@ fn vot_063_a_sealed_election_opens_each_ballot_after_close() {
         unsealed
             .iter()
             .any(|e| e["entry"]["leafIndex"] == r["leafIndex"] && e["entry"]["ballot"] == ballot)
+    );
+}
+/// The body of a sealed ballot may have as many characters as the specification admits: the board
+/// holds it, gives it back, reads it again after a restart and opens it. One more is refused.
+#[test]
+fn vot_063_the_longest_sealed_ballot_is_held_and_opened() {
+    const LONGEST: usize = 131_072;
+    // What takes that many characters, less the 16 bytes that sealing adds.
+    const BALLOT: usize = 95_976 - 16;
+    let mut manifest = manifest("sealed", "public");
+    let questions = manifest["questions"].as_array_mut().unwrap();
+    for i in 0..30 {
+        questions.push(json!({ "key": format!("text-{i}"), "type": "text",
+            "maxLength": 4096, "optional": true }));
+    }
+    let mut run = Run::registered(manifest);
+    run.ceremony();
+    let mut ballot = run.ballot(Some("cai"), &["laser"]);
+    let answers = ballot["answers"].as_array_mut().unwrap();
+    for i in 0..30 {
+        answers.push(json!({ "question": format!("text-{i}"), "text": "a" }));
+    }
+    let mut missing = BALLOT - serde_json_canonicalizer::to_vec(&ballot).unwrap().len();
+    for answer in &mut ballot["answers"].as_array_mut().unwrap()[2..] {
+        let more = missing.min(4_095);
+        answer["text"] = json!("a".repeat(1 + more));
+        missing -= more;
+    }
+    assert_eq!(missing, 0);
+
+    let p = run.cast(300, ballot.clone());
+    let body = p["cast"]["sealed"]["body"].as_str().unwrap().to_string();
+    assert_eq!(body.len(), LONGEST);
+    let mut longer = p.clone();
+    longer["cast"]["sealed"]["body"] = json!(format!("{body}2"));
+    assert!(run.bb.cast_encrypted(&longer, t(DURING)).is_err());
+
+    run.bb.cast_encrypted(&p, t(DURING)).unwrap();
+    run.bb = BallotBox::restore(BOX, run.journal.clone(), run.journal.contents()).unwrap();
+    let read = run
+        .bb
+        .board_read(
+            Caller::Anonymous,
+            &run.with(json!({ "from": 0, "limit": 100 })),
+            t(DURING),
+        )
+        .unwrap();
+    assert!(
+        read["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["entry"]["cast"] == p["cast"])
+    );
+    run.decrypt(1);
+    assert_eq!(run.decrypt(0)["phase"], "done");
+    let board = run
+        .bb
+        .board_read(
+            Caller::Anonymous,
+            &run.with(json!({ "from": 0, "limit": 100 })),
+            t(AFTER),
+        )
+        .unwrap();
+    assert!(
+        board["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["entry"]["kind"] == "unsealed" && e["entry"]["ballot"] == ballot)
     );
 }
 

@@ -277,3 +277,6 @@ pub mod webvh;
 
 #[cfg(feature = "integration")]
 pub mod integration;
+
+/// Multibase text from somebody else, held to a length before it is decoded.
+pub use vta_signing::bounded_multibase;

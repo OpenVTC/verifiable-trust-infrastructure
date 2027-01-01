@@ -8,6 +8,8 @@ pub mod issuer_binding;
 pub mod jwt;
 #[cfg(feature = "passkey")]
 pub mod passkey;
+#[cfg(test)]
+mod reply_key_limit_tests;
 pub mod session;
 pub mod siop;
 pub mod step_up;

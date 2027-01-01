@@ -189,6 +189,16 @@ pub async fn create_key(
                 channel,
             )
             .await?;
+            crate::operations::key_custody::refuse_path_before_restore(
+                keys_ks,
+                contexts_ks,
+                auth,
+                &path,
+                context_id.as_deref(),
+                audit,
+                channel,
+            )
+            .await?;
             path
         }
         _ => {
@@ -1224,6 +1234,81 @@ mod tests {
         assert_eq!(record.public_key, victim.public_key);
         assert_eq!(record.derivation_path, victim.derivation_path);
         assert_eq!(record.label, None, "attacker's label must not land");
+    }
+
+    /// Once a restore drew a branch, a path chosen by hand below the plain base
+    /// or an older branch is refused: what was made there after the backup is
+    /// not known here. Below the branch in force it is taken, as is a path that
+    /// a record here has.
+    #[tokio::test]
+    async fn a_chosen_path_from_before_a_restore_is_refused() {
+        use vti_common::store::branch::{FIRST, KEY_BRANCH_ROW};
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        let make_in = |path: String, id: &'static str, context: Option<&str>| {
+            create_key(
+                &h.keys_ks,
+                &h.internal_ks,
+                &h.contexts_ks,
+                &h.seed_store,
+                &h.audit,
+                &h.acl_ks,
+                &auth,
+                CreateKeyParams {
+                    internal: false,
+                    key_type: KeyType::Ed25519,
+                    derivation_path: Some(path),
+                    key_id: Some(id.into()),
+                    mnemonic: None,
+                    label: None,
+                    context_id: context.map(Into::into),
+                },
+                "test",
+            )
+        };
+        let make = |path: String, id: &'static str| make_in(path, id, Some("test-ctx"));
+        let base = "m/26'/2'/0'";
+        make(format!("{base}/7'"), "known")
+            .await
+            .expect("no branch");
+        for b in [FIRST + 1, FIRST + 2] {
+            h.keys_ks
+                .insert_raw(KEY_BRANCH_ROW, b.to_le_bytes().to_vec())
+                .await
+                .unwrap();
+        }
+        for path in [
+            format!("{base}/12'"),
+            format!("{base}/{}'/0'", FIRST + 1),
+            format!("{base}/{}'", FIRST + 2),
+            format!("{base}/900'/1'"),
+        ] {
+            let err = make(path.clone(), "again").await.expect_err(&path);
+            assert!(
+                matches!(&err, AppError::Conflict(m) if m.contains("restored from a backup")),
+                "{path}: {err:?}"
+            );
+        }
+        make(format!("{base}/7'"), "known-too")
+            .await
+            .expect("a record here has the path");
+        make(format!("{base}/{}'/900'", FIRST + 2), "new")
+            .await
+            .expect("below the branch in force");
+        // With no context to name: one made after the backup may have had it.
+        let err = make_in("m/26'/2'/5'/0'".into(), "none", None).await;
+        assert!(matches!(err, Err(AppError::Conflict(_))), "{err:?}");
+        make_in("m/26'/77'/0'".into(), "elsewhere", None)
+            .await
+            .expect("outside the contexts' tree");
+        // Of another seed the record says nothing of the key made there now.
+        let row = "key:known";
+        let mut known: KeyRecord = h.keys_ks.get(row).await.unwrap().unwrap();
+        known.seed_id = Some(41);
+        h.keys_ks.insert(row, &known).await.unwrap();
+        h.keys_ks.remove("key:known-too").await.unwrap();
+        let err = make(format!("{base}/7'"), "other-seed").await;
+        assert!(matches!(err, Err(AppError::Conflict(_))), "{err:?}");
     }
 
     #[tokio::test]

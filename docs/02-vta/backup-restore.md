@@ -67,6 +67,29 @@ used. A plain or hardened VTA takes both from the backup. An enclave takes them
 from its own configuration — if they differ, update the deployment (or the DID)
 so the two agree.
 
+### Keys made after a restore
+
+A derived key is made from the seed and a path, and the path from a counter. A
+backup holds the counters of the day it was taken. So that the restored VTA
+never makes a key again that was made after that day, a restore
+
+- draws a random **branch**: new keys and new contexts lie below it, at
+  `<context base>/<branch>'/<n>'`. Every restore draws its own, also of the same
+  backup on two machines;
+- keeps each counter at the highest value it knows.
+
+Keys from before keep their paths. A key path from before the restore can no
+longer be chosen by hand (`derivationPath`), unless a key record already has it.
+Leave it out, and the VTA allocates a path. For a key of no context, this covers
+paths in the tree of the contexts (`m/26'/2'`); choose no other path twice.
+
+Two things to observe:
+
+- **Restore with `pnm backup import`.** A data folder or disk snapshot that is
+  copied back draws no branch, so the VTA makes keys again that others may hold.
+- **After a restore, don't go back to an older version of the VTA.** It does not
+  know the branch.
+
 ### Into a Nitro enclave
 
 Nothing extra. The restored seed and JWT key are sealed under the enclave's KMS
@@ -83,11 +106,36 @@ it:
 If KMS is unreachable on that boot, the enclave refuses to boot rather than drop
 a committed restore; restore KMS reachability and boot again.
 
+### If the backup or the VTA is damaged
+
+A key counter or a `ties` row that cannot be read does not stop an import: the
+backup may be the only one. `pnm backup import` names each such row, before you
+confirm for those of the backup, and again in its answer. The audit row
+`backup.restore.applied` names them too.
+
+- **`path_counter`, `ctx_counter`:** the count is lost. No key is made twice
+  through that, because new keys lie below a new branch. The VTA may not find a
+  lost update key, or a lost member key of a private community, again. So check
+  that you can still change each DID in these contexts and use each private
+  community.
+- **`ties`:** the row says whose a deleted, moved or changed key or DID was, and
+  which one can no longer be told. While it is there, the VTA refuses to release
+  any private key, except to its own command line on the host. What
+  helps depends on where the row is:
+  - **Only in the backup, not imported yet:** import a backup without the damage
+    instead, if you have one. The import brings the row into the VTA.
+  - **In this VTA:** another import removes the damage only if its backup holds
+    the same row undamaged. Otherwise the row stays, and the VTA goes on
+    refusing. Check with `pnm keys list` that every key your services hold is
+    listed.
+
 ### If the restore is interrupted
 
 - **Before it is committed:** nothing changed. The staged data cannot be opened
   without the restored seed, and the next boot discards it.
 - **After:** every boot applies it until it has been applied completely.
+- **The operating system gives no random number:** the restore stops before it
+  changes anything, and the next boot tries again.
 
 ### If the restore says that key names were lost
 

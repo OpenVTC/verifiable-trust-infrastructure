@@ -211,21 +211,7 @@ pub async fn open_credential(
     what: &str,
     keys: &dyn VerificationKeys,
 ) -> Result<DTGCredential, AppError> {
-    let bytes = if encoded.trim_start().starts_with('{') {
-        encoded.as_bytes().to_vec()
-    } else {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(encoded.trim())
-            .map_err(|_| {
-                AppError::Validation(format!(
-                    "{what} is neither base64url nor JSON; a credential that cannot be \
-                     read cannot be verified"
-                ))
-            })?
-    };
-
-    let credential: DTGCredential = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Validation(format!("{what} is not a DTG credential: {e}")))?;
+    let credential = read_unverified(encoded, what)?;
 
     let proof = credential
         .credential()
@@ -290,6 +276,26 @@ pub async fn open_credential(
     })?;
 
     Ok(credential)
+}
+
+/// Decode one credential **without verifying anything in it**: for deciding what verifying
+/// it would need, never for what it says.
+pub fn read_unverified(encoded: &str, what: &str) -> Result<DTGCredential, AppError> {
+    let bytes = if encoded.trim_start().starts_with('{') {
+        encoded.as_bytes().to_vec()
+    } else {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded.trim())
+            .map_err(|_| {
+                AppError::Validation(format!(
+                    "{what} is neither base64url nor JSON; a credential that cannot be \
+                     read cannot be verified"
+                ))
+            })?
+    };
+
+    serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::Validation(format!("{what} is not a DTG credential: {e}")))
 }
 
 /// What a revocation list matches a credential on (`RevocationEntry`): its `id`, subject,

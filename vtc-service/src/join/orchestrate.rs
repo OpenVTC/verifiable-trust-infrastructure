@@ -399,8 +399,11 @@ pub async fn submit_inner(
     // rule 11); each credential counts only toward its session's criterion.
     let held =
         crate::oid4vp::session::held_for(&state.oid4vp_sessions_ks, &applicant_did, now).await?;
-    let mut credentials =
-        criteria::verify_embedded_credentials(state, &applicant_did, &vp, now).await?;
+    let mut credentials = crate::credentials::exchange::in_time(
+        tokio::time::Instant::now() + crate::credentials::exchange::VERIFY_TIME,
+        criteria::verify_embedded_credentials(state, &applicant_did, &vp, now),
+    )
+    .await?;
     credentials.extend(
         presented_wallet_evidence(
             state,
@@ -1348,7 +1351,7 @@ async fn presented_wallet_evidence(
             item.credentials
                 .retain(|c| c.format != criteria::LDP_VC_FORMAT);
         }
-        let session = &item.session_id;
+        let session = crate::oid4vp::session::log_name(&item.session_id);
         item.credentials.retain(|c| {
             let refusal = statements.refusal(c.vct.as_deref(), &[], &c.claims);
             if let Some(refusal) = &refusal {
@@ -1413,8 +1416,11 @@ async fn redecide(
     let recorded = super::storage::get_criterion(ks, id).await?;
     // Wallet evidence recorded on the request stays with it: it is not part of
     // the presentation a supplement replaces.
-    let mut credentials =
-        criteria::verify_embedded_credentials(state, applicant_did, &vp, now).await?;
+    let mut credentials = crate::credentials::exchange::in_time(
+        tokio::time::Instant::now() + crate::credentials::exchange::VERIFY_TIME,
+        criteria::verify_embedded_credentials(state, applicant_did, &vp, now),
+    )
+    .await?;
     let recorded_evidence = super::storage::get_wallet_evidence(ks, id).await?;
     credentials.extend(presented_wallet_evidence(state, recorded_evidence).await?);
     let presented = Presented {
@@ -1572,7 +1578,7 @@ pub async fn wallet_evidence_arrived(
     }
     super::storage::add_wallet_evidence(ks, request_id, item).await?;
     if request.status != JoinStatus::Deferred {
-        info!(request = %request_id, session = %session.id,
+        info!(request = %request_id, session = %crate::oid4vp::session::log_name(&session.id),
             "wallet evidence recorded on a pending join request for its reviewer");
         return Ok(None);
     }

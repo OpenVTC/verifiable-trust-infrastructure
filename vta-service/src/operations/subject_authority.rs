@@ -1043,7 +1043,7 @@ impl KeyMaterial {
 
     fn of_key(public_key: &str, key_type: Option<&vta_sdk::keys::KeyType>) -> Option<Self> {
         use vta_sdk::keys::KeyType;
-        let (_, bytes) = multibase::decode(public_key).ok()?;
+        let (_, bytes) = vta_sdk::bounded_multibase::decode(public_key).ok()?;
         // An earlier version stored these two types without their header, as
         // the key's 32 bytes alone.
         let bare = bytes.len() == 32
@@ -1105,7 +1105,7 @@ pub(super) fn key_identifiers(record: &vta_sdk::keys::KeyRecord) -> Option<Vec<S
 pub(super) fn key_identifiers_of(tie: &vta_support::ties::KeyTie) -> Option<Vec<String>> {
     use vta_sdk::keys::KeyType;
     let mb = tie.public_key.as_str();
-    let (_, bytes) = multibase::decode(mb).ok()?;
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(mb).ok()?;
     let mut encodings: Vec<Vec<u8>> = vec![match (bytes.len(), &tie.key_type) {
         (32, Some(KeyType::Ed25519)) => [&[0xed, 0x01], bytes.as_slice()].concat(),
         (32, Some(KeyType::X25519)) => [&[0xec, 0x01], bytes.as_slice()].concat(),
@@ -1153,7 +1153,7 @@ pub(super) fn key_bytes(key: &serde_json::Value) -> Option<Vec<u8>> {
     use base64::Engine as _;
     match key.as_str() {
         Some(multikey) => {
-            let (_, bytes) = multibase::decode(multikey).ok()?;
+            let (_, bytes) = vta_sdk::bounded_multibase::decode(multikey).ok()?;
             strip_multicodec(&bytes).map(<[u8]>::to_vec)
         }
         None if key.get("y").is_some() => None,
@@ -1193,7 +1193,7 @@ pub(super) fn subject_decodes_to(subject: &str, material: &KeyMaterial) -> Optio
 
 /// A multibase multicodec key (`z6Mk…`): `Some(true)` when it is the key.
 pub(super) fn multikey_is(encoded: &str, material: &KeyMaterial) -> Option<bool> {
-    let (_, bytes) = multibase::decode(bare(encoded)).ok()?;
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(bare(encoded)).ok()?;
     Some(material.is(strip_multicodec(&bytes)?))
 }
 
@@ -1219,7 +1219,7 @@ fn peer2_names(body: &str, material: &KeyMaterial) -> Option<bool> {
 /// keys; the short form is a hash, which cannot be decoded.
 fn peer4_names(body: &str, material: &KeyMaterial) -> Option<bool> {
     let (_, document) = bare(body).split_once(':')?;
-    let (_, bytes) = multibase::decode(document).ok()?;
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(document).ok()?;
     let doc: serde_json::Value = serde_json::from_slice(strip_multicodec(&bytes)?).ok()?;
     let mut keys = Vec::new();
     collect_key_material(&doc, &mut keys);
@@ -1614,6 +1614,27 @@ mod tests {
         .unwrap()
     }
 
+    /// A row kept for a key that cannot be read could be of any key: no guard
+    /// that asks whose a key is goes on without it.
+    #[tokio::test]
+    async fn an_unreadable_row_of_a_kept_key_refuses_every_key() {
+        use vta_sdk::keys::KeyType;
+        let ts = crate::test_support::open_test_store().await;
+        let (did, _) = crate::test_support::did_for_seed(7);
+        let key = record(
+            "did:web:a.example#k",
+            did.trim_start_matches("did:key:"),
+            KeyType::Ed25519,
+            "c",
+        );
+        assert!(SameKey::of(&ts.keys_ks, &key).await.is_ok());
+        ts.keys_ks
+            .insert_raw("ties:key:broken", b"{".to_vec())
+            .await
+            .unwrap();
+        assert!(SameKey::of(&ts.keys_ks, &key).await.is_err());
+    }
+
     /// A key is what it holds, over every record of it kept or deleted: the
     /// same public key, its X25519 form, or the same path of the same seed,
     /// whatever type of key was made there. A label speaks for its own record.
@@ -1626,7 +1647,7 @@ mod tests {
             did.strip_prefix("did:key:").unwrap().to_string()
         };
         let (ed, other) = (public(1), public(2));
-        let raw = multibase::decode(&ed).unwrap().1[2..].to_vec();
+        let raw = vta_sdk::bounded_multibase::decode(&ed).unwrap().1[2..].to_vec();
         let x =
             affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&raw.clone().try_into().unwrap())
                 .unwrap();

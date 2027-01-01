@@ -192,7 +192,7 @@ pub fn approve_scope_from_wire(all: bool, contexts: Vec<String>) -> ApproveScope
 
 /// Render a stored [`StepUpMode`] override as its wire token for echo in
 /// responses (`self` / `delegated`).
-fn step_up_require_to_wire(m: Option<StepUpMode>) -> Option<String> {
+pub(super) fn step_up_require_to_wire(m: Option<StepUpMode>) -> Option<String> {
     m.map(|m| {
         match m {
             StepUpMode::SelfApprove => "self",
@@ -1264,6 +1264,7 @@ async fn update_acl_as_read(
     else {
         return Err(acl_move::not_found(acl_ks, auth, did).await);
     };
+    let before = entry.clone();
 
     if !is_acl_entry_visible(auth, &entry) {
         return Err(not_manageable(auth, &entry, did, "update"));
@@ -1422,6 +1423,8 @@ async fn update_acl_as_read(
     validate_role_assignment(auth, &entry.role)?;
     validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
     validate_within_caller(auth, &me, &entry)?;
+    // What the approval rules were asked about is still what this does.
+    crate::trust_tasks::same_act::require_still(crate::auth::standing::noted(), &before, &entry)?;
 
     #[cfg(test)]
     write_hook::run().await;

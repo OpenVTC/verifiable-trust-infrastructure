@@ -2273,6 +2273,16 @@ pub(super) async fn handle_sign_trust_task(
         return app_error_to_reject(&doc, e);
     }
 
+    if let Err(e) = crate::operations::accepted_credentials::follow_signed(
+        &state.vault_ks,
+        &signed.signed,
+        Some(&stored.entry.context_id),
+    )
+    .await
+    {
+        return app_error_to_reject(&doc, e);
+    }
+
     // Audit log — `{who, when, entryId, envelope: {id, type, recipient}}`.
     // Per the spec, payload is OMITTED (it may carry sensitive RP-side content).
     let str_field = |k: &str| {

@@ -48,6 +48,12 @@
 //! closes the obvious trick: appending a proof from a party the reader trusts
 //! more.
 //!
+//! # Checked before any key is looked up
+//!
+//! A proof block with more than [`MAX_PROOFS`] proofs is refused by
+//! [`proof_set`], and one whose proofs name different signers by
+//! [`one_signer`], before anything is resolved.
+//!
 //! # Verify over what was received
 //!
 //! [`verify_proof_set`] verifies each proof over the received JSON with the
@@ -60,6 +66,12 @@ use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, crypto_suites::
 
 use super::purpose::{ProofPurpose, PurposeBound, PurposeVmResolver};
 
+/// The most proofs one document may carry, those that are not evaluated
+/// included. A signer makes one per cryptosuite: two for a hybrid signer, five
+/// for one that uses every suite VTI knows. The rest is room for suites this
+/// build does not know.
+pub const MAX_PROOFS: usize = 8;
+
 /// The proofs on `proof_value` that this build can verify, whether it carries
 /// one or several.
 ///
@@ -70,6 +82,12 @@ use super::purpose::{ProofPurpose, PurposeBound, PurposeVmResolver};
 /// has no basis to accept it. A malformed proof is refused, naming its index.
 pub fn proof_set(proof_value: &JsonValue) -> Result<Vec<DataIntegrityProof>, String> {
     let raw: Vec<&JsonValue> = match proof_value {
+        JsonValue::Array(items) if items.len() > MAX_PROOFS => {
+            return Err(format!(
+                "the document carries {} proofs; at most {MAX_PROOFS} are read",
+                items.len()
+            ));
+        }
         JsonValue::Array(items) => items.iter().collect(),
         single => vec![single],
     };
@@ -79,6 +97,12 @@ pub fn proof_set(proof_value: &JsonValue) -> Result<Vec<DataIntegrityProof>, Str
                     which is a different thing from one whose proofs did not verify"
                 .to_string(),
         );
+    }
+    if raw.len() > MAX_PROOFS {
+        return Err(format!(
+            "the document carries {} proofs; at most {MAX_PROOFS} are accepted",
+            raw.len()
+        ));
     }
 
     let mut proofs = Vec::with_capacity(raw.len());
@@ -140,6 +164,48 @@ pub fn proof_signer_did(proof: &DataIntegrityProof) -> &str {
         .split('#')
         .next()
         .unwrap_or_default()
+}
+
+/// Refuse `proofs` that name more than one signer. Reads the documents only:
+/// call it before [`verify_one`]. [`accept_all`] holds the verified outcomes to
+/// the same rule.
+pub fn one_signer(proofs: &[DataIntegrityProof]) -> Result<(), String> {
+    let mut signers = proofs.iter().map(proof_signer_did);
+    let first = signers.next();
+    if signers.any(|did| Some(did) != first) {
+        return Err(
+            "proofs name two different issuers; a document signed by more than one party \
+             cannot be reported as verified for one of them"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Why the keys of `did`, named as the maker of proofs on `signed`, could not
+/// be **retrieved** now, if they could not
+/// ([`is_unretrievable`](super::is_unretrievable)). `None` when they could, and
+/// when no proof is `did`'s: then a proof that does not verify is a verdict on
+/// it, which a later try will not change.
+///
+/// Proofs by anyone else are passed over: they say nothing of `did`'s.
+pub async fn unretrievable_signer(
+    signed: &JsonValue,
+    did: &str,
+    resolver: &(dyn PurposeVmResolver + '_),
+    purpose: ProofPurpose,
+) -> Option<String> {
+    let proofs = proof_set(signed.get("proof")?).ok()?;
+    for proof in proofs.iter().filter(|p| proof_signer_did(p) == did) {
+        if let Err(e) = resolver
+            .resolve_vm_for_purpose(&proof.verification_method, purpose)
+            .await
+            && super::is_unretrievable(&e)
+        {
+            return Some(e.to_string());
+        }
+    }
+    None
 }
 
 /// Verify one proof over `doc` for `expected` — the purpose the document is
@@ -275,6 +341,7 @@ pub async fn verify_proof_set(
     let map = signed.as_object().ok_or(ProofSetError::NotAnObject)?;
     let proof_value = map.get("proof").ok_or(ProofSetError::Missing)?;
     let proofs = proof_set(proof_value).map_err(ProofSetError::Unreadable)?;
+    one_signer(&proofs).map_err(ProofSetError::NotVerified)?;
 
     let mut unsigned = map.clone();
     unsigned.remove("proof");
@@ -328,6 +395,15 @@ mod tests {
         assert_eq!(set.len(), 2);
     }
 
+    /// Counted before any member is read: these are no proofs.
+    #[test]
+    fn a_set_of_too_many_is_refused() {
+        let err = proof_set(&json!(vec![0; MAX_PROOFS + 1])).unwrap_err();
+        assert!(err.contains("at most 8"), "{err}");
+        let most = vec![a_proof("did:example:a#key-0"); MAX_PROOFS];
+        assert_eq!(proof_set(&json!(most)).unwrap().len(), MAX_PROOFS);
+    }
+
     /// A malformed proof names its position, because "did not parse" alone
     /// leaves a caller with several proofs unable to tell which.
     #[test]
@@ -379,6 +455,41 @@ mod tests {
         )
         .expect_err("ecdsa absent");
         assert!(err.contains("ecdsa-jcs-2019"), "{err}");
+    }
+
+    /// A signer with a proof per suite is within the limit; one more than the
+    /// limit is refused, a suite this build does not know included.
+    #[test]
+    fn a_set_holds_a_few_proofs() {
+        let set = |n: usize| {
+            JsonValue::Array(
+                (0..n)
+                    .map(|i| {
+                        let mut p = a_proof(&format!("did:example:alice#key-{i}"));
+                        if i > 0 {
+                            p["cryptosuite"] = json!("example-future-2030");
+                        }
+                        p
+                    })
+                    .collect(),
+            )
+        };
+        proof_set(&set(MAX_PROOFS)).expect("the limit is accepted");
+        let err = proof_set(&set(MAX_PROOFS + 1)).expect_err("one more is refused");
+        assert!(err.contains("at most 8"), "{err}");
+    }
+
+    #[test]
+    fn a_set_names_one_signer() {
+        let set = |second: &str| {
+            proof_set(&json!([
+                a_proof("did:example:alice#key-0"),
+                a_proof(second)
+            ]))
+            .unwrap()
+        };
+        one_signer(&set("did:example:alice#key-1")).expect("two keys of one signer");
+        assert!(one_signer(&set("did:example:bob#key-0")).is_err());
     }
 
     /// An empty array is distinguished from an unsigned document.

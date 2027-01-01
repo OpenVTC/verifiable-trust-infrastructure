@@ -34,6 +34,7 @@ macro_rules! eprint {
 
 pub mod contexts;
 pub mod did_templates;
+pub mod key_counters;
 pub mod restore_stage;
 pub mod seal;
 pub mod sealed_nonce_store;

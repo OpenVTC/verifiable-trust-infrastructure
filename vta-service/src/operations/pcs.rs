@@ -91,6 +91,15 @@ pub enum PcsError {
     BallotInvalid(String),
     NotOpen,
     ReceiptInvalid(String),
+    /// A receipt that does not verify against the ballot box's DID documents this VTA has read,
+    /// which does not make it false. Told as `receiptInvalid`, with what else is known as details.
+    ReceiptUnchecked {
+        why: String,
+        /// Whether it is stored for the member's check after close.
+        stored: bool,
+        /// Whether the cast is on the board where the receipt says, if a head was given.
+        on_board: Option<bool>,
+    },
     EvidenceInvalid(String),
     /// `member` names a DID this engine holds no `authentication` key of that the caller may act as.
     MemberNotHeld(String),
@@ -107,6 +116,13 @@ pub enum PcsError {
     // operations::pcs_trustee).
     WrongLevel,
     ElectionKeyInvalid(String),
+    /// A trustee's step did not verify against the DID documents kept of the trustee, which has been
+    /// looked up again. Told as `electionKeyInvalid`, with whether and when to vote again.
+    TrusteeReadAgain {
+        why: String,
+        /// RFC 3339; only if the steps verify now.
+        vote_from: Option<String>,
+    },
     /// `trustee` names a DID this engine holds no `authentication` key of that the caller may act as.
     TrusteeNotHeld(String),
     NotTrustee,
@@ -201,10 +217,12 @@ impl std::fmt::Display for PcsError {
             Self::BallotInvalid(e) => write!(f, "the ballot does not answer the manifest: {e}"),
             Self::NotOpen => f.write_str("voting is not open"),
             Self::ReceiptInvalid(e) => write!(f, "the receipt is not this voter's: {e}"),
+            Self::ReceiptUnchecked { why, .. } => f.write_str(why),
             Self::EvidenceInvalid(e) => write!(f, "the inclusion evidence does not verify: {e}"),
             Self::WrongLevel => f.write_str(
                 "the manifest's level is open: an open ballot is cast with vta/pcs/vote",
             ),
+            Self::TrusteeReadAgain { why, .. } => f.write_str(why),
             Self::ElectionKeyInvalid(e) => write!(f, "the election key does not hold together: {e}"),
             Self::TrusteeNotHeld(did) => write!(
                 f,
@@ -647,8 +665,8 @@ pub async fn root_accept(
         return Err(PcsError::NoRequestInFlight);
     };
     let bytes = Zeroizing::new(
-        predicate_credential_system::serialization::from_multibase(&encoded)
-            .map_err(|e| proto(ProtoError::from(e)))?,
+        vti_vetting_pcs::scheme::bytes_from_text(&encoded, vti_vetting_pcs::scheme::MAX_LIST_LEN)
+            .map_err(proto)?,
     );
     let blinding = EnrolmentBlinding::from_bytes(&bytes).map_err(|e| proto(ProtoError::from(e)))?;
     v.engine

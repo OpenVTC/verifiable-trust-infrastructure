@@ -28,7 +28,7 @@
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
-use super::model::{IndexField, StoredCredential};
+use super::model::StoredCredential;
 
 /// Prefix for every secondary-index row in the credential vault. Disjoint
 /// from `cred:` (primary records) and `vault:` (password manager).
@@ -54,8 +54,8 @@ const VALUE_ID_SEP: u8 = 0x00;
 /// ([`VALUE_ID_SEP`]) makes the `(field, value)` prefix exact regardless of
 /// the `value`'s contents. The id is appended last so two credentials
 /// sharing a `(field, value)` get distinct keys.
-fn index_key(field: IndexField, value: &str, id: &str) -> Vec<u8> {
-    let mut k = format!("{INDEX_PREFIX}{}:{value}", field.token()).into_bytes();
+fn index_key(field: &str, value: &str, id: &str) -> Vec<u8> {
+    let mut k = format!("{INDEX_PREFIX}{field}:{value}").into_bytes();
     k.push(VALUE_ID_SEP);
     k.extend_from_slice(id.as_bytes());
     k
@@ -65,8 +65,8 @@ fn index_key(field: IndexField, value: &str, id: &str) -> Vec<u8> {
 /// under `(field, value)`. The trailing `\0` is load-bearing: it pins the
 /// end of the `value` segment, so `did:web:acme` never matches
 /// `did:web:acme:team`'s rows (those start with `…acme:team\0`).
-fn scan_prefix(field: IndexField, value: &str) -> Vec<u8> {
-    let mut p = format!("{INDEX_PREFIX}{}:{value}", field.token()).into_bytes();
+fn scan_prefix(field: &str, value: &str) -> Vec<u8> {
+    let mut p = format!("{INDEX_PREFIX}{field}:{value}").into_bytes();
     p.push(VALUE_ID_SEP);
     p
 }
@@ -112,6 +112,12 @@ pub(crate) fn stage_reindex(
     }
 }
 
+/// How many entries `field` has, whatever their value.
+pub(crate) async fn count(vault: &KeyspaceHandle, field: &str) -> Result<usize, AppError> {
+    let prefix = format!("{INDEX_PREFIX}{field}:");
+    Ok(vault.prefix_keys(prefix).await?.len())
+}
+
 /// Scan the index for every credential id stored under `(field, value)`.
 ///
 /// This is the **only** discovery primitive the vault exposes: it requires
@@ -126,7 +132,7 @@ pub(crate) fn stage_reindex(
 /// ids they actually need.
 pub(crate) async fn scan(
     vault: &KeyspaceHandle,
-    field: IndexField,
+    field: &str,
     value: &str,
 ) -> Result<Vec<String>, AppError> {
     let rows = vault.prefix_iter_raw(scan_prefix(field, value)).await?;
@@ -142,10 +148,11 @@ pub(crate) async fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::IndexField;
 
     #[test]
     fn index_key_layout_is_field_value_nul_id() {
-        let k = index_key(IndexField::IssuerDid, "did:web:acme", "cred-1");
+        let k = index_key(IndexField::IssuerDid.token(), "did:web:acme", "cred-1");
         let mut expected = b"idx:issuer:did:web:acme".to_vec();
         expected.push(0x00);
         expected.extend_from_slice(b"cred-1");
@@ -154,7 +161,7 @@ mod tests {
 
     #[test]
     fn scan_prefix_pins_value_with_nul() {
-        let p = scan_prefix(IndexField::CommunityDid, "did:web:acme");
+        let p = scan_prefix(IndexField::CommunityDid.token(), "did:web:acme");
         let mut expected = b"idx:community:did:web:acme".to_vec();
         expected.push(0x00);
         assert_eq!(p, expected);
@@ -163,14 +170,18 @@ mod tests {
     #[test]
     fn colon_extended_value_is_not_a_false_prefix_match() {
         // `did:web:acme` must NOT prefix-match `did:web:acme:team`'s key.
-        let scan = scan_prefix(IndexField::CommunityDid, "did:web:acme");
-        let sibling = index_key(IndexField::CommunityDid, "did:web:acme:team", "x");
+        let scan = scan_prefix(IndexField::CommunityDid.token(), "did:web:acme");
+        let sibling = index_key(IndexField::CommunityDid.token(), "did:web:acme:team", "x");
         assert!(!sibling.starts_with(&scan));
     }
 
     #[test]
     fn id_recovered_after_nul_even_when_value_has_colons() {
-        let k = index_key(IndexField::CommunityDid, "did:web:acme:team", "ulid-xyz");
+        let k = index_key(
+            IndexField::CommunityDid.token(),
+            "did:web:acme:team",
+            "ulid-xyz",
+        );
         assert_eq!(id_from_index_key(&k).as_deref(), Some("ulid-xyz"));
     }
 }

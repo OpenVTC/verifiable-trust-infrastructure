@@ -47,7 +47,7 @@ use vta_keys::seed_store::SeedStore;
 use vta_keys::seeds::{SeedRecord, get_active_seed_id, save_seed_record, set_active_seed_id};
 use vta_support::restore_stage::{self, StageMeta, StageState};
 use vta_support::seal::SealRecord;
-use vta_support::ties;
+use vta_support::{key_counters, ties};
 use vti_common::auth::AuthClaims;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -386,6 +386,9 @@ pub async fn preview_import(
             payload.internal_keys_not_carried.join(", ")
         ));
     }
+    message.push_str(&damage_note(&some_of_each(damaged_rows_of_backup(
+        &payload,
+    ))));
     let result = import_result(&payload, "preview", message);
     Ok((payload, result))
 }
@@ -538,9 +541,19 @@ pub async fn stage_import(
     }
 
     let prepared = req.committer.prepare(&secrets).await?;
-    let known = async { ties::carried(&req.target.tied()?).await };
-    let known = match known.await {
-        Ok(known) => known,
+    let known = async {
+        let keys = req.target.keyspace(vta_keyspaces::KEYS)?;
+        let contexts = req.target.keyspace(vta_keyspaces::CONTEXTS)?;
+        let counters = key_counters::carried(&keys, &contexts).await?;
+        let damaged = damaged_rows(req.target, &payload).await?;
+        let mut carried = restore_stage::Carried::default();
+        carried.ties = Some(ties::carried(&req.target.tied()?).await?);
+        carried.counters = counters;
+        carried.damaged_rows = damaged;
+        Ok::<_, AppError>(carried)
+    };
+    let carried = match known.await {
+        Ok(carried) => carried,
         Err(e) => {
             req.committer.abort().await;
             return Err(e);
@@ -562,11 +575,11 @@ pub async fn stage_import(
     let result = import_result(
         &payload,
         "imported",
-        restore_message(&payload, req.target.environment),
+        restore_message(&payload, req.target.environment) + &damage_note(&carried.damaged_rows),
     );
 
     let staged = async {
-        restore_stage::write_stage_with_ties(&bootstrap, &seed, meta, payload, known).await?;
+        restore_stage::write_stage_with(&bootstrap, &seed, meta, payload, carried).await?;
         #[cfg(test)]
         crate::fault::at(crate::fault::At::Stage)?;
         // The point of no return: from here the next boot opens the stage.
@@ -619,6 +632,97 @@ fn restore_message(payload: &BackupPayload, target: BackupEnvironment) -> String
         ));
     }
     message
+}
+
+/// The most damaged rows of a kind that are named, and of each name the most
+/// characters.
+const DAMAGED_ROWS_NAMED: usize = 10;
+const DAMAGED_ROW_NAME: usize = 160;
+
+fn damaged_row(row: &str, of: &str) -> String {
+    let name: String = row.escape_debug().take(DAMAGED_ROW_NAME).collect();
+    format!("`{name}` of {of}")
+}
+
+/// `rows`, at most [`DAMAGED_ROWS_NAMED`] of the ties and as many counters, and
+/// how many more there are.
+pub(crate) fn some_of_each(rows: Vec<String>) -> Vec<String> {
+    let all = rows.len();
+    let (mut out, mut counters): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|row| row.starts_with("`ties:"));
+    out.truncate(DAMAGED_ROWS_NAMED);
+    counters.truncate(DAMAGED_ROWS_NAMED);
+    out.extend(counters);
+    if out.len() < all {
+        out.push(format!("{} more", all - out.len()));
+    }
+    out
+}
+
+/// The counters and ties of a backup that cannot be read.
+pub(crate) fn damaged_rows_of_backup(payload: &BackupPayload) -> Vec<String> {
+    let mut out = Vec::new();
+    for dump in &payload.keyspaces {
+        for (row, value) in &dump.rows {
+            if let (Ok(row), Ok(value)) = (BASE64.decode(row), BASE64.decode(value)) {
+                let row = String::from_utf8_lossy(&row);
+                if key_counters::is_damaged(&dump.name, &row, &value) {
+                    out.push(damaged_row(&row, "the backup"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// [`damaged_rows_of_backup`], and those of the store the restore replaces.
+pub(crate) async fn damaged_rows(
+    target: &BackupTarget<'_>,
+    payload: &BackupPayload,
+) -> Result<Vec<String>, AppError> {
+    let mut out = damaged_rows_of_backup(payload);
+    for (keyspace, prefix) in key_counters::CHECKED {
+        for (row, value) in target.keyspace(keyspace)?.prefix_iter_raw(prefix).await? {
+            let row = String::from_utf8_lossy(&row);
+            if key_counters::is_damaged(keyspace, &row, &value) {
+                out.push(damaged_row(&row, "this VTA"));
+            }
+        }
+    }
+    Ok(some_of_each(out))
+}
+
+/// What the person who restores is told of rows that cannot be read: which, what
+/// it means, and what to do. Empty where there are none.
+pub(crate) fn damage_note(damaged: &[String]) -> String {
+    if damaged.is_empty() {
+        return String::new();
+    }
+    let mut note = format!(
+        " Warning: these rows are damaged and cannot be read: {}.",
+        damaged.join(", ")
+    );
+    let any = |prefix: &str| damaged.iter().any(|row| row.starts_with(prefix));
+    if any("`path_counter:") || any("`ctx_counter") {
+        note.push_str(
+            " Of a key counter the count is lost. No key is made twice through that, but the \
+             VTA may not find a lost update key, or a lost member key of a private community, \
+             again: check that you can still change each DID in these contexts and use each \
+             private community.",
+        );
+    }
+    if any("`ties:") {
+        note.push_str(
+            " A `ties` row says whose a deleted, moved or changed key or DID was; which one, \
+             can no longer be told. While the row is there, the VTA refuses to release any \
+             private key, except to its own command line on the host. A row of the backup comes \
+             into this VTA with the import: if you have a backup without the damage, import \
+             that one instead of this one. Once the row is in this VTA, an import removes the \
+             damage only if its backup holds the same row undamaged. Otherwise the row stays: \
+             check with `pnm keys list` that every key your services hold is listed.",
+        );
+    }
+    note
 }
 
 /// Recompute `path_counter:{base}` values from restored key records, so an

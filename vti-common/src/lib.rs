@@ -22,10 +22,12 @@ pub mod identifier;
 /// receive-leg health and bounded socket reconnects), the unprocessable-frame
 /// count, and the per-recipient "not collecting" report. Shared by the VTA and
 /// the VTC.
+pub mod inbound_places;
 pub mod inbox;
 pub mod integrity;
 pub mod outbox_store;
 pub mod pagination;
+pub mod placed_inbox;
 /// The bounded regorus engine the VTA and the VTC evaluate policy with (#2577).
 #[cfg(feature = "policy")]
 pub mod policy_engine;
@@ -33,6 +35,7 @@ pub mod policy_engine;
 pub mod rate_limit;
 #[cfg(feature = "tsp")]
 pub mod relationship_store;
+pub mod request_log;
 /// Process plumbing every service shares (`shutdown_signal`).
 pub mod runtime;
 pub mod scid_floors;
@@ -64,3 +67,6 @@ pub mod tsp_reach;
 #[cfg(feature = "tsp")]
 pub mod tsp_route;
 pub mod vault;
+
+/// Multibase text from somebody else, held to a length before it is decoded.
+pub use vta_sdk::bounded_multibase;

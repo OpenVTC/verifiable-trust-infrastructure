@@ -51,6 +51,7 @@ use vti_common::store::{Batch, KeyspaceHandle};
 
 use crate::auth::AuthClaims;
 use crate::keys::seed_store::SeedStore;
+use crate::operations::accepted_credentials::Accepted;
 use crate::operations::holder_keys::{resolve_holder_keys, resolve_mdoc_device_keys};
 use crate::vault::consent::{self, ConsentGrant};
 use crate::vault::model::{CredentialFormat, StoredCredential};
@@ -238,8 +239,12 @@ pub async fn receive_sealed_issued_credential(
         }
     };
 
-    // Provenance: the sealed issuer DID, unless the caller supplied one.
-    let source = source.or(Some(credential_bundle.issuer_did.clone()));
+    // Provenance: the sealed issuer DID, unless the caller supplied one. The
+    // sender wrote it, so it is kept only if it is a DID: another text could be
+    // one that this VTA itself writes (`StoredCredential::is_accepted`).
+    let source = source.or_else(|| {
+        Some(credential_bundle.issuer_did.clone()).filter(|did| did.starts_with("did:"))
+    });
     store_issued_credential(
         vault_ks,
         &credential_bundle.credential,
@@ -413,8 +418,15 @@ pub fn match_held(
         if stored.format == CredentialFormat::MsoMdoc && !can_bind_mdoc {
             continue;
         }
-        if let Some(candidate) = candidate_from_stored(stored)? {
-            candidates.push(candidate);
+        match candidate_from_stored(stored) {
+            Ok(Some(candidate)) => candidates.push(candidate),
+            Ok(None) => {}
+            // It cannot be presented, and is no reason to refuse the others.
+            Err(e) => tracing::warn!(
+                credential = %stored.id,
+                error = %e,
+                "a held credential cannot be read; it is passed over"
+            ),
         }
     }
 
@@ -541,8 +553,8 @@ fn candidate_from_stored(
 /// Run a verifier's DCQL `query` over the **live vault**: gather candidate
 /// credentials via the type index (no enumeration), then [`match_held`] them.
 ///
-/// This is [`match_held`] against the holder's own store — the entry point a
-/// `credential-exchange/query` handler calls.
+/// This is [`match_held`] against the holder's own store. It says what is held,
+/// not what may be disclosed: a query is answered from `presentable_matches`.
 pub async fn match_vault(
     vault: &KeyspaceHandle,
     query: &DcqlQuery,
@@ -598,6 +610,15 @@ async fn gather_for_query(
         }
     }
     Ok(out)
+}
+
+/// Whether `query` names a type of credential in any of its parts. One that
+/// does not is never answered (`gather_for_query`).
+pub fn names_a_type(query: &DcqlQuery) -> bool {
+    query
+        .credentials
+        .iter()
+        .any(|cq| !meta_type_values(cq.meta.as_ref()).is_empty())
 }
 
 /// Type discriminators from a credential query's `meta`: `vct_values`
@@ -998,16 +1019,17 @@ pub struct RequestedCredential {
 ///   their context withholds from this verifier. `requested` is empty in the
 ///   last two cases; the caller persists a deferral only when it is not, and
 ///   answers the same way either way.
-/// - A **trusted** verifier gets [`Presented`](Self::Presented), or
-///   `NotFound` carrying [`NO_PRESENTABLE_MATCH`] for both "nothing matched" and
+/// - A **trusted** verifier gets [`Presented`](Self::Presented),
+///   [`ConsentRequired`](Self::ConsentRequired) where only a credential that the
+///   holder has not accepted would answer, or `NotFound` carrying [`NO_PRESENTABLE_MATCH`] for both "nothing matched" and
 ///   "context policy permits none of the matches" — one error, no reason that
-///   tells them apart.
+///   tells them apart. The wire layer answers the last two alike.
 #[derive(Debug)]
 pub enum PresentOutcome {
     /// A consent-gated, selectively-disclosed presentation was produced.
     Presented(PresentBody),
-    /// The verifier is not trusted, so nothing is disclosed without an
-    /// out-of-band approval (which mints the consent records, after which the
+    /// The verifier is not trusted, or the holder has not accepted a credential
+    /// that would answer, so nothing is disclosed without an out-of-band approval (which mints the consent records, after which the
     /// holder re-presents). Returned for **every** untrusted query, matched or
     /// not: an empty `requested` means there is nothing to defer.
     ConsentRequired {
@@ -1059,9 +1081,10 @@ pub async fn present_query(
 ) -> Result<PresentOutcome, AppError> {
     // No early return on an empty match: the same work runs, and the same
     // decision below is reached, whether or not anything is held.
-    let matched = presentable_matches(vault, contexts_ks, query, verifier_did).await?;
+    let Presentable { matched, arrived } =
+        presentable_matches(vault, keys_ks, contexts_ks, query, verifier_did).await?;
 
-    if !policy.trusted_verifiers.contains(verifier_did) {
+    if !policy.trusted_verifiers.contains(verifier_did) || !arrived.is_empty() {
         // Defer — list every credential the query would disclose for the
         // approver. Possibly none: the verifier is answered the same way.
         return Ok(PresentOutcome::ConsentRequired {
@@ -1092,47 +1115,178 @@ pub async fn present_query(
     Ok(PresentOutcome::Presented(present))
 }
 
+/// The issuer, as it is shown, of each credential that the holder has not
+/// accepted ([`crate::operations::accepted_credentials`]), by the credential's id.
+type Arrived = std::collections::BTreeMap<String, String>;
+
+/// What [`presentable_matches`] found.
+struct Presentable {
+    matched: Vec<HeldMatch>,
+    /// Those of `matched` that merely arrived.
+    arrived: Arrived,
+}
+
 /// The held credentials that satisfy `query` and that context policy lets
 /// `verifier_did` see: what a query may disclose, whether it is shown to an
 /// operator or presented.
+///
+/// Those that a client deposited answer it, the newest first. Only where they
+/// do not are the membership and role credentials considered of a community
+/// that the holder asked to join, and only then one that merely arrived, marked
+/// ([`Presentable::arrived`]), the one that has been here longest first: a
+/// later arrival then changes no approval that waits. One about a subject whose
+/// key this VTA does not hold is never considered.
 async fn presentable_matches(
     vault: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     query: &QueryBody,
     verifier_did: &str,
-) -> Result<Vec<HeldMatch>, AppError> {
-    let mut matched = match_vault(vault, &query.dcql_query, query.oid4vp_session.as_ref()).await?;
+) -> Result<Presentable, AppError> {
+    // Before anything is read: the answer to a query that is not well formed
+    // must not depend on what is held.
+    query
+        .dcql_query
+        .validate()
+        .map_err(|e| AppError::Validation(format!("invalid DCQL query: {e}")))?;
 
-    // Context-policy guardrail (resource-bound, actor-independent): each matched
-    // credential's owning context governs *to whom* and *which types* it may be
-    // disclosed. A credential whose context forbids this verifier — or whose
-    // type the context does not permit — is excluded (egress is decided per
-    // credential). Unscoped credentials (no context_id) carry no policy and pass
-    // through. This applies regardless of caller, so the autonomous flow (which
-    // runs as super-admin) is governed too — the owner relaxes it via policy
-    // CRUD, not by bypassing it here.
-    let mut filtered = Vec::with_capacity(matched.len());
-    for m in matched.drain(..) {
-        let stored = vault::storage::get(vault, &m.credential_id)
-            .await?
-            .ok_or_else(|| {
-                AppError::Internal(format!("matched credential `{}` is gone", m.credential_id))
-            })?;
-        let permitted = match stored.context_id.as_deref() {
+    let (mut deposited, mut asked, mut arrived) = (Vec::new(), Vec::new(), Vec::new());
+    for stored in gather_for_query(vault, &query.dcql_query).await? {
+        // One that is no longer in force would be refused when it is presented.
+        let until = stored.valid_until.as_deref();
+        if until.is_some_and(|t| parse_time(t).is_none_or(|t| t <= chrono::Utc::now())) {
+            continue;
+        }
+        // An mdoc names a device key, which was checked when it was received.
+        if stored.format != CredentialFormat::MsoMdoc {
+            let Some(subject) = stored.subject_did.as_deref() else {
+                continue;
+            };
+            if !super::holder_keys::holds_key_of(keys_ks, subject).await? {
+                continue;
+            }
+        }
+        // Context-policy guardrail (resource-bound, actor-independent): the
+        // credential's owning context governs *to whom* and *which types* it
+        // may be disclosed. Unscoped credentials (no context_id) carry no
+        // policy, but one that a community sent is governed by the context of
+        // the DID that asked for it. This applies regardless of caller, so the autonomous flow
+        // (which runs as super-admin) is governed too — the owner relaxes it
+        // via policy CRUD, not by bypassing it here.
+        let accepted = super::accepted_credentials::accepted(vault, &stored).await?;
+        let context = match &accepted {
+            Some(Accepted::Asked { context }) => context.as_deref(),
+            _ => None,
+        };
+        let permitted = match stored.context_id.as_deref().or(context) {
             None => true,
             Some(ctx) => {
                 let pol = crate::contexts::effective_context_policy(contexts_ks, ctx).await?;
-                let verifier_ok = pol.allows_verifier(verifier_did);
-                let type_ok = pol.presentable_types.is_none()
-                    || stored.types.iter().any(|t| pol.allows_presentable_type(t));
-                verifier_ok && type_ok
+                pol.allows_verifier(verifier_did)
+                    && (pol.presentable_types.is_none()
+                        || stored.types.iter().any(|t| pol.allows_presentable_type(t)))
             }
         };
-        if permitted {
-            filtered.push(m);
+        let received = received_at(&stored);
+        let list = match accepted {
+            Some(Accepted::Deposited) => &mut deposited,
+            Some(Accepted::Asked { .. }) => &mut asked,
+            None => &mut arrived,
+        };
+        list.push((permitted, received, stored));
+    }
+    // The first that matches is taken: a permitted one before a withheld one.
+    for newest_first in [&mut deposited, &mut asked] {
+        newest_first
+            .sort_by_key(|(permitted, received, _)| std::cmp::Reverse((*permitted, *received)));
+    }
+    arrived.sort_by_key(|(permitted, received, _)| (!*permitted, *received));
+
+    let mut held = Vec::new();
+    let mut about = std::collections::HashMap::new();
+    for (list, asks_first) in [(deposited, false), (asked, false), (arrived, true)] {
+        if list.is_empty() {
+            continue;
+        }
+        for (permitted, _, stored) in list {
+            let issuer = asks_first.then(|| shown_issuer(stored.issuer_did.as_deref()));
+            about.insert(stored.id.clone(), (permitted, issuer));
+            held.push(stored);
+        }
+        let mut matched = match_held(&query.dcql_query, &held, query.oid4vp_session.is_some())?;
+        // One that is withheld is left out of what is disclosed.
+        let mut arrived = Arrived::new();
+        matched.retain(|m| match about.get(&m.credential_id) {
+            Some((true, issuer)) => {
+                if let Some(issuer) = issuer {
+                    arrived.insert(m.credential_id.clone(), issuer.clone());
+                }
+                true
+            }
+            _ => false,
+        });
+        if !matched.is_empty() {
+            return Ok(Presentable { matched, arrived });
         }
     }
-    Ok(filtered)
+    Ok(Presentable {
+        matched: Vec::new(),
+        arrived: Arrived::new(),
+    })
+}
+
+/// When `stored` came here; the epoch where its record does not say.
+fn received_at(stored: &StoredCredential) -> chrono::DateTime<chrono::Utc> {
+    parse_time(&stored.received_at).unwrap_or(chrono::DateTime::UNIX_EPOCH)
+}
+
+fn parse_time(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    Some(parsed.with_timezone(&chrono::Utc))
+}
+
+/// `issuer` as it is shown to an approver: short, and with nothing in it that
+/// could change how the text around it reads.
+fn shown_issuer(issuer: Option<&str>) -> String {
+    const SHOWN: usize = 160;
+    let issuer = issuer.unwrap_or("an unnamed issuer");
+    let mut shown: String = issuer
+        .chars()
+        .take(SHOWN)
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if issuer.chars().count() > SHOWN {
+        shown.push_str("...");
+    }
+    shown
+}
+
+/// The verifier's `purpose` as an approver reads it. Where a credential would be
+/// shown that the holder has not accepted, that is said first, with its issuer:
+/// the task has no member for it. At most as long as the task lets a purpose be.
+fn shown_purpose(purpose: &str, arrived: &Arrived) -> String {
+    const LONGEST: usize = 500;
+    let issuers: BTreeSet<_> = arrived.values().collect();
+    let Some(first) = issuers.first() else {
+        return purpose.to_string();
+    };
+    let more = match issuers.len() - 1 {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "[Check first: this would show a credential that was sent to you unasked, issued by \
+         {first}{more}.] {purpose}"
+    )
+    .chars()
+    .take(LONGEST)
+    .collect()
 }
 
 /// The approver-facing view of `matches`, in one fixed order so that two of
@@ -1208,8 +1362,7 @@ pub mod pending {
     pub const MAX_TOTAL: usize = 1_000;
     /// How large a deferral may be as it is stored. [`MAX_TOTAL`] of these stay
     /// below 16 MiB, the most that a store returns in one read. So do their
-    /// [`Basis`] rows, which are read apart: for each credential one has the id
-    /// and a digest, little more than the record has for it.
+    /// [`Basis`] rows, which are read apart and held to the same size.
     pub const MAX_RECORD_BYTES: usize = 12 * 1024;
     // 512 for a row's key, the approval id and what encryption adds.
     const _: () = assert!(MAX_TOTAL * (MAX_RECORD_BYTES + 512) < 16 * 1024 * 1024);
@@ -1265,6 +1418,11 @@ pub mod pending {
         /// The thread the verifier asked on.
         pub(super) thread: String,
         pub(super) bodies: Bodies,
+        /// Which of the listed credentials the holder had not accepted. Read
+        /// here, whoever defers. Empty in a row of an earlier release: an
+        /// approval of such a credential is then refused.
+        #[serde(default, skip_serializing_if = "Arrived::is_empty")]
+        pub(super) arrived: Arrived,
         /// Random, so that each deferral has an id of its own.
         salt: String,
     }
@@ -1275,17 +1433,27 @@ pub mod pending {
     pub(super) struct Bodies(std::collections::BTreeMap<String, String>);
 
     impl Bodies {
+        /// With the listed credentials that the holder has not accepted.
         async fn read(
             vault: &KeyspaceHandle,
             requested: &[RequestedCredential],
-        ) -> Result<Self, AppError> {
+        ) -> Result<(Self, Arrived), AppError> {
             let mut bodies = std::collections::BTreeMap::new();
+            let mut arrived = Arrived::new();
             for one in requested {
-                if let Some(cred) = vault::storage::get(vault, &one.credential_id).await? {
-                    bodies.insert(cred.id.clone(), digest_of(&cred));
+                let Some(cred) = vault::storage::get(vault, &one.credential_id).await? else {
+                    continue;
+                };
+                bodies.insert(cred.id.clone(), digest_of(&cred));
+                if crate::operations::accepted_credentials::accepted(vault, &cred)
+                    .await?
+                    .is_none()
+                {
+                    let issuer = shown_issuer(cred.issuer_did.as_deref());
+                    arrived.insert(cred.id, issuer);
                 }
             }
-            Ok(Self(bodies))
+            Ok((Self(bodies), arrived))
         }
 
         /// Whether `cred` is as it was when it was listed.
@@ -1302,13 +1470,18 @@ pub mod pending {
     /// What is deferred: who asked, on which thread, what, and which
     /// credentials answer it. Two of these being equal is the same deferral.
     fn content_of(record: &PendingPresentation, basis: &Basis) -> Value {
-        serde_json::json!({
+        let mut content = serde_json::json!({
             "verifierDid": record.verifier_did,
             "thread": basis.thread,
             "query": record.query,
             "requested": record.requested,
             "bodies": basis.bodies,
-        })
+        });
+        // Left out when empty, as in the id that an earlier release made.
+        if !basis.arrived.is_empty() {
+            content["arrived"] = serde_json::json!(basis.arrived);
+        }
+        content
     }
 
     /// The approval id of a deferral: a digest over its content and its salt.
@@ -1393,12 +1566,21 @@ pub mod pending {
         require_size("thread id", thread.len(), MAX_THREAD_BYTES)?;
         require_size("query", encode(&record)?.len(), MAX_RECORD_BYTES)?;
         sort_requested(&mut record.requested);
+        let (bodies, arrived) = Bodies::read(vault, &record.requested).await?;
+        // In the record itself, so that every reader of it shows it.
+        record.purpose = shown_purpose(&record.purpose, &arrived);
+        require_size("query", encode(&record)?.len(), MAX_RECORD_BYTES)?;
         let basis = Basis {
             verifier_did: record.verifier_did.clone(),
             thread: thread.to_string(),
-            bodies: Bodies::read(vault, &record.requested).await?,
+            bodies,
+            arrived,
             salt: hex::encode(rand::random::<[u8; 16]>()),
         };
+        let basis_bytes = serde_json::to_vec(&basis)
+            .map_err(|e| AppError::Internal(format!("pending basis encode: {e}")))?
+            .len();
+        require_size("list of credentials", basis_bytes, MAX_RECORD_BYTES)?;
         record.id = id_of(&record, &basis)?;
         let _guard = WRITE_LOCK.lock().await;
         let mut swept = false;
@@ -1582,7 +1764,9 @@ pub mod pending {
         /// sees and authorizes: approval refuses if the vault answers the query
         /// with anything else by then.
         pub requested: Vec<RequestedCredential>,
-        /// The verifier's stated purpose, shown to the approver.
+        /// The verifier's stated purpose, shown to the approver. Before it, a
+        /// notice when the query would show a credential that the holder has
+        /// not accepted.
         pub purpose: String,
         /// The full query, stored so [`approve_pending_presentation`] re-presents
         /// faithfully (same nonce + claim set).
@@ -1862,14 +2046,20 @@ pub async fn approve_deferred_presentation(
 
     // What the stored query discloses now, by the rule that decided what the
     // operator was shown. Anything else than that was not approved.
-    let matched =
-        presentable_matches(vault, contexts_ks, &record.query, &record.verifier_did).await?;
+    let Presentable { matched, arrived } = presentable_matches(
+        vault,
+        keys_ks,
+        contexts_ks,
+        &record.query,
+        &record.verifier_did,
+    )
+    .await?;
     if matched.is_empty() {
         return Err(AppError::NotFound(
             "no held credential satisfies the deferred query".to_string(),
         ));
     }
-    if requested_from_matches(matched.clone()) != record.requested {
+    if requested_from_matches(matched.clone()) != record.requested || arrived != basis.arrived {
         return Err(AppError::Conflict(format!(
             "the credentials that answer pending presentation `{id}` are no longer those it was \
              listed with, so nothing was presented; deny it, and let the verifier ask again to \
@@ -2725,6 +2915,33 @@ mod tests {
             producer_did: issuer_did.clone(),
             proof: AssertionProof::PinnedOnly,
         };
+        // One that names as its issuer what this VTA writes for a deposit.
+        let (named, named_digest) = seal_issued_credential(
+            &holder_did,
+            Value::String(compact.clone()),
+            vta_vault::model::DEPOSIT_SOURCE,
+            None,
+            [8u8; 16],
+            producer.clone(),
+            &nonce_store,
+        )
+        .await
+        .unwrap();
+        let x = ed25519_seed_to_x25519_secret(&holder_seed);
+        let stored = receive_sealed_issued_credential(
+            &vault,
+            &named,
+            &x,
+            Some(&named_digest),
+            None,
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored.source, None);
+        assert!(!stored.is_accepted());
+
         let (armored, digest) = seal_issued_credential(
             &holder_did,
             Value::String(compact),
@@ -2962,9 +3179,15 @@ mod tests {
         )
         .expect("mint SD-JWT-VC");
         let body = issue_body(Value::String(compact), None);
-        let cred = receive_issued_credential(vault, &body, None, None, Utc::now())
-            .await
-            .expect("receive");
+        let cred = receive_issued_credential(
+            vault,
+            &body,
+            None,
+            Some(vta_vault::model::DEPOSIT_SOURCE.to_string()),
+            Utc::now(),
+        )
+        .await
+        .expect("receive");
         crate::vault::storage::get(vault, &cred.id)
             .await
             .unwrap()
@@ -3348,7 +3571,7 @@ mod tests {
             &vault,
             &issue_body(Value::String(compact), None),
             None,
-            None,
+            Some(vta_vault::model::DEPOSIT_SOURCE.to_string()),
             Utc::now(),
         )
         .await
@@ -3452,7 +3675,7 @@ mod tests {
             &vault,
             &issue_body(Value::String(compact), None),
             None,
-            None,
+            Some(vta_vault::model::DEPOSIT_SOURCE.to_string()),
             Utc::now(),
         )
         .await
@@ -3609,7 +3832,7 @@ mod tests {
             &vault,
             &issue_body(Value::String(compact), None),
             None,
-            None,
+            Some(vta_vault::model::DEPOSIT_SOURCE.to_string()),
             Utc::now(),
         )
         .await
@@ -4159,6 +4382,206 @@ mod tests {
         )
     }
 
+    // ── credentials that only arrived ──
+
+    /// Another party's credential of the membership type about `subject`,
+    /// `count` times, as `credential-exchange/issue` stores one.
+    async fn arrive(vault: &KeyspaceHandle, subject: &str, count: usize) {
+        let key = SigningKey::from_bytes(&[13u8; 32]);
+        let did = affinidi_crypto::did_key::ed25519_pub_to_did_key(key.verifying_key().as_bytes());
+        let signer = EddsaSigner {
+            key,
+            kid: format!("{did}#key-0"),
+        };
+        for _ in 0..count {
+            let compact = crate::vault::mint::mint_sd_jwt_vc(
+                &crate::vault::mint::MintRequest {
+                    vct: MEMBERSHIP_VCT,
+                    issuer_did: &did,
+                    subject_did: subject,
+                    claims: &json!({ "givenName": "Somebody else" }),
+                    disclosable: &["givenName"],
+                    iat: 1_700_000_000,
+                    exp: Some(1_900_000_000),
+                },
+                &signer,
+            )
+            .unwrap();
+            receive_issued_credential(
+                vault,
+                &issue_body(Value::String(compact), None),
+                None,
+                Some(did.clone()),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// The issuer of the one membership presented.
+    fn presented_issuer(present: &PresentBody) -> String {
+        let token = present.vp_token["membership"].as_str().expect("one");
+        let payload = URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1).unwrap())
+            .unwrap();
+        let claims: Value = serde_json::from_slice(&payload).unwrap();
+        claims["iss"].as_str().unwrap().to_string()
+    }
+
+    fn own_issuer() -> String {
+        affinidi_crypto::did_key::ed25519_pub_to_did_key(
+            SigningKey::from_bytes(&[9u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        )
+    }
+
+    impl Deferrals {
+        /// Present to a verifier the holder trusts.
+        async fn present(&self) -> Result<PresentBody, AppError> {
+            match present_query(
+                &self.vault,
+                &self.keys_ks,
+                &self.contexts_ks,
+                &self.engine,
+                &self.audit,
+                &Self::operator(),
+                &membership_query(),
+                ASKED,
+                &ConsentPolicy::trusting([ASKED]),
+                None,
+                Utc::now(),
+            )
+            .await?
+            {
+                PresentOutcome::Presented(body) => Ok(body),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        async fn holder(&self) -> String {
+            let held = match_vault(&self.vault, &membership_query().dcql_query, None)
+                .await
+                .unwrap();
+            crate::vault::storage::get(&self.vault, &held[0].credential_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .subject_did
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_arrived_credential_is_not_presented_for_the_held_one() {
+        let d = Deferrals::new().await;
+        let holder = d.holder().await;
+        assert_eq!(presented_issuer(&d.present().await.unwrap()), own_issuer());
+        arrive(&d.vault, &holder, 40).await;
+        assert_eq!(presented_issuer(&d.present().await.unwrap()), own_issuer());
+    }
+
+    #[tokio::test]
+    async fn an_arrived_credential_about_another_does_not_stop_a_presentation() {
+        let d = Deferrals::new().await;
+        arrive(
+            &d.vault,
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            40,
+        )
+        .await;
+        let present = d.present().await.expect("the held credential is presented");
+        assert_eq!(presented_issuer(&present), own_issuer());
+    }
+
+    #[tokio::test]
+    async fn an_approval_shows_the_held_credential_and_not_an_arrived_one() {
+        let d = Deferrals::new().await;
+        let before = d.shown(STRANGER, &query_with("n-1")).await;
+        arrive(&d.vault, &d.holder().await, 40).await;
+        assert_eq!(d.shown(STRANGER, &query_with("n-1")).await, before);
+    }
+
+    /// Deposited credentials come first, the newest that is in force before the
+    /// others, unless the query asks for another issuer. A membership that the
+    /// holder asked for answers only where none is deposited.
+    #[tokio::test]
+    async fn deposited_credentials_answer_before_asked_ones_and_the_newest_first() {
+        let d = Deferrals::new().await;
+        let holder = d.holder().await;
+        arrive(&d.vault, &holder, 1).await;
+        let held = crate::vault::storage::find_by_index(
+            &d.vault,
+            crate::vault::model::IndexField::Type,
+            MEMBERSHIP_VCT,
+        )
+        .await
+        .unwrap();
+        let (own, mut newer): (Vec<_>, Vec<_>) = held
+            .into_iter()
+            .partition(|c| c.issuer_did == Some(own_issuer()));
+        let (mut own, mut newer) = (own.into_iter().next().unwrap(), newer.remove(0));
+        newer.received_at = "2099-01-01T00:00:00Z".into();
+        crate::vault::storage::put(&d.vault, &newer).await.unwrap();
+        let community = newer.issuer_did.clone().unwrap();
+        let request = json!({
+            "type": "https://trusttasks.org/spec/vtc/join-requests/submit/0.3",
+            "issuer": holder,
+            "recipient": community,
+        });
+        crate::operations::accepted_credentials::follow_signed(&d.vault, &request, None)
+            .await
+            .unwrap();
+        assert_eq!(presented_issuer(&d.present().await.unwrap()), own_issuer());
+
+        // Archived, the deposited one does not answer.
+        own.archive("2026-01-01T00:00:00Z").unwrap();
+        crate::vault::storage::put(&d.vault, &own).await.unwrap();
+        assert_eq!(presented_issuer(&d.present().await.unwrap()), community);
+        own.unarchive().unwrap();
+        crate::vault::storage::put(&d.vault, &own).await.unwrap();
+
+        // Both deposited: the newest, and one that lapsed is out.
+        newer.source = Some(vta_vault::model::DEPOSIT_SOURCE.to_string());
+        crate::vault::storage::put(&d.vault, &newer).await.unwrap();
+        assert_eq!(presented_issuer(&d.present().await.unwrap()), community);
+        let mut query = query_with("n-1");
+        query.dcql_query = DcqlQuery::from_json(&json!({ "credentials": [{
+            "id": "membership",
+            "format": "dc+sd-jwt",
+            "meta": { "vct_values": [MEMBERSHIP_VCT] },
+            "claims": [
+                { "path": ["givenName"] },
+                { "path": ["iss"], "values": [own_issuer()] },
+            ],
+        }]}))
+        .unwrap();
+        let shown = d.shown(STRANGER, &query).await;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].credential_id, own.id);
+        newer.valid_until = Some("2020-01-01T00:00:00Z".into());
+        crate::vault::storage::put(&d.vault, &newer).await.unwrap();
+        assert_eq!(presented_issuer(&d.present().await.unwrap()), own_issuer());
+    }
+
+    /// A stored credential that cannot be read is no reason to refuse the others.
+    #[tokio::test]
+    async fn an_unreadable_credential_does_not_stop_a_presentation() {
+        let d = Deferrals::new().await;
+        d.hold("urn:unreadable", MEMBERSHIP_VCT, None).await;
+        let mut unreadable = crate::vault::storage::get(&d.vault, "urn:unreadable")
+            .await
+            .unwrap()
+            .unwrap();
+        unreadable.body = vec![0xff];
+        unreadable.received_at = "2099-01-01T00:00:00Z".into();
+        crate::vault::storage::put(&d.vault, &unreadable)
+            .await
+            .unwrap();
+        d.present().await.expect("the readable one is presented");
+    }
+
     /// An approval covers the deferral that has its id, and no other.
     #[tokio::test]
     async fn an_approval_presents_what_was_shown() {
@@ -4503,6 +4926,38 @@ mod tests {
         d.defer(ASKED, &thread, &query).await.unwrap();
     }
 
+    /// What is kept beside a deferral is bounded as well.
+    #[tokio::test]
+    async fn a_deferral_of_many_arrived_credentials_is_bounded() {
+        let d = Deferrals::new().await;
+        let query = query_with("n");
+        let one = d.shown(ASKED, &query).await.remove(0);
+        let held = vault::storage::get(&d.vault, &one.credential_id)
+            .await
+            .unwrap()
+            .unwrap();
+        for (source, fits) in [(vta_vault::model::DEPOSIT_SOURCE, true), ("did:x:y", false)] {
+            let mut requested = Vec::new();
+            for i in 0..60 {
+                let mut cred = held.clone();
+                cred.id = format!("urn:uuid:c80ba4c4-bf18-462b-805c-c16895619{i:03}");
+                cred.issuer_did = Some(format!("did:web:{}", "i".repeat(200)));
+                cred.source = Some(source.to_string());
+                vault::storage::put(&d.vault, &cred).await.unwrap();
+                requested.push(RequestedCredential {
+                    credential_id: cred.id,
+                    ..one.clone()
+                });
+            }
+            let deferred =
+                defer_presentation(&d.vault, source, ASKED, requested, &query, Utc::now()).await;
+            assert_eq!(deferred.is_ok(), fits, "{source}: {deferred:?}");
+            if let Err(e) = deferred {
+                assert!(e.to_string().contains("list of credentials"), "{e}");
+            }
+        }
+    }
+
     /// A query as large as a verifier has reason to send is deferred: four
     /// credentials with twelve claims each, and every element of a mobile driving
     /// licence, over an OpenID4VP session.
@@ -4559,6 +5014,87 @@ mod tests {
         let bytes = serde_json::to_vec(&record).unwrap().len();
         println!("a large but ordinary deferral: {bytes} bytes");
         assert!(bytes < pending::MAX_RECORD_BYTES * 2 / 3, "{bytes}");
+    }
+
+    /// Whoever defers, the approver is told of a credential that only arrived:
+    /// the record says so itself, and its approval presents it only while that
+    /// is unchanged.
+    #[tokio::test]
+    async fn a_deferral_says_itself_which_credential_only_arrived() {
+        let d = Deferrals::new().await;
+        let holder = d.holder().await;
+        let own = match_vault(&d.vault, &membership_query().dcql_query, None)
+            .await
+            .unwrap()
+            .remove(0)
+            .credential_id;
+        let mut deposited = vault::storage::get(&d.vault, &own).await.unwrap().unwrap();
+        arrive(&d.vault, &holder, 1).await;
+        deposited.archive("2026-01-01T00:00:00Z").unwrap();
+        vault::storage::put(&d.vault, &deposited).await.unwrap();
+        let query = query_with("n-1");
+
+        // The caller passes on the list alone.
+        let requested = d.shown(STRANGER, &query).await;
+        assert_eq!(requested.len(), 1);
+        let id = requested[0].credential_id.clone();
+        let deferred = defer_presentation(&d.vault, "t-1", STRANGER, requested, &query, Utc::now())
+            .await
+            .unwrap();
+        for record in [
+            deferred.clone(),
+            pending::list(&d.vault).await.unwrap().remove(0),
+        ] {
+            assert!(record.purpose.starts_with("[Check first: "), "{record:?}");
+            assert!(record.purpose.ends_with(&query.purpose), "{record:?}");
+        }
+        // The same query again is the same deferral.
+        let again = d.defer(STRANGER, "t-1", &query).await.unwrap();
+        assert_eq!(again.id, deferred.id);
+
+        // Accepted since: that is not what the operator was shown.
+        let sent = vault::storage::get(&d.vault, &id).await.unwrap().unwrap();
+        let mut taken_in = sent.clone();
+        taken_in.source = Some(vta_vault::model::DEPOSIT_SOURCE.to_string());
+        vault::storage::put(&d.vault, &taken_in).await.unwrap();
+        let refused = d.approve(&deferred.id).await;
+        assert!(matches!(refused, Err(AppError::Conflict(_))), "{refused:?}");
+
+        vault::storage::put(&d.vault, &sent).await.unwrap();
+        d.approve(&deferred.id).await.unwrap();
+    }
+
+    /// A credential that was accepted when the operator was asked, and is not
+    /// when they approve, is not presented.
+    #[tokio::test]
+    async fn an_approval_without_the_notice_presents_no_arrived_credential() {
+        let d = Deferrals::new().await;
+        let deferred = d.defer(STRANGER, "t-1", &query_with("n-1")).await.unwrap();
+        assert_eq!(deferred.purpose, query_with("n-1").purpose);
+        // Stored, and made an id of, as by an earlier release.
+        let row = d
+            .vault
+            .get::<Value>(format!("pending-present-thread:{}", deferred.id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.get("arrived").is_none(), "{row}");
+        let id = deferred.requested[0].credential_id.clone();
+        let mut stored = vault::storage::get(&d.vault, &id).await.unwrap().unwrap();
+        // Written again by a caller that does not say where it is from.
+        stored.source = None;
+        vault::storage::put(&d.vault, &stored).await.unwrap();
+        let refused = d.approve(&deferred.id).await;
+        assert!(matches!(refused, Err(AppError::Conflict(_))), "{refused:?}");
+    }
+
+    /// The text for the operator stays within the task's bound.
+    #[test]
+    fn the_shown_purpose_is_bounded() {
+        let long = "p".repeat(500);
+        assert_eq!(shown_purpose(&long, &Arrived::new()), long);
+        let arrived = Arrived::from([("c".into(), "did:example:x".into())]);
+        assert_eq!(shown_purpose(&long, &arrived).chars().count(), 500);
     }
 
     /// A record of an earlier release can be listed and denied, not approved.

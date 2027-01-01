@@ -397,7 +397,7 @@ async fn create_membership(
 ///
 /// The status-list state is stored only *after* both VCs build
 /// successfully, so a build failure doesn't permanently burn a slot.
-async fn issue_member_credentials(
+pub(crate) async fn issue_member_credentials(
     state: &AppState,
     subject_did: &str,
     role: VtcRole,
