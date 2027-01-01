@@ -5,7 +5,7 @@
 //! holds the key and runs the scheme; the device builds each request, carries the messages
 //! between the VTA, the community and the vetter, and never sees a key.
 //!
-//! One builder and one parser cover the sixteen tasks: [`build_pcs_task`] validates the payload
+//! One builder and one parser cover every task: [`build_pcs_task`] validates the payload
 //! JSON against the task's generated type (so a request the schema refuses never leaves the
 //! device), wraps it in a holder-signed document, and [`parse_pcs_response`] checks a response
 //! against the task's generated response type and hands back its payload JSON.
@@ -29,6 +29,29 @@
 //! In a sealed or tallied-encrypted election, step 3 is [`PcsTask::VoteEncrypted`]: the signed
 //! `voting/ballot/cast-encrypted` document, built under the election key the ballot box's
 //! `voting/trustees/status` reports.
+//!
+//! An election registered under `voting/election/register/0.5` takes the variants that name a
+//! version instead: [`PcsTask::VoterRead09`], [`PcsTask::VoterRegister06`], [`PcsTask::Vote06`] or
+//! [`PcsTask::VoteEncrypted06`], and [`PcsTask::VoterReceipt02`]. It is one whose
+//! `vtc/elections/show/0.9` answer has a `crowdFloor`. An answer without one is an earlier election's
+//! only where its `manifestDigest` is that of the whole manifest; otherwise the app refuses it. The
+//! app:
+//!
+//! - refuses an answer whose manifest names another election or another community than it asked for;
+//! - never answers a refusal of these with an earlier variant, whose rules are weaker; only a read
+//!   refused `unsupportedVersion` is read again with [`PcsTask::VoterRead`];
+//! - takes no ticket on an answer that disagrees with itself: `disclosure.ballotSecrecy: false`, a
+//!   `crowdFloor` of 2 and `smallGroup` go together or not at all, and any other floor is at least
+//!   10;
+//! - before a ticket for a small group vote (`smallGroup` in the manifest), shows first and by
+//!   itself that the vote is not secret and others may work out how the voter voted, and sends
+//!   `smallGroupConfirmed: true` only once the voter confirms it for that election — never by
+//!   default and never remembered (VTI-VOT-067). It never says of another election that it is
+//!   secret: the answer does not promise it;
+//! - always names the answer's `manifestDigest` when it registers: the VTA refuses a digest named
+//!   later than the first registration (`electionChanged`);
+//! - shows `notIncluded` and `revealMismatch` plainly and unasked (VTI-VOT-053). Either may mean
+//!   that the ballot box dropped a later vote and kept an earlier one.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -62,6 +85,16 @@ pub enum PcsTask {
     VoterRead,
     VoteEncrypted,
     VetterRecover,
+    /// `vta/pcs/voter/read/0.9`, whose `show` is `vtc/elections/show/0.9`.
+    VoterRead09,
+    /// `vta/pcs/voter/register/0.6`, with `manifestDigest` and `smallGroupConfirmed`.
+    VoterRegister06,
+    /// `vta/pcs/vote/0.6`, whose receipt carries the board entry.
+    Vote06,
+    /// `vta/pcs/vote-encrypted/0.6`.
+    VoteEncrypted06,
+    /// `vta/pcs/voter/receipt/0.2`, with `entry`, `reveal` and `revealInclusion`.
+    VoterReceipt02,
 }
 
 fn invalid<E: std::fmt::Display>(e: E) -> FfiError {
@@ -147,6 +180,14 @@ pub fn build_pcs_task(
         #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoteEncrypted => signed::<pcs::vote_encrypted::v0_5::Payload>(&env, p, s),
         PcsTask::VetterRecover => signed::<pcs::vetter::recover::v0_1::Payload>(&env, p, s),
+        PcsTask::VoterRead09 => signed::<pcs::voter::read::v0_9::Payload>(&env, p, s),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
+        PcsTask::VoterRegister06 => signed::<pcs::voter::register::v0_6::Payload>(&env, p, s),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
+        PcsTask::Vote06 => signed::<pcs::vote::v0_6::Payload>(&env, p, s),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
+        PcsTask::VoteEncrypted06 => signed::<pcs::vote_encrypted::v0_6::Payload>(&env, p, s),
+        PcsTask::VoterReceipt02 => signed::<pcs::voter::receipt::v0_2::Payload>(&env, p, s),
     }
 }
 
@@ -181,6 +222,14 @@ pub fn parse_pcs_response(task: PcsTask, json: String) -> Result<String, FfiErro
         #[allow(deprecated)] // still served, and what a device sends until it moves
         PcsTask::VoteEncrypted => response::<pcs::vote_encrypted::v0_5::Response>(j),
         PcsTask::VetterRecover => response::<pcs::vetter::recover::v0_1::Response>(j),
+        PcsTask::VoterRead09 => response::<pcs::voter::read::v0_9::Response>(j),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
+        PcsTask::VoterRegister06 => response::<pcs::voter::register::v0_6::Response>(j),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
+        PcsTask::Vote06 => response::<pcs::vote::v0_6::Response>(j),
+        #[allow(deprecated)] // still served, and what a device sends until it moves
+        PcsTask::VoteEncrypted06 => response::<pcs::vote_encrypted::v0_6::Response>(j),
+        PcsTask::VoterReceipt02 => response::<pcs::voter::receipt::v0_2::Response>(j),
     }
 }
 
@@ -223,5 +272,35 @@ mod tests {
         let payload = parse_pcs_response(PcsTask::ApplicationsDelete, doc.into()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(v["deleted"], serde_json::json!(true));
+    }
+
+    /// Each task for a 0.5 election names its own version, and the ones a device already sends
+    /// keep theirs.
+    #[test]
+    fn the_versioned_tasks_do_not_change_the_ones_a_device_sends() {
+        struct Fixed;
+        impl Signer for Fixed {
+            fn did(&self) -> String {
+                "did:key:z6MkHolder".into()
+            }
+            fn sign(&self, _payload: Vec<u8>) -> Result<Vec<u8>, FfiError> {
+                Ok(vec![0; 64])
+            }
+        }
+        let sent = |task| {
+            let env = AuthEnvelope {
+                id: "urn:uuid:1".into(),
+                holder_did: "did:key:z6MkHolder".into(),
+                vta_did: "did:key:z6MkVta".into(),
+                issued_at: "2026-10-12T09:00:00Z".into(),
+            };
+            let payload = r#"{"contextId":"c","community":"did:web:v.example",
+                "member":"did:web:m.example","read":"show","payload":{"electionId":"agm"}}"#;
+            let doc = build_pcs_task(env, task, payload.into(), Box::new(Fixed)).unwrap();
+            let doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+            doc["type"].as_str().unwrap().to_string()
+        };
+        assert!(sent(PcsTask::VoterRead).ends_with("vta/pcs/voter/read/0.6"));
+        assert!(sent(PcsTask::VoterRead09).ends_with("vta/pcs/voter/read/0.9"));
     }
 }

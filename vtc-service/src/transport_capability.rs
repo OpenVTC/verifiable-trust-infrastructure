@@ -260,6 +260,12 @@ pub enum FindingCode {
     /// This build serves a transport the document does not advertise. Normal
     /// mid-rollout; never a fault.
     ServedNotAdvertised,
+    /// The document does not list the key this VTC signs with, so others refuse
+    /// what it signs (`setup::refresh`).
+    SigningKeyNotListed,
+    /// The document does not list the key this VTC decrypts with, so it cannot
+    /// read what is sent to it.
+    MessagingKeyNotListed,
 }
 
 /// One observation about the document-versus-binary relationship.

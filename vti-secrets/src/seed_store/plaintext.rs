@@ -1,12 +1,15 @@
 use std::fs::OpenOptions;
 use std::future::Future;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Mutex, PoisonError};
 
 use tracing::warn;
 
 use vti_common::error::AppError;
+
+use super::encrypted_file::write_atomic;
 
 /// Plaintext file-based seed store (NOT secure — use only for development).
 ///
@@ -33,6 +36,69 @@ impl PlaintextSeedStore {
             path: data_dir.join(filename),
         }
     }
+}
+
+/// Replace the file at `path`, so that a crash leaves the old content or the new:
+/// see [`write_atomic`]. A symlink is followed.
+///
+/// Where no new file can take its place (a directory that cannot be written, a
+/// file that is a mount of its own), an existing file is written in place, which
+/// a crash can cut off. Any other failure, such as a full disk, leaves it alone.
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // One write at a time in this process: `remove_leftovers` would take the new
+    // file of another.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    remove_leftovers(path);
+    match write_atomic(path, bytes) {
+        Err(e)
+            if path.exists()
+                && matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied
+                        | ErrorKind::ReadOnlyFilesystem
+                        | ErrorKind::ResourceBusy
+                ) =>
+        {
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "the plaintext seed file cannot be replaced by a new file; writing it in place, \
+                 so a crash during the write can lose it"
+            );
+            write_in_place(path, bytes)
+        }
+        done => done,
+    }
+}
+
+/// Remove the new files that crashes left beside `path`: they hold a secret, whole
+/// or in part, and nothing reads them.
+fn remove_leftovers(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!(".{}.tmp-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            warn!(path = %entry.path().display(), error = %e,
+                "a leftover of an interrupted write holds a secret and could not be removed");
+        }
+    }
+}
+
+fn write_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    vti_common::secure_file::restrict_file_to_owner(path)
 }
 
 impl super::SeedStore for PlaintextSeedStore {
@@ -66,43 +132,9 @@ impl super::SeedStore for PlaintextSeedStore {
                 path = %self.path.display(),
                 "writing seed to PLAINTEXT file — this is NOT secure for production use"
             );
-            if let Some(parent) = self.path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    AppError::SecretStore(format!(
-                        "failed to create directory for plaintext seed: {e}"
-                    ))
-                })?;
-            }
-
-            // Open with restrictive permissions BEFORE writing so the seed
-            // never lands at the default umask (0644 on most distros) even
-            // for the brief window between create and chmod. On Unix,
-            // `mode(0o600)` on `OpenOptions` is honoured at file-creation
-            // time; on Windows we apply the user-only DACL after write.
-            let mut opts = OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&self.path).map_err(|e| {
-                AppError::SecretStore(format!("failed to open plaintext seed file: {e}"))
-            })?;
-            file.write_all(hex_seed.as_bytes()).map_err(|e| {
+            // Creates a missing directory, for the owner only.
+            replace(&self.path, hex_seed.as_bytes()).map_err(|e| {
                 AppError::SecretStore(format!("failed to write plaintext seed file: {e}"))
-            })?;
-
-            // Belt-and-braces: re-assert the owner-only restriction in
-            // case the file already existed before this open() — a
-            // pre-existing file at 0644 would have kept its mode through
-            // a plain `OpenOptions::open` even with `mode(0o600)` set
-            // (the mode hint only applies on creation). On Windows, this
-            // is the primary mechanism (no `OpenOptions::mode` analogue).
-            vti_common::secure_file::restrict_file_to_owner(&self.path).map_err(|e| {
-                AppError::SecretStore(format!(
-                    "failed to restrict plaintext seed file to owner: {e}"
-                ))
             })?;
 
             Ok(())
@@ -142,9 +174,8 @@ mod tests {
     }
 
     /// Re-writing an existing file must keep the restrictive mode even
-    /// if the existing file had a permissive mode (the
-    /// belt-and-braces post-write `restrict_file_to_owner` is what
-    /// guarantees this — `OpenOptions::mode` only applies at creation).
+    /// if the existing file had a permissive mode: a new `0600` file takes
+    /// its place.
     #[cfg(unix)]
     #[tokio::test]
     async fn set_overwrite_re_restricts_mode() {
@@ -176,5 +207,91 @@ mod tests {
         store.set(&seed).await.unwrap();
         let got = store.get().await.unwrap().expect("seed present");
         assert_eq!(got, seed);
+    }
+
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_missing_directory_is_created_for_the_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("a").join("data");
+        let store = PlaintextSeedStore::new(&data);
+        store.set(&[1; 32]).await.unwrap();
+        assert_eq!(store.get().await.unwrap().unwrap(), [1; 32]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&data).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    /// What a crash in the middle of a write leaves: the old file, and half a new
+    /// one, which is not read and goes with the next write.
+    #[tokio::test]
+    async fn half_a_new_file_does_no_harm() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlaintextSeedStore::new(dir.path());
+        store.set(&[1; 32]).await.unwrap();
+        let half = dir.path().join(".seed.plaintext.tmp-0011223344556677");
+        std::fs::write(&half, "0202020").unwrap();
+        std::fs::write(dir.path().join(".secret.plaintext.tmp-00"), "of another").unwrap();
+
+        let again = PlaintextSeedStore::new(dir.path());
+        assert_eq!(again.get().await.unwrap().unwrap(), [1; 32]);
+        again.set(&[3; 32]).await.unwrap();
+        assert_eq!(again.get().await.unwrap().unwrap(), [3; 32]);
+        assert_eq!(
+            names(dir.path()),
+            [".secret.plaintext.tmp-00", "seed.plaintext"]
+        );
+    }
+
+    /// The old file is not touched: whoever has it open still reads the old content.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_replaces_the_file_and_keeps_a_symlink() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("seed");
+        std::fs::write(&target, "01").unwrap();
+        let store = PlaintextSeedStore::new(dir.path());
+        std::os::unix::fs::symlink(&target, &store.path).unwrap();
+        let mut old = std::fs::File::open(&target).unwrap();
+
+        store.set(&[2]).await.unwrap();
+        let mut was = String::new();
+        old.read_to_string(&mut was).unwrap();
+        assert_eq!(was, "01");
+        assert!(store.path.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "02");
+        assert_eq!(names(elsewhere.path()), ["seed"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_in_a_read_only_directory_is_still_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlaintextSeedStore::new(dir.path());
+        store.set(&[1; 32]).await.unwrap();
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(dir.path(), mode).unwrap();
+        };
+        allow(0o500);
+        let written = store.set(&[2]).await;
+        allow(0o700);
+        written.unwrap();
+        assert_eq!(store.get().await.unwrap().unwrap(), [2]);
     }
 }

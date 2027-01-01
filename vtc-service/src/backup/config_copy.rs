@@ -1,4 +1,5 @@
-//! The configuration file, kept while a backup import replaces it.
+//! The configuration file, kept while a backup import replaces it, or `vtc keys
+//! refresh` where the file holds the key bundle.
 //!
 //! An import writes the restored identity into `config.toml` in place: the file
 //! may be a single bind mount, which cannot be renamed over. A process killed
@@ -44,7 +45,7 @@ fn beside(config: &Path, suffix: &str) -> PathBuf {
 
 /// Copy `contents`, what the file `config` holds, beside it. A copy an earlier
 /// import left is replaced: `config` passed [`check`], so it is whole.
-pub(super) fn keep(config: &Path, contents: &[u8]) -> Result<(), AppError> {
+pub(crate) fn keep(config: &Path, contents: &[u8]) -> Result<(), AppError> {
     let (copy, new) = (unwritten(config), unfinished(config));
     // Named as the copy only once it is whole: `check` tells the operator to use it.
     let kept = remove_file(&new)
@@ -54,9 +55,9 @@ pub(super) fn keep(config: &Path, contents: &[u8]) -> Result<(), AppError> {
         .and_then(|()| sync_folder(config));
     kept.map_err(|e| {
         AppError::Conflict(format!(
-            "the import changes {}, and a copy of it could not be kept at {}: {e}. Nothing was \
+            "this changes {}, and a copy of it could not be kept at {}: {e}. Nothing was \
              changed. Let the user the service runs as write to that folder (in a container, \
-             mount the folder, not the file alone) and import again",
+             mount the folder, not the file alone) and try again",
             config.display(),
             copy.display()
         ))
@@ -64,7 +65,7 @@ pub(super) fn keep(config: &Path, contents: &[u8]) -> Result<(), AppError> {
 }
 
 /// The new `config` was written: make it durable, and say so in the copy's name.
-pub(super) fn config_written(config: &Path) -> std::io::Result<()> {
+pub(crate) fn config_written(config: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
         .open(config)?
@@ -77,7 +78,7 @@ pub(super) fn config_written(config: &Path) -> std::io::Result<()> {
 }
 
 /// Remove the copy of an import that failed before it touched `config`.
-pub(super) fn remove_if_untouched(config: &Path) {
+pub(crate) fn remove_if_untouched(config: &Path) {
     let copy = unwritten(config);
     if let (Ok(now), Ok(before)) = (std::fs::read(config), std::fs::read(&copy))
         && now == before
@@ -124,15 +125,30 @@ pub(crate) fn check(config: &Path) -> Result<(), AppError> {
         return Ok(());
     }
     Err(AppError::Config(format!(
-        "{} is damaged: a backup import stopped while it wrote the file. The settings from before \
-         the import are in {}. Put them back, as the user the service runs as, with \
-         `cp {} {}`. Then import the backup again with `vtc admin import-backup <FILE>`. (If you changed the \
-         file yourself since, and it is as it should be, delete the copy instead.)",
+        "{} is damaged: a backup import or `vtc keys refresh` stopped while it wrote the file. {} \
+         Then run that command again (`vtc admin import-backup <FILE>`, or the same `vtc keys \
+         refresh`). (If you changed the file yourself since, and it is as it should be, delete the \
+         copy instead.)",
         config.display(),
-        copy.display(),
-        shell_quoted(&copy),
-        shell_quoted(config),
+        put_back(config, &copy),
     )))
+}
+
+fn put_back(config: &Path, copy: &Path) -> String {
+    format!(
+        "The settings from before are in {}. Put them back, as the user the service runs as, with \
+         `cp {} {}`.",
+        copy.display(),
+        shell_quoted(copy),
+        shell_quoted(config),
+    )
+}
+
+/// How to put back the copy of `config`, where there is one.
+pub(crate) fn put_back_advice(config: &Path) -> Option<String> {
+    let copies = [unwritten(config), written(config)];
+    let copy = copies.iter().find(|copy| copy.exists())?;
+    Some(put_back(config, copy))
 }
 
 /// `path` as one word of a shell command.

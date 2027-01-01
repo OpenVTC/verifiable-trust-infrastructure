@@ -927,7 +927,7 @@ fn prompt_provision_transport(
     use dialoguer::Select;
 
     let advertised = resolved
-        .map(ProvisionTransport::advertised)
+        .map(|r| leg_order(r, None, None))
         .unwrap_or_default();
     if advertised.len() < 2 {
         return Ok(None);
@@ -2365,8 +2365,8 @@ pub(crate) fn messaging_leg(
 }
 
 /// Which transports to reach the VTA over during setup, in order: the
-/// operator's provisioning choice alone when there is one the VTA advertises;
-/// otherwise `first`
+/// operator's provisioning choice alone when there is one, and nothing where the
+/// VTA does not advertise it ([`require_chosen_transport`]); otherwise `first`
 /// (the leg the community's link will use, so a probe tests the road it will
 /// travel), then the rest of what the VTA advertises, TSP > DIDComm > REST.
 /// TSP only in a build with the `tsp` feature.
@@ -2380,16 +2380,52 @@ pub(crate) fn leg_order(
         .into_iter()
         .filter(usable)
         .collect();
-    // A pinned transport the VTA does not advertise is ignored, as the
-    // provisioning runner ignores it.
-    if let Some(only) = only.filter(|o| advertised.contains(o)) {
-        return vec![only];
+    if let Some(only) = only {
+        return advertised.into_iter().filter(|t| *t == only).collect();
     }
     let first = first.filter(|f| advertised.contains(f));
     first
         .into_iter()
         .chain(advertised.into_iter().filter(|t| Some(*t) != first))
         .collect()
+}
+
+/// Refuse a provisioning transport the operator chose and setup cannot use,
+/// before anything is sent: a chosen transport is the only one tried. A DID that
+/// did not resolve says nothing about it, and the provisioning reports that.
+pub(crate) fn require_chosen_transport(
+    resolved: Option<&ResolvedVta>,
+    chosen: Option<ProvisionTransport>,
+) -> Result<(), AppError> {
+    let (Some(resolved), Some(chosen)) = (resolved, chosen) else {
+        return Ok(());
+    };
+    if !leg_order(resolved, Some(chosen), None).is_empty() {
+        return Ok(());
+    }
+    let label = chosen.label();
+    let advertised = ProvisionTransport::advertised(resolved);
+    let (why, or) = if advertised.contains(&chosen) {
+        (format!("this build of vtc has no {label}"), "")
+    } else {
+        let others: Vec<&str> = advertised.iter().map(|t| t.label()).collect();
+        let others = if others.is_empty() {
+            "none".into()
+        } else {
+            others.join(", ")
+        };
+        (
+            format!(
+                "the VTA's DID document advertises no {label} endpoint (it advertises: {others})"
+            ),
+            ", or publish the endpoint at the VTA",
+        )
+    };
+    Err(AppError::Validation(format!(
+        "provision_transport asks for {label}, and {why}. Drop provision_transport to let setup \
+         choose{or}. Nothing was sent, and the setup key's grant \
+         is unspent"
+    )))
 }
 
 /// What setup said it would ask for and what the VTA delivered, when they
@@ -3164,6 +3200,9 @@ fn provision_failed(msg: &str) -> AppError {
          whole VTA. (The \
          community's own key assurance level is separate: level 2 by default, \
          `--key-assurance 1` to opt out.)"
+    } else if lower.contains("no other transport was tried") {
+        // The SDK's refusal of a chosen transport: the grant is not in question.
+        "Drop `provision_transport` to let setup choose, or publish the endpoint at the VTA."
     } else if TRANSPORT_MARKERS.iter().any(|m| lower.contains(m)) {
         "The VTA accepted the request but could not complete it — this is a transport failure \
          between the VTA and one of its peers (its DID-hosting server or mediator), not an \
@@ -3234,6 +3273,21 @@ mod provision_failed_tests {
             !rendered.contains("does not support"),
             "level 2 is supported now: {rendered}"
         );
+    }
+
+    /// A chosen transport the VTA does not advertise is no matter of grants.
+    #[test]
+    fn a_chosen_transport_that_is_not_advertised_names_the_option() {
+        let rendered = provision_failed(
+            "REST was asked for, and the VTA's DID document advertises no REST endpoint \
+             (DIDComm: yes). No other transport was tried.",
+        )
+        .to_string();
+        assert!(
+            rendered.contains("Drop `provision_transport`"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("pnm"), "{rendered}");
     }
 
     /// A genuine permission failure keeps the ACL hint too — "forbidden" is
@@ -4089,6 +4143,177 @@ mod tests {
             .unwrap()
             .expect("the floor is seeded at setup");
         assert_eq!(serde_json::from_slice::<u64>(&floor).unwrap(), 2);
+    }
+
+    /// A level-2 community set up against a VTA, as setup stores it: the VTA
+    /// mints it from `vtc-key-roles` over the same request setup sends.
+    struct SetUp {
+        vta: vta_test_support::MockVta,
+        dir: tempfile::TempDir,
+        did: String,
+        /// The key bundle in the config file.
+        stored: crate::setup::bundle::VtcKeyBundle,
+        /// The DID's document, from the log that setup wrote.
+        document: JsonValue,
+    }
+
+    async fn set_up_at_level_2() -> SetUp {
+        let vta = vta_test_support::MockVta::start_provisionable().await;
+        let setup_key = EphemeralSetupKey::generate().unwrap();
+        vta.authorize_setup_key(&setup_key.did, Vec::new()).await;
+        vta.signing_client(0x21, "admin", vec![])
+            .await
+            .create_context(vta_sdk::client::CreateContextRequest::new(
+                "community",
+                "Community",
+            ))
+            .await
+            .expect("the context is created");
+        let inputs = WizardInputs {
+            vta_did: vta.vta_did().into(),
+            key_assurance: KeyAssuranceLevel::RoleSeparated,
+            scid_also_known_as: None,
+            ..webs_inputs(IdentityMethod::Webvh)
+        };
+        let target = WebvhTarget {
+            server_id: None,
+            domain: None,
+            path: None,
+        };
+        let ask = provision_ask(&inputs, &target, Some(&mediator())).unwrap();
+        let provision = vta_sdk::provision_client::provision_via_rest(
+            vta.base_url(),
+            vta.vta_did(),
+            setup_key.did.clone(),
+            setup_key.private_key_multibase().to_string(),
+            ask,
+        )
+        .await
+        .expect("the VTA provisions a level-2 community");
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let did = persist_provisioned(
+            config_path.clone(),
+            inputs,
+            inline_secrets(),
+            Some(mediator()),
+            provision,
+        )
+        .await
+        .expect("setup completes")
+        .vtc_did;
+        let config = AppConfig::load(Some(config_path)).unwrap();
+        let bytes = hex::decode(config.secrets.secret.as_deref().unwrap()).unwrap();
+        let stored = VtcKeyBundle::from_secret_store_bytes(&bytes).unwrap();
+        let label = did_log_label_or_err(&did).unwrap();
+        let log = std::fs::read_to_string(
+            config
+                .store
+                .data_dir
+                .join("did")
+                .join(format!("{label}.jsonl")),
+        )
+        .unwrap();
+        let last: JsonValue = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        SetUp {
+            document: last["state"].clone(),
+            vta,
+            dir,
+            did,
+            stored,
+        }
+    }
+
+    /// The keys a level-2 community holds are the operational and the messaging
+    /// key of its document, and they are what its VTA exports for it later.
+    #[tokio::test]
+    async fn a_level_2_community_holds_the_keys_its_vta_exports() {
+        let c = set_up_at_level_2().await;
+        let roles = &c.document["keyRoles"];
+        let id = |v: &JsonValue| {
+            let id = v.as_str().unwrap();
+            id.strip_prefix('#')
+                .map_or(id.to_string(), |f| format!("{}#{f}", c.did))
+        };
+        assert_eq!(c.stored.ed25519_key_id, id(&roles["operational"][0]));
+        assert_eq!(c.stored.x25519_key_id, id(&roles["messaging"][0]));
+        assert!(c.stored.additional_signing_keys.is_empty());
+        assert!(c.stored.derivation_root_multibase.is_some());
+        assert!(
+            !c.stored.has_key_roles(),
+            "one signing key, no attestation key"
+        );
+
+        let released = c
+            .vta
+            .signing_client(0x21, "admin", vec![])
+            .await
+            .fetch_context_secrets_sealed("community", Some(&c.did))
+            .await
+            .expect("the VTA exports the community's keys");
+        let exported = vta_sdk::did_secrets::DidSecretsBundle {
+            did: released.did().to_string(),
+            secrets: released
+                .keys()
+                .map(|k| vta_sdk::did_secrets::SecretEntry {
+                    key_id: k.key_id().to_string(),
+                    key_type: k.sdk_key_type().unwrap(),
+                    private_key_multibase: k.private_key_multibase().to_string(),
+                })
+                .collect(),
+        };
+        let mut held = [
+            (
+                &c.stored.ed25519_key_id,
+                &c.stored.ed25519_private_multibase,
+            ),
+            (&c.stored.x25519_key_id, &c.stored.x25519_private_multibase),
+        ];
+        let mut sent: Vec<_> = exported
+            .secrets
+            .iter()
+            .map(|s| (&s.key_id, &s.private_key_multibase))
+            .collect();
+        held.sort();
+        sent.sort();
+        assert!(sent == held, "the VTA exports other keys, or more");
+
+        // So a refresh against its document has nothing to take over, and
+        // neither key is stale.
+        use crate::setup::refresh;
+        assert!(matches!(
+            refresh::successor_bundle(&c.stored, &exported, &c.document, refresh::Take::Newest)
+                .unwrap(),
+            refresh::Refresh::Current
+        ));
+        assert!(refresh::stale_bundle_findings(&c.stored, &c.document).is_empty());
+        drop(c.dir);
+        c.vta.shutdown().await;
+    }
+
+    /// The log a community serves itself answers for its document only while
+    /// the whole of it verifies.
+    #[tokio::test]
+    async fn a_communitys_own_log_gives_its_document_only_if_it_verifies() {
+        use crate::setup::own_document::own_log;
+        let c = set_up_at_level_2().await;
+        let config = AppConfig::load(Some(c.dir.path().join("config.toml"))).unwrap();
+        assert_eq!(own_log(&config, &c.did).await.unwrap(), c.document);
+
+        let label = did_log_label_or_err(&c.did).unwrap();
+        let path = config
+            .store
+            .data_dir
+            .join("did")
+            .join(format!("{label}.jsonl"));
+        let log = std::fs::read_to_string(&path).unwrap();
+        let key = &c.stored.x25519_public_multibase;
+        assert!(log.contains(key.as_str()));
+        std::fs::write(&path, log.replace(key.as_str(), "z6LSother")).unwrap();
+        assert!(own_log(&config, &c.did).await.is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(own_log(&config, &c.did).await.is_err());
+        c.vta.shutdown().await;
     }
 
     /// Review M1, R2.1: the community's keys are persisted before its entry at
@@ -4958,16 +5183,34 @@ mod key_assurance_tests {
             leg_order(&all, None, Some(ProvisionTransport::Didcomm))[0],
             ProvisionTransport::Didcomm
         );
-        // A pinned transport the VTA does not advertise is ignored, as the
-        // provisioning runner ignores it: the full order applies.
-        assert_eq!(
+        // A chosen transport is the only one: where the VTA does not advertise
+        // it there is no other.
+        assert!(
             leg_order(
                 &resolved(false, true, false),
                 Some(ProvisionTransport::Rest),
-                None
-            ),
-            vec![ProvisionTransport::Didcomm]
+                Some(ProvisionTransport::Didcomm)
+            )
+            .is_empty()
         );
+    }
+
+    #[test]
+    fn a_chosen_transport_the_vta_does_not_advertise_is_refused() {
+        let vta = resolved(false, true, false);
+        let refused = require_chosen_transport(Some(&vta), Some(ProvisionTransport::Rest))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("asks for REST"), "{refused}");
+        assert!(refused.contains("(it advertises: DIDComm)"), "{refused}");
+        assert!(refused.contains("Nothing was sent"), "{refused}");
+        for (vta, chosen) in [
+            (Some(&vta), Some(ProvisionTransport::Didcomm)),
+            (Some(&vta), None),
+            (None, Some(ProvisionTransport::Rest)),
+        ] {
+            require_chosen_transport(vta, chosen).unwrap();
+        }
     }
 
     /// Review S3: the note on a written grant names its writer and what to do

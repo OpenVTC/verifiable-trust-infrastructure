@@ -1107,7 +1107,23 @@ fn print_upgrade_preview(did: &str, to_level: u8, previous_keys: &str, answer: &
 
 /// An `ml-kem-key` refusal with the command that fixes it: the VTA's message
 /// names wire members (`mlKem1024KeyAgreement`), not this command's flags.
-fn ml_kem_refusal_hint(e: vta_sdk::error::VtaError, did: &str) -> Box<dyn std::error::Error> {
+/// `argv` is the command line it came from, printed again for a DID whose keys
+/// a service holds unless it was `acknowledged`.
+fn ml_kem_refusal_hint(
+    e: vta_sdk::error::VtaError,
+    did: &str,
+    argv: &[String],
+    acknowledged: bool,
+) -> Box<dyn std::error::Error> {
+    let again = super::did_raise::rerun_acknowledged(
+        argv,
+        crate::render::bin_name(),
+        &["ml-kem-key", "ml-kem-key-did"],
+    )
+    .unwrap_or_else(|| "the same command with `--acknowledge-holder-break`".into());
+    if let Some(fix) = super::did_raise::holder_break_fix(&e, acknowledged, &again) {
+        return format!("{e}\n\nFix: {fix}").into();
+    }
     let vta_sdk::error::VtaError::Rejected { code, .. } = &e else {
         return e.into();
     };
@@ -1139,12 +1155,16 @@ fn ml_kem_refusal_hint(e: vta_sdk::error::VtaError, did: &str) -> Box<dyn std::e
 /// restart. Pinned to the version read here (`expectedVersionId`). Like any
 /// document change it publishes an entry and **rotates the DID's update key**;
 /// the confirmation says so before anything is sent.
+///
+/// A service that holds the DID's keys does not have the new one, or loses one
+/// it uses, so the VTA refuses such a DID unless `acknowledge_holder_break`.
 pub async fn cmd_webvh_did_ml_kem_key(
     client: &VtaClient,
     did: &str,
     key: Option<bool>,
     pq_hybrid: Option<bool>,
     label: Option<String>,
+    acknowledge_holder_break: bool,
     no_confirm: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if key.is_none() && pq_hybrid.is_none() {
@@ -1225,8 +1245,10 @@ pub async fn cmd_webvh_did_ml_kem_key(
         pq_hybrid_didcomm: pq_hybrid,
         expected_version_id,
         label: Some(label.unwrap_or_else(|| default_label.into())),
+        acknowledge_holder_break: acknowledge_holder_break.then_some(true),
         ..Default::default()
     };
+    let argv: Vec<String> = std::env::args().collect();
     // The same payload on every attempt, so a consent grant (bound to its
     // digest) is consumed rather than re-asked.
     let result = match crate::consent::with_consent(|| {
@@ -1234,7 +1256,7 @@ pub async fn cmd_webvh_did_ml_kem_key(
         async move { client.update_did_webvh_by_did(did, body).await }
     })
     .await
-    .map_err(|e| ml_kem_refusal_hint(e, did))?
+    .map_err(|e| ml_kem_refusal_hint(e, did, &argv, acknowledge_holder_break))?
     {
         Ok(result) => result,
         Err(crate::consent::ConsentOutcome::Resolved) => {
@@ -1612,6 +1634,8 @@ mod tests {
         let text = super::ml_kem_refusal_hint(
             rejected("vta/webvh/dids/update:pqHybridKeyUnavailable"),
             did,
+            &[],
+            false,
         )
         .to_string();
         assert!(
@@ -1620,16 +1644,43 @@ mod tests {
             )),
             "{text}"
         );
-        let text =
-            super::ml_kem_refusal_hint(rejected("vta/webvh/dids/update:mlKemKeyNotHeld"), did)
-                .to_string();
+        let text = super::ml_kem_refusal_hint(
+            rejected("vta/webvh/dids/update:mlKemKeyNotHeld"),
+            did,
+            &[],
+            false,
+        )
+        .to_string();
         assert!(
             text.contains("--remove") && text.contains("--list"),
             "{text}"
         );
         let text =
-            super::ml_kem_refusal_hint(rejected("vta/webvh/dids/update:noChange"), did).to_string();
+            super::ml_kem_refusal_hint(rejected("vta/webvh/dids/update:noChange"), did, &[], false)
+                .to_string();
         assert!(!text.contains("Fix:"), "{text}");
+    }
+
+    /// A key listed on a DID a service holds the keys of: the reason, and the command as it
+    /// was given with the acknowledgement. The mediator's own refusal offers none.
+    #[test]
+    fn an_ml_kem_key_for_a_held_did_offers_the_acknowledgement() {
+        let argv: Vec<String> = "pnm did-mgmt dids ml-kem-key --did did:webvh:x:h.example --list"
+            .split(' ')
+            .map(String::from)
+            .collect();
+        let hint = |body: &str, acknowledged| {
+            let e = vta_sdk::error::VtaError::Conflict(body.into());
+            super::ml_kem_refusal_hint(e, "did:webvh:x:h.example", &argv, acknowledged).to_string()
+        };
+        let held = "vta/webvh:heldElsewhere: the update publishes a new ML-KEM-1024 key";
+        let text = hint(held, false);
+        assert!(text.contains("publishes a new ML-KEM-1024 key"), "{text}");
+        let again = "dids ml-kem-key --did did:webvh:x:h.example --list --acknowledge-holder-break";
+        assert!(text.contains(again), "{text}");
+        assert!(!hint(held, true).contains("Fix:"));
+        let mediator = "vta/webvh:wouldStrandTransport: it is the mediator";
+        assert!(!hint(mediator, false).contains("--acknowledge-holder-break"));
     }
 
     /// An apply whose answer never comes — a change to the VTA's own DID

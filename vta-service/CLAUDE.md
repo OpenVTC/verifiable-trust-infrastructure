@@ -677,9 +677,9 @@ When adding a flow, add it here and a line to the root index.
   an `attestation` role, the `VtaAuthorizationCredential` is signed through
   `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
   VTA's own identity (a super-admin, in practice); refused before minting,
-  with the super-admin grant for a setup DID (`pnm acl delete <did>` then
-  `pnm acl create --did <did> --role admin --claim-by 1h`, no
-  `--contexts`) and `pnm acl update <did> --capabilities-all` in the error.
+  with the super-admin grant for a setup DID (`pnm acl delete <did>`, then
+  `pnm acl create --did <new setup DID> --role admin --claim-by 1h`, no
+  `--contexts`: a DID whose grant was removed cannot be granted again) and `pnm acl update <did> --capabilities-all` in the error.
   The SDK's provision runners recognise that refusal and print the same fix
   (`vta_sdk::provision_client::grant`), and `vtc setup` reads the VTA's
   document first and prints the super-admin grant for a key-role VTA. Level 1
@@ -992,7 +992,7 @@ When adding a flow, add it here and a line to the root index.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.
-- **Attestation artefacts** (`vta/dids/attest/0.1`, VTI-VTA-009, Appendix C.2):
+- **Attestation artefacts** (`vta/dids/attest`, VTI-VTA-009, Appendix C.2):
   an `attestation` key signs only through `operations::did_attest` — resolve
   among the identities the caller reaches, authorize by `sign-attestation`,
   parse in the spec's order, sign with **every** active attestation key
@@ -1127,10 +1127,11 @@ When adding a flow, add it here and a line to the root index.
 - **What**: the interim guard on every break-before-make key change of a DID
   whose keys a holder outside this VTA uses (`did_webvh::holder_guard`;
   design note `did-key-change-lifecycle.md`, *Interim guard*): a raise
-  (`vta/dids/upgrade`), lowering a posture, `vta/dids/keys/retire` (by
+  (`vta/dids/upgrade`), lowering a posture, `vta/dids/keys/add` (it
+  publishes a key the holder does not have), `vta/dids/keys/retire` (by
   request), `vta/dids/keys/revoke`, `vta/webvh/dids/rotate-keys/1.0` and a
-  `vta/webvh/dids/update` that drops or replaces a key. Run at the preview and
-  again at the apply; never for the VTA's own identity, never for an
+  `vta/webvh/dids/update` that adds, drops or replaces a key. Run at the preview
+  and again at the apply; never for the VTA's own identity, never for an
   `attestation` or `update` key (never exported), never for an apply resuming
   its own signed entry.
 - **Held** = the `provisioned:` marker (collection), the
@@ -1191,8 +1192,9 @@ When adding a flow, add it here and a line to the root index.
   `vta-cli-common::render` prints the fix for both. The SDK sends §22's
   versions and falls back to the earlier one, carrying an acknowledgement as
   the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` is
-  emitted while another party owns the DID's key changes; `capabilityStranded`,
-  also declared, is not emitted yet (baselined in `error_code_census`). The
+  emitted while another party owns the DID's key changes; `capabilityStranded`
+  by `upgrade` for a `layout` that leaves a service without a key (the code at
+  1.5, a conflict that starts with it before). The
   webvh guard runs only for a
   caller with standing over the DID, so a refusal never tells a stranger
   what holds it. The offline revoke/apply command the refusals name does not
@@ -1209,6 +1211,29 @@ When adding a flow, add it here and a line to the root index.
   `vta-service/src/trust_tasks/webvh.rs` (`refuse_held_key_change`),
   `vta-webvh/src/webvh_store.rs` (`mark_secrets_exported`),
   `vta-service/src/trust_tasks/dids_held_key_guard_tests.rs`.
+
+### did:webvh log witnesses (`vta witnesses`)
+- **What**: The witnesses the VTA may use for its logs, and what it checks of
+  their proofs. In progress: naming witnesses in an update is still refused
+  (`update/orchestrator.rs`), so no log gets any yet.
+- **Not `vti-witness`**: the service is `webvh-witness` (affinidi-webvh-service,
+  also inside `did-hosting-daemon`), asked with `webvh/witness/sign/0.1`.
+- **The list**: rows `witness:{name}` in the `webvh` keyspace. A log names a
+  witness by its `did:key` alone; the list says which service holds it. Changed
+  offline only (`vta witnesses add|remove`), as a super-administrator, audited.
+  `add` first sends the service something that is not a log: `invalidLog` means
+  the VTA may ask, because the service checks access and the key before it reads
+  the log. A service that signs it is refused.
+- **Proofs**: kept in `witness-proofs:{did}`, apart from the log, as did:webvh
+  publishes them. A proof is checked before it is stored: over exactly this
+  entry's versionId, by a witness in force *before* the entry, with the key it
+  names (`EntryWitnessing`). One witness counts once. A late proof for an older
+  entry never replaces a newer one. Deleting the DID deletes them.
+- **Reading a stored log with its proofs**: `stored_state` (`update/state.rs`). No
+  operation calls it until updates of witnessed logs are supported.
+- **Code**: `vta-service/src/operations/did_webvh/witnesses/`,
+  `vta-service/src/witnesses_cli.rs`, `vta-webvh/src/witness_store.rs`,
+  `vta-service/src/webvh_host.rs` (`witness_sign`).
 
 ### Approvals + task consent (DTTE)
 - **What**: The single answer to "does this operation need an additional
@@ -2207,7 +2232,10 @@ When adding a flow, add it here and a line to the root index.
 - **Invariants to preserve**: the voters setting is fixed when made; invitees are contacts of
   the host only (VTI-PEV-051, as VTI-PEV-010), ≤ 64, never the host; each `findTime` notice is
   recorded before it is sent and `findtime::settle` is the only sender (each change, and the
-  calendar sweeper each minute), signed and sent as the host; closing withdraws every notice and
+  calendar sweeper each minute), signed and sent as the host; the task is answered first and
+  **no lock is held while sending** — `begun_revision` is written before a sending begins, so a
+  notice perhaps told of is withdrawn; a deleted request leaves only its owed withdrawals
+  (`Removed`); closing withdraws every notice and
   takes no further answer; a chosen time makes a **draft** through `hosted_events::draft_from`
   and invites nobody (VTI-PEV-056). An invitee operation is answered only for an invitee the
   request names (everything else `notFound`), charged to the without-standing budget. The host
@@ -2219,7 +2247,7 @@ When adding a flow, add it here and a line to the root index.
   `poll_answering::answers_for`, and stops for good on the principal's answer, a close or
   `notFound` (`Run`). `invited/answer` keeps the signed document under the request key before
   sending. Audit by reference only. Records live in the `calendar` keyspace (`ftreq:` /
-  `ftset:` / `ftrun:` / `ftout:`), purged with the context.
+  `ftgone:` / `ftset:` / `ftrun:` / `ftout:`), purged with the context.
 - **Code**: `vta-service/src/operations/findtime.rs`,
   `vta-service/src/trust_tasks/findtime{,_tests}.rs`, `collection.rs` (`answer_invitee`),
   `vta-cli-common/src/commands/findtime.rs`, `vta-sdk/src/client/findtime.rs`.
@@ -2300,7 +2328,14 @@ When adding a flow, add it here and a line to the root index.
   `disclosures/summary/0.2` (per-grant `notice`; 0.1 is 0.2 with it
   stripped, `summary_0_1`). Per #1505 the Management Client is a list of keys
   (`hcp::enrolled`): any listed key governs, fetches and answers the HCP
-  consent; the request goes to the primary (`hcp::management_client`). The push engine's `attempt_settled` reaches
+  consent; the request goes to the primary (`hcp::management_client`). A listed
+  key its holder rotates (`acl/swap-key`, `rotate_claim_onto`; VTI-CLT-025) is
+  **followed, never dropped**: `after_rotation` at the swap, and
+  `operations::hcp::ListWrite::candidates` before every write of the list, since
+  the ACL and the list share no transaction. Read the candidates for a write
+  only through it, and hold the `ListWrite` until the list is written. Only a
+  `moved-to` row marked `rotation` counts (`acl_move::rotated_to`), so a new way
+  to move an entry must say whether it is one. The push engine's `attempt_settled` reaches
   `hcp::notice_settled`. `get`'s `reachable` reads `state.tsp_reach`.
 - **Invariants to preserve**: the agent client holds **no ACL entry** and is
   admitted only through `hcp::is_context_client_task` (grants/request,
@@ -2445,7 +2480,7 @@ When adding a flow, add it here and a line to the root index.
   #1506: logged on failure, never ending the sweep), holding every pending removal while `[hcp] management_client` names
   the Management Client and giving each a fresh removal delay once it no
   longer does (#1511). Each removal event (`set`, the sweep, `enrolled`'s
-  `drop_stale_with_events`) is told to the person's keys and the target by
+  `drop_stale_with_events`, a rotation that carries one) is told to the person's keys and the target by
   `operations::hcp::notify_removal_events` (`hcp/management-client/removal-notice`,
   pushed until answered, best effort: logged and audited
   `management_client.notice`, never undoing the change; the push sweep

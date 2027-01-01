@@ -120,6 +120,10 @@ pub struct VoterRecord {
     /// from before this was kept has none: [`RuleSet::Earlier`].
     #[serde(default, skip_serializing_if = "RuleSet::is_earlier")]
     pub rules: RuleSet,
+    /// The crowd floor the community showed the member, where the client that registered said
+    /// it: what a later check of the vote is held to. No engine rule reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_crowd_floor: Option<u64>,
     pub voting_key: String,
     pub ballot_box: String,
     #[serde(with = "affinidi_time::serde_rfc3339")]
@@ -674,7 +678,35 @@ pub enum Registration<'a> {
         manifest_digest: Option<&'a str>,
         /// `smallGroupConfirmed` as sent; absent is not confirmed.
         small_group_confirmed: bool,
+        /// The crowd floor the member was shown, where the request's `ext` says it.
+        shown_crowd_floor: Option<u64>,
     },
+}
+
+impl Registration<'_> {
+    fn shown_crowd_floor(self) -> Option<u64> {
+        match self {
+            Self::Earlier => None,
+            Self::V0_6 {
+                shown_crowd_floor, ..
+            } => shown_crowd_floor,
+        }
+    }
+}
+
+/// The `ext` namespace a client says the shown crowd floor under, and is told it back.
+pub const ELECTIONS_EXT: &str = "org.openvtc.elections";
+
+/// A member is asked nothing a manifest does not say in words: one that carries a digest in place
+/// of a text has the same digest as the whole one, and nobody can have been shown it.
+fn states_its_texts(manifest: &Value) -> Result<()> {
+    if rule_set::withholds_text(manifest) {
+        return Err(malformed(
+            "the manifest carries a digest in place of a text: send it as the community shows it, \
+             whole (VTI-VOT-014)",
+        ));
+    }
+    Ok(())
 }
 
 /// The rules and digest to record, and the refusals that come before either (voter/register/0.6
@@ -692,7 +724,7 @@ fn settle(
     match registration {
         Registration::Earlier if small_group => Err(malformed(
             "a small group vote needs the member's confirmation (VTI-VOT-067): register for it \
-             with vta/pcs/voter/register/0.6",
+             with vta/pcs/voter/register/0.6 or later",
         )),
         Registration::Earlier => Ok((
             RuleSet::Earlier,
@@ -701,11 +733,16 @@ fn settle(
         Registration::V0_6 {
             manifest_digest,
             small_group_confirmed,
+            shown_crowd_floor,
         } => {
+            states_its_texts(manifest)?;
             if small_group && !small_group_confirmed {
                 return Err(PcsError::SmallGroupNotConfirmed);
             }
             let d = digest_to_record(manifest, manifest_digest)?;
+            if let Some(floor) = shown_crowd_floor {
+                CrowdRules::registered(manifest, floor).map_err(rule)?;
+            }
             let rules = if d.projection {
                 RuleSet::V0_5(CrowdRules::for_deployment(manifest, MIN_CROWD_FLOOR).map_err(rule)?)
             } else {
@@ -753,13 +790,22 @@ pub async fn register(
         if existing.ticket_held {
             return Err(PcsError::TicketHeld);
         }
+        let mut existing = existing;
+        if let Some(floor) = registration.shown_crowd_floor() {
+            if existing.shown_crowd_floor.is_some_and(|f| f != floor) {
+                return Err(PcsError::ElectionChanged);
+            }
+            if existing.shown_crowd_floor.is_none() {
+                existing.shown_crowd_floor = Some(floor);
+                state.pcs_engine_ks.insert(key.clone(), &existing).await?;
+            }
+        }
         let mut answer = json!({
             "electionId": election_id,
             "manifestDigest": digest_text,
             "request": existing.request,
         });
         if let Some(signer) = member {
-            let mut existing = existing;
             let kept_key = version.kept_key(signer.did());
             let doc = match existing.ticket_documents.get(&kept_key) {
                 Some(kept) => kept.clone(),
@@ -821,6 +867,7 @@ pub async fn register(
         election_id: election_id.clone(),
         manifest_digest: digest_text.clone(),
         rules: rule_set,
+        shown_crowd_floor: registration.shown_crowd_floor(),
         voting_key,
         ballot_box: manifest.ballot_box.as_str().to_string(),
         voting_closes: manifest.voting_closes_at.system_time(),
@@ -975,6 +1022,9 @@ fn voting_manifest(
     manifest_value: &Value,
     ballot: &cast::Ballot,
 ) -> Result<(register::Manifest, [u8; 32])> {
+    if version == TaskVersion::V0_5 {
+        states_its_texts(manifest_value)?;
+    }
     let by = version.reads_by(rec.rules);
     let digest = rule_set::election_digest(&by, manifest_value).map_err(rule)?;
     if rules::digest_multibase(&digest) != rec.manifest_digest
@@ -1670,10 +1720,16 @@ pub async fn receipts(
         .filter(|r| r.ticket_held)
         .ok_or(PcsError::NotFound)?;
     let casts = load_casts(state, &key, rec.seed_id).await?;
+    // The election the ticket was taken for, so that a check of the vote is held to it.
+    let mut registered = json!({ "manifestDigest": rec.manifest_digest });
+    if let Some(floor) = rec.shown_crowd_floor {
+        registered["crowdFloor"] = json!(floor);
+    }
     Ok(json!({
         "electionId": election_id,
         "ballotBox": rec.ballot_box,
         "receipts": casts.receipts,
+        "ext": { ELECTIONS_EXT: registered },
     }))
 }
 

@@ -61,6 +61,8 @@ mod tsp_relationships_cli;
 mod vault_cli;
 #[cfg(feature = "webvh")]
 mod webvh_cli;
+#[cfg(feature = "webvh")]
+mod witnesses_cli;
 
 // Re-export library modules for use by CLI commands
 use vta_service::*;
@@ -204,6 +206,16 @@ enum Commands {
     Holders {
         #[command(subcommand)]
         command: HoldersCommands,
+    },
+    /// The witness services this VTA may use for the logs of its DIDs (offline;
+    /// not for TEE deployments).
+    ///
+    /// A witness is another party that checks each new entry of a DID's log and
+    /// signs it. Its operator must let this VTA ask before it can be added.
+    #[cfg(feature = "webvh")]
+    Witnesses {
+        #[command(subcommand)]
+        command: WitnessesCommands,
     },
     /// Inspect and remove stored policy modules (offline break-glass).
     ///
@@ -1217,6 +1229,9 @@ enum WebvhCommands {
         no_watchers: bool,
         #[arg(long)]
         label: Option<String>,
+        /// Do not ask. A change is shown and then made; that includes the hybrid
+        /// DIDComm profile of a level-2 identity, which otherwise takes typing the
+        /// DID, since senders cannot reach a receiver that has not loaded the key.
         #[arg(long)]
         no_confirm: bool,
     },
@@ -1392,6 +1407,9 @@ enum DidMgmtDidCommands {
         no_watchers: bool,
         #[arg(long)]
         label: Option<String>,
+        /// Do not ask. A change is shown and then made; that includes the hybrid
+        /// DIDComm profile of a level-2 identity, which otherwise takes typing the
+        /// DID, since senders cannot reach a receiver that has not loaded the key.
         #[arg(long)]
         no_confirm: bool,
     },
@@ -1663,6 +1681,27 @@ enum HoldersCommands {
         #[arg(long)]
         reason: String,
     },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum WitnessesCommands {
+    /// The witnesses on the list.
+    List,
+    /// Add a witness. First asks its service whether this VTA may use it, and
+    /// adds nothing if not. Nothing is signed by that.
+    Add {
+        /// A name to choose it by: lowercase letters, digits, `-`, `_`, `.`.
+        name: String,
+        /// The DID of the witness service.
+        #[arg(long, value_name = "DID")]
+        service: String,
+        /// The witness's public key there (`z6Mk…` or `did:key:z6Mk…`).
+        #[arg(long)]
+        key: String,
+    },
+    /// Take a witness off the list.
+    Remove { name: String },
 }
 
 #[cfg(feature = "webvh")]
@@ -2324,6 +2363,25 @@ async fn main() {
                          deletes every rule and approver set. The old name still works."
                     );
                     approvals_cli::run_delete_all(cli.config).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
+        Some(Commands::Witnesses { command }) => {
+            if !matches!(command, WitnessesCommands::List) {
+                check_seal(&cli.config).await;
+            }
+            let result = match command {
+                WitnessesCommands::List => witnesses_cli::run_list(cli.config).await,
+                WitnessesCommands::Add { name, service, key } => {
+                    witnesses_cli::run_add(cli.config, name, service, key).await
+                }
+                WitnessesCommands::Remove { name } => {
+                    witnesses_cli::run_remove(cli.config, name).await
                 }
             };
             if let Err(e) = result {

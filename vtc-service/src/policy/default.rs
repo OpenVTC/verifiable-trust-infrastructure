@@ -28,6 +28,7 @@
 //! observable signal — the `authorDid` field on the Policy row
 //! already tells the story.
 
+use crate::credentials::relationship_proof::NO_RECORD_STATEMENT;
 use std::time::SystemTime;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -399,9 +400,12 @@ fn personhood_policy_allows(policy: &Policy, input: serde_json::Value) -> bool {
 /// bound to a held edge, which a default written for the retired witness type
 /// and endorsement shapes never recognises, or the community's own `vetted/1`
 /// statement, which the `IdentityVerificationCredential`-era default (#1859)
-/// never recognises.
+/// never recognises. Or it lacks the sentence a community that keeps no record
+/// of relationship DIDs must publish in its personhood policy
+/// ([`NO_RECORD_STATEMENT`]).
 fn is_stale_personhood_default(policy: &Policy) -> bool {
-    personhood_policy_allows(policy, witness_statement_probe("absent"))
+    !policy.rego_source.contains(NO_RECORD_STATEMENT)
+        || personhood_policy_allows(policy, witness_statement_probe("absent"))
         || !personhood_policy_allows(policy, witness_statement_probe("bound"))
         || !personhood_policy_allows(policy, community_vetted_probe())
 }
@@ -411,7 +415,8 @@ fn is_stale_personhood_default(policy: &Policy) -> bool {
 /// for the credential shapes that preceded the DTG v1 context — a witness
 /// *type* rather than a `witnessed/1` statement — or one that reads the
 /// community's own identity check as a plain `IdentityVerificationCredential`
-/// (#1859) rather than as the `vetted/1` statement the community now records.
+/// (#1859) rather than as the `vetted/1` statement the community now records,
+/// or one that does not say what this VTC keeps of relationship DIDs.
 ///
 /// [`install_defaults`] only fills missing pointers, so a VTC first booted on
 /// an earlier binary keeps the personhood default it installed then. Shipping
@@ -422,8 +427,8 @@ fn is_stale_personhood_default(policy: &Policy) -> bool {
 ///
 /// 1. the active row's `author_did` is [`DEFAULTS_AUTHOR`] — the workspace
 ///    installed it, no operator uploaded it; and
-/// 2. it **behaves** like a superseded default ([`is_stale_personhood_default`]).
-///    Decided by evaluation rather than by a list of historical source
+/// 2. it **behaves** like a superseded default ([`is_stale_personhood_default`]),
+///    or lacks that statement. Behaviour is decided by evaluation rather than by a list of historical source
 ///    hashes, for the same reason [`upgrade_legacy_ceremony_defaults`] asks
 ///    whether a policy yields a decision rather than what its bytes are.
 ///
@@ -440,7 +445,19 @@ pub async fn upgrade_stale_personhood_default(
     let Some(active) = get_policy(policies_ks, active_id).await? else {
         return Ok(false);
     };
-    if active.author_did != DEFAULTS_AUTHOR || !is_stale_personhood_default(&active) {
+    if active.author_did != DEFAULTS_AUTHOR {
+        // The operator's own policy is never changed; what it has to say is said.
+        if !active.rego_source.contains(NO_RECORD_STATEMENT) {
+            warn!(
+                policy_id = %active.id,
+                "the active personhood policy does not say \"{NO_RECORD_STATEMENT}\": this VTC \
+                 keeps no record of relationship DIDs, so the community must publish that \
+                 sentence with its policy (vtc/members/personhood/assert/0.3)"
+            );
+        }
+        return Ok(false);
+    }
+    if !is_stale_personhood_default(&active) {
         return Ok(false);
     }
 
@@ -473,8 +490,9 @@ pub async fn upgrade_stale_personhood_default(
         replaced = %active_id,
         policy_id = %id,
         "upgraded the shipped personhood default: it admitted a witness whose digest \
-         binds no edge (#1068), predates the DTG v1 credential shapes, or reads the \
-         community's identity check as an IdentityVerificationCredential (#1859)"
+         binds no edge (#1068), predates the DTG v1 credential shapes, reads the \
+         community's identity check as an IdentityVerificationCredential (#1859), or does \
+         not say what the community keeps of relationship DIDs"
     );
     Ok(true)
 }
@@ -1399,6 +1417,25 @@ allow if {
                 .unwrap(),
             "idempotent: the shipped default is not itself superseded"
         );
+    }
+
+    /// A default that decides like the shipped one and does not say that no
+    /// record of relationship DIDs is kept is replaced by the one that does.
+    #[tokio::test]
+    async fn a_personhood_default_without_the_record_statement_is_upgraded() {
+        let (policies_ks, active_ks, _dir) = temp_keyspaces().await;
+        let shipped = default_source(PolicyPurpose::Personhood);
+        assert!(shipped.contains(NO_RECORD_STATEMENT));
+        let earlier = shipped.replace(NO_RECORD_STATEMENT, "");
+        activate_personhood(&policies_ks, &active_ks, &earlier, DEFAULTS_AUTHOR).await;
+        for upgraded in [true, false] {
+            assert_eq!(
+                upgrade_stale_personhood_default(&policies_ks, &active_ks)
+                    .await
+                    .unwrap(),
+                upgraded
+            );
+        }
     }
 
     /// The same permissive source, uploaded by an operator, is the operator's

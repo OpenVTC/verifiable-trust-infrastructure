@@ -21,6 +21,7 @@
 //! records ([`store`]) and the link are always built: the action list pins a parked binding
 //! election to its record, whatever the build.
 
+pub mod gate;
 pub mod link;
 pub mod store;
 
@@ -35,7 +36,6 @@ pub mod roll;
 pub mod sweeper;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -90,9 +90,8 @@ pub struct Elections {
     issue_lock: tokio::sync::Mutex<()>,
     /// Held for the whole of a restore: one at a time.
     restore_lock: tokio::sync::Mutex<()>,
-    /// How many restores have begun, so that work which waited for a ballot box can tell that
-    /// one began meanwhile. Changed inside `issue_lock` only.
-    restores: AtomicU64,
+    /// Closed while a backup is restored.
+    gate: gate::Gate,
 }
 
 impl std::fmt::Debug for Elections {
@@ -114,7 +113,7 @@ impl Elections {
             registrar: tokio::sync::OnceCell::new(),
             issue_lock: tokio::sync::Mutex::new(()),
             restore_lock: tokio::sync::Mutex::new(()),
-            restores: AtomicU64::new(0),
+            gate: gate::Gate::default(),
         }
     }
 
@@ -133,19 +132,6 @@ impl Elections {
         self.restore_lock.try_lock().ok()
     }
 
-    /// Held by a restore while it records that it runs, so that it begins between two tickets
-    /// and between two creations.
-    pub async fn restore_begins(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        let guard = self.issue_lock.lock().await;
-        self.restores.fetch_add(1, Ordering::SeqCst);
-        guard
-    }
-
-    /// How many restores have begun since this service started.
-    pub fn restores(&self) -> u64 {
-        self.restores.load(Ordering::SeqCst)
-    }
-
     /// After a restore, close ticket issuance for good on every election that could have issued
     /// a ticket since the backup was taken: one whose registration has opened and whose voting
     /// has not closed, by a clock up to [`RESTORE_CLOCK_MARGIN`] off. One the backup holds as
@@ -159,12 +145,12 @@ impl Elections {
     /// # Errors
     /// A store failure; the elections closed before it stay closed.
     pub async fn close_issuance_after_restore(
-        &self,
+        restore: &gate::Restore<'_>,
         now: SystemTime,
     ) -> Result<Vec<String>, crate::error::AppError> {
-        let _guard = self.issue_lock.lock().await;
+        let ks = &restore.elections().ks;
         let mut closed = Vec::new();
-        for rec in store::all(&self.ks).await? {
+        for rec in store::all(ks).await? {
             let issuing = matches!(
                 rec.standing,
                 store::Standing::PendingRegistration
@@ -175,14 +161,14 @@ impl Elections {
                 && may_have_opened(&rec, now)
                 && now < rec.voting_closes + RESTORE_CLOCK_MARGIN;
             if issuing {
-                store::update(&self.ks, &rec.election_id, |cur| {
+                store::update(ks, &rec.election_id, |cur| {
                     cur.issuance_closed_by_restore = Some(now);
                 })
                 .await?;
                 closed.push(rec.election_id);
             }
         }
-        self.ks.persist().await?;
+        ks.persist().await?;
         Ok(closed)
     }
 
@@ -191,17 +177,17 @@ impl Elections {
     /// Without it a member could take a ticket, rotate, and take another under the new DID.
     ///
     /// Hold the returned guard until the rotation has committed or failed: no ticket is issued
-    /// to `from` in between. A rotation that then fails leaves `to` holding tickets it has no
-    /// standing to use, which costs nothing.
+    /// to `from` in between, and no backup restored. A rotation that then fails leaves `to` holding
+    /// tickets it has no standing to use, which costs nothing.
     ///
     /// # Errors
-    /// A store failure; the caller then does not rotate.
+    /// A store failure, or a restore is pending; the caller then does not rotate.
     pub async fn carry_tickets(
         &self,
         from: &str,
         to: &str,
-    ) -> Result<tokio::sync::MutexGuard<'_, ()>, crate::error::AppError> {
-        let guard = self.hold_issuance().await;
+    ) -> Result<gate::Rotating<'_>, crate::error::AppError> {
+        let guard = self.hold_issuance().await?;
         self.carry_tickets_held(&guard, from, to).await?;
         Ok(guard)
     }
@@ -209,8 +195,24 @@ impl Elections {
     /// Hold ticket issuance. A move of an entry takes this before
     /// `crate::acl::ops::hold_for_move`, never after: an issuance in progress may take long, and
     /// nothing else should wait for it.
-    pub(crate) async fn hold_issuance(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.issue_lock.lock().await
+    ///
+    /// # Errors
+    /// A restore is pending; the caller then does not move the entry.
+    pub(crate) async fn hold_issuance(&self) -> Result<gate::Rotating<'_>, crate::error::AppError> {
+        Ok(self.hold_issuance_in(self.acting()?).await)
+    }
+
+    /// [`Self::hold_issuance`] for a move that is already an act: one that spends a challenge first
+    /// takes [`Self::acting`] before it does, and is then not refused for a
+    /// restore afterwards.
+    pub(crate) async fn hold_issuance_in<'a>(
+        &'a self,
+        acting: gate::Acting<'a>,
+    ) -> gate::Rotating<'a> {
+        gate::Rotating {
+            _acting: acting,
+            _issuing: self.issue_lock.lock().await,
+        }
     }
 
     /// [`Self::carry_tickets`] under the guard [`Self::hold_issuance`] gave: so that a move first
@@ -220,7 +222,7 @@ impl Elections {
     /// A store failure; the caller then does not rotate.
     pub(crate) async fn carry_tickets_held(
         &self,
-        _held: &tokio::sync::MutexGuard<'_, ()>,
+        _held: &gate::Rotating<'_>,
         from: &str,
         to: &str,
     ) -> Result<(), crate::error::AppError> {

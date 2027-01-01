@@ -1,13 +1,14 @@
 use crate::render::shown;
-use crate::render::{OwnText, own_text, print_own};
+use crate::render::{OwnText, eprint_own, own_text, print_own};
 use ratatui::{
     layout::Constraint,
     style::{Color, Modifier, Style},
     widgets::{Block, Cell, Row, Table},
 };
 use vta_sdk::acl::{ApproveScope, ContextDirection};
-use vta_sdk::client::ChangeAclRoleRequest;
+use vta_sdk::client::{ChangeAclRoleRequest, SuspendedAclEntry};
 use vta_sdk::prelude::*;
+use vta_sdk::untrusted_text::sanitize_display;
 use vti_common::acl::{Role, act_scope_for};
 
 use crate::display::{
@@ -666,6 +667,202 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// What a grant came to, asked of the VTA after it: the entry can be suspended
+/// still (VTI-ACL-075), since a grant over a suspended entry changes it and
+/// leaves the suspension.
+pub(crate) enum Granted {
+    InForce,
+    Suspended(Box<SuspendedAclEntry>),
+    /// The question failed, so neither is known.
+    Unknown(String),
+}
+
+impl Granted {
+    /// Ask for `did`'s entry. A VTA that serves no `acl/show/0.6` suspends no
+    /// entry.
+    pub(crate) async fn read(client: &VtaClient, did: &str) -> Self {
+        Self::from_answer(did, client.suspended_acl_entry(did).await)
+    }
+
+    fn from_answer(
+        did: &str,
+        answer: Result<Option<SuspendedAclEntry>, vta_sdk::error::VtaError>,
+    ) -> Self {
+        match answer {
+            Ok(Some(entry)) => Self::Suspended(Box::new(entry)),
+            Ok(None) | Err(vta_sdk::error::VtaError::UnsupportedTaskType { .. }) => Self::InForce,
+            Err(e) => Self::Unknown(format!(
+                "the entry for {did} is stored, but it could not be checked whether it is \
+                 suspended, in which case it confers nothing: {e}. `{} acl get {did}` shows \
+                 the entry only while it is in force",
+                crate::render::bin_name()
+            )),
+        }
+    }
+
+    /// The line the grant is reported under.
+    pub(crate) fn heading(&self, what: &str) -> String {
+        match self {
+            Self::InForce => format!("{what} created:"),
+            Self::Suspended(_) => format!("{what} stored, but SUSPENDED:"),
+            Self::Unknown(_) => format!("{what} stored; whether it is in force is UNKNOWN:"),
+        }
+    }
+
+    /// Success only for an entry that is in force.
+    pub(crate) fn into_result(self) -> Result<(), Box<dyn std::error::Error>> {
+        match self {
+            Self::InForce => Ok(()),
+            Self::Suspended(entry) => Err(suspended_grant_error(&entry).into()),
+            Self::Unknown(why) => Err(why.into()),
+        }
+    }
+}
+
+/// The refusal a grant ends with when the entry stays suspended.
+pub(crate) fn suspended_grant_error(e: &SuspendedAclEntry) -> String {
+    format!(
+        "{} is suspended and confers nothing: the entry that wrote it, {}, is gone ({}; \
+         VTI-ACL-075). Granting it again does not lift that. An administrator lifts it with \
+         {}, until {}; after that the entry is removed and can be granted anew",
+        sanitize_display(&e.subject),
+        sanitize_display(&e.suspension.departed),
+        sanitize_display(&e.suspension.cause),
+        reestablish_command(crate::render::bin_name(), &sanitize_display(&e.subject)),
+        sanitize_display(&e.suspension.withdraw_after)
+    )
+}
+
+/// How an administrator using `bin` re-establishes `did`; only `pnm` has the
+/// command.
+fn reestablish_command(bin: &str, did: &str) -> String {
+    match bin {
+        "pnm" => format!("`pnm acl re-establish {did}`"),
+        _ => "the task acl/suspended/re-establish".to_string(),
+    }
+}
+
+/// `pnm acl re-establish`: lift the suspension of an entry whose writer is
+/// gone (`acl/suspended/re-establish/0.1`, VTI-ACL-077).
+pub async fn cmd_acl_reestablish(
+    client: &VtaClient,
+    did: &str,
+    reason: Option<&str>,
+    yes: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(entry) = client.suspended_acl_entry(did).await? else {
+        // Which of the two it is: a suspended entry is absent to this call, one
+        // in force is not.
+        client.get_acl(did).await?;
+        return Err(format!(
+            "{did}'s entry is not suspended, so there is nothing to lift. Nothing was changed"
+        )
+        .into());
+    };
+    eprint_own(&describe_suspended(&entry));
+    let what = format!("re-establish the entry for {did}, with you as the one who vouches for it");
+    if !crate::confirm::confirm_grant(&what, yes)? {
+        eprintln!("Cancelled. Nothing was changed.");
+        return Ok(());
+    }
+    client.reestablish_acl_entry(&entry, reason).await?;
+    if crate::render::is_json_output() {
+        crate::render::print_json(&serde_json::json!({ "ok": true, "reestablished": did }))?;
+    } else {
+        println!("ACL entry re-established: {did}");
+    }
+    Ok(())
+}
+
+/// What is suspended, on whose departure, why, until when it can be lifted, and
+/// everything it confers once it is: every member the VTA states, one this
+/// command has no name for included.
+fn describe_suspended(e: &SuspendedAclEntry) -> OwnText {
+    /// Members with a line of their own, in this order.
+    const NAMED: &[(&str, &str, &str)] = &[
+        ("capabilities", "Capabilities", "(not stated)"),
+        ("approve", "Approves for", "(not stated)"),
+        ("approveCapabilities", "Approves", ""),
+        ("keys", "Keys", "(not stated)"),
+        ("purposes", "Purposes", "(not stated)"),
+        ("expiresAt", "Expires at", "never"),
+        ("claimBy", "Claim by", ""),
+        ("stepUp", "Step-up", ""),
+    ];
+    let mut lines = vec![
+        ("Role", e.role.clone()),
+        ("Contexts", authority_text(&e.act)),
+        ("Label", e.label.clone().unwrap_or_else(|| "-".into())),
+    ];
+    for (member, name, absent) in NAMED {
+        match e.other.get(*member) {
+            Some(v) if !v.is_null() => lines.push((name, authority_text(v))),
+            _ if !absent.is_empty() => lines.push((name, absent.to_string())),
+            _ => {}
+        }
+    }
+    for (member, value) in &e.other {
+        if !NAMED.iter().any(|(m, _, _)| m == member) {
+            lines.push((member, authority_text(value)));
+        }
+    }
+    let s = &e.suspension;
+    lines.push(("Written by", format!("{} (gone: {})", s.departed, s.cause)));
+    lines.push((
+        "Removed",
+        format!("{}, unless re-established before", s.withdraw_after),
+    ));
+    // One line for each value, whatever characters it contains.
+    let mut out = own_text!("Suspended ACL entry {}\n", sanitize_display(&e.subject));
+    for (name, value) in lines {
+        let name = format!("{}:", sanitize_display(name));
+        out.add(&own_text!("  {name:<14}{}\n", sanitize_display(&value)));
+    }
+    out
+}
+
+/// An authority axis of AclEntry in words: `{"scope": "all"}` is `all`, a
+/// listing its items, a capability with the one resource it covers. Anything
+/// else is shown as it came.
+fn authority_text(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    fn item(v: &Value) -> Option<String> {
+        match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(m) => {
+                let name = m.get("capability")?.as_str()?;
+                let known = ["capability", "resource", "additive"];
+                if m.keys().any(|k| !known.contains(&k.as_str())) {
+                    return None;
+                }
+                match m.get("resource") {
+                    None => Some(name.to_string()),
+                    Some(r) => Some(format!("{name} for {}", r.as_str()?)),
+                }
+            }
+            _ => None,
+        }
+    }
+    let listed = |items: &Value| -> Option<String> {
+        let items: Option<Vec<String>> = items.as_array()?.iter().map(item).collect();
+        items.filter(|i| !i.is_empty()).map(|i| i.join(", "))
+    };
+    let words = match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(m) => match (m.get("scope").and_then(Value::as_str), m.len()) {
+            (Some("ceiling"), 1) => Some("everything the role allows".to_string()),
+            (Some(scope), 1) => Some(scope.to_string()),
+            (Some(_), 2) => m
+                .iter()
+                .find(|(k, _)| *k != "scope")
+                .and_then(|(_, items)| listed(items)),
+            _ => None,
+        },
+        _ => None,
+    };
+    words.unwrap_or_else(|| v.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_acl_create(
     client: &VtaClient,
@@ -740,7 +937,8 @@ pub async fn cmd_acl_create(
     let entry = client.create_acl(req).await.map_err(|e| {
         explain_attestation_grant_refusal(e, &subject, Some(&role_echo), &grants_echo)
     })?;
-    println!("ACL entry created:");
+    let granted = Granted::read(client, &entry.did).await;
+    println!("{}", granted.heading("ACL entry"));
     println!("  DID:        {}", shown(&entry.did));
     println!(
         "  Role:       {}",
@@ -797,7 +995,7 @@ pub async fn cmd_acl_create(
             crate::duration::format_remaining(secs),
         );
     }
-    Ok(())
+    granted.into_result()
 }
 
 /// Resolve the three mutually-exclusive approve flags into the wire value.
@@ -1007,18 +1205,31 @@ pub async fn cmd_acl_delete(
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // What is about to go, so the confirmation is about a thing, not a string.
-    let entry = client.get_acl(did).await?;
-    eprintln!(
-        "ACL entry {did}: role {}, contexts [{}]{}",
-        shown(&entry.role),
-        shown(&entry.allowed_contexts.join(", ")),
-        entry
-            .label
-            .as_deref()
-            .map(|l| format!(", label \"{}\"", shown(l)))
-            .unwrap_or_default(),
-        did = shown(did)
-    );
+    // A suspended entry is absent to `get_acl`, and can be deleted too.
+    match client.get_acl(did).await {
+        Ok(entry) => crate::tell_err!(
+            "ACL entry {}: role {}, contexts [{}]{}",
+            shown(did),
+            shown(&entry.role),
+            shown(&entry.allowed_contexts.join(", ")),
+            entry
+                .label
+                .as_deref()
+                .map(|l| format!(", label \"{}\"", shown(l)))
+                .unwrap_or_default()
+        ),
+        Err(absent) => match client.suspended_acl_entry(did).await {
+            Ok(Some(entry)) => {
+                eprint_own(&describe_suspended(&entry));
+                crate::tell_err!(
+                    "Deleting revokes this DID here: it cannot be granted again in this scope. \
+                     To give it its access back, use {}.",
+                    reestablish_command(crate::render::bin_name(), &shown(did))
+                );
+            }
+            _ => return Err(absent.into()),
+        },
+    }
     if crate::render::session_did() == Some(did) {
         eprintln!(
             "warning: {did} is the identity this session is signed in as. Deleting it ends \
@@ -1803,5 +2014,124 @@ mod rooms_tests {
             rooms_change_payload("did:key:zAgent", &clear_cap).unwrap()["ext"],
             serde_json::json!({ "org.openvtc.presentation-lifetime-secs": null })
         );
+    }
+
+    fn suspended_entry() -> SuspendedAclEntry {
+        serde_json::from_value(serde_json::json!({
+            "subject": "did:key:zService",
+            "role": "admin",
+            "label": "mediator",
+            "act": { "scope": "contexts", "contexts": ["mediator"] },
+            "approve": { "scope": "contexts", "contexts": ["mediator", "wallet"] },
+            "capabilities": { "scope": "listed", "grants": [
+                { "capability": "key-export" },
+                { "capability": "sign-attestation", "resource": "did:web:vta.example" },
+            ] },
+            "keys": { "scope": "all" },
+            "expiresAt": "2027-06-01T00:00:00Z",
+            "ext": { "org.example/later": { "limit": 3 } },
+            "aLaterMember": ["x"],
+            "version": 2,
+            "suspension": {
+                "departed": "did:key:zSetup",
+                "cause": "removed",
+                "suspendedAt": "2026-12-25T00:00:00Z",
+                "withdrawAfter": "2027-01-24T00:00:00Z",
+            },
+        }))
+        .unwrap()
+    }
+
+    /// Only a grant known to be in force is reported as one, and exits 0.
+    #[test]
+    fn a_grant_not_known_to_be_in_force_says_so() {
+        use vta_sdk::error::VtaError;
+        let read = |answer| Granted::from_answer("did:key:zService", answer);
+        let none = VtaError::UnsupportedTaskType {
+            type_uri: "acl/show/0.6".into(),
+            served_versions: Vec::new(),
+        };
+        for in_force in [read(Ok(None)), read(Err(none))] {
+            assert_eq!(in_force.heading("ACL entry"), "ACL entry created:");
+            assert!(in_force.into_result().is_ok());
+        }
+
+        let suspended = read(Ok(Some(suspended_entry())));
+        assert!(!suspended.heading("ACL entry").contains("created"));
+        let error = suspended.into_result().unwrap_err().to_string();
+        for part in ["zService", "zSetup", "removed", "2027-01-24"] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert!(error.contains(&reestablish_command("vta", "did:key:zService")));
+
+        let unknown = read(Err(VtaError::Protocol("no answer".into())));
+        assert!(!unknown.heading("ACL entry").contains("created"));
+        let error = unknown.into_result().unwrap_err().to_string();
+        assert!(error.contains("could not be checked"), "{error}");
+        assert!(error.contains("no answer"), "{error}");
+    }
+
+    #[test]
+    fn only_pnm_is_told_to_use_its_own_command() {
+        assert_eq!(
+            reestablish_command("pnm", "did:key:zService"),
+            "`pnm acl re-establish did:key:zService`"
+        );
+        assert!(!reestablish_command("cnm", "did:key:zService").contains("acl re-"));
+    }
+
+    /// Each value of the entry is shown on one line, whatever characters it
+    /// contains.
+    #[test]
+    fn each_value_of_a_suspended_entry_is_shown_on_one_line() {
+        let value_of_lines = "first\nsecond\r\t\u{1b}[1m";
+        let lines = describe_suspended(&suspended_entry()).lines().count();
+        let mut e = suspended_entry();
+        e.subject = value_of_lines.into();
+        e.role = value_of_lines.into();
+        e.label = Some(value_of_lines.into());
+        e.act = serde_json::json!({ "scope": "contexts", "contexts": [value_of_lines] });
+        e.suspension.departed = value_of_lines.into();
+        e.suspension.cause = value_of_lines.into();
+        e.suspension.withdraw_after = value_of_lines.into();
+        for (_, other) in e.other.iter_mut() {
+            *other = value_of_lines.into();
+        }
+        e.other.remove("aLaterMember");
+        e.other
+            .insert(format!("later{value_of_lines}"), value_of_lines.into());
+
+        let shown = describe_suspended(&e);
+        assert_eq!(shown.lines().count(), lines, "{shown}");
+        assert!(
+            shown.contains(r"Label:        first\nsecond\r\t"),
+            "{shown}"
+        );
+        for c in ['\r', '\t', '\u{1b}'] {
+            assert!(!shown.contains(c), "{c:?} in {shown:?}");
+        }
+        assert_eq!(suspended_grant_error(&e).lines().count(), 1);
+    }
+
+    /// Everything the entry confers is shown before it is re-established, a
+    /// member this command does not know included.
+    #[test]
+    fn a_suspended_entry_is_shown_whole() {
+        let shown = describe_suspended(&suspended_entry());
+        for part in [
+            "Role:         admin",
+            "Contexts:     mediator\n",
+            "Approves for: mediator, wallet",
+            "Capabilities: key-export, sign-attestation for did:web:vta.example",
+            "Keys:         all",
+            "Purposes:     (not stated)",
+            "Expires at:   2027-06-01T00:00:00Z",
+            r#"ext:          {"org.example/later":{"limit":3}}"#,
+            r#"aLaterMember: ["x"]"#,
+            "did:key:zSetup (gone: removed)",
+            "2027-01-24T00:00:00Z",
+        ] {
+            assert!(shown.contains(part), "{part}\n{shown}");
+        }
     }
 }

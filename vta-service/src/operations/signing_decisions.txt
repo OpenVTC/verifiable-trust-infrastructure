@@ -721,6 +721,7 @@ vta/did-templates/update/3.2
 vta/did-templates/update/3.3
 vta/did-templates/update/3.4
 vta/dids/attest/0.1
+vta/dids/attest/0.2 = a request to the VTA, which signs the attestation itself under its own gates; against 0.1 only the length limits of the DID members differ
 vta/dids/changes/abort/0.1 = an administrator asks the VTA to stop a key change; the VTA checks the caller's authority, never the signature as an approval
 vta/dids/changes/advance/0.1 = an administrator says a service did its part; the VTA counts it only after its own bound step-up, never on the signature
 vta/dids/changes/list/0.1 = asks which key changes are open and how far each has come; it changes nothing
@@ -869,16 +870,19 @@ vta/pcs/vote/0.2
 vta/pcs/vote/0.3
 vta/pcs/vote/0.4
 vta/pcs/vote/0.6 = a member's client asks its own VTA, which checks the caller's access to the context; the ballot box takes the VTA's attestation, never this document
+vta/pcs/vote/0.7 = a member's client asks its own VTA, which checks the caller's access to the context; the ballot box takes the VTA's attestation, never this document
 vta/pcs/vote-encrypted/0.3
 vta/pcs/vote-encrypted/0.4
 vta/pcs/vote-encrypted/0.5
 vta/pcs/vote-encrypted/0.6 = a member's client asks its own VTA, which checks the caller's access to the context; the ballot box takes the VTA's attestation, never this document
+vta/pcs/vote-encrypted/0.7 = a member's client asks its own VTA, which checks the caller's access to the context; the ballot box takes the VTA's attestation, never this document
 vta/pcs/voter/accept/0.1
 vta/pcs/voter/read/0.2
 vta/pcs/voter/read/0.3
 vta/pcs/voter/read/0.6
 vta/pcs/voter/read/0.7
 vta/pcs/voter/read/0.8 = a member's client asks its own VTA to make a read of the community; it only reads
+vta/pcs/voter/read/0.9 = a member's client asks its own VTA to make a read of the community; it only reads
 vta/pcs/voter/receipt/0.1
 vta/pcs/voter/receipt/0.2 = a member's client asks its own VTA to check a receipt; it only reads
 vta/pcs/voter/receipts/list/0.1
@@ -886,6 +890,7 @@ vta/pcs/voter/register/0.2
 vta/pcs/voter/register/0.3
 vta/pcs/voter/register/0.5
 vta/pcs/voter/register/0.6 = a member's client asks its own VTA, which checks the caller's access to the context; smallGroupConfirmed is that client's word that it told the member, taken for no more than that whoever signs, and reaches no third party
+vta/pcs/voter/register/0.7 = a member's client asks its own VTA, which checks the caller's access to the context; smallGroupConfirmed is that client's word that it told the member, taken for no more than that whoever signs, and reaches no third party
 vta/restore/status/0.1
 vta/services/disable/1.1
 vta/services/drain/cancel/1.0
@@ -1065,6 +1070,7 @@ vtc/elections/show/0.3
 vtc/elections/show/0.6
 vtc/elections/show/0.7
 vtc/elections/show/0.8 = a request to read an election; it only reads
+vtc/elections/show/0.9 = a request to read an election; it only reads
 vtc/elections/tickets/issue/0.1
 vtc/elections/tickets/issue/0.3
 vtc/elections/tombstones/show/0.1
@@ -1217,6 +1223,7 @@ vtc/members/list/0.2
 vtc/members/make-membership/0.1
 vtc/members/personhood/assert/0.1
 vtc/members/personhood/assert/0.2
+vtc/members/personhood/assert/0.3 = it decides nothing by itself: the presentation and each relationship proof inside carry their own signature, made for one challenge of the community
 vtc/members/personhood/challenge/0.1
 vtc/members/personhood/revoke/0.1
 vtc/members/purge/0.1
@@ -1248,7 +1255,8 @@ vtc/notifications/list/0.1
 vtc/notifications/relay/0.1
 vtc/notifications/show/0.1
 vtc/oid4vp/identities/list/0.1
-vtc/operator/offline-write/0.2
+vtc/operator/offline-write/0.2 retired
+vtc/operator/offline-write/0.3 = a record a community keeps of a command run on its host; it is never sent, and a document of this type is refused
 vtc/policies/test/0.1
 vtc/recognition/check/0.1
 vtc/registry/diagnostics/0.1
@@ -1399,5 +1407,6 @@ vtn/relay/deliver/0.1
 vtn/roles/list/0.1
 vtn/rooms/list/0.1
 vtn/rooms/pass/0.1
+webvh/witness/sign/0.1 = a VTA asks a witness service to witness an entry of a DID's log; the service decides by its own access list, and signs only an entry the log's update key signed
 witness/session/0.2
 witness/session/submit/0.2

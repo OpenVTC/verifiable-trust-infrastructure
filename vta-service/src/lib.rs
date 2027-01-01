@@ -87,14 +87,12 @@ pub mod keyspaces;
 /// is separately gated on `didcomm`.
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 pub mod messaging;
-#[cfg(feature = "rest")]
 pub mod metrics;
 pub mod operations;
 /// Policy subsystem (regorus engine, default policy bundle, consent model,
 /// decision evaluators), extracted to the `vta-policy` crate and re-exported so
 /// every `crate::policy::…` path is unchanged.
 pub use vta_policy as policy;
-#[cfg(feature = "rest")]
 pub mod restore;
 pub mod routes;
 /// Durable did:scid version floors for the identities this VTA authorises
@@ -148,7 +146,7 @@ pub use vta_vault as vault;
 /// The WebVH DID-record store, extracted to the `vta-webvh` crate and
 /// re-exported so every `crate::webvh_store::…` path is unchanged.
 #[cfg(feature = "webvh")]
-pub use vta_webvh::webvh_store;
+pub use vta_webvh::{webvh_store, witness_store};
 /// This VTA's self-registered account on a DID hosting service: renewal,
 /// status and expiry notices.
 #[cfg(feature = "webvh")]

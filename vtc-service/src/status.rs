@@ -101,6 +101,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                         vta_sdk::protocol::matching::ServiceCapabilities::from_did_document(&doc)
                     });
 
+                    if let Ok(document) = serde_json::to_value(&resolved.doc) {
+                        print_stale_keys(&config, &document).await;
+                    }
+
                     // Wallet sign-in needs a `SignInPortal` service naming
                     // this portal (contract C4, VTI-LNK-102).
                     if let (Some(url), Ok(doc)) = (
@@ -222,6 +226,10 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
             eprintln!();
             eprintln!("  {YELLOW}Note:{RESET} The VTC daemon is running and holds the data store.");
             eprintln!("        Stop the VTC service and re-run `vtc status` for full diagnostics.");
+            eprintln!(
+                "        Only then can it name join criteria that nobody can meet, because they ask \
+                 for too many vetting statements."
+            );
             eprintln!();
             return Ok(());
         }
@@ -313,6 +321,38 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     eprintln!("  {CYAN}{:<13}{RESET} {member_count}", "Member");
     if custom_count > 0 {
         eprintln!("  {CYAN}{:<13}{RESET} {custom_count}", "Custom");
+    }
+
+    // --- Join criteria nobody can meet ---
+    let schemas_ks = store.keyspace(keyspaces::SCHEMAS)?;
+    match crate::schemas::accepts::readable_accepts(&schemas_ks).await {
+        Ok((criteria, unreadable)) => {
+            let notes: Vec<String> = criteria
+                .into_iter()
+                .filter_map(|c| {
+                    let why = c.unmeetable_statements()?;
+                    Some(format!(
+                        "{}: nobody can meet it: {why}; lower the number in the console",
+                        shown(&c.id)
+                    ))
+                })
+                .chain(
+                    unreadable
+                        .iter()
+                        .map(|id| format!("{}: its stored record could not be read", shown(id))),
+                )
+                .collect();
+            if !notes.is_empty() {
+                section("Join criteria");
+                for note in notes {
+                    eprintln!("  {YELLOW}!{RESET} {note}");
+                }
+            }
+        }
+        Err(e) => {
+            section("Join criteria");
+            eprintln!("  {YELLOW}!{RESET} could not be read: {e}");
+        }
     }
 
     // --- Sessions ---
@@ -451,7 +491,7 @@ fn print_claimed_names(also_known_as: &[String]) {
 /// unknown rather than as agreement: a document nobody could read is not a
 /// document that matched.
 fn print_transport_section(caps: Option<&vta_sdk::protocol::matching::ServiceCapabilities>) {
-    use crate::transport_capability::{Severity, findings_for_build, served_transports};
+    use crate::transport_capability::{findings_for_build, served_transports};
 
     section("Transports");
 
@@ -493,9 +533,14 @@ fn print_transport_section(caps: Option<&vta_sdk::protocol::matching::ServiceCap
         eprintln!("  {GREEN}✓{RESET} document and binary agree");
         return;
     }
-    // Headline then remediation, rather than one long paragraph per finding.
-    // The operator running this is usually scanning for *which* thing is
-    // wrong; the fix is what they read second, once they have found it.
+    print_findings(&findings);
+}
+
+/// Headline then remediation, rather than one long paragraph per finding.
+/// The operator running this is usually scanning for *which* thing is
+/// wrong; the fix is what they read second, once they have found it.
+fn print_findings(findings: &[crate::transport_capability::Finding]) {
+    use crate::transport_capability::Severity;
     for f in findings {
         let (mark, colour) = match f.severity {
             Severity::Error => ("✗", RED),
@@ -504,5 +549,33 @@ fn print_transport_section(caps: Option<&vta_sdk::protocol::matching::ServiceCap
         };
         eprintln!("  {colour}{mark}{RESET} {}", shown(&f.summary));
         eprintln!("    {DIM}{}{RESET}", shown(&f.message));
+    }
+}
+
+/// What is wrong between the keys this VTC holds and its document, which was
+/// just resolved. Says nothing when the key store cannot be read, or when all
+/// is well.
+async fn print_stale_keys(config: &AppConfig, document: &serde_json::Value) {
+    let Ok(store) = create_secret_store(config) else {
+        return;
+    };
+    let Ok(Some(stored)) = store.get().await else {
+        return;
+    };
+    let Ok(bundle) = crate::setup::VtcKeyBundle::from_secret_store_bytes(&stored) else {
+        return;
+    };
+    print_findings(&crate::setup::refresh::stale_bundle_findings(
+        &bundle, document,
+    ));
+    if let Some(old) = crate::setup::refresh::signing_key_listed_before(&bundle, document) {
+        eprintln!(
+            "  {YELLOW}!{RESET} the DID document still lists an old signing key first: {}",
+            shown(&old)
+        );
+        eprintln!(
+            "    {DIM}Others refuse what this VTC sends over TSP until it is retired at the VTA: \
+             `pnm did-mgmt role-keys retire`{RESET}"
+        );
     }
 }

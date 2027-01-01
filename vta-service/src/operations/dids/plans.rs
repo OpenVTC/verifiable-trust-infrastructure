@@ -223,6 +223,24 @@ impl<'a> PlanStore<'a> {
         Ok(self.get_raw(preview_id).await?.map(|(plan, _)| plan))
     }
 
+    /// Whether `preview_id` is `caller`'s own plan for this very request, and
+    /// its entry is signed already: the apply finishes what was checked, since
+    /// that entry may be published.
+    pub async fn holds_signed_entry_of(
+        &self,
+        preview_id: &str,
+        type_uri: &str,
+        caller: &str,
+        request_digest: &str,
+    ) -> Result<bool, AppError> {
+        Ok(self.get(preview_id).await?.is_some_and(|p| {
+            p.holds_signed_entry()
+                && p.type_uri == type_uri
+                && p.caller == caller
+                && p.request_digest == request_digest
+        }))
+    }
+
     async fn get_raw(&self, preview_id: &str) -> Result<Option<(Plan, Vec<u8>)>, AppError> {
         let Some(raw) = self.ks.get_raw(plan_key(preview_id)).await? else {
             return Ok(None);

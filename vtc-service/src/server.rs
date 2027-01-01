@@ -502,11 +502,10 @@ pub async fn run(
     store: Store,
     secret_store: Box<dyn SecretStore>,
 ) -> Result<(), AppError> {
-    boot(config, store, secret_store, None).await.map(|_| ())
+    boot(config, store, secret_store, None, PoisonExit::default())
+        .await
+        .map(|_| ())
 }
-
-/// Who the audit log names for an import run on the host, where nobody signs.
-const OFFLINE_IMPORT_ACTOR: &str = "system:offline-backup-import";
 
 /// `vtc admin import-backup`: bring the service up over `store` as [`run`] does, import `envelope`
 /// with what the running service's own import checks, marks and audits, and return without
@@ -523,7 +522,8 @@ pub async fn import_backup_offline(
     envelope: &crate::backup::BackupEnvelope,
     password: &str,
 ) -> Result<crate::backup::ImportResult, AppError> {
-    boot(config, store, secret_store, Some((envelope, password)))
+    let import = Some((envelope, password));
+    boot(config, store, secret_store, import, PoisonExit::default())
         .await?
         .ok_or_else(|| AppError::Internal("the service came up without importing".into()))
 }
@@ -534,6 +534,7 @@ async fn boot(
     store: Store,
     secret_store: Box<dyn SecretStore>,
     import: Option<(&crate::backup::BackupEnvelope, &str)>,
+    poison_exit: PoisonExit,
 ) -> Result<Option<crate::backup::ImportResult>, AppError> {
     // Before anything verifies: retired cryptosuites (VTI-KEY-013).
     config.crypto.apply()?;
@@ -1321,7 +1322,7 @@ async fn boot(
     if let Some((envelope, password)) = import {
         let imported = crate::backup::ops::import_inner(
             &state,
-            OFFLINE_IMPORT_ACTOR,
+            crate::backup::ImportedBy::Operator,
             envelope,
             password,
             true,
@@ -2044,6 +2045,21 @@ async fn boot(
         });
     }
 
+    // The messaging key a refresh replaced: gone once the document stops listing it.
+    {
+        let state = state.clone();
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(crate::setup::retiring::RECHECK_EVERY) => {}
+                }
+                crate::setup::retiring::recheck(&state).await;
+            }
+        });
+    }
+
     // OpenID4VP wallet sessions: close each at `expiresAt` if no wallet
     // answered — dropping its response key, which the specification requires
     // of a closed session — and drop records nothing reads any more. Every
@@ -2197,6 +2213,11 @@ async fn boot(
             .await;
     }
 
+    // A poisoned store refuses every write until it is reopened: stop with an
+    // error, for the supervisor to start the VTC again.
+    let poison_watch =
+        PoisonWatch::spawn(state.readiness.clone(), poison_exit, shutdown_tx.clone())?;
+
     // Spawn three named OS threads
     let mut rest_shutdown_rx = shutdown_rx.clone();
     let rest_state = state.clone();
@@ -2292,6 +2313,8 @@ async fn boot(
     if any_panic {
         return Err(AppError::Internal("one or more threads panicked".into()));
     }
+
+    poison_watch.outcome()?;
 
     info!("server shut down");
     Ok(None)
@@ -2918,25 +2941,33 @@ async fn init_auth(
             }
         };
 
-    // A did:webs VTC whose VTA rotated its key (`pnm webs rotate`) holds a key
-    // its document no longer lists, and a verifier refuses what that key signs
-    // (VTI-KEY-042): refuse to boot, naming `vtc keys request` / `refresh`. An
-    // unreachable host proves nothing, so it only warns.
-    if vtc_did.starts_with("did:webs:")
-        && let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored)
-    {
-        match did_resolver.resolve(&vtc_did).await {
-            Ok(resolved) => {
-                if let Ok(document) = serde_json::to_value(&resolved.doc)
-                    && let Some(why) = crate::setup::refresh::stale_signing_key(&bundle, &document)
-                {
+    // A VTC whose VTA replaced its key holds one its document no longer lists, and
+    // others refuse what it signs (VTI-KEY-042). A did:webs refuses to start on
+    // that, naming `vtc keys request` / `refresh`. A did:webvh at level 2 starts
+    // and says so: what does not need the key, such as sign-in with a passkey,
+    // works. A document that cannot be read proves nothing, so that is logged.
+    let mut retiring_messaging = Vec::new();
+    if let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored) {
+        use crate::setup::refresh;
+        match crate::setup::own_document::read(config, &did_resolver, &vtc_did).await {
+            Ok(document) => {
+                if let Some(why) = refresh::stale_signing_key(&bundle, &document) {
                     return Err(AppError::Config(why));
                 }
+                for finding in refresh::stale_bundle_findings(&bundle, &document) {
+                    error!("{}", finding.message);
+                }
+                let community = at_rest.keyspace(keyspaces::COMMUNITY)?;
+                match crate::setup::retiring::usable(&community, &vtc_did, &document).await {
+                    Ok(keys) => retiring_messaging = keys,
+                    Err(e) => error!(error = %e, "the replaced messaging key cannot be read"),
+                }
             }
-            Err(e) => warn!(
+            Err(e) => error!(
                 %vtc_did,
                 error = %e,
-                "could not resolve the VTC's did:webs to check its keys are current"
+                "could not check that this VTC's document still lists its keys, nor use a \
+                 messaging key that a refresh replaced"
             ),
         }
     }
@@ -2986,6 +3017,10 @@ async fn init_auth(
              `messaging` key"
         ),
         (_, Err(e)) => warn!("failed to create VTC key-agreement secret: {e}"),
+    }
+    // The one before it, to decrypt with alone: nothing names it as the VTC's.
+    for secret in retiring_messaging {
+        secrets_resolver.insert(secret).await;
     }
 
     // 3. JWT signing key from config (random key, not derived from VTC keys)
@@ -3215,6 +3250,7 @@ async fn build_website_state(
     })
 }
 
+use vti_common::health::{PoisonExit, PoisonWatch};
 use vti_common::runtime::shutdown_signal;
 
 /// How a wait for a background task's published handle ended.
@@ -3292,7 +3328,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 command: "vtc admin emergency-bootstrap".into(),
                 action: "emergencyBootstrap".into(),
                 // The recovery DID it installed, then the administrators it
-                // wiped (`vtc/operator/offline-write/0.2` `dids`).
+                // wiped (`vtc/operator/offline-write/0.3` `dids`).
                 dids: pending.dids.clone(),
                 operator_host: pending.operator_hostname.clone(),
                 invoked_at: pending.invoked_at,
@@ -3349,7 +3385,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
     };
     for (key, w) in writes {
         // A released binding changes nobody's access, so it is no
-        // `offline-write/0.2` and there is nothing to acknowledge: its audit
+        // `offline-write/0.3` and there is nothing to acknowledge: its audit
         // row is the record, and the marker is kept until that is written.
         if w.action == crate::members::pseudonym::RELEASE_ACTION {
             if audit_offline_change(state, &w).await
@@ -3561,6 +3597,78 @@ mod p0_10_timeout_tests {
 }
 
 #[cfg(test)]
+mod poisoned_store_tests {
+    use super::*;
+    use crate::keys::seed_store::PlaintextSecretStore;
+    use vti_common::config::{FjallTuning, StoreConfig};
+
+    /// The VTC, started as its binary starts it, returns an error once its
+    /// store has been poisoned for the grace time; `main` exits 1 on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_vtc_with_a_poisoned_store_stops_with_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let mut tuning = FjallTuning::default();
+        tuning.write_buffer = Some(1024 * 1024);
+        let store = Store::open_with(
+            &StoreConfig {
+                data_dir: data_dir.clone(),
+            },
+            &tuning,
+        )
+        .unwrap();
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.config_path = root.path().join("config.toml");
+        config.store.data_dir = data_dir.clone();
+        config.server.host = "127.0.0.1".into();
+        // Taken from the kernel and freed again: `boot` binds what it is given.
+        config.server.port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let livez = format!("http://127.0.0.1:{}/livez", config.server.port);
+        let writes = store.keyspace(keyspaces::CONFIG).unwrap();
+
+        let vtc = tokio::spawn(boot(
+            config,
+            store,
+            Box::new(PlaintextSecretStore::new(root.path())),
+            None,
+            PoisonExit {
+                check_every: Duration::from_millis(50),
+                grace: Duration::from_secs(1),
+                // Never within the test: it would end the test runner.
+                shutdown_limit: Duration::from_secs(3600),
+            },
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !reqwest::get(&livez).await.is_ok_and(|r| r.status() == 200) {
+            assert!(!vtc.is_finished(), "the VTC did not start");
+            assert!(std::time::Instant::now() < deadline, "no answer on /livez");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        std::fs::remove_dir_all(&data_dir).unwrap();
+        for n in 0..4_096u32 {
+            if writes
+                .insert_raw(format!("fill:{n}").into_bytes(), vec![7u8; 1024])
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        let ended = tokio::time::timeout(Duration::from_secs(60), vtc)
+            .await
+            .expect("the VTC did not stop")
+            .unwrap();
+        let err = ended.expect_err("a poisoned store is not a clean stop");
+        assert!(err.to_string().contains("poisoned"), "{err}");
+    }
+}
+
+#[cfg(test)]
 mod p0_9_init_auth_tests {
     //! P0.9: a configured-but-broken identity must fail the boot hard, while
     //! a daemon with no `vtc_did` still boots degraded for first-run setup.
@@ -3660,6 +3768,7 @@ mod p0_9_init_auth_tests {
             store,
             Box::new(ErroringStore),
             Some((&envelope, "password")),
+            PoisonExit::default(),
         )
         .await;
         assert!(started.is_err(), "the envelope is no backup");

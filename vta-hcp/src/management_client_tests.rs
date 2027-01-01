@@ -1601,12 +1601,38 @@ async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
             .unwrap()
     );
     assert!(owed(t0).await.unwrap());
+    let pending = h
+        .stores
+        .removal_notice_for_update("urn:uuid:t")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         management_client::removal_notice_answered(&h.stores, "urn:uuid:t", &Vid::new(OTHER), true)
             .await
             .unwrap()
     );
     assert!(!owed(t0).await.unwrap());
+    // Of two answers the first one recorded stands: a refusal after it, and
+    // one written from what was read before it, change nothing.
+    assert!(
+        management_client::removal_notice_answered(
+            &h.stores,
+            "urn:uuid:t",
+            &Vid::new(OTHER),
+            false
+        )
+        .await
+        .unwrap()
+    );
+    let mut refused = pending.record.clone();
+    refused.state = RemovalNoticeState::Refused;
+    assert!(
+        !h.stores
+            .replace_removal_notice(&pending, &refused)
+            .await
+            .unwrap()
+    );
     let row = h
         .stores
         .removal_notice("urn:uuid:t")
@@ -1632,4 +1658,332 @@ async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
             .unwrap()
             .is_none()
     );
+}
+
+// ---- a listed key that rotates (VTI-CLT-025) -----------------------------------
+
+const NEW: &str = "did:key:z6MkRotated";
+
+/// `from`'s holder has moved its entry to `to`; `candidates` are the admins
+/// after it.
+async fn rotate(
+    h: &Harness,
+    configured: Option<&str>,
+    candidates: &[&str],
+    from: &str,
+    to: &str,
+    now: SystemTime,
+) -> Result<Option<Vec<RemovalEvent>>, HcpError> {
+    management_client::follow_rotation(
+        &h.stores,
+        &h.audit,
+        configured,
+        &vids(candidates),
+        &Vid::new(from),
+        &Vid::new(to),
+        now,
+    )
+    .await
+}
+
+/// `[ADMIN (primary), OTHER, THIRD]`, listed at `t0`.
+async fn three_keys(h: &Harness, t0: SystemTime) {
+    apply_at(h, ADMIN, None, &ALL, req(Action::Set, ADMIN), t0)
+        .await
+        .unwrap();
+    for did in [OTHER, THIRD] {
+        apply_at(h, ADMIN, None, &ALL, req(Action::Add, did), t0)
+            .await
+            .unwrap();
+    }
+}
+
+fn dids(record: &ManagementClientRecord) -> Vec<&str> {
+    record.keys.iter().map(|k| k.did.as_str()).collect()
+}
+
+/// A rotated key keeps its place and its role: the primary stays the primary,
+/// another key does not become it, and the person stays the person.
+#[tokio::test]
+async fn vti_clt_025_the_list_follows_a_listed_keys_rotation() {
+    for (from, after, primary) in [
+        (ADMIN, [NEW, OTHER, THIRD], NEW),
+        (OTHER, [ADMIN, NEW, THIRD], ADMIN),
+    ] {
+        let h = Harness::new();
+        let t0 = crate::clock::now();
+        three_keys(&h, t0).await;
+        let t1 = t0 + Duration::from_hours(1);
+        let events = rotate(&h, None, &after, from, NEW, t1).await.unwrap();
+        assert_eq!(events, Some(Vec::new()));
+        let record = stored(&h).await;
+        assert_eq!(dids(&record), after);
+        assert_eq!(record.primary.as_ref().unwrap().as_str(), primary);
+        assert_eq!(record.person.as_str(), ADMIN);
+        assert_eq!(record.changed_by.as_str(), from);
+        let r = management_client::resolve(&h.stores, None, &vids(&after))
+            .await
+            .unwrap();
+        assert_eq!(r.source, Source::Store);
+        assert!(r.dropped.is_empty());
+    }
+}
+
+/// VTI-HCP-024: the old key's period closes, removed by itself, where the new
+/// one's opens, added by the old; every other period is as it was.
+#[tokio::test]
+async fn vti_hcp_024_a_rotation_closes_one_period_and_opens_another() {
+    let h = Harness::new();
+    let t0 = crate::clock::now();
+    three_keys(&h, t0).await;
+    let before = stored(&h).await.history;
+    let t1 = t0 + Duration::from_hours(1);
+    rotate(&h, None, &[NEW, OTHER, THIRD], ADMIN, NEW, t1)
+        .await
+        .unwrap()
+        .unwrap();
+    let after = stored(&h).await.history;
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[1..3], before[1..3]);
+    assert_eq!(after[0].from, before[0].from);
+    let until = after[0].until.unwrap();
+    assert_eq!(after[0].removed_by, Some(Vid::new(ADMIN)));
+    assert_eq!(after[3].did.as_str(), NEW);
+    assert_eq!(after[3].from, until, "no gap and no overlap");
+    assert_eq!(after[3].added_by.as_str(), ADMIN);
+    assert!(after[3].until.is_none());
+}
+
+/// VTI-HCP-023: while the configuration names the Management Client the list
+/// does not change; once it no longer does, it follows.
+#[tokio::test]
+async fn vti_hcp_023_a_rotation_changes_nothing_under_config() {
+    let h = Harness::new();
+    let t0 = crate::clock::now();
+    three_keys(&h, t0).await;
+    let before = stored(&h).await;
+    let now = [NEW, OTHER, THIRD];
+    for configured in [ADMIN, OTHER, NEW] {
+        let done = rotate(&h, Some(configured), &now, ADMIN, NEW, t0).await;
+        assert_eq!(done.unwrap(), None);
+        assert_eq!(stored(&h).await, before);
+    }
+    assert!(
+        rotate(&h, None, &now, ADMIN, NEW, t0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// VTI-HCP-021, VTI-HCP-022: a key that was not listed gains no place by
+/// rotating, and neither does one that is no longer a candidate after it, nor
+/// any where no list is stored.
+#[tokio::test]
+async fn vti_hcp_022_a_rotation_lists_no_one_new() {
+    let h = Harness::new();
+    let t0 = crate::clock::now();
+    assert_eq!(
+        rotate(&h, None, &[NEW], ADMIN, NEW, t0).await.unwrap(),
+        None
+    );
+    apply_at(&h, ADMIN, None, &ALL, req(Action::Set, ADMIN), t0)
+        .await
+        .unwrap();
+    let before = stored(&h).await;
+    let done = rotate(&h, None, &[ADMIN, NEW], OTHER, NEW, t0).await;
+    assert_eq!(done.unwrap(), None, "not listed");
+    let done = rotate(&h, None, &[OTHER], ADMIN, NEW, t0).await;
+    assert_eq!(done.unwrap(), None, "not a candidate");
+    assert_eq!(stored(&h).await, before);
+}
+
+/// VTI-HCP-026, VTI-AUD-003: one row, naming both keys, before the change; the
+/// change is not made where the row cannot be.
+#[tokio::test]
+async fn vti_hcp_026_a_rotation_is_audited_first_or_not_followed() {
+    let mut h = Harness::new();
+    let t0 = crate::clock::now();
+    three_keys(&h, t0).await;
+    let before = stored(&h).await;
+    let audit = std::mem::replace(&mut h.audit, Arc::new(DeadSink));
+    let now = [NEW, OTHER, THIRD];
+    let refused = rotate(&h, None, &now, ADMIN, NEW, t0).await;
+    assert!(matches!(refused, Err(HcpError::AuditUnavailable)));
+    assert_eq!(stored(&h).await, before);
+
+    let rows = Arc::new(Rows::default());
+    h.audit = rows.clone();
+    rotate(&h, None, &now, ADMIN, NEW, t0).await.unwrap();
+    // Followed once: the old key is no longer listed.
+    assert_eq!(rotate(&h, None, &now, ADMIN, NEW, t0).await.unwrap(), None);
+    let rows = rows.0.lock().unwrap().clone();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].action, management_client::SET_ACTION);
+    assert_eq!(rows[0].outcome, "rotated");
+    assert_eq!(rows[0].actor, ADMIN);
+    assert_eq!(rows[0].resource.as_deref(), Some(NEW));
+    h.audit = audit;
+}
+
+/// A key does not escape its removal by rotating: it applies to the new key at
+/// the time it would have to the old, and can be cancelled as before.
+#[tokio::test]
+async fn vti_hcp_022_a_pending_removal_follows_the_rotated_key() {
+    let h = Harness::new();
+    let t0 = crate::clock::now();
+    three_keys(&h, t0).await;
+    apply_at(&h, OTHER, None, &ALL, req(Action::Remove, ADMIN), t0)
+        .await
+        .unwrap();
+    let asked = stored(&h).await.pending[0].clone();
+    let now = [NEW, OTHER, THIRD];
+    let t1 = t0 + Duration::from_hours(1);
+    let events = rotate(&h, None, &now, ADMIN, NEW, t1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, RemovalEventKind::Requested);
+    assert_eq!(events[0].recipients, vids(&[NEW, OTHER, THIRD]));
+    let mut expected = asked;
+    expected.did = Vid::new(NEW);
+    assert_eq!(stored(&h).await.pending, [expected]);
+    assert_eq!(
+        due(&h, &now, t0 + DELAY - Duration::from_secs(1)).await,
+        DueOutcome::default()
+    );
+    assert_eq!(due(&h, &now, t0 + DELAY).await.applied, 1);
+    let record = stored(&h).await;
+    assert_eq!(dids(&record), [OTHER, THIRD]);
+    assert_eq!(record.primary.as_ref().unwrap().as_str(), OTHER);
+}
+
+/// The removals the old key asked for are the new one's, and do not lapse.
+#[tokio::test]
+async fn vti_hcp_022_a_rotated_keys_own_requests_stand() {
+    let h = Harness::new();
+    let t0 = crate::clock::now();
+    three_keys(&h, t0).await;
+    apply_at(&h, ADMIN, None, &ALL, req(Action::Remove, THIRD), t0)
+        .await
+        .unwrap();
+    let now = [NEW, OTHER, THIRD];
+    rotate(&h, None, &now, ADMIN, NEW, t0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(due(&h, &now, t0 + DELAY).await.applied, 1);
+    let record = stored(&h).await;
+    assert_eq!(dids(&record), [NEW, OTHER]);
+    let gone = record.history.iter().find(|p| p.did.as_str() == THIRD);
+    assert_eq!(gone.unwrap().removed_by, Some(Vid::new(NEW)));
+}
+
+/// VTI-HCP-024: a compromise mark is not escaped either. Once due, it is on
+/// the old key's period and on the new one's, and the new key has left.
+#[tokio::test]
+async fn vti_hcp_024_a_compromise_mark_reaches_both_keys_of_a_rotation() {
+    let h = Harness::new();
+    let t0 = crate::clock::now();
+    three_keys(&h, t0).await;
+    let since = t0 + Duration::from_mins(1);
+    let marking = req(Action::Remove, ADMIN).compromised(Some(since));
+    let t1 = t0 + Duration::from_hours(1);
+    apply_at(&h, OTHER, None, &ALL, marking, t1).await.unwrap();
+    let now = [NEW, OTHER, THIRD];
+    let t2 = t1 + Duration::from_hours(1);
+    let events = rotate(&h, None, &now, ADMIN, NEW, t2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].removal.compromised);
+    assert_eq!(due(&h, &now, t1 + DELAY).await.applied, 2);
+    let record = stored(&h).await;
+    assert_eq!(dids(&record), [OTHER, THIRD]);
+    let marked = |did: &str| {
+        let p = record.history.iter().find(|p| p.did.as_str() == did);
+        let p = p.unwrap();
+        (p.from, p.compromised_since)
+    };
+    let old = marked(ADMIN);
+    assert_eq!(old.1, Some(since.max(old.0)));
+    let new = marked(NEW);
+    assert_eq!(new.1, Some(new.0), "from when it joined");
+}
+
+/// The list does not follow a rotation onto a key marked compromised, with a
+/// mark pending, or one whose mark there is no room to carry: the old key is
+/// then dropped like any that is no longer a candidate.
+#[tokio::test]
+async fn vti_hcp_024_a_rotation_does_not_shed_or_revive_a_mark() {
+    let h = Harness::new();
+    let t0 = crate::clock::now();
+    three_keys(&h, t0).await;
+    // THIRD leaves, and is marked compromised a day later.
+    apply_at(&h, THIRD, None, &ALL, req(Action::Remove, THIRD), t0)
+        .await
+        .unwrap();
+    let mark = req(Action::Remove, THIRD).compromised(None);
+    apply_at(&h, OTHER, None, &ALL, mark, t0).await.unwrap();
+    let pending = rotate(&h, None, &[OTHER, THIRD], ADMIN, THIRD, t0).await;
+    assert_eq!(pending.unwrap(), None, "a mark pending");
+    assert_eq!(due(&h, &ALL, t0 + DELAY).await.applied, 1);
+    let marked = rotate(&h, None, &[OTHER, THIRD], ADMIN, THIRD, t0 + DELAY).await;
+    assert_eq!(marked.unwrap(), None, "marked");
+    let r = management_client::resolve(&h.stores, None, &vids(&[OTHER, THIRD]))
+        .await
+        .unwrap();
+    management_client::drop_stale(&h.stores, &r).await;
+    assert_eq!(dids(&stored(&h).await), [OTHER]);
+}
+
+/// As above, with every place for a pending removal taken.
+#[tokio::test]
+async fn vti_hcp_024_a_mark_with_no_room_to_carry_stops_the_rotation() {
+    let h = Harness::new();
+    let t0 = crate::clock::now();
+    let former: Vec<String> = (1..MAX_PENDING_REMOVALS)
+        .map(|i| format!("did:key:z6MkFormer{i}"))
+        .collect();
+    let mut all: Vec<&str> = vec![ADMIN, OTHER];
+    all.extend(former.iter().map(String::as_str));
+    apply_at(&h, ADMIN, None, &all, req(Action::Set, ADMIN), t0)
+        .await
+        .unwrap();
+    apply_at(&h, ADMIN, None, &all, req(Action::Add, OTHER), t0)
+        .await
+        .unwrap();
+    for did in &former {
+        for (by, r) in [
+            (ADMIN, req(Action::Add, did)),
+            (did.as_str(), req(Action::Remove, did)),
+            (OTHER, req(Action::Remove, did).compromised(None)),
+        ] {
+            apply_at(&h, by, None, &all, r, t0).await.unwrap();
+        }
+    }
+    let mark = req(Action::Remove, ADMIN).compromised(None);
+    apply_at(&h, OTHER, None, &all, mark, t0).await.unwrap();
+    let before = stored(&h).await;
+    assert_eq!(before.pending.len(), MAX_PENDING_REMOVALS);
+    let done = rotate(&h, None, &[NEW, OTHER], ADMIN, NEW, t0).await;
+    assert_eq!(done.unwrap(), None);
+    assert_eq!(stored(&h).await, before);
+}
+
+/// Every audit row written.
+#[derive(Default)]
+struct Rows(std::sync::Mutex<Vec<vta_sdk::protocols::audit_management::list::AuditLogEntry>>);
+
+#[async_trait::async_trait]
+impl vta_audit::AuditSink for Rows {
+    async fn record(
+        &self,
+        entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+    ) -> Result<(), vti_common::error::AppError> {
+        self.0.lock().unwrap().push(entry.clone());
+        Ok(())
+    }
 }

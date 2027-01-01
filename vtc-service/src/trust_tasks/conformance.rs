@@ -731,7 +731,7 @@ fn sample_storage_facts_v2() -> serde_json::Value {
 }
 
 /// An operator's offline write as an acknowledge item names it: the record
-/// type `vtc/operator/offline-write/0.2`, with the record as its payload.
+/// type `vtc/operator/offline-write/0.3`, with the record as its payload.
 /// A replaced custom role, as `crate::acl::roles` stores it.
 fn sample_role() -> crate::acl::roles::RoleDefinition {
     crate::acl::roles::RoleDefinition {
@@ -1325,7 +1325,7 @@ fn table() -> Vec<Conformance> {
         ),
         // ─── the action list (`crate::admin_actions`) ────────────────
         // `_shared/0.3` Actions: an approval, a cooling-off in the schema's own
-        // terms, and an operator's offline write (`offline-write/0.2`).
+        // terms, and an operator's offline write (`offline-write/0.3`).
         checked!(
             s::admin::actions::list::v0_3::Payload,
             s::admin::actions::list::v0_3::Response,
@@ -2922,6 +2922,21 @@ fn table() -> Vec<Conformance> {
             // and a client was told the wrong task for the document it got.
             // The response-conformance layer saw it on real traffic. #1108
             // gives each verb its own task; `revoke` is witnessed below.
+            json!({ "did": DID, "personhood": true,
+                    "vmc": credential(), "roleVac": credential() })
+        ),
+        checked!(
+            s::members::personhood::assert::v0_3::Payload,
+            s::members::personhood::assert::v0_3::Response,
+            // `relationshipProofs`, read by credentials/relationship_proof.rs.
+            json!({ "did": DID, "presentation": { "type": ["VerifiablePresentation"] },
+                    "relationshipProofs": [{
+                        "type": "personhoodRelationshipControl",
+                        "community": DID, "member": DID, "relationshipDid": DID,
+                        "challenge": REQUEST_ID,
+                        "vwcDigestMultibase": "zQmaQE1SywXPQ5SR57zKKzTd8yrLQVDyumDzxZBS5sy7mWV",
+                        "proof": { "type": "DataIntegrityProof" } }] }),
+            // `AssertResponse`, as for 0.2.
             json!({ "did": DID, "personhood": true,
                     "vmc": credential(), "roleVac": credential() })
         ),

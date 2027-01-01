@@ -382,6 +382,9 @@ pub fn render(v: &VerifiedAction) {
     if let Some(m) = a["ext"]["org.openvtc"]["closedMessage"].as_str() {
         tell!("  {DIM}closed:   {RESET} {m}");
     }
+    if let Some(at) = a["ext"]["org.openvtc"]["waitingOn"]["nextAttemptAt"].as_str() {
+        tell!("  {DIM}waiting:  {RESET} {}", waits_for_ballot_box(at));
+    }
     if let Some(e) = a["expiresAt"].as_str() {
         tell!("  {DIM}expires:  {RESET} {e}");
     }
@@ -419,6 +422,14 @@ pub fn confirm_match_code(v: &VerifiedAction, given: Option<&str>) -> CliResult<
     Ok(())
 }
 
+/// What an approved election that could not be created yet waits for.
+fn waits_for_ballot_box(next_attempt_at: &str) -> String {
+    format!(
+        "the election is not created yet: its ballot box did not answer, or a backup is being \
+         restored; the community tries again by itself at {next_attempt_at}"
+    )
+}
+
 pub fn report_decision(r: &vtc_client::actions::decision_v0_2::Response) {
     use vtc_client::actions::decision_v0_2::ResponseStatus;
     let ext = r
@@ -433,6 +444,14 @@ pub fn report_decision(r: &vtc_client::actions::decision_v0_2::Response) {
             ext["org.openvtc"]["closedMessage"]
                 .as_str()
                 .unwrap_or("see `cnm actions show`")
+        ),
+        ResponseStatus::Granted if ext["org.openvtc"]["actionStatus"] == "waiting" => tell!(
+            "{GREEN}✓ approved{RESET} — {}.",
+            waits_for_ballot_box(
+                ext["org.openvtc"]["waitingOn"]["nextAttemptAt"]
+                    .as_str()
+                    .unwrap_or("the next attempt")
+            )
         ),
         ResponseStatus::Granted => {
             tell!(
@@ -466,7 +485,10 @@ mod tests {
             "requester": "did:key:z6MkA", "status": "open", "closedReason": "r",
             "threshold": 2, "approvals": [], "expiresAt": "2026-12-29T00:00:00Z",
             "summary": { "title": "Replace the policy P", "effect": "E" },
-            "ext": { "org.openvtc": { "closedMessage": "m" } },
+            "ext": { "org.openvtc": {
+                "closedMessage": "m",
+                "waitingOn": { "nextAttemptAt": "2026-12-28T00:00:00Z" },
+            } },
         });
         vta_cli_common::test_support::stays_in_its_place(&action, |a| {
             let text = |v: &Value| v.as_str().unwrap_or_default().to_string();

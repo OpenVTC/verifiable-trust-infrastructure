@@ -163,8 +163,8 @@ ships the **built** bundles and not the npm project:
   `publish.yml` fails if anything else in the tree differs from the commit.
 
 To package it by hand: `bash scripts/build-vtc-web-bundles.sh && cargo package
--p vtc-service --allow-dirty`. The package is about 6 MB compressed against crates.io's 10 MB
-limit; most of it is the two bundles.
+-p vtc-service --allow-dirty`. The package is about 7 MB compressed against crates.io's 10 MiB
+limit. The bundles carry no source maps, which had taken it to 9.9 MiB.
 
 ### Why `vta-service` publishes again
 
@@ -225,7 +225,7 @@ pending crate that publishing runs (`scripts/release-verify.py`, through
 `.github/actions/release-verify`), so a crate that does not compile from its
 package — a sibling requirement floor too low, as vta-sdk 0.115.1 against
 vti-specs 0.34.0 was — fails the Release PR instead of main's release after the
-merge. It is a cold build of the whole published tree, 75-108 minutes; wait for
+merge. It also fails when a package is over 95% of the 10 MiB crates.io accepts. It is a cold build of the whole published tree, 75-108 minutes; wait for
 it before merging. It runs on the PR's head tree only: if main has moved under
 the PR it fails and says so, and release-plz's next rewrite (on the next merge
 to main, or a dispatch of the Release-plz workflow) brings the PR up to date.
@@ -287,7 +287,10 @@ is not.
 
 ### 2. Merge it
 
-That's the release. Merging runs, in order:
+First pass its DCO check by hand, unless the release App made the PR (see
+"The Release PR fails the DCO check" below).
+
+Merging is the release. It runs, in order:
 
 - `Release-plz verify` — packages and verify-builds every crate about to
   publish (`scripts/release-verify.py`), in a job with no `id-token`, no
@@ -468,8 +471,12 @@ enclave and Docker builds (~2.5 hours) on content main has already built. Its
 No ruleset changes: the `nightly` ruleset lets the admin role update the ref,
 and a fine-grained PAT acts as its owner, who holds that role.
 
-The Release PR's commit passes DCO as before: it is authored by the PAT's owner,
-an org member, and signed by GitHub (`.github/dco.yml`).
+**The Release PR fails the DCO check, and a maintainer passes it by hand.** Its
+commit is authored by the PAT's owner, and release-plz can't add a
+`Signed-off-by` line. Right before merging, check that no other commit on the PR
+lacks the line, then open the failed DCO check and choose **Set DCO to pass**.
+Every later push to the PR runs the check again, so do it last. This holds for
+the Release PRs of `main` and of the release branches.
 
 ### Optional: a GitHub App instead of the PAT
 

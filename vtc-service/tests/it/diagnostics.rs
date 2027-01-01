@@ -344,3 +344,56 @@ async fn backing_off_is_zero_with_no_due_time_on_an_empty_queue() {
     assert_eq!(backing_off["count"], 0, "{v}");
     assert!(backing_off.get("nextAttemptAt").is_none());
 }
+
+/// A document that no longer lists the community's signing key is reported,
+/// from the document as it is at the call.
+#[tokio::test]
+async fn a_signing_key_the_document_does_not_list_is_reported() {
+    let vtc = TestVtc::builder()
+        .with_signers(true)
+        .with_did_resolver(true)
+        .build()
+        .await;
+    let signer = vtc.state.credential_signer.clone().expect("a signer");
+    let did = signer.issuer_did().to_string();
+    let publish = |key: &str| {
+        let (_, multibase) = key.split_at("did:key:".len());
+        let id = signer.authentication_method_id();
+        serde_json::from_value(json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": id, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": multibase,
+            }],
+            "authentication": [id],
+            "keyRoles": { "operational": [id] },
+        }))
+        .expect("a DID document")
+    };
+    let mut resolver = vtc.state.did_resolver.clone().expect("a resolver");
+    let codes = |v: &Value| -> Vec<String> {
+        v["ext"]["org.openvtc"]["transportFindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| f["code"].as_str().unwrap().to_string())
+            .filter(|c| c.ends_with("KeyNotListed"))
+            .collect()
+    };
+
+    let held = vtc_service::test_support::test_community_ed25519_public();
+    let held = affinidi_crypto::did_key::ed25519_pub_to_did_key(&held);
+    resolver.add_did_document(&did, publish(&held)).await;
+    let (status, v) = send(&vtc).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(codes(&v).is_empty(), "{v}");
+
+    let other = affinidi_crypto::did_key::ed25519_pub_to_did_key(
+        &ed25519_dalek::SigningKey::from_bytes(&[0x77; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    resolver.add_did_document(&did, publish(&other)).await;
+    let (_, v) = send(&vtc).await;
+    assert_eq!(codes(&v), ["signingKeyNotListed"], "{v}");
+}

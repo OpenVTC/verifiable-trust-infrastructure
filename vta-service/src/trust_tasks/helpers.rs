@@ -209,6 +209,29 @@ pub(super) fn success_response<R: serde::Serialize>(
     shared::success_response(doc, payload).into()
 }
 
+/// `answer` as the response type `R` can carry it: as it is, or, where `R`
+/// refuses it, without the OPTIONAL members `optional` of its `object`.
+///
+/// For an answer that says who last changed a setting. The task versions served
+/// today admit 2,048 characters for that DID, and a post-quantum `did:peer` is
+/// longer. By the time a change is answered it is stored, so the version asked
+/// for answers with the setting and without the name, rather than report a
+/// failure. An answer `R` refuses for another reason is still refused.
+pub(super) fn leave_out_where_refused<R: serde::de::DeserializeOwned>(
+    mut answer: Value,
+    object: &str,
+    optional: &[&str],
+) -> Value {
+    if serde_json::from_value::<R>(answer.clone()).is_err()
+        && let Some(o) = answer.get_mut(object).and_then(Value::as_object_mut)
+    {
+        for member in optional {
+            o.remove(*member);
+        }
+    }
+    answer
+}
+
 /// The courtesy acknowledgement of a fire-and-forget task (SPEC §4.4.2), only
 /// for a task whose specification defines **no** success response
 /// ([`shared::acknowledge`]).

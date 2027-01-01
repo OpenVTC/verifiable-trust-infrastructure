@@ -99,6 +99,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         ASKS,
+        "operations/did_webvh/witnesses/mod.rs",
+        1,
+        "`add_witness`, after the witness service answered, before the list is written",
+    ),
+    (
+        ASKS,
         "operations/keys/sign.rs",
         1,
         "the signer's DID was looked up; the document is signed",
@@ -782,7 +788,13 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/dids/held_change.rs",
-        "open",
+        "audience",
+        Nothing,
+        "whom the node tells of a revocation already applied, for its audit row",
+    ),
+    (
+        "operations/dids/held_change.rs",
+        "open_as",
         Nothing,
         "a change its caller was asked about; publishing it reads its initiator's entry again",
     ),

@@ -3814,6 +3814,27 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
             ),
         ),
+        (
+            uris::TASK_VTA_PCS_VOTER_REGISTER_0_7,
+            checked!(
+                specs::vta::pcs::voter::register::v0_7::Payload,
+                specs::vta::pcs::voter::register::v0_7::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(),
+                    "manifest": small_group(credential_roll(voting_manifest())), "manifestDigest": VOTING_DIGEST, "smallGroupConfirmed": true, "member": MEMBER_DID, "membershipCredential": "vmc-eng" }),
+                json!({ "electionId": "agm-2027", "manifestDigest": VOTING_DIGEST,
+                    "request": { "label": "voter/agm-2027", "id": PCS_B58, "request": { "encoding": PCS_B58, "t0": PCS_B58, "proof": PCS_B58 } },
+                    "ticketDocument": {
+                        "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f73",
+                        "type": "https://trusttasks.org/spec/vtc/elections/tickets/issue/0.3",
+                        "issuer": MEMBER_DID, "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                        "payload": { "electionId": "agm-2027", "manifestDigest": VOTING_DIGEST,
+                            "request": { "label": "voter/agm-2027", "id": PCS_B58, "request": { "encoding": PCS_B58, "t0": PCS_B58, "proof": PCS_B58 } },
+                            "presentation": membership_presentation("urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f73") },
+                        "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
         // The member's events engine (`vta/pcs/member/*`, VTI-EVT-212 – 215, 230).
         (
             uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
@@ -4014,6 +4035,23 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_PCS_VOTER_READ_0_9,
+            checked!(
+                specs::vta::pcs::voter::read::v0_9::Payload,
+                specs::vta::pcs::voter::read::v0_9::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "member": MEMBER_DID,
+                    "read": "show", "payload": { "electionId": "agm-2027" } }),
+                json!({ "document": {
+                    "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f75",
+                    "type": "https://trusttasks.org/spec/vtc/elections/show/0.9",
+                    "issuer": MEMBER_DID, "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                    "payload": { "electionId": "agm-2027" },
+                    "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_VOTER_ACCEPT_0_1,
             checked!(
                 specs::vta::pcs::voter::accept::v0_1::Payload,
@@ -4083,6 +4121,24 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::pcs::vote::v0_6::Payload,
                 specs::vta::pcs::vote::v0_6::Response,
                 json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(), "manifest": projected(credential_roll(voting_manifest())), "ballot": voting_ballot() }),
+                json!({ "tag": PCS_B58, "castDocument": {
+                    "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f70",
+                    "type": "https://trusttasks.org/spec/voting/ballot/cast/0.2#request",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222",
+                    "recipient": VOTING_BOX, "issuedAt": TS, "expiresAt": "2026-11-07T18:00:00Z",
+                    "payload": { "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                        "cast": { "ballot": voting_ballot(), "tag": PCS_B58, "attestation": PCS_B58 } },
+                    "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "assertionMethod", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_VOTE_0_7,
+            checked!(
+                specs::vta::pcs::vote::v0_7::Payload,
+                specs::vta::pcs::vote::v0_7::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(), "manifest": credential_roll(voting_manifest()), "ballot": voting_ballot() }),
                 json!({ "tag": PCS_B58, "castDocument": {
                     "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f70",
                     "type": "https://trusttasks.org/spec/voting/ballot/cast/0.2#request",
@@ -4198,6 +4254,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::pcs::vote_encrypted::v0_6::Response,
                 json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(),
                     "manifest": projected(credential_roll(sealed_manifest())), "ceremony": ceremony(), "ballot": voting_ballot() }),
+                json!({ "tag": PCS_B58, "castDocument": {
+                    "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f72",
+                    "type": "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222",
+                    "recipient": VOTING_BOX, "issuedAt": TS, "expiresAt": "2026-11-07T18:00:00Z",
+                    "payload": { "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                        "cast": { "sealed": { "kem": ciphertext(), "body": PCS_B58 }, "tag": PCS_B58, "attestation": PCS_B58 } },
+                    "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "assertionMethod", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_7,
+            checked!(
+                specs::vta::pcs::vote_encrypted::v0_7::Payload,
+                specs::vta::pcs::vote_encrypted::v0_7::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(),
+                    "manifest": credential_roll(sealed_manifest()), "ceremony": ceremony(), "ballot": voting_ballot() }),
                 json!({ "tag": PCS_B58, "castDocument": {
                     "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f72",
                     "type": "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1",
@@ -8354,6 +8429,46 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::attest::v0_1::Payload,
                 specs::vta::dids::attest::v0_1::Response,
+                json!({
+                    "did": DID,
+                    "kind": "credential",
+                    "document": {
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "issuer": DID,
+                        "credentialSubject": { "id": "did:key:z6MkHolder" },
+                    },
+                }),
+                json!({
+                    "did": DID,
+                    "kind": "credential",
+                    "document": {
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "issuer": DID,
+                        "credentialSubject": { "id": "did:key:z6MkHolder" },
+                        "proof": {
+                            "type": "DataIntegrityProof",
+                            "cryptosuite": "eddsa-jcs-2022",
+                            "proofPurpose": "assertionMethod",
+                            "verificationMethod": format!("{DID}#attest-0"),
+                            "created": "2026-12-15T09:00:00Z",
+                            "proofValue": "z3xyz",
+                        },
+                    },
+                    "proofs": [{
+                        "verificationMethod": format!("{DID}#attest-0"),
+                        "cryptosuite": "eddsa-jcs-2022",
+                    }],
+                    "created": "2026-12-15T09:00:00Z",
+                })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_ATTEST_0_2,
+            checked!(
+                specs::vta::dids::attest::v0_2::Payload,
+                specs::vta::dids::attest::v0_2::Response,
                 json!({
                     "did": DID,
                     "kind": "credential",

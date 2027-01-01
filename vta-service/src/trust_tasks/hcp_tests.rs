@@ -2878,6 +2878,18 @@ async fn answer_notice(
     type_uri: &str,
     payload: Value,
 ) -> Vec<u8> {
+    let doc = signed_answer(vta, seed, notice, type_uri, payload);
+    receive_from(vta, seed, &serde_json::to_value(&doc).unwrap()).await
+}
+
+/// A document on the notice's thread, issued and signed by `seed`.
+fn signed_answer(
+    vta: &Vta,
+    seed: u8,
+    notice: &Value,
+    type_uri: &str,
+    payload: Value,
+) -> TrustTask<Value> {
     let mut doc = TrustTask::new(
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         type_uri.parse().unwrap(),
@@ -2888,17 +2900,59 @@ async fn answer_notice(
     doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc.thread_id = notice["threadId"].as_str().map(str::to_owned);
     sign_as_for(seed, "authentication", &mut doc);
+    doc
+}
+
+/// `doc` arriving over TSP from `seed`.
+async fn receive_from(vta: &Vta, seed: u8, doc: &Value) -> Vec<u8> {
     transport::with_binding(
         "tsp",
         accept_from_proven_sender(
             &vta.state,
             &did(seed),
-            &bytes(&doc),
+            &serde_json::to_vec(doc).unwrap(),
             TransportConfidentiality::EndToEnd,
         ),
     )
     .await
     .body
+}
+
+/// The error `payload` on the notice's thread, arriving from `seed`, in each
+/// form that does not count as `seed`'s word to this VTA: no proof, `null` for
+/// one, changed after it was signed, signed by `other`, and signed for another
+/// recipient.
+fn unproven_errors(
+    vta: &Vta,
+    seed: u8,
+    other: u8,
+    notice: &Value,
+    payload: &Value,
+) -> Vec<(&'static str, Value)> {
+    const ERROR: &str = "https://trusttasks.org/spec/trust-task-error/0.5";
+    let signed =
+        |by| serde_json::to_value(signed_answer(vta, by, notice, ERROR, payload.clone())).unwrap();
+    let mut unsigned = signed(seed);
+    unsigned.as_object_mut().unwrap().remove("proof");
+    let mut null = signed(seed);
+    null["proof"] = Value::Null;
+    let mut changed = signed(seed);
+    changed["payload"]["message"] = json!("another reason");
+    let mut in_anothers_name = signed(other);
+    in_anothers_name["issuer"] = json!(did(seed));
+    let mut for_another = signed_answer(vta, seed, notice, ERROR, payload.clone());
+    for_another.proof = None;
+    for_another.recipient = Some(did(other));
+    sign_as_for(seed, "authentication", &mut for_another);
+    let for_another = serde_json::to_value(for_another).unwrap();
+    vec![
+        ("no proof", unsigned),
+        ("a null proof", null),
+        ("changed after signing", changed),
+        ("another's document", signed(other)),
+        ("another's signature", in_anothers_name),
+        ("for another recipient", for_another),
+    ]
 }
 
 fn notice_id(notice: &Value) -> vta_hcp::model::NoticeId {
@@ -2996,14 +3050,23 @@ async fn hcp_6_2_4_a_clients_non_retryable_error_abandons_the_notice() {
     )
     .await;
     assert!(hcp::notice_still_owed(&vta.state, &notice).await, "retried");
-    answer_notice(
-        &vta,
-        AGENT,
-        &notice,
-        error_type,
-        json!({ "code": "permissionDenied", "message": "no", "retryable": false }),
-    )
-    .await;
+    let refusal = json!({ "code": "permissionDenied", "message": "no", "retryable": false });
+    // An error the client did not sign ends nothing: the notice stays owed.
+    for (what, error) in unproven_errors(&vta, AGENT, OTHER_AGENT, &notice, &refusal) {
+        assert!(
+            receive_from(&vta, AGENT, &error).await.is_empty(),
+            "an error is not answered: {what}"
+        );
+        assert!(
+            matches!(
+                notice_state(&vta, &notice).await,
+                vta_hcp::model::NoticeState::Pending { .. }
+            ),
+            "{what}"
+        );
+        assert!(hcp::notice_still_owed(&vta.state, &notice).await, "{what}");
+    }
+    answer_notice(&vta, AGENT, &notice, error_type, refusal).await;
     assert!(matches!(
         notice_state(&vta, &notice).await,
         vta_hcp::model::NoticeState::Abandoned { .. }
@@ -3015,6 +3078,31 @@ async fn hcp_6_2_4_a_clients_non_retryable_error_abandons_the_notice() {
         .find(|r| r.event.kind == HcpEventKind::RevocationNotified)
         .expect("revocation.notified");
     assert_eq!(row.event.outcome, EventOutcome::Abandoned);
+}
+
+/// A notice whose only answer is an error without a proof is not sent for
+/// ever: it is abandoned 24 hours after its first attempt, as one never
+/// answered is.
+#[tokio::test]
+async fn hcp_6_2_4_a_notice_answered_only_by_an_unsigned_error_ends_after_24_hours() {
+    let vta = vta().await;
+    let (_, _, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-unsigned-only").await;
+    let refusal = json!({ "code": "permissionDenied", "message": "no", "retryable": false });
+    let (_, unsigned) = unproven_errors(&vta, AGENT, OTHER_AGENT, &notice, &refusal).remove(0);
+    receive_from(&vta, AGENT, &unsigned).await;
+    assert!(hcp::notice_still_owed(&vta.state, &notice).await);
+    first_attempt_ago(
+        &vta,
+        &notice,
+        std::time::Duration::from_secs(24 * 60 * 60 + 1),
+    )
+    .await;
+    assert!(!hcp::notice_still_owed(&vta.state, &notice).await);
+    hcp::expire_notices(&vta.state).await;
+    assert!(matches!(
+        notice_state(&vta, &notice).await,
+        vta_hcp::model::NoticeState::Abandoned { .. }
+    ));
 }
 
 /// Move a notice's first attempt `by` into the past, as if that long ago.
@@ -7257,14 +7345,16 @@ async fn hcp_management_client_removal_notice_is_settled_by_its_recipient() {
     )
     .await;
     assert!(owed(to_second.clone()).await, "retried");
-    answer_notice(
-        &vta,
-        SECOND_ADMIN,
-        &to_second,
-        error_type,
-        json!({ "code": "permissionDenied", "message": "no", "retryable": false }),
-    )
-    .await;
+    let refusal = json!({ "code": "permissionDenied", "message": "no", "retryable": false });
+    // An error the key did not sign ends nothing: the notice stays owed.
+    for (what, error) in unproven_errors(&vta, SECOND_ADMIN, ADMIN, &to_second, &refusal) {
+        assert!(
+            receive_from(&vta, SECOND_ADMIN, &error).await.is_empty(),
+            "an error is not answered: {what}"
+        );
+        assert!(owed(to_second.clone()).await, "{what}");
+    }
+    answer_notice(&vta, SECOND_ADMIN, &to_second, error_type, refusal).await;
     assert!(!owed(to_second).await, "refused");
 }
 
@@ -7547,4 +7637,278 @@ async fn every_served_task_is_refused_from_any_sender_but_its_signer() {
             assert!(!outcome.status.is_success(), "{uri} over https");
         }
     }
+}
+
+// ---- a Management Client key that rotates (VTI-CLT-025) -------------------------
+
+/// The key Keyring keeps, once it has connected with the owner code it showed.
+const LONG_TERM: u8 = 0xC8;
+
+fn move_proof(vta: &Vta, to: u8) -> String {
+    vta_sdk::protocols::acl_management::swap::build_swap_presentation(
+        &ed25519_dalek::SigningKey::from_bytes(&[to; 32]),
+        &did(to),
+        &vta.vta_did,
+        crate::clock::now_secs_u64(),
+        300,
+        None,
+    )
+}
+
+/// `acl/swap-key` as a client sends it: by `from`, with `to`'s consent.
+async fn swap_key(vta: &Vta, from: u8, to: u8) {
+    let doc = document(
+        vta,
+        from,
+        uris::TASK_ACL_SWAP_KEY_0_1,
+        json!({
+            "currentSubject": did(from),
+            "newSubject": did(to),
+            "linkProof": move_proof(vta, to),
+        }),
+        None,
+    );
+    let reply = didcomm(vta, from, &doc).await;
+    assert!(code(&reply).is_none(), "{reply}");
+    assert_eq!(reply["payload"]["entry"]["subject"], did(to), "{reply}");
+}
+
+/// The ACL's half of a swap alone: the process ended before the list followed.
+async fn swap_key_and_stop(vta: &Vta, from: u8, to: u8) {
+    crate::operations::acl::swap_acl(
+        &vta.state.acl_ks,
+        &vta.state.audit_sink,
+        &vta.state.keys_ks,
+        &AuthClaims {
+            did: did(from),
+            ..crate::operations::internal_authority::claims_everywhere("internal:test")
+        },
+        &move_proof(vta, to),
+        vta.state.did_resolver.as_ref().unwrap(),
+        &vta.vta_did,
+        "test",
+    )
+    .await
+    .unwrap();
+}
+
+async fn stored_list(vta: &Vta) -> vta_hcp::model::ManagementClientRecord {
+    let stores = &vta.state.hcp.stores;
+    let read = stores.management_client_for_update().await.unwrap();
+    read.unwrap().record
+}
+
+fn listed(record: &vta_hcp::model::ManagementClientRecord) -> Vec<String> {
+    record.keys.iter().map(|k| k.did.to_string()).collect()
+}
+
+/// SECOND_ADMIN named as the Management Client by ADMIN, as an operator names
+/// Keyring by the owner code it first shows.
+async fn named_by_its_first_did(vta: &Vta) {
+    seed_admin(vta, SECOND_ADMIN, Vec::new()).await;
+    let set = management_client_set(vta, ADMIN, SECOND_ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+}
+
+/// The lab's trap: Keyring, named by its owner code, connects and moves to its
+/// long-term key. The next grant request is put to that key, which governs.
+#[tokio::test]
+async fn vti_clt_025_a_management_client_named_by_its_owner_code_survives_the_swap() {
+    let vta = vta().await;
+    named_by_its_first_did(&vta).await;
+    swap_key(&vta, SECOND_ADMIN, LONG_TERM).await;
+
+    let got = management_client_get(&vta, LONG_TERM).await;
+    assert_eq!(got["payload"]["source"], "store", "{got}");
+    assert_eq!(got["payload"]["managementClient"], did(LONG_TERM).as_str());
+    assert_eq!(got["payload"]["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        got["payload"]["formerKeys"][0]["did"],
+        did(SECOND_ADMIN).as_str()
+    );
+    let thread = "urn:uuid:thread-after-swap";
+    assert!(is_next_step(&request_grant(&vta, thread).await));
+    let asked = consent_requests(&vta, thread);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, did(LONG_TERM));
+
+    let rows = vta.audit.0.lock().unwrap().clone();
+    let rotated: Vec<_> = rows.iter().filter(|r| r.outcome == "rotated").collect();
+    assert_eq!(rotated.len(), 1, "{rows:?}");
+    assert_eq!(rotated[0].actor, did(SECOND_ADMIN));
+    assert_eq!(rotated[0].resource, Some(did(LONG_TERM)));
+}
+
+/// The ACL and the list are two keyspaces: a process that ended between the
+/// two follows the rotation on whichever path writes the list next, and never
+/// drops the key instead.
+#[tokio::test]
+async fn vti_clt_025_a_swap_cut_short_is_followed_by_the_next_writer() {
+    for writer in ["request", "set", "sweep"] {
+        let vta = vta().await;
+        named_by_its_first_did(&vta).await;
+        swap_key_and_stop(&vta, SECOND_ADMIN, LONG_TERM).await;
+        assert_eq!(listed(&stored_list(&vta).await), [did(SECOND_ADMIN)]);
+        match writer {
+            "request" => {
+                let reply = request_grant(&vta, "urn:uuid:thread-cut-short").await;
+                assert!(is_next_step(&reply), "{reply}");
+            }
+            "set" => {
+                // ADMIN is on no list, and cannot take the place meanwhile.
+                let reply = management_client_set(&vta, ADMIN, ADMIN, false).await;
+                assert_eq!(
+                    code(&reply),
+                    Some("hcp/management-client/set:alreadySet"),
+                    "{reply}"
+                );
+            }
+            _ => {
+                crate::operations::hcp::apply_due_removals(&vta.state, crate::clock::now()).await;
+            }
+        }
+        assert_eq!(
+            listed(&stored_list(&vta).await),
+            [did(LONG_TERM)],
+            "{writer}"
+        );
+    }
+}
+
+/// VTI-HCP-021: only the listed key's own rotation is followed. Another
+/// admin's gains it nothing, and a new entry that replaces the listed key's
+/// does not take its place.
+#[tokio::test]
+async fn vti_hcp_021_no_other_admin_takes_the_place_of_a_listed_key() {
+    let vta = vta().await;
+    named_by_its_first_did(&vta).await;
+    swap_key(&vta, ADMIN, THIRD_ADMIN).await;
+    assert_eq!(listed(&stored_list(&vta).await), [did(SECOND_ADMIN)]);
+
+    // SECOND_ADMIN's entry is replaced by one for LONG_TERM.
+    let acl = &vta.state.acl_ks;
+    crate::operations::acl_move::record_replacement(
+        acl,
+        &did(SECOND_ADMIN),
+        &did(LONG_TERM),
+        crate::clock::now_secs_u64(),
+    )
+    .await
+    .unwrap();
+    seed_admin(&vta, LONG_TERM, Vec::new()).await;
+    vti_common::acl::delete_acl_entry(acl, &did(SECOND_ADMIN))
+        .await
+        .unwrap();
+    let reply = request_grant(&vta, "urn:uuid:thread-replaced").await;
+    assert_eq!(code(&reply), Some("unavailable"), "{reply}");
+    assert!(stored_list(&vta).await.keys.is_empty());
+}
+
+/// VTI-HCP-023: a rotation changes neither the configured Management Client nor
+/// the stored list under it, which follows once the configuration is gone.
+#[tokio::test]
+async fn vti_hcp_023_a_swap_waits_for_the_configuration_to_be_lifted() {
+    let vta = vta().await;
+    named_by_its_first_did(&vta).await;
+    vta.state.config.write().await.hcp.management_client = Some(did(SECOND_ADMIN));
+    swap_key(&vta, SECOND_ADMIN, LONG_TERM).await;
+    let got = management_client_get(&vta, LONG_TERM).await;
+    assert_eq!(got["payload"]["source"], "config", "{got}");
+    assert_eq!(
+        got["payload"]["managementClient"],
+        did(SECOND_ADMIN).as_str()
+    );
+    assert_eq!(listed(&stored_list(&vta).await), [did(SECOND_ADMIN)]);
+
+    vta.state.config.write().await.hcp.management_client = None;
+    assert!(is_next_step(
+        &request_grant(&vta, "urn:uuid:thread-lifted").await
+    ));
+    assert_eq!(listed(&stored_list(&vta).await), [did(LONG_TERM)]);
+}
+
+/// VTI-HCP-022: a key asked to leave is still asked to after it rotates, and
+/// every key is told of the removal under the new DID.
+#[tokio::test]
+async fn vti_hcp_022_a_swap_does_not_escape_a_pending_removal() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    let asked = management_client_change(
+        &vta,
+        ADMIN,
+        json!({ "action": "remove", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    assert!(code(&asked).is_none(), "{asked}");
+    removal_notices(&vta);
+    swap_key(&vta, SECOND_ADMIN, LONG_TERM).await;
+    let told = one_event(
+        &removal_notices(&vta),
+        "requested",
+        &[did(ADMIN), did(LONG_TERM)],
+    );
+    assert_eq!(told["removal"]["did"], did(LONG_TERM).as_str());
+    assert_eq!(
+        told["removal"]["effectiveAt"],
+        asked["payload"]["pendingRemovals"][0]["effectiveAt"]
+    );
+    settle_due(&vta).await;
+    assert_eq!(listed(&stored_list(&vta).await), [did(ADMIN)]);
+}
+
+/// Swaps, sweeps and grant requests at once: the key is followed, never
+/// dropped for having moved under another writer's eyes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vti_clt_025_a_swap_racing_other_writers_is_followed() {
+    for _ in 0..10 {
+        let vta = Arc::new(vta().await);
+        named_by_its_first_did(&vta).await;
+        let mut writers = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let vta = vta.clone();
+            writers.spawn(async move {
+                for _ in 0..10 {
+                    crate::operations::hcp::apply_due_removals(&vta.state, crate::clock::now())
+                        .await;
+                    let _ = hcp::enrolled(&vta.state).await;
+                }
+            });
+        }
+        swap_key(&vta, SECOND_ADMIN, LONG_TERM).await;
+        while let Some(done) = writers.join_next().await {
+            done.unwrap();
+        }
+        let record = stored_list(&vta).await;
+        assert_eq!(listed(&record), [did(LONG_TERM)]);
+        assert_eq!(record.history.len(), 2);
+    }
+}
+
+/// A writer of the list that has read the candidates finishes before a swap
+/// changes the list under it: it would take the new key, which those
+/// candidates do not have, for one that is no longer an administrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vti_clt_025_a_swap_waits_for_a_writer_that_has_read_the_candidates() {
+    let vta = Arc::new(vta().await);
+    named_by_its_first_did(&vta).await;
+    let writer = crate::operations::hcp::ListWrite::begin().await;
+    writer.candidates(&vta.state).await.unwrap();
+    let swap = tokio::spawn({
+        let vta = vta.clone();
+        async move { swap_key(&vta, SECOND_ADMIN, LONG_TERM).await }
+    });
+    let acl = &vta.state.acl_ks;
+    while crate::operations::acl_move::rotated_to(acl, &did(SECOND_ADMIN))
+        .await
+        .unwrap()
+        .is_none()
+    {
+        assert!(!swap.is_finished(), "the swap moves the entry");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(listed(&stored_list(&vta).await), [did(SECOND_ADMIN)]);
+    drop(writer);
+    swap.await.unwrap();
+    assert_eq!(listed(&stored_list(&vta).await), [did(LONG_TERM)]);
 }

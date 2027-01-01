@@ -381,20 +381,26 @@ if pid_alive "$PROXY_PID_FILE" "$PROXY_BIN"; then
         # exhausting its 30 overlay-fetch attempts and aborting the boot,
         # with nothing on the parent side to say why.
         OLD_PROXY_PID="$(cat "$PROXY_PID_FILE")"
+        # The PID file names the restart loop. The proxy under it is noted now:
+        # a loop that has to be killed cannot stop it.
+        OLD_PROXY_PIDS=("$OLD_PROXY_PID")
+        while read -r pid; do
+            OLD_PROXY_PIDS+=("$pid")
+        done < <(pgrep -P "$OLD_PROXY_PID" || true)
         kill "$OLD_PROXY_PID" 2>/dev/null || true
         for _ in $(seq 1 100); do
-            kill -0 "$OLD_PROXY_PID" 2>/dev/null || break
+            any_alive "${OLD_PROXY_PIDS[@]}" || break
             sleep 0.1
         done
-        if kill -0 "$OLD_PROXY_PID" 2>/dev/null; then
-            warn "Proxy PID $OLD_PROXY_PID did not exit after SIGTERM — sending SIGKILL"
-            kill -9 "$OLD_PROXY_PID" 2>/dev/null || true
+        if any_alive "${OLD_PROXY_PIDS[@]}"; then
+            warn "Proxy (PID ${OLD_PROXY_PIDS[*]}) did not exit after SIGTERM — sending SIGKILL"
+            kill -9 "${OLD_PROXY_PIDS[@]}" 2>/dev/null || true
             for _ in $(seq 1 50); do
-                kill -0 "$OLD_PROXY_PID" 2>/dev/null || break
+                any_alive "${OLD_PROXY_PIDS[@]}" || break
                 sleep 0.1
             done
-            if kill -0 "$OLD_PROXY_PID" 2>/dev/null; then
-                err "Proxy PID $OLD_PROXY_PID is still alive — refusing to start a"
+            if any_alive "${OLD_PROXY_PIDS[@]}"; then
+                err "Proxy (PID ${OLD_PROXY_PIDS[*]}) is still alive — refusing to start a"
                 err "second proxy that would fail to bind the config port."
                 exit 1
             fi
@@ -405,13 +411,18 @@ fi
 if [ "$PROXY_NEEDS_START" -eq 1 ]; then
     rm -f "$PROXY_PID_FILE"
     info "Starting enclave proxy in background..."
-    nohup "$PROXY_BIN" --config "$CONFIG_PATH" --enclave-cid 16 \
+    # Through the restart loop: the proxy ends itself when its database is
+    # poisoned, and nothing else here would start it again. The PID file names
+    # the loop, which passes SIGTERM on to the proxy.
+    # A first run that fails before the check below is not repeated, so that the
+    # check reports it; one that fails later is.
+    RESTART_MIN_UPTIME_SECS=2 nohup bash "$SCRIPT_DIR/run-restarting.sh" "$PROXY_BIN" --config "$CONFIG_PATH" --enclave-cid 16 \
         ${PROXY_ENVELOPE_ARGS[@]+"${PROXY_ENVELOPE_ARGS[@]}"} \
         > "$PROXY_LOG" 2>&1 &
     PROXY_PID=$!
     echo "$PROXY_PID" > "$PROXY_PID_FILE"
     printf '%s' "$ROUTING_SIG" > "$ROUTING_SIG_FILE"
-    sleep 2
+    sleep 3
     if kill -0 "$PROXY_PID" 2>/dev/null; then
         ok "Enclave proxy started (PID $PROXY_PID, log: $PROXY_LOG)"
     else

@@ -39,16 +39,15 @@ pub static MALLOC_CONF: &[u8; 63] =
 // Module tree is declared in lib.rs (so integration tests under
 // `tests/` can pull the same modules the binary uses). Re-import the
 // pieces this binary needs at the top level.
-use std::time::SystemTime;
-use vtc_service::clock;
-use vtc_service::store::keyspaces;
 use vtc_service::{
     acl_cli, config, did_key, keys, personhood_cli, server, status, store, sync_jobs_cli,
 };
 #[cfg(feature = "setup")]
-use vtc_service::{emergency, setup};
+use vtc_service::{clock, emergency, setup, store::keyspaces};
 
 use std::path::PathBuf;
+#[cfg(feature = "setup")]
+use std::time::SystemTime;
 
 use clap::{Parser, Subcommand};
 use config::{AppConfig, LogFormat};
@@ -259,8 +258,9 @@ enum KeysCommands {
         out: Option<PathBuf>,
     },
     /// Open the bundle `pnm keys bundle <context>` sealed to the request,
-    /// check its keys against this VTC's resolved did:webs document, and
-    /// store them in place of the keys the VTA rotated out.
+    /// check its keys against this VTC's DID document, and store them in place
+    /// of the keys the VTA rotated out. For a did:webs, and for a did:webvh at
+    /// key assurance level 2. Run it with the VTC stopped.
     Refresh {
         /// The armored bundle file.
         #[arg(long)]
@@ -268,6 +268,14 @@ enum KeysCommands {
         /// The digest `pnm keys bundle` printed, carried here separately.
         #[arg(long)]
         digest: String,
+        /// Where the VTA hands over several keys that are in use, take the one
+        /// the document lists last, which is the one added last. Without this
+        /// the key held now stays. Use it to replace a key: add a new one at the
+        /// VTA, refresh with this, start the VTC, then retire the old one
+        /// (`pnm did-mgmt role-keys retire`). Revoke it instead only if it may
+        /// have leaked: that publishes the claim.
+        #[arg(long)]
+        take_newest: bool,
     },
 }
 
@@ -771,9 +779,11 @@ async fn main() {
             use vtc_service::keys_cli;
             let result = match command {
                 KeysCommands::Request { out } => keys_cli::run_request(cli.config, out).await,
-                KeysCommands::Refresh { bundle, digest } => {
-                    keys_cli::run_refresh(cli.config, bundle, digest).await
-                }
+                KeysCommands::Refresh {
+                    bundle,
+                    digest,
+                    take_newest,
+                } => keys_cli::run_refresh(cli.config, bundle, digest, take_newest).await,
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");

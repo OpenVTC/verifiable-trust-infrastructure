@@ -91,13 +91,6 @@ async fn find(
     }
 }
 
-/// Settle the event's invitations now; a failure is left for the sweeper's next pass.
-async fn settle_now(state: &AppState, event_id: &str) {
-    if let Err(e) = hi::settle(state, event_id).await {
-        tracing::warn!(event = %event_id, error = %e, "invitations not settled; the sweeper retries");
-    }
-}
-
 // ─── the principal's client ──────────────────────────────────────────────
 
 pub(super) async fn handle_invitations_send(
@@ -161,14 +154,29 @@ pub(super) async fn handle_invitations_send(
     let mut out = Vec::new();
     {
         let _g = ev::lock().await;
+        // Nobody is invited where one still has to be told of too many withdrawals.
+        for who in &invitees {
+            match hi::invitation_for(&state.calendar_ks, &event, who).await {
+                Ok(Some(held)) if !held.active() && !held.can_invite_again(&event) => {
+                    return app_error_to_reject(
+                        &doc,
+                        vti_common::error::AppError::Conflict(format!(
+                            "`{who}` was invited and revoked {} times and could not be told of \
+                             any withdrawal yet; nobody was invited",
+                            hi::MAX_OWED + 1
+                        )),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => return app_error_to_reject(&doc, e),
+            }
+        }
         for who in &invitees {
             // VTI-PEV-011: the invitation is recorded before anything is sent.
             let inv = match hi::invitation_for(&state.calendar_ks, &event, who).await {
                 Ok(Some(mut held)) if !held.active() => {
                     // Re-activated: a fresh notification.
-                    held.status = "active".into();
-                    held.updated_at = now;
-                    held.notice = hi::new_invitation(&event, who, now).notice;
+                    held.invite_again(&event, now);
                     held
                 }
                 Ok(Some(held)) => {
@@ -192,7 +200,7 @@ pub(super) async fn handle_invitations_send(
             out.push(inv.to_wire());
         }
     }
-    settle_now(state, &event.event_id).await;
+    hi::settle_soon(state, &event.event_id);
     respond::<t::Response>(&doc, json!({ "invitations": out }))
 }
 
@@ -237,7 +245,7 @@ pub(super) async fn handle_invitations_revoke(
         (event, inv)
     };
     // VTI-PEV-012: its notification is withdrawn.
-    settle_now(state, &event.event_id).await;
+    hi::settle_soon(state, &event.event_id);
     respond::<t::Response>(&doc, json!({ "invitation": inv.to_wire() }))
 }
 

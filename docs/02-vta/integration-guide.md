@@ -59,37 +59,44 @@ implementation writes to a file:
 
 ```rust,ignore
 use std::path::PathBuf;
-use vta_sdk::did_secrets::DidSecretsBundle;
-use vta_sdk::integration::SecretCache;
+use vta_sdk::integration::{KeptSecrets, SecretCache};
 
 struct FileCache {
     path: PathBuf,
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 impl SecretCache for FileCache {
-    async fn store(
-        &self,
-        bundle: &DidSecretsBundle,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // DidSecretsBundle is plain serde — JSON is the canonical wire form.
-        // For at-rest secrecy, layer your own encryption (e.g. age, AES-GCM
-        // keyed off OS-keyring) or front this with a secret manager.
-        let encoded = serde_json::to_string(bundle)?;
-        tokio::fs::write(&self.path, encoded).await?;
+    async fn store(&self, secrets: &KeptSecrets) -> Result<(), BoxError> {
+        // KeptSecrets is plain serde. For at-rest secrecy, layer your own
+        // encryption (e.g. age, AES-GCM keyed off OS-keyring) or front this
+        // with a secret manager.
+        let encoded = zeroize::Zeroizing::new(serde_json::to_string(secrets)?);
+        tokio::fs::write(&self.path, encoded.as_bytes()).await?;
         Ok(())
     }
 
-    async fn load(
-        &self,
-    ) -> Result<Option<DidSecretsBundle>, Box<dyn std::error::Error + Send + Sync>> {
+    async fn load(&self) -> Result<Option<KeptSecrets>, BoxError> {
         match tokio::fs::read_to_string(&self.path).await {
             Ok(data) => Ok(Some(serde_json::from_str(&data)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            // An error, not `None`: there may be keys that cannot be read.
             Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn clear(&self) -> Result<(), BoxError> {
+        match tokio::fs::remove_file(&self.path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
         }
     }
 }
 ```
+
+A cache written by an earlier SDK, which stored a `DidSecretsBundle`, reads as a
+`KeptSecrets` without conversion.
 
 For production, consider encrypting the cached file or using your platform's
 secret manager (AWS Secrets Manager, GCP Secret Manager, OS keyring, etc.).
@@ -97,7 +104,7 @@ secret manager (AWS Secrets Manager, GCP Secret Manager, OS keyring, etc.).
 ## Step 4: Start Up with the Integration Module
 
 ```rust,ignore
-use vta_sdk::integration::{startup, VtaServiceConfig, SecretSource};
+use vta_sdk::integration::{startup, KeyRelease, SecretSource, VtaServiceConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -106,6 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = VtaServiceConfig::new(
         load_credential()?,               // Load from env, file, or secret manager
         "my-service",
+        KeyRelease::Sealed,                // See "A service that serves its own DID document"
     );
 
     let cache = FileCache {
@@ -135,6 +143,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 2. **Fetches** the latest `DidSecretsBundle` from the VTA context
 3. **Caches** the bundle locally via your `SecretCache` implementation
 4. **Falls back** to the cached bundle if the VTA is unreachable
+
+With `KeyRelease::Sealed` the keys come by `vta/contexts/secrets/2.0`, sealed to a
+key made for the one request. `startup` checks them against the DID's document,
+resolved afresh, and follows the rules for keys that a release withdraws or
+lacks:
+
+- `result.bundle` has the keys to use. `result.set_aside` has keys that at most
+  decrypt (`SetAsideKey::may_decrypt`); never sign with one.
+- `result.missing` names keys the release lacked although the document still
+  lists them. They are kept. Alert on it (the log event is
+  `vta_release_incomplete`) and start or refresh again later. An operator who
+  knows that one is meant to be gone removes it from the cache with
+  `KeptSecrets::forget`; the other keys stay.
+- `result.cache_error` says why the cache could not be read or written. It may
+  then hold keys that the release ended, so `result.loaded` is `None`: send no
+  `adopted`.
+- A key that the document marks `revoked` is not used, also when the VTA cannot
+  be reached or refuses. For did:webvh and did:scid the DID's log proves the
+  mark: the key is destroyed, and its public key is remembered, so that neither
+  an older document nor a later release brings it back. For other methods the
+  key is kept and not used. When the document cannot be read either, the service
+  goes on with its cached keys, and a warning is logged.
+- `VtaIntegrationError::KeysWithdrawn` means: stop operating as the DID. Look at
+  `cached`. The cached keys were destroyed if this VTA had released them for this
+  context. Otherwise they are kept and not used until a release brings them
+  again, because a wrong context id gives the same error: **check the id first.**
+  `CachedKeys::Unchanged` means that the cache could not be changed: remove the
+  keys by hand, or a later start without the VTA uses them.
+- `VtaIntegrationError::OtherDid` means: the context has another DID than the
+  service's, so the context id is a wrong one. Nothing was stored, and the cached
+  keys are as they were. Do not start; in a periodic refresh, keep the keys in use
+  and warn. The service's DID is `config.context.expected_did` or,
+  without that, the one of the cached keys. **Set `expected_did` from the
+  service's own settings where they have its DID:** without a cache nothing else
+  tells a wrong context. To give the service another DID on purpose, set
+  `expected_did` to the new one; its keys then replace the cached ones.
+- `startup_with_reason` gives `FallbackReason::NotInstalled` when the VTA's keys
+  were not taken, because they did not match the document, it could not be read,
+  or the release is older than the one loaded.
+
+A document older than the one last seen is refused only while the process runs,
+not after a restart. A key once seen as revoked stays out all the same.
+
+`SecretCache::load` must return an error, and not `None`, for an entry it cannot
+read, and must return an entry however old it is: what is held is compared with
+the release.
+
+#### A service that serves its own DID document
+
+Such a service cannot resolve that document before it runs. With
+`KeyRelease::Sealed` it would start on its cached keys, and not at all without
+them. Only for it there is `KeyRelease::UnsealedForSelfServedDid`, which asks by
+`vta/contexts/secrets/1.0`: the transport alone protects the keys, nothing checks
+them, they replace what is cached, and the credential needs `key-export`. If the
+document is also served elsewhere, choose `Sealed`. A context with another DID is
+an error (`OtherDid`) here too, before anything is stored.
+
+`startup` never goes from one to the other: a refused 2.0 request is not repeated
+as 1.0.
+
+#### First run
 
 On first run (no cache), the VTA must be reachable, and the error says why it
 gave no keys. On subsequent runs, the
@@ -536,24 +605,33 @@ match client.fetch_context_secrets_sealed("my-app", Some(&expected_did)).await {
 }
 ```
 
-Two duties stay with the holder, because the SDK does not keep your keys:
+These duties stay with a holder that calls the client itself, because the
+client does not keep your keys (`startup` with `KeyRelease::Sealed` does them for
+you):
 
-- **A newer bundle supersedes the older one** (producer item 7). On loading a
-  release whose `bundle_version()` is higher than the one you hold, destroy at
-  once every key of the DID it shows to be withdrawn, and no other
-  (`release.shows_withdrawn(key_id, held_as)`), whatever `holdUntil` an earlier
-  bundle or a `vta/contexts/secrets/changed` notice gave: a withdrawn key is
-  refused for every use, decryption included. What a missing key shows depends
-  on whom the release was made to, which the answer does not say. One that
-  carries a `staged` or `retiring` key was made to the holder of record
-  (`shows_holder_of_record()`), and every key it leaves out is withdrawn, a
-  `retiring` key before its `holdUntil` included. Any other release shows only
-  which keys are `active`: a held `active` key it leaves out is withdrawn; a
-  held `staged` or `retiring` key is not, and a `retiring` key is kept, to
-  decrypt only, until its `holdUntil`. Never take a release to be one to the
-  holder of record because an earlier one was. `bundleVersion` counts the
-  DID's whole key set, not what any one caller is given, so it can rise while
-  your keys and `bundle_digest()` stay the same.
+- **A newer bundle supersedes the older one** (producer item 7). For a release
+  whose `bundle_version()` is higher than the one you hold, pass every key you
+  hold of the DID, with its state, and the DID's document, **resolved afresh**,
+  to `release.withdrawn(&held, Some(&document))`. `Ok` names the keys to destroy
+  at once, whatever `holdUntil` an earlier bundle or a
+  `vta/contexts/secrets/changed` notice gave; destroy no other. A release with a
+  lower version is not installed.
+- **A bundle can be incomplete** (2.0 "An incomplete bundle"). `withdrawn`
+  returns `Err(IncompleteRelease)` when the release lacks a key that the
+  document still lists, or when you have no current document (`None`). Then
+  destroy nothing, change the state of no key, do not record the
+  `bundle_version()`, and send no `adopted`. Tell the operator which keys are
+  `missing`, and ask again after a delay. Do install the `active` keys it
+  carries, after `check_against`, beside those you hold.
+
+  What a missing key shows depends on whom the release was made to, which the
+  answer does not say; `withdrawn` decides it. A release that carries a
+  `staged` or `retiring` key was made to the holder of record
+  (`shows_holder_of_record()`), and every key it leaves out counts, a `retiring`
+  key before its `holdUntil` included. Any other release shows only which keys
+  are `active`. `bundleVersion` counts the DID's whole key set, not what any one
+  caller is given, so it can rise while your keys and `bundle_digest()` stay the
+  same.
 - **Install, then drop** (producer item 8). Copy the keys into your key
   storage and drop the release, which zeroizes its cleartext; never keep the
   cleartext or write it anywhere else. `ContextSecretsSealed` implements

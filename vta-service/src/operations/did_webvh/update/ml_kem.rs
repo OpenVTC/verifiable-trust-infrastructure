@@ -536,6 +536,30 @@ async fn require_receivable(
     Ok(())
 }
 
+/// Whom `doc`'s DIDComm services route to, where `doc` may advertise the hybrid
+/// profile: it lists an ML-KEM-1024 key-agreement key, `held` (public keys)
+/// has every one it lists, and it has a `DIDCommMessaging` service. For a
+/// key-role identity, whose keys are not [`Custody`]'s.
+pub(crate) fn hybrid_receivers(
+    doc: &Value,
+    did: &str,
+    held: &[String],
+) -> Result<String, UpdateDidWebvhError> {
+    let ka = key_agreement_ids(doc, did);
+    let mut listed = ml_kem_methods(doc, did);
+    listed.retain(|(id, _)| ka.contains(id));
+    let why = if listed.is_empty() {
+        format!("{did}'s document lists no ML-KEM-1024 key-agreement key; add one first")
+    } else if let Some((id, _)) = listed.iter().find(|(_, key)| !held.contains(key)) {
+        format!("this VTA does not hold {id}, an ML-KEM-1024 key senders would use")
+    } else if didcomm_services(doc).is_empty() {
+        format!("{did}'s document has no DIDCommMessaging service to advertise the profile on")
+    } else {
+        return Ok(receivers(doc).join(", "));
+    };
+    Err(UpdateDidWebvhError::PqHybridKeyUnavailable(why))
+}
+
 fn is_didcomm_service(service: &Value) -> bool {
     match service.get("type") {
         Some(Value::String(t)) => t == "DIDCommMessaging",

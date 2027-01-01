@@ -197,13 +197,27 @@ pub enum HcpError {
         retry_after: std::time::Duration,
     },
     /// The VTA answered with something this client cannot use: a reply from
-    /// another party, a next step it cannot follow, a grant with no token.
+    /// another party, one the VTA did not sign, a next step it cannot
+    /// follow, a grant with no token. It changes nothing: the request counts as
+    /// unanswered.
     #[error("{0}")]
     UnexpectedReply(String),
     /// The exchange failed on the transport: no answer came. Not retried here
     /// — retry has one owner — and the text is scrubbed of the token.
     #[error("the VTA did not answer: {0}")]
     NoAnswer(String),
+    /// The VTA's key could not be looked up, so its reply was not checked and
+    /// changes nothing here. The VTA may have done what was asked. Asking again
+    /// is safe the same way as after [`NoAnswer`](Self::NoAnswer): a write under
+    /// the same idempotency key, a held request under its handle, and a first
+    /// request for access on `thread_id` with the same payload
+    /// ([`request_access_on`](crate::HcpClient::request_access_on)), which the
+    /// VTA answers with the grant already made.
+    #[error("the VTA's key could not be looked up, so its reply was not checked: try again")]
+    NotChecked {
+        /// The thread the request went on.
+        thread_id: String,
+    },
     /// The client could not connect to the VTA. [`VtaError::NoMatchingProtocol`]
     /// when the VTA advertises neither TSP nor DIDComm (`hcp/*` is refused
     /// over REST).

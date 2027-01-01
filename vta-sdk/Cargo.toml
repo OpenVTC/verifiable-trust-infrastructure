@@ -196,7 +196,8 @@ session = [
   # DIDComm message vouches for is its document's verified proof signer.
   "proof-verify",
 ]
-integration = ["client", "session"]
+# `sealed-transfer`: `KeyRelease::Sealed` opens `vta/contexts/secrets/2.0`.
+integration = ["client", "session", "sealed-transfer"]
 # OS keyring backend for session storage. Pulls in `keyring-core` plus
 # the per-target platform store. Each binary that enables this feature
 # must call `vta_sdk::keyring_init::install_default_store()` once at startup
@@ -452,7 +453,7 @@ getrandom = { workspace = true, optional = true }
 # brings no ring into a VTA or VTC (#2655); `ring` itself is only the COSE_Sign1
 # check under `attest-verify`. `ring` is a crypto dep, so pin a minimum patch.
 coset = { workspace = true, features = ["std"], optional = true }
-aws-nitro-enclaves-nsm-api = { version = "0.5", optional = true, default-features = false }
+aws-nitro-enclaves-nsm-api = { version = "0.6", optional = true, default-features = false }
 x509-parser = { workspace = true, features = ["validate"], optional = true }
 ring = { version = "0.17.14", optional = true }
 time = { workspace = true, features = ["macros"], optional = true }

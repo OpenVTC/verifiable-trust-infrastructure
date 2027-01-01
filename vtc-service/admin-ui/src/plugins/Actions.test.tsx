@@ -376,6 +376,32 @@ describe("the Actions page", () => {
     expect(within(card).queryByRole("button", { name: "Decline" })).toBeNull();
   });
 
+  it("says that an approved election waits for its ballot box, and when it is asked again", async () => {
+    const nextAttemptAt = "2026-12-31T10:00:30Z";
+    routes([
+      {
+        ...mine,
+        approvals: [
+          { subject: ME, decidedAt: "2026-10-02T09:30:00Z" },
+          { subject: REQUESTER, decidedAt: "2026-10-02T09:40:00Z" },
+        ],
+        approversRemaining: 0,
+        ext: {
+          "org.openvtc": {
+            approverCount: 3,
+            waitingOn: { reason: "ballotBoxUnanswered", attempts: 1, nextAttemptAt },
+          },
+        },
+      },
+    ]);
+    render(undefined, "/actions?tab=requestedByMe");
+    const says = await screen.findByText(/its ballot box did not answer/);
+    expect(says.textContent).toContain("The election is not created yet");
+    expect(says.textContent).toContain(formatDateTime(nextAttemptAt));
+    expect(screen.queryByText("Who can approve")).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel request" })).toBeTruthy();
+  });
+
   it("explains a decision the VTC refused", async () => {
     installWallet();
     routes(
@@ -444,7 +470,7 @@ describe("the Actions page", () => {
 const OP_GRANT = (vectors as unknown as Vector[]).find(
   (v) =>
     v.kind === "operator.offlineWrite" &&
-    v.typeUri === "https://trusttasks.org/spec/vtc/operator/offline-write/0.2" &&
+    v.typeUri === "https://trusttasks.org/spec/vtc/operator/offline-write/0.3" &&
     (v.payload as { command?: string }).command === "aclAdd",
 )!;
 
@@ -690,7 +716,12 @@ describe("a cooling-off", () => {
     ]);
     render();
     const card = await screen.findByRole("article", { name: "Action cool-1" });
-    fireEvent.click(await within(card).findByRole("button", { name: "Land now" }));
+    const land = (await within(card).findByRole("button", {
+      name: "Land now",
+    })) as HTMLButtonElement;
+    // It is disabled until the card has checked its summary, and a click before that does nothing.
+    await waitFor(() => expect(land.disabled).toBe(false));
+    fireEvent.click(land);
     const dialog = await screen.findByRole("dialog");
     const submit = within(dialog).getByRole("button", { name: "Land now" }) as HTMLButtonElement;
     const input = within(dialog).getByRole("textbox");

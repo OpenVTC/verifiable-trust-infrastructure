@@ -1261,6 +1261,17 @@ fn apply_refusal(r: ApplyRefusal) -> KeyRoleCreateError {
     }
 }
 
+#[cfg(test)]
+pub(crate) type AfterContextRead =
+    std::sync::Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Run by [`service_grant`] once it has read the context, so that a test can
+    /// change it there.
+    pub(crate) static AFTER_CONTEXT_READ: AfterContextRead;
+}
+
 /// The entry whose `context-did-create` makes this creation the primary DID of
 /// `context_id` (VTI-CTX-043). `None` for an administrator, a context that
 /// already has a primary DID, or an entry without the capability: the creation
@@ -1276,15 +1287,20 @@ async fn service_grant(
     let has_primary = crate::contexts::get_context(deps.contexts_ks, context_id)
         .await?
         .is_none_or(|ctx| ctx.did.is_some());
+    #[cfg(test)]
+    if let Ok(hook) = AFTER_CONTEXT_READ.try_with(Clone::clone) {
+        hook().await;
+    }
     if has_primary || auth.require_admin().is_ok() {
         return Ok(None);
     }
     // A key-role creation derives every key itself, under the context's own
     // base, and its template supplies only non-key members (CONVENTIONS §4).
     let mints_every_key = true;
-    crate::operations::dids::primary::context_did_create_entry(
+    // The context is not looked at again: were it given a primary DID since, the
+    // apply is asked anew under the lock, and the write sets it only while unset.
+    crate::operations::dids::primary::context_did_create_grant(
         acl_ks,
-        deps.contexts_ks,
         auth,
         deps.audit,
         context_id,
@@ -1656,8 +1672,9 @@ async fn store_created(
             portable: prepared.portable,
             log_entry_count: 1,
             pre_rotation_count: 1,
-            // Key-role fragments come from the keys (VTI-KEY-150), never `#key-N`.
-            next_fragment_id: 0,
+            // The least there is. Key-role fragments come from the keys
+            // (VTI-KEY-150), never `#key-N`, so nothing is named by it.
+            next_fragment_id: 1,
             created_at: now,
             updated_at: now,
         };

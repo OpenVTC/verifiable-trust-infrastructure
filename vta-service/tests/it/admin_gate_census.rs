@@ -157,6 +157,12 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
         "new keys for a document",
     ),
     (
+        "operations/did_webvh/witnesses/mod.rs",
+        2,
+        0,
+        "the list of witnesses: the super-administrator's. A witness on it changes no DID until an update names it",
+    ),
+    (
         "operations/dids/primary.rs",
         1,
         0,
@@ -378,9 +384,9 @@ const PLACES: &[(&str, usize, usize, &str)] = &[
     ),
     (
         "trust_tasks/services.rs",
-        7,
+        9,
         0,
-        "this VTA's services; the document each publishes asks in `update_did_webvh`",
+        "this VTA's services; the document each publishes asks in `update_did_webvh`. Two of them only in a build without DIDComm, which refuses there",
     ),
     (
         "trust_tasks/webvh.rs",

@@ -548,6 +548,16 @@ async fn the_presentation_and_registry_codes_are_answered() {
         Some(ACCEPTS_REGISTER_ERR_INVALID_VETTING),
         "{doc}"
     );
+    // More statements than one application carries: nobody could meet it.
+    let mut too_many = vetting(STATEMENT_TYPE, json!({}));
+    too_many["minStatements"] = json!(33);
+    let doc = register(json!({ "id": "c", "admission": "review", "vetting": too_many })).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        Some(ACCEPTS_REGISTER_ERR_INVALID_VETTING),
+        "{doc}"
+    );
+    assert!(doc.to_string().contains("at most 32"), "{doc}");
     // A requirement this community cannot evaluate: it recognises no other
     // community without a trust registry.
     let doc = register(json!({

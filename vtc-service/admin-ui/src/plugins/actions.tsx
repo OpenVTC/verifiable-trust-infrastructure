@@ -308,6 +308,7 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
   const summary = useVerifiedSummary(action);
   const book = useNameBook();
   const ext = actionExt(action);
+  const waitingOn = ext.waitingOn;
   const code = matchCode(action.payloadDigest);
   const open = action.status === "open";
   const ack = isAcknowledgeItem(action);
@@ -457,7 +458,18 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
                       : action.approvals.length}
                     {action.approvals.length > 0 && <ApprovalList action={action} book={book} />}
                   </dd>
-                  {open && (
+                  {open && waitingOn && (
+                    <>
+                      <dt>Waiting for</dt>
+                      <dd>
+                        The election is not created yet: its ballot box did not answer, or a backup
+                        is being restored. The community tries again by itself at{" "}
+                        <strong>{formatIso(waitingOn.nextAttemptAt)}</strong>, and keeps trying
+                        until it succeeds or this request expires.
+                      </dd>
+                    </>
+                  )}
+                  {open && !waitingOn && (
                     <>
                       <dt>Who can approve</dt>
                       <dd>

@@ -619,13 +619,14 @@ verification-method fragment is the SHA2-256 multihash of the key rather than
 its ~1 770-character multibase, which would make an unusable DID URL; it is
 still derived from the key alone (VTI-KEY-150).
 
-### Signing as a key-role identity (`vta/dids/attest/0.1`)
+### Signing as a key-role identity (`vta/dids/attest`)
 
 An `attestation` key signs nothing but an attestation artefact of its own
 identity — a W3C VC 2.0 credential or a Bitstring Status List credential whose
-`issuer` is that identity — and only through `vta/dids/attest/0.1`
-(VTI-VTA-009). No other door loads it: the signing oracle, the internal
-loaders and messaging all refuse it. The VTA parses the document, signs it
+`issuer` is that identity — and only through `vta/dids/attest`
+(VTI-VTA-009), served at 0.1 and 0.2; 0.2 admits longer DIDs. No other door
+loads it: the signing oracle, the internal loaders and messaging all refuse it.
+The VTA parses the document, signs it
 with every active attestation key (a proof set), records the signing and
 returns the document unchanged with its `proof`. `VtaClient::attest` sends it.
 

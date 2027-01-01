@@ -106,6 +106,7 @@ pub mod own_identity;
 /// Switching the running VTA to its own identity's keys under changed ids,
 /// in process (VTI-KEY-125, VTI-KEY-147, VTI-KEY-150). Never feature-gated.
 pub mod own_key_switch;
+mod passes;
 /// Passkey login — DID-VM-resolved WebAuthn assertion verification.
 /// Drives `vta/auth/passkey-login-{start,finish}/1.0` trust-tasks.
 /// Distinct from [`passkey_vms`] which handles VM *enrolment*.

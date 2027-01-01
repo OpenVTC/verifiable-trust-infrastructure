@@ -531,6 +531,47 @@ pub async fn gather_context_did_material(
     Ok((ctx.name, provisioned_did))
 }
 
+/// The keys the stored document of `context_id`'s did:webvh lists that are
+/// staged and not in force yet: their entry is written here and its host has
+/// not confirmed it. A bundle holds keys in force alone, so it lacks them, and
+/// whoever installs it has to be told.
+#[cfg(feature = "webvh")]
+pub async fn listed_not_in_force(
+    deps: &ExportDeps<'_>,
+    context_id: &str,
+) -> Result<Vec<String>, AppError> {
+    let ctx = require_existing_context(deps, context_id).await?;
+    let Some(did) = ctx.did else {
+        return Ok(Vec::new());
+    };
+    let Some(did) = crate::webvh_store::log_did_for(deps.webvh_ks, &did).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(log) = crate::webvh_store::get_did_log(deps.webvh_ks, &did).await? else {
+        return Ok(Vec::new());
+    };
+    let document = super::protocol::document::current_document_from_log(&log)
+        .map_err(|e| AppError::Internal(format!("the stored DID log of {did}: {e}")))?;
+    let mut out = Vec::new();
+    for vm in document["verificationMethod"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let (Some(id), Some(key)) = (vm["id"].as_str(), vm["publicKeyMultibase"].as_str()) else {
+            continue;
+        };
+        let id = match id.starts_with('#') {
+            true => format!("{did}{id}"),
+            false => id.to_string(),
+        };
+        if super::did_webvh::held_rotation_of(deps.keys_ks, &id, key).await? {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// Load the DID document + log entry + all active-key secrets for a
 /// DID that is registered in a context. Used by
 /// [`build_context_provision_bundle`] when the context has a DID.

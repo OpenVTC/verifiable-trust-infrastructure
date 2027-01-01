@@ -61,6 +61,15 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"role_binding:",
             segments: &[Segment::hidden_rest()],
         },
+        // `role_revoked:<preview id>`: the keys a published revocation for
+        // compromise revoked and whose holders are still to be told
+        // (VTI-VTA-063), written by the activation that revokes their records
+        // and removed once the holders' notice is on record. Scanned whole.
+        Family {
+            name: "role_revoked",
+            head: b"role_revoked:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `role_schedule:<key id>`: a key's place in a planned rotation
         // (`vta/dids/keys/rotate`, CONVENTIONS §10.2) — staged until the
         // switch, or retiring from it — beside its custodian record, so a
@@ -757,6 +766,19 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "imported",
             head: b"imported:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `witness:<name>`: a did:webvh witness service this VTA may use.
+        Family {
+            name: "witness",
+            head: b"witness:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `witness-proofs:<log DID>`: the witnesses' proofs for the DID's log,
+        // as its did-witness.json. Goes with the DID's record.
+        Family {
+            name: "witness_proofs",
+            head: b"witness-proofs:",
             segments: &[Segment::hidden_rest()],
         },
         // `ties:<identity>:<digest>`: what a DID stated that its log no longer says
@@ -2048,6 +2070,11 @@ pub const CALENDAR_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "ftreq",
             head: b"ftreq:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+        Family {
+            name: "ftgone",
+            head: b"ftgone:",
             segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
         },
         Family {

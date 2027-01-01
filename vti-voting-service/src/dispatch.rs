@@ -354,11 +354,20 @@ fn freshness_for(task: Option<Task>) -> FreshnessPolicy {
     }
 }
 
-/// A received proof's `verificationMethod`: verifying it resolves the DID it names.
-fn proof_method(received: &Value) -> Option<&str> {
-    received
-        .pointer("/proof/verificationMethod")
-        .and_then(Value::as_str)
+/// Whether `received` carries a proof, or a proof set, and every proof names a verification
+/// method of `issuer`.
+fn proofs_name_issuer(received: &Value, issuer: &str) -> bool {
+    let proofs = match received.get("proof") {
+        Some(Value::Array(set)) => set.as_slice(),
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    !proofs.is_empty()
+        && proofs.iter().all(|p| {
+            p.get("verificationMethod")
+                .and_then(Value::as_str)
+                .is_some_and(|vm| vti_common::auth::check_issuer_binding(vm, issuer).is_ok())
+        })
 }
 
 /// How long verifying one request's proof may take, resolution included. Past it the request
@@ -618,12 +627,12 @@ impl ProofVerifier for Verifier<'_> {
                 "not a task this service serves".into(),
             ));
         };
-        // Verifying resolves the proof's verification method, so both checks come first: the
+        // Verifying resolves each proof's verification method, so both checks come first: every
         // method must be the issuer's, and the issuer one this service will resolve.
-        let Some(issuer) = received["issuer"].as_str().filter(|i| {
-            proof_method(received)
-                .is_some_and(|vm| vti_common::auth::check_issuer_binding(vm, i).is_ok())
-        }) else {
+        let Some(issuer) = received["issuer"]
+            .as_str()
+            .filter(|i| proofs_name_issuer(received, i))
+        else {
             return Err(AppError::Unauthorized(
                 "the proof is not the issuer's".into(),
             ));

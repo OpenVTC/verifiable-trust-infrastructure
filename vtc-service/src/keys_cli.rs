@@ -1,5 +1,6 @@
-//! `vtc keys {request,refresh}` — take over the keys of a `did:webs` VTC after
-//! its VTA rotated them (`pnm webs rotate`).
+//! `vtc keys {request,refresh}` — take over the keys of a VTC after its VTA
+//! rotated them: of a `did:webs` (`pnm webs rotate`), and of a `did:webvh` at key
+//! assurance level 2.
 //!
 //! The VTC keeps no VTA credential, so the new keys reach it by the sealed
 //! hand-off every other secret between these tools uses
@@ -11,10 +12,14 @@
 //!    request.json > bundle.armor`. The digest is printed there; carry it here
 //!    separately from the bundle.
 //! 3. `vtc keys refresh --bundle bundle.armor --digest <hex>` opens the bundle,
-//!    resolves this VTC's DID afresh, checks each key against the document,
-//!    and replaces the stored bundle, keeping its derivation root.
+//!    reads this VTC's document afresh, checks each key against it, and
+//!    replaces the stored bundle, keeping its derivation root.
 //!
 //! Offline: run on a **stopped** daemon, which loads the bundle at boot.
+//!
+//! The VTA is not asked for anything here. A refresh that stops at any point
+//! leaves the old bundle or the new one, whole, and the request until the new one
+//! has been read back: run the same command again.
 
 use std::path::{Path, PathBuf};
 use vti_common::terminal::{OwnText, print_own, shown};
@@ -24,12 +29,18 @@ use vta_sdk::sealed_transfer::{
     generate_ed25519_keypair, open_bundle,
 };
 
+use crate::backup::config_copy;
 use crate::config::{AppConfig, SecretVar, SecretsConfig};
+use crate::error::AppError;
 use crate::keys::seed_store::{
     SecretStore, create_secret_store, secret_is_in_config, variable_supplies_keys,
 };
 use crate::setup::VtcKeyBundle;
-use crate::setup::refresh::{Refresh, successor_bundle};
+use crate::setup::refresh::{Refresh, Take, publishes, successor_bundle};
+use crate::setup::retiring;
+use crate::store::at_rest::AtRestStore;
+use crate::store::keyspaces;
+use crate::store::offline::open_offline;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -99,6 +110,7 @@ pub async fn run_refresh(
     config_path: Option<PathBuf>,
     bundle_path: PathBuf,
     digest: String,
+    take_newest: bool,
 ) -> CliResult {
     let mut config = AppConfig::load(config_path)?;
     check_keys_last(&config.secrets, SecretVar::KeyBundle.value().as_deref())?;
@@ -125,20 +137,51 @@ pub async fn run_refresh(
         .into());
     }
 
-    let document = resolve_afresh(&config, &did).await?;
-    let next = match successor_bundle(&current, &secrets, &document)? {
+    let document = own_document(&config, &did).await?;
+    let take = if take_newest {
+        Take::Newest
+    } else {
+        Take::Held
+    };
+    let next = match successor_bundle(&current, &secrets, &document, take)? {
         Refresh::Current => {
             let _ = std::fs::remove_file(&key_path);
             println!(
                 "{did}: the stored keys are the ones its document publishes; nothing to do.",
                 did = shown(&did)
             );
+            println!(
+                "If the VTA has just begun a rotation, it hands over the new keys once it has \
+                 switched to them: seal and refresh again then, before it retires the old ones."
+            );
+            println!(
+                "If you added a key at the VTA to replace one, run `vtc keys request`, seal again, \
+                 and refresh with --take-newest."
+            );
             return Ok(());
         }
         Refresh::Successor(next) => next,
     };
 
-    store_bundle(&mut config, secret_store.as_ref(), &next).await?;
+    // Also refuses while the daemon runs: it would go on with the old keys, and
+    // may write its configuration, which can hold them, over the new ones.
+    let store =
+        AtRestStore::offline(open_offline(&config.store)?, &config, secret_store.as_ref()).await?;
+    let keeps_old = next.x25519_key_id != current.x25519_key_id
+        && publishes(
+            &document,
+            &did,
+            &current.x25519_key_id,
+            &current.x25519_public_multibase,
+        );
+    if keeps_old {
+        // Before the bundle is replaced, so the key is never in neither place.
+        retiring::keep(&store.keyspace(keyspaces::COMMUNITY)?, &current).await?;
+        store.persist().await?;
+    }
+    drop(store);
+
+    replace_bundle(&mut config, secret_store.as_ref(), &stored, &next).await?;
     // The request is spent: its key opened exactly this bundle.
     let _ = std::fs::remove_file(&key_path);
 
@@ -149,8 +192,22 @@ pub async fn run_refresh(
         shown(&current.ed25519_key_id)
     );
     println!("  key agreement  {}", shown(&next.x25519_key_id));
+    if keeps_old {
+        println!(
+            "The old key agreement key still decrypts while the document lists it: {}",
+            shown(&current.x25519_key_id)
+        );
+    }
     println!("The at-rest storage, install-token and audit keys are unchanged.");
     println!("Start the VTC to load them.");
+    if take_newest {
+        println!(
+            "As soon as it runs, retire the old keys at the VTA: `pnm did-mgmt role-keys retire`. \
+             Until the old signing key has left the document, others refuse what this VTC sends \
+             over TSP. Use `role-keys revoke` instead only for a key that may have leaked: it \
+             publishes that claim."
+        );
+    }
     Ok(())
 }
 
@@ -168,6 +225,96 @@ fn check_keys_last(secrets: &SecretsConfig, variable: Option<&str>) -> CliResult
         name = SecretVar::KeyBundle.name()
     )
     .into())
+}
+
+/// [`store_bundle`], and read it back as the next start will. Whatever goes
+/// wrong, the store holds the old bundle, `stored`, or the new one.
+async fn replace_bundle(
+    config: &mut AppConfig,
+    secret_store: &dyn SecretStore,
+    stored: &[u8],
+    next: &VtcKeyBundle,
+) -> CliResult {
+    let path = config.config_path.clone();
+    let in_config = secret_is_in_config(&config.secrets);
+    if in_config {
+        config_copy::keep(&path, &std::fs::read(&path)?)?;
+    }
+    let written = store_bundle(config, secret_store, next).await;
+    // An error here does not say which keys the file holds: that is read below.
+    let mut unsafe_on_disk = None;
+    if in_config {
+        if written.is_ok() {
+            unsafe_on_disk = config_copy::config_written(&path).err();
+        } else {
+            config_copy::remove_if_untouched(&path);
+        }
+    }
+    let wanted = next.to_secret_store_bytes()?;
+    // An error does not say that nothing was written: a store may have taken the
+    // bundle and lost the answer.
+    let held = read_back(&path).await;
+    match held {
+        Ok(Some(held)) if held == wanted => {
+            if let Some(e) = unsafe_on_disk {
+                return Err(format!(
+                    "{file} holds the new keys, but it could not be made safe on the disk ({e}), \
+                     so a power failure could still lose them. Check the disk, then start the VTC: \
+                     it uses the new keys. {advice}",
+                    file = path.display(),
+                    advice = config_copy::put_back_advice(&path)
+                        .map(|a| format!("To go back to the old ones instead: {a}"))
+                        .unwrap_or_default(),
+                )
+                .into());
+            }
+            if in_config {
+                config_copy::remove(&path);
+            }
+            return Ok(());
+        }
+        Ok(Some(held)) if held == stored => {}
+        // It names the command that puts the file back.
+        Err(e) if in_config => {
+            return Err(match unsafe_on_disk {
+                Some(why) => format!("{e} (the file could not be made safe on the disk: {why})"),
+                None => e.to_string(),
+            }
+            .into());
+        }
+        _ if in_config => {
+            return Err(format!(
+                "{file} holds neither the new keys nor the old ones. Do not start the VTC. {advice} \
+                 Then run this command again; the request still works",
+                file = path.display(),
+                advice = config_copy::put_back_advice(&path).unwrap_or_default(),
+            )
+            .into());
+        }
+        _ => secret_store.set(stored).await.map_err(|e| {
+            format!(
+                "the secret store does not hold the new keys, and the old ones could not be put \
+                 back ({e}). Do not start the VTC; make the store reachable and run this command \
+                 again: it needs the store to hold a key bundle, so restore a backup if it holds \
+                 none"
+            )
+        })?,
+    }
+    let why = match written {
+        Err(e) => e.to_string(),
+        Ok(()) => "the secret store did not keep them".to_string(),
+    };
+    Err(format!(
+        "the new keys were not taken over: {why}. This VTC still has its old keys, and the \
+         request still works: run this command again"
+    )
+    .into())
+}
+
+/// The key bundle as the next start reads it.
+async fn read_back(config_path: &Path) -> Result<Option<Vec<u8>>, AppError> {
+    let config = AppConfig::load(Some(config_path.to_path_buf()))?;
+    create_secret_store(&config)?.get().await
 }
 
 /// Keep `bundle` where the service reads it at its next start: `secret_store`,
@@ -235,9 +382,9 @@ fn open_secrets(
     }
 }
 
-/// This VTC's document as its host serves it now, through a resolver with
-/// nothing cached.
-async fn resolve_afresh(
+/// This VTC's document as it is now, through a resolver with nothing cached, or
+/// from the log that this VTC serves itself.
+async fn own_document(
     config: &AppConfig,
     did: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -250,12 +397,15 @@ async fn resolve_afresh(
     )
     .await
     .map_err(|e| format!("failed to create a DID resolver: {e}"))?;
-    let resolved = resolver.resolve(did).await.map_err(|e| {
-        format!(
-            "could not resolve {did} ({e}); its host must serve it before its keys can be checked"
-        )
-    })?;
-    Ok(serde_json::to_value(&resolved.doc)?)
+    crate::setup::own_document::read(config, &resolver, did)
+        .await
+        .map_err(|e| {
+            format!(
+                "{e}. Its keys can be checked only against its current document. Nothing was \
+                 changed, and the request still works"
+            )
+            .into()
+        })
 }
 
 #[cfg(test)]
@@ -413,5 +563,131 @@ mod tests {
         let (_, bundle, digest) = sealed(dir.path(), secrets()).await;
         let err = open_secrets(&dir.path().join("missing"), &bundle, &digest).unwrap_err();
         assert!(err.to_string().contains("vtc keys request"), "{err}");
+    }
+
+    // ── Replacing the stored bundle ─────────────────────────────────────
+
+    fn bundle(seed: u8) -> VtcKeyBundle {
+        crate::setup::bundle::bundle_from_raw(DID, &[seed; 32], &[seed + 1; 32])
+    }
+
+    /// A VTC's configuration under `backend`, holding `bundle(1)`.
+    async fn holding_old_keys(dir: &Path, backend: &str) -> (AppConfig, Vec<u8>) {
+        let old = bundle(1).to_secret_store_bytes().unwrap();
+        let path = dir.join("config.toml");
+        let inline = if backend == "config" {
+            format!("secret = \"{}\"\n", hex::encode(&old))
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "vtc_did = \"{DID}\"\n[store]\ndata_dir = \"{}\"\n[secrets]\nbackend = \
+                 \"{backend}\"\n{inline}",
+                dir.join("data").display()
+            ),
+        )
+        .unwrap();
+        let config = AppConfig::load(Some(path)).unwrap();
+        if backend != "config" {
+            let store = create_secret_store(&config).unwrap();
+            store.set(&old).await.unwrap();
+        }
+        (config, old)
+    }
+
+    type Answer<'a, T> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+
+    /// A store that writes `first` in place of the first secret it is given,
+    /// or nothing, and answers `refuses`.
+    struct Faulty {
+        real: Box<dyn SecretStore>,
+        first: std::sync::Mutex<Option<Option<Vec<u8>>>>,
+        refuses: bool,
+    }
+
+    impl SecretStore for Faulty {
+        fn get(&self) -> Answer<'_, Option<Vec<u8>>> {
+            self.real.get()
+        }
+
+        fn set(&self, secret: &[u8]) -> Answer<'_, ()> {
+            let secret = secret.to_vec();
+            Box::pin(async move {
+                let first = self.first.lock().unwrap().take();
+                match first {
+                    Some(instead) => {
+                        if let Some(bytes) = instead {
+                            self.real.set(&bytes).await?;
+                        }
+                        if self.refuses {
+                            return Err(AppError::SecretStore("no answer".into()));
+                        }
+                        Ok(())
+                    }
+                    None => self.real.set(&secret).await,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_new_bundle_is_what_the_next_start_reads() {
+        let backends: &[&str] = if cfg!(feature = "config-secret") {
+            &["plaintext", "config"]
+        } else {
+            &["plaintext"]
+        };
+        for &backend in backends {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut config, old) = holding_old_keys(dir.path(), backend).await;
+            let path = config.config_path.clone();
+            let store = create_secret_store(&config).unwrap();
+            replace_bundle(&mut config, store.as_ref(), &old, &bundle(5))
+                .await
+                .unwrap();
+            let held = read_back(&path).await.unwrap().unwrap();
+            assert!(
+                held == bundle(5).to_secret_store_bytes().unwrap(),
+                "{backend}"
+            );
+            // No copy of the configuration file is left, it holds the old keys.
+            let left = std::fs::read_dir(dir.path()).unwrap();
+            let left: Vec<_> = left.map(|f| f.unwrap().file_name()).collect();
+            assert!(
+                !left.iter().any(|f| f.to_string_lossy().contains("before")),
+                "{left:?}"
+            );
+        }
+    }
+
+    /// Whatever the store does with the new bundle, it ends up with a whole one.
+    #[tokio::test]
+    async fn a_store_that_fails_ends_with_the_old_bundle_or_the_new_one() {
+        let new = bundle(5).to_secret_store_bytes().unwrap();
+        let old = bundle(1).to_secret_store_bytes().unwrap();
+        // What it writes, whether it refuses, whether the new keys are in place.
+        for (written, refuses, taken) in [
+            (None, false, false),
+            (None, true, false),
+            (Some(new[..20].to_vec()), false, false),
+            (Some(new[..20].to_vec()), true, false),
+            (Some(new.clone()), true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut config, _) = holding_old_keys(dir.path(), "plaintext").await;
+            let path = config.config_path.clone();
+            let store = Faulty {
+                real: create_secret_store(&config).unwrap(),
+                first: std::sync::Mutex::new(Some(written)),
+                refuses,
+            };
+            let done = replace_bundle(&mut config, &store, &old, &bundle(5)).await;
+            assert_eq!(done.is_ok(), taken, "{done:?}");
+            let held = read_back(&path).await.unwrap().unwrap();
+            assert!(held == if taken { new.clone() } else { old.clone() });
+        }
     }
 }

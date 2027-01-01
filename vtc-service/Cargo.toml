@@ -29,6 +29,9 @@ include = [
   "/website-default/**",
   "/admin-ui/dist/**",
   "/admin-ui/dist-members/**",
+  # Source maps are for a debugger only, and were a third of the package, which
+  # crates.io limits to 10 MiB (scripts/release-verify.py).
+  "!/admin-ui/**/*.map",
 ]
 authors.workspace = true
 rust-version.workspace = true
@@ -116,7 +119,7 @@ transport-harness = [
   "dep:affinidi-messaging-test-mediator",
   "vta-sdk/vp",
 ]
-setup = ["dep:dialoguer", "dep:url"]
+setup = ["dep:dialoguer"]
 # BBS+ (`bbs-2023`) verifier support — lets the join verifier accept
 # selectively-disclosed bbs-2023 presentations. Pulls in the BLS12-381 curve
 # (`affinidi-bbs`) + the `bbs-2023` Data-Integrity cryptosuite. Off by default.
@@ -422,7 +425,7 @@ multibase = { workspace = true }
 # presentation header + pseudonym tag in the verifier). Optional, pulled in by
 # the `bbs` feature; also a dev-dependency for non-bbs test parsing.
 ciborium = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
+url = { workspace = true }
 # Argon2id for hashing admin-invite claim secrets (the out-of-band
 # code the invitee types alongside the install URL).
 argon2 = { workspace = true }
@@ -483,7 +486,7 @@ vti-voting-service = { path = "../vti-voting-service" }
 # (`vta/pcs/voter/*`, `vta/pcs/vote`), and `vta-cli-common`'s `cmd_ticket` / `cmd_vote` carry
 # its documents to this community over HTTP and the cast to the ballot box. Dev-only, path-only;
 # `vta-test-support` brings `vta-service` with it (#2570).
-vta-test-support = { path = "../vta-test-support" }
+vta-test-support = { path = "../vta-test-support", features = ["transport-harness"] }
 vta-cli-common = { path = "../vta-cli-common" }
 # A key-role did:webs document for the VTC's own keys-by-role tests
 # (`setup::bundle` key_role_tests): the VTA mints a did:webs VTC this way, and

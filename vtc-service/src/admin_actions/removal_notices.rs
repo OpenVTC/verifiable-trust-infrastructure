@@ -86,6 +86,7 @@ pub(crate) async fn raise(
         consent_waived: false,
         queue_key: None,
         landed_now: None,
+        ballot_box_wait: None,
     };
     {
         let _guard = ACTION_LOCK.lock().await;
