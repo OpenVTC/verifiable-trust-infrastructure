@@ -100,6 +100,17 @@ pub struct VtcMessaging {
     pub uncollected: Arc<vti_common::inbox::UncollectedPeers>,
 }
 
+impl VtcMessaging {
+    /// Decrypt no more with the key `id`.
+    pub(crate) async fn forget_key(&self, id: &str) {
+        self.atm
+            .get_tdk()
+            .secrets_resolver()
+            .remove_secret(id)
+            .await;
+    }
+}
+
 /// The VTC's signing + key-agreement verification-method ids, read from its
 /// **own DID document** rather than assumed.
 ///
@@ -442,6 +453,16 @@ fn connect_backoff(attempt: u32) -> Duration {
     Duration::from_millis(rand::rng().random_range(0..=max_ms))
 }
 
+/// The ids of the messaging keys a refresh replaced that are still usable.
+async fn retiring_ids(state: &AppState) -> Vec<String> {
+    crate::setup::retiring::ids(&state.community_ks)
+        .await
+        .unwrap_or_else(|e| {
+            error!(error = %e, "the replaced messaging key cannot be read");
+            Vec::new()
+        })
+}
+
 /// Start the VTC messaging listener and block until shutdown.
 ///
 /// Owns the VTC's single mediator websocket via the delivery-layer
@@ -592,9 +613,15 @@ pub async fn run_didcomm_service(
     // delivery), and `build_messaging` tears its socket down on every failure,
     // so a retry never leaves a second one duelling for the mediator's slot.
     let mut attempt: u32 = 0;
-    let (service, atm, profile, unprocessable) = loop {
+    let (service, atm, profile, unprocessable, given) = loop {
+        // With the messaging key a refresh replaced, while it is still usable.
+        let retiring = retiring_ids(&state).await;
+        let mut held = secrets.clone();
+        for id in &retiring {
+            held.extend(secrets_resolver.get_secret(id).await);
+        }
         match build_messaging(
-            secrets.clone(),
+            held,
             vtc_did,
             &mediator_did,
             state.outbox_ks.clone(),
@@ -605,7 +632,7 @@ pub async fn run_didcomm_service(
         )
         .await
         {
-            Ok(v) => break v,
+            Ok(v) => break (v.0, v.1, v.2, v.3, retiring),
             Err(e) => {
                 let wait = connect_backoff(attempt);
                 warn!(
@@ -653,6 +680,13 @@ pub async fn run_didcomm_service(
     let tsp_messaging = messaging.clone();
     if state.didcomm.set(messaging).is_err() {
         warn!("VTC messaging handle was already published — outbound sends use the existing one");
+    }
+    // One that stopped being usable while this connected.
+    if let Some(messaging) = state.didcomm.get() {
+        let usable = retiring_ids(&state).await;
+        for id in given.iter().filter(|id| !usable.contains(id)) {
+            messaging.forget_key(id).await;
+        }
     }
 
     // Member pushes over TSP and REST (`crate::member_push`), on the same

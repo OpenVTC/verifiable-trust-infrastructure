@@ -1171,7 +1171,7 @@ export interface components {
          *     consumer can style, order and link a finding without parsing English.
          * @enum {string}
          */
-        FindingCode: "advertisedNotServable" | "noMessagingAdvertised" | "noDidcommFallback" | "servedNotAdvertised";
+        FindingCode: "advertisedNotServable" | "noMessagingAdvertised" | "noDidcommFallback" | "servedNotAdvertised" | "signingKeyNotListed" | "messagingKeyNotListed";
         /**
          * @description One row of the listing, as the item schema names it.
          *

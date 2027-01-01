@@ -195,6 +195,44 @@ pub struct DiagnosticsExt {
     pub openvtc: OpenVtcDiagnostics,
 }
 
+/// Whether the VTC's document still lists the keys it holds, read from the
+/// document at each call. Nothing while the document cannot be read.
+async fn stale_key_findings(state: &AppState) -> Vec<crate::transport_capability::Finding> {
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    let (Some(signer), Some(resolver)) = (
+        state.credential_signer.as_ref(),
+        state.did_resolver.as_ref(),
+    ) else {
+        return Vec::new();
+    };
+    let did = signer.issuer_did();
+    let Ok(resolved) = resolver.resolve(did).await else {
+        return Vec::new();
+    };
+    let Ok(document) = serde_json::to_value(&resolved.doc) else {
+        return Vec::new();
+    };
+    let messaging_id = signer
+        .key_role_ids()
+        .and_then(|ids| ids.key_agreement.clone())
+        .unwrap_or_else(|| format!("{did}#key-1"));
+    let messaging = match &state.secrets_resolver {
+        Some(secrets) => secrets.get_secret(&messaging_id).await,
+        None => None,
+    };
+    crate::setup::refresh::stale_key_findings(
+        did,
+        (
+            signer.authentication_method_id(),
+            signer.authentication_public_bytes(),
+        ),
+        messaging
+            .as_ref()
+            .map(|key| (messaging_id.as_str(), key.get_public_bytes())),
+        &document,
+    )
+}
+
 /// What OpenVTC adds to the standard diagnostics payload.
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -492,10 +530,12 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
     // The interpretation of that table, off the same function every other
     // surface reads — so the console cannot tell an operator a different story
     // than `vtc status` did about the same document.
-    let transport_findings = caps
+    let mut transport_findings = caps
         .as_ref()
         .map(crate::transport_capability::findings_for_build)
         .unwrap_or_default();
+    // First: with a key others refuse, no transport carries anything.
+    transport_findings.splice(0..0, stale_key_findings(state).await);
 
     Ok(DiagnosticsResponse {
         registry_status,

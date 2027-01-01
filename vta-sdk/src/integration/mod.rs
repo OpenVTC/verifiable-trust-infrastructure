@@ -42,6 +42,7 @@ pub use cache::{GivenUp, KeptSecrets, ReleasedBy, SecretCache, SetAside, SetAsid
 
 #[cfg(feature = "session")]
 use crate::client::VtaClient;
+use crate::did_scid::same_reference;
 use crate::did_secrets::DidSecretsBundle;
 use crate::error::VtaError;
 #[cfg(feature = "session")]
@@ -131,6 +132,16 @@ pub struct VtaContextConfig {
     /// By which task [`startup`] asks for the keys. [`authenticate`] does not
     /// read it.
     pub key_release: KeyRelease,
+    /// The service's DID. [`startup`] takes the keys of no other one: when
+    /// [`id`](Self::id) names a context that has another DID, it fails with
+    /// [`VtaIntegrationError::OtherDid`].
+    ///
+    /// Unset, that is the DID of the cached keys, so a service without a cache
+    /// becomes whichever DID its context has. **Set it from the service's own
+    /// settings where they have it.** To give a service another DID on purpose,
+    /// set this to the new one: the cached keys of the old DID are then not
+    /// used, and are replaced once the VTA gives those of the new one.
+    pub expected_did: Option<String>,
 }
 
 /// By which task [`startup`] asks the VTA for the context's keys.
@@ -193,6 +204,7 @@ impl VtaContextConfig {
             #[cfg(feature = "session")]
             did_resolver: None,
             key_release,
+            expected_did: None,
         }
     }
 }
@@ -201,7 +213,8 @@ impl std::fmt::Debug for VtaContextConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut dbg = f.debug_struct("VtaContextConfig");
         dbg.field("id", &self.id)
-            .field("key_release", &self.key_release);
+            .field("key_release", &self.key_release)
+            .field("expected_did", &self.expected_did);
         #[cfg(feature = "session")]
         {
             dbg.field("mediator_did", &self.mediator_did)
@@ -552,6 +565,19 @@ pub enum VtaIntegrationError {
         /// What became of the cached keys.
         cached: CachedKeys,
     },
+    /// The context has another DID than the service's: `context` is not the
+    /// service's. Nothing was stored, and the cached keys are as they were. A
+    /// service that starts must stop here. One that already runs and only
+    /// refreshes its keys keeps those it has, and warns.
+    OtherDid {
+        /// The context asked for.
+        context: String,
+        /// The DID it has.
+        context_did: String,
+        /// The service's: [`VtaContextConfig::expected_did`], or that of the
+        /// cached keys.
+        expected_did: String,
+    },
     /// The local secret cache could not be read or written.
     CacheError(String),
     /// An error from the VTA SDK (authentication or secret fetch), with no
@@ -613,6 +639,17 @@ impl std::fmt::Display for VtaIntegrationError {
                 "the VTA says that no key of context '{context}' may be used any more: \
                  the service must stop operating as its DID. {cached}. If this is not the \
                  service's context, correct the setting; the VTA can then release its keys again"
+            ),
+            Self::OtherDid {
+                context,
+                context_did,
+                expected_did,
+            } => write!(
+                f,
+                "VTA context '{context}' has the DID {context_did}, and this service is \
+                 {expected_did}: the keys of that context were not taken. Correct the setting that \
+                 names the service's VTA context; or, if the service is to have that DID from now \
+                 on, set its expected DID to it"
             ),
             Self::CacheError(e) => write!(f, "secret cache error: {e}"),
             Self::Vta(e) => write!(f, "VTA error: {e}"),
@@ -679,6 +716,9 @@ impl auth::Ask for ContextSecrets<'_> {
 /// refresh) warn loudly on a standing authorization problem while keeping
 /// transient unreachability quiet.
 ///
+/// When the context has another DID than the service's, this fails with
+/// [`VtaIntegrationError::OtherDid`] and does not fall back to the cache.
+///
 /// With [`KeyRelease::Sealed`] it is [`FallbackReason::NotInstalled`] when the
 /// VTA did answer and its keys were not taken.
 pub async fn startup_with_reason(
@@ -709,6 +749,21 @@ pub async fn startup_with_reason(
             // background. The client stays usable for REST-backed follow-ups
             // (`health()`), which never use the session.
             let client = live.close(tokio::time::Instant::now() + CLOSE_BOUND).await;
+            // Before anything is stored.
+            let cached = match (&config.context.expected_did, cache.load().await) {
+                (Some(_), _) | (None, Ok(None)) => None,
+                (None, Ok(Some(kept))) => Some(kept.bundle.did),
+                (None, Err(e)) => {
+                    tracing::warn!(
+                        context = context_id,
+                        error = %e,
+                        "The cached keys cannot be read, so it is not known whether the \
+                         context has the DID the service had before",
+                    );
+                    None
+                }
+            };
+            its_own_did(&config.context, cached.as_deref(), &bundle.did)?;
             if bundle.secrets.is_empty() {
                 return Err(VtaIntegrationError::EmptySecretsBundle(context_id.clone()));
             }
@@ -746,7 +801,7 @@ pub async fn startup_with_reason(
                 reason = ?reason,
                 "VTA call failed; attempting fallback to last-known cached bundle",
             );
-            match load_from_cache(cache, context_id).await {
+            match load_from_cache(cache, &config.context).await {
                 Ok(result) => Ok((result, Some(reason))),
                 // The cause says what to fix; "no cache" alone would not.
                 Err(VtaIntegrationError::NoCachedSecrets) => Err(e),
@@ -772,11 +827,51 @@ fn fallback_reason(
     }
 }
 
+/// That `context_did`, which the context has, is the service's DID: the expected
+/// one or, without that, the `cached` one.
+fn its_own_did(
+    context: &VtaContextConfig,
+    cached: Option<&str>,
+    context_did: &str,
+) -> Result<(), VtaIntegrationError> {
+    match context.expected_did.as_deref().or(cached) {
+        Some(own) if !same_reference(own, context_did) => {
+            let e = VtaIntegrationError::OtherDid {
+                context: context.id.clone(),
+                context_did: context_did.to_string(),
+                expected_did: own.to_string(),
+            };
+            tracing::error!(event = "vta_context_has_another_did", "{e}");
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether keys cached for `did` are the service's. Logs when they are not.
+fn may_use_cached(context: &VtaContextConfig, did: &str) -> bool {
+    let expected = context.expected_did.as_deref();
+    let theirs = expected.filter(|expected| !same_reference(expected, did));
+    if let Some(expected) = theirs {
+        tracing::warn!(
+            context = context.id,
+            cached_did = did,
+            expected_did = expected,
+            "The cached keys are of another DID than the expected one, and are not used",
+        );
+    }
+    theirs.is_none()
+}
+
 async fn load_from_cache(
     cache: &(impl SecretCache + ?Sized),
-    context: &str,
+    config: &VtaContextConfig,
 ) -> Result<StartupResult, VtaIntegrationError> {
+    let context = config.id.as_str();
     match cache.load().await {
+        Ok(Some(kept)) if !may_use_cached(config, &kept.bundle.did) => {
+            Err(VtaIntegrationError::NoCachedSecrets)
+        }
         Ok(Some(kept)) => {
             if kept.bundle.secrets.is_empty() {
                 return Err(VtaIntegrationError::EmptySecretsBundle(context.to_string()));
@@ -810,6 +905,10 @@ mod tests {
     use crate::did_secrets::{DidSecretsBundle, SecretEntry};
     use crate::keys::KeyType;
     use std::sync::Mutex;
+
+    fn prod_mediator() -> VtaContextConfig {
+        VtaContextConfig::new("prod-mediator", KeyRelease::Sealed)
+    }
 
     /// In-memory `SecretCache` for tests. Records the last-stored bundle
     /// and lets the test script arbitrary `load()` / `store()`
@@ -916,7 +1015,7 @@ mod tests {
     #[tokio::test]
     async fn load_from_cache_returns_fresh_bundle_when_present() {
         let cache = MockSecretCache::with_cached(sample_bundle());
-        let result = load_from_cache(&cache, "prod-mediator")
+        let result = load_from_cache(&cache, &prod_mediator())
             .await
             .expect("cache hit returns StartupResult");
         assert_eq!(result.source, SecretSource::Cache);
@@ -975,7 +1074,7 @@ mod tests {
     #[tokio::test]
     async fn load_from_cache_empty_returns_no_cached_secrets() {
         let cache = MockSecretCache::empty();
-        let result = load_from_cache(&cache, "prod-mediator").await;
+        let result = load_from_cache(&cache, &prod_mediator()).await;
         match result {
             Err(VtaIntegrationError::NoCachedSecrets) => {}
             Err(other) => panic!("expected NoCachedSecrets, got {other:?}"),
@@ -986,7 +1085,7 @@ mod tests {
     #[tokio::test]
     async fn load_from_cache_io_error_becomes_cache_error() {
         let cache = MockSecretCache::failing("keyring unavailable");
-        let result = load_from_cache(&cache, "prod-mediator").await;
+        let result = load_from_cache(&cache, &prod_mediator()).await;
         match result {
             Err(VtaIntegrationError::CacheError(msg)) => {
                 assert!(msg.contains("keyring unavailable"), "got: {msg}")
@@ -1005,7 +1104,7 @@ mod tests {
             did: "did:key:zEmpty".into(),
             secrets: vec![],
         });
-        let result = load_from_cache(&cache, "prod-mediator").await;
+        let result = load_from_cache(&cache, &prod_mediator()).await;
         match result {
             Err(VtaIntegrationError::EmptySecretsBundle(ctx)) => {
                 assert_eq!(ctx, "prod-mediator")
@@ -1013,5 +1112,41 @@ mod tests {
             Err(other) => panic!("expected EmptySecretsBundle, got {other:?}"),
             Ok(_) => panic!("empty-secrets bundle must be rejected"),
         }
+    }
+    #[test]
+    fn the_context_must_have_the_services_did() {
+        let of = |expected: Option<&str>| VtaContextConfig {
+            expected_did: expected.map(str::to_string),
+            ..prod_mediator()
+        };
+        let (own, other) = ("did:web:own.example", "did:web:other.example");
+        for (expected, cached, taken) in [
+            (None, None, true),
+            (None, Some(other), true),
+            (None, Some(own), false),
+            (Some(other), Some(own), true),
+            (Some(own), Some(other), false),
+            (Some(own), None, false),
+        ] {
+            let told = its_own_did(&of(expected), cached, other);
+            assert_eq!(told.is_ok(), taken, "{expected:?} {cached:?}");
+            if let Err(e) = told {
+                let e = e.to_string();
+                for named in ["prod-mediator", own, other] {
+                    assert!(e.contains(named), "{named}: {e}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_keys_of_another_did_than_the_expected_are_not_used() {
+        let cache = MockSecretCache::with_cached(sample_bundle());
+        let config = VtaContextConfig {
+            expected_did: Some("did:web:own.example".to_string()),
+            ..prod_mediator()
+        };
+        let result = load_from_cache(&cache, &config).await;
+        assert!(matches!(result, Err(VtaIntegrationError::NoCachedSecrets)));
     }
 }

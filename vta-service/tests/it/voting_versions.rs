@@ -39,7 +39,9 @@ async fn each_versioned_method_sends_its_own_version() {
     sends! {
         pcs_voter_read_0_9_json => "voter/read/0.9",
         pcs_voter_register_0_6_json => "voter/register/0.6",
+        pcs_voter_register_0_7_json => "voter/register/0.7",
         pcs_vote_0_6_json => "vote/0.6",
+        pcs_vote_0_7_json => "vote/0.7",
         pcs_vote_encrypted_0_6_json => "vote-encrypted/0.6",
         pcs_voter_receipt_0_2_json => "voter/receipt/0.2",
         pcs_trustee_enrol_0_5_json => "trustee/enrol/0.5",

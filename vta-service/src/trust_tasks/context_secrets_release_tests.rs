@@ -2898,6 +2898,46 @@ async fn an_unfinished_change_answers_unavailable_never_an_incomplete_bundle() {
     }
 }
 
+/// 2.0 *Conformance* item 8: one of several keys counts too. The identity has
+/// two key-agreement keys and the document lists both, so a bundle without one
+/// would read as "destroy it": while a change removes it nobody is answered.
+/// An `attestation` key is released to no one, so a change to it stops nobody.
+#[tokio::test]
+async fn an_unfinished_change_to_one_of_several_keys_answers_unavailable() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.with_didcomm(&sa).await;
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
+    let document = h.document(&did).await;
+    let agreement = listed(&document, "keyAgreement");
+    assert_eq!(agreement.len(), 2, "{document}");
+    let holder = holder_of(&h, &did).await;
+    const EXPORTER: &str = "did:key:zContextExporter";
+    let exporter = exporter_of(&h, &did, EXPORTER, Vec::new()).await;
+    let callers = [(&holder, HOLDER), (&exporter, EXPORTER)];
+    let before = states(&opened_by(&h, &holder, HOLDER).await);
+    assert!(
+        agreement.iter().all(|k| before.contains_key(k)),
+        "{before:?}"
+    );
+
+    let attestation = document["keyRoles"]["attestation"][0].as_str().unwrap();
+    assert!(!before.contains_key(attestation), "{before:?}");
+    hold_plan(&h, &did, "plan-attestation", "removeKey", attestation).await;
+    mark_leaving(&h, &did, "plan-attestation", &[attestation]).await;
+    for (auth, subject) in callers {
+        assert_eq!(states(&opened_by(&h, auth, subject).await), before);
+    }
+
+    hold_plan(&h, &did, "plan-unfinished", "removeKey", &agreement[0]).await;
+    mark_leaving(&h, &did, "plan-unfinished", &[&agreement[0]]).await;
+    for (auth, subject) in callers {
+        let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        let b = serve_v2(&h, auth, v2_doc(subject, CONTEXT, &pk.to_multibase()), true).await;
+        assert_eq!(code(&b), "unavailable", "{subject}: {b}");
+    }
+}
+
 /// A key a revocation removes is withheld without refusing the rest: the
 /// holder must stop using it, whatever its document still lists.
 #[tokio::test]

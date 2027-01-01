@@ -460,6 +460,85 @@ pub fn drop_unservable_pq_accept(document: &mut Value) -> bool {
     crate::render::drop_pq_hybrid_accept(document)
 }
 
+/// The first transport `document` advertises and serves today that no key of
+/// `messaging`, the `messaging` algorithms a change would leave it, could serve
+/// (`vta/dids/_shared/0.7` CONVENTIONS §22.6): the service's id, and what it
+/// needs. Plain `didcomm/v2` needs a classical key-agreement key, and TSP that
+/// or an `MLKEM768-X25519` one. The post-quantum DIDComm profile is not asked
+/// about: a change that ends it takes it out of the document
+/// ([`drop_unservable_pq_accept`]). A service no listed key serves today is not
+/// stranded by the change.
+pub fn stranded_transport(
+    document: &Value,
+    messaging: &[KeyType],
+) -> Option<(String, &'static str)> {
+    let post_quantum = |t: KeyType| {
+        matches!(
+            t,
+            KeyType::Mlkem768 | KeyType::Mlkem1024 | KeyType::Mlkem768x25519
+        )
+    };
+    let serves_didcomm = |t: KeyType| !post_quantum(t);
+    let serves_tsp = |t: KeyType| !post_quantum(t) || t == KeyType::Mlkem768x25519;
+    let listed = key_agreement_types(document);
+    let ends = |serves: &dyn Fn(KeyType) -> bool| {
+        listed.iter().any(|t| serves(*t)) && !messaging.iter().any(|t| serves(*t))
+    };
+    services(document)
+        .into_iter()
+        .enumerate()
+        .find_map(|(i, service)| {
+            let accepts = accept_lists(service);
+            let plain =
+                accepts.is_empty() || accepts.iter().any(|l| l.iter().any(|a| a == DIDCOMM_V2));
+            let needs = if has_type(service, DIDCOMM_SERVICE_TYPE) && plain && ends(&serves_didcomm)
+            {
+                "an `x25519` key for `didcomm/v2`"
+            } else if has_type(service, TSP_SERVICE_TYPE) && ends(&serves_tsp) {
+                "an `x25519` or `mlkem768x25519` key for TSP"
+            } else {
+                return None;
+            };
+            let id = service.get("id").and_then(Value::as_str);
+            Some((
+                id.map_or_else(|| format!("#service-{i}"), str::to_string),
+                needs,
+            ))
+        })
+}
+
+/// The algorithm of every key `document` lists in `keyAgreement` and does not
+/// mark `revoked`.
+fn key_agreement_types(document: &Value) -> Vec<KeyType> {
+    let did = document
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let array = |member: &str| {
+        document
+            .get(member)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    array("keyAgreement")
+        .filter_map(|entry| match entry {
+            Value::Object(_) => Some(entry),
+            _ => {
+                let id = absolute(did, entry.as_str()?);
+                array("verificationMethod").find(|vm| {
+                    vm.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| absolute(did, v) == id)
+                })
+            }
+        })
+        .filter(|vm| vm.get("revoked").is_none())
+        .filter_map(|vm| vm.get("publicKeyMultibase").and_then(Value::as_str))
+        .filter_map(key_type_of_multikey)
+        .collect()
+}
+
 fn absolute(did: &str, id: &str) -> String {
     if id.starts_with('#') {
         format!("{did}{id}")

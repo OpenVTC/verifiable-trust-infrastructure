@@ -760,10 +760,8 @@ Mechanics: [`RELEASING.md`](RELEASING.md).
 ## Commit hygiene
 
 - Run `cargo fmt` before committing.
-- All commits must be DCO-signed (`git commit -s`). `.github/dco.yml` exempts
-  commits that are both authored by an org member and cryptographically signed
-  — that exists for release-plz's release commit, which cannot carry a
-  `Signed-off-by` trailer. Sign off anyway; don't rely on the exemption.
+- All commits must be DCO-signed (`git commit -s`). The check exempts nobody but
+  bots and merge commits (`.github/dco.yml`).
 - Don't bypass hooks (`--no-verify`), don't skip signatures, don't amend
   published commits.
 

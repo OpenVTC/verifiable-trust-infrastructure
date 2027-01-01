@@ -2081,6 +2081,11 @@ pub const CALENDAR_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
         },
         Family {
+            name: "ftgone",
+            head: b"ftgone:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+        Family {
             name: "ftset",
             head: b"ftset:",
             segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],

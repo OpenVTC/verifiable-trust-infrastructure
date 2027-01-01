@@ -287,7 +287,10 @@ is not.
 
 ### 2. Merge it
 
-That's the release. Merging runs, in order:
+First pass its DCO check by hand, unless the release App made the PR (see
+"The Release PR fails the DCO check" below).
+
+Merging is the release. It runs, in order:
 
 - `Release-plz verify` — packages and verify-builds every crate about to
   publish (`scripts/release-verify.py`), in a job with no `id-token`, no
@@ -468,8 +471,12 @@ enclave and Docker builds (~2.5 hours) on content main has already built. Its
 No ruleset changes: the `nightly` ruleset lets the admin role update the ref,
 and a fine-grained PAT acts as its owner, who holds that role.
 
-The Release PR's commit passes DCO as before: it is authored by the PAT's owner,
-an org member, and signed by GitHub (`.github/dco.yml`).
+**The Release PR fails the DCO check, and a maintainer passes it by hand.** Its
+commit is authored by the PAT's owner, and release-plz can't add a
+`Signed-off-by` line. Right before merging, check that no other commit on the PR
+lacks the line, then open the failed DCO check and choose **Set DCO to pass**.
+Every later push to the PR runs the check again, so do it last. This holds for
+the Release PRs of `main` and of the release branches.
 
 ### Optional: a GitHub App instead of the PAT
 

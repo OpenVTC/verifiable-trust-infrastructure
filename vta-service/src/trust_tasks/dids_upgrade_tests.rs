@@ -2293,6 +2293,48 @@ async fn an_ml_kem_1024_previous_key_is_raised_at_1_3_only() {
     );
 }
 
+/// `vta/dids/_shared/0.7` CONVENTIONS §22.6: a raise cannot change a service, so
+/// a layout whose `messaging` keys cannot serve the one the document advertises
+/// is refused, with nothing minted: `didcomm/v2` needs an X25519 key.
+#[tokio::test]
+async fn a_layout_that_leaves_a_service_without_a_key_is_refused() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    store_pq_hybrid_template(&h, "pq-mediator", true).await;
+    let did = h.level_one_from(1, Some("pq-mediator")).await;
+    let raise = |messaging: Value| {
+        json!({ "did": did, "toLevel": 2, "previousKeys": "retire", "dryRun": true, "layout": [
+            { "role": "operational", "algorithms": ["ed25519"] },
+            { "role": "messaging", "algorithms": messaging },
+        ] })
+    };
+    let keys = h.state.keys_ks.prefix_keys("").await.unwrap().len();
+
+    let b = h
+        .call(
+            &sa,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5,
+            raise(json!(["mlkem1024"])),
+        )
+        .await;
+    assert_eq!(code(&b), "vta/dids:capabilityStranded", "{b}");
+    assert!(b.to_string().contains(&format!("{did}#didcomm")), "{b}");
+    // 1.3 declares no such code: the conflict it answers starts with it.
+    let b = h.call(&sa, UPGRADE_1_3, raise(json!(["mlkem1024"]))).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(b.to_string().contains("vta/dids:capabilityStranded"), "{b}");
+    assert_eq!(h.state.keys_ks.prefix_keys("").await.unwrap().len(), keys);
+
+    let b = h
+        .call(
+            &sa,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5,
+            raise(json!(["x25519", "mlkem1024"])),
+        )
+        .await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+}
+
 /// A v2 template `name` — an Ed25519 signing key and an X25519
 /// key-agreement key, with an ML-KEM-1024 one under the slot `pq-ka` when
 /// `ml_kem` — whose DIDComm service accepts `didcomm/v2;env=pq-hybrid`, as

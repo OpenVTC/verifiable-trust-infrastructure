@@ -273,7 +273,7 @@ When adding a flow, add it here and a line to the root index.
 - **Taking over a rotated did:webs key** (`vtc keys request` / `refresh`,
   `keys_cli.rs`, `setup/refresh.rs`): `pnm webs rotate` replaces the key and
   its id, so the stored bundle goes stale; boot then refuses
-  (`stale_signing_key`, VTI-KEY-042) unless the host is unreachable (warns).
+  (`stale_signing_key`, VTI-KEY-042) unless the host is unreachable (logged).
   The VTC keeps no VTA credential, so the keys come by the sealed hand-off
   `vtc oid4vp` uses: `request` writes a `BootstrapRequest` (seed + nonce at
   `<data_dir>/keys/refresh.request-key`, 0600), `pnm keys bundle <context>
@@ -283,7 +283,24 @@ When adding a flow, add it here and a line to the root index.
   that id for its role. **What breaks it:** dropping the derivation root
   (`carry_derivation_root_to` — the first signing key stays the root, or the
   store becomes unreadable), or trusting the bundle's ids over the resolved
-  document's. Level-1 only; a key-role bundle is refused.
+  document's. A did:webs bundle with key roles is refused.
+- **The same at level 2** (`did:webvh`, `setup/refresh.rs`): the *document*
+  says which kind a VTC is, never the bundle, whose shape is the same for both
+  levels. Keys are matched by role against what the document lists, the key held
+  now first. The replaced `messaging` key goes to `setup/retiring.rs` (the
+  `community` keyspace, so an older version still reads its bundle) and only
+  decrypts, while the document lists it unrevoked: read at boot, when a log is
+  installed and every minute (`retiring::recheck`), which also takes the key out
+  of the running listener.
+- **The VTC's own document, offline or at boot**: `setup/own_document.rs`. It
+  resolves with a time limit and falls back to the log this VTC serves itself,
+  verified whole. On a document read this way that does not list a key the VTC
+  holds, a did:webvh starts, logs an error and reports it in the diagnostics
+  and `vtc status` (`refresh::stale_key_findings`); a did:webs refuses to start.
+  Anything unreadable is logged as an error.
+- **Replacing the key bundle** (`keys_cli::replace_bundle`): written, read back
+  from a store opened anew, and the old bundle put back on a mismatch. The
+  request key is deleted only after that.
 - **Secrets**: `[secrets] backend = "vault"|"k8s"|"aws"|"gcp"|"azure"|`
   `"keyring"|"config"|"plaintext"` selects the store explicitly (validated,
   fail-closed); omit for legacy implicit resolution. All backends except
@@ -953,12 +970,18 @@ When adding a flow, add it here and a line to the root index.
   (`noOutcomeEvidence` / `outcomeInvalid`, VTI-CMP-023), then the digest
   binding — so every later state implies the earlier checks passed and no
   policy can accept what the host refused (VTI-VTC-022). Evidence rides
-  `outcomeEvidence` on `vtc/members/personhood/assert/0.2` only (the `evidence`
+  `outcomeEvidence` on `vtc/members/personhood/assert/{0.2,0.3}` only (the `evidence`
   `vta/witness/accept` returns; 0.1 and its `ext` stop-gap are not served), read
   as received, and an entry's terminal type is the one its session document's own
   version declares (`submit/0.1` for a 0.1 session, `/0.2` for 0.2, never
-  crossed); the join paths carry none, so a VWC meets no criterion there. Never compare witness DIDs other than verbatim,
-  never let a community list its own DID.
+  crossed); the join paths carry none, so a VWC meets no criterion there. In a personhood
+  assertion a VWC with one of the first three verdicts is left out before the
+  policy runs. One about a relationship DID counts only with its entry in
+  `relationshipProofs` (0.3, `credentials/relationship_proof.rs`); never store,
+  log or audit an entry or the pair of DIDs it joins. The check runs on a
+  runtime whose threads don't log, because the libraries below it start tasks of
+  their own; keep new calls inside `RelationshipProof::verify`. Never compare
+  witness DIDs other than verbatim, never let a community list its own DID.
 - **Code**: `vtc-service/src/credentials/{trusted_witnesses,witness}.rs`,
   `vtc-service/src/config_store.rs`, `vtc-service/src/members/ops/personhood.rs`,
   `vtc-service/src/join/criteria.rs`.

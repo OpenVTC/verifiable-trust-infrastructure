@@ -235,6 +235,8 @@ pub(crate) mod hosting_account;
 mod invited_events;
 pub(crate) mod notifications;
 pub(crate) mod step_up;
+#[cfg(test)]
+mod told_invitees;
 pub(crate) use step_up::wake_devices_in_context;
 // The pre-dispatch gate's decision for a request the VTA makes itself on
 // another's authority (`key_roles_auto_retire`, #3275 review M1).
@@ -4279,6 +4281,8 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VTA_PCS_VETTER_RECOVER_0_1 => pcs::handle_vetter_recover
         [ Mutating Metadata false ],
     // The voter role (`vta/pcs/voter/*`, `vta/pcs/vote`, trust-tasks-tf #834).
+    vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_7 => pcs::handle_voter_register
+        [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_6 => pcs::handle_voter_register
         [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_5 => pcs::handle_voter_register
@@ -4314,6 +4318,8 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_ACCEPT_0_1 => pcs::handle_voter_accept
         [ Mutating None true ],
+    vta_sdk::trust_tasks::TASK_VTA_PCS_VOTE_0_7 => pcs::handle_vote
+        [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTE_0_6 => pcs::handle_vote
         [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTE_0_4 => pcs::handle_vote

@@ -468,7 +468,7 @@ pub async fn assess_or_unresolved(
 
 // ─── outcome evidence ────────────────────────────────────────────────────────
 
-/// The `vtc/members/personhood/assert/0.2` payload member carrying it: an array
+/// The `vtc/members/personhood/assert` payload member carrying it: an array
 /// of [`OutcomeEvidence`], one per VWC the member wants counted.
 pub const OUTCOME_EVIDENCE: &str = "outcomeEvidence";
 
@@ -489,7 +489,7 @@ pub struct OutcomeEvidence {
     pub outcome: JsonValue,
 }
 
-/// Read `outcomeEvidence` from a `personhood/assert/0.2` payload as received —
+/// Read `outcomeEvidence` from a `personhood/assert` payload as received —
 /// never through a re-serialised typed copy, since each document's proof and
 /// task digest are taken over its members. Absent is none; anything the schema
 /// would refuse (an empty list, more than [`MAX_OUTCOME_EVIDENCE`], an entry

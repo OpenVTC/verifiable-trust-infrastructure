@@ -59,7 +59,7 @@
 //! public but `#[doc(hidden)]`. Re-check this module when bumping fjall:
 //! if upstream starts enforcing the write-buffer limit itself, it can go.
 
-use std::sync::mpsc;
+use std::sync::{PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,37 @@ pub const DEFAULT_REPORT_EVERY: Duration = Duration::from_secs(60 * 60);
 /// queues work for fjall's own flush workers, so the thread normally stops
 /// at once; this bounds shutdown if a disk stalls mid-call.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest a store waits, as it opens, for one this process closed before whose
+/// flusher outlasted [`STOP_TIMEOUT`].
+const LEFT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Flushers left to finish on their own. Until one has, its database, and so
+/// that directory's lock, is held by this process.
+static LEFT: std::sync::Mutex<Vec<JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// Wait, at most [`LEFT_TIMEOUT`], for the flushers this process left behind.
+/// Whether there were any: if so, a store found locked may be free now.
+pub(super) fn wait_for_left() -> bool {
+    let deadline = Instant::now() + LEFT_TIMEOUT;
+    let mut any = false;
+    loop {
+        let waiting = {
+            let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = !left.is_empty();
+            left.retain(|thread| !thread.is_finished());
+            if before && !any && !left.is_empty() {
+                warn!("the store was closed while its disk was slow; waiting for its last writes");
+            }
+            any |= before;
+            !left.is_empty()
+        };
+        if !waiting || Instant::now() >= deadline {
+            return any;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// A keyspace with more tables than this is compacted (see the module
 /// docs). A healthy leveled keyspace holds a handful.
@@ -448,9 +479,10 @@ impl Drop for Flusher {
         // Dropping the sender wakes the thread at once (Disconnected).
         // Waiting for it guarantees its clone of the database is gone before
         // we return, so a caller that drops the store and reopens the same
-        // directory never finds it still locked. The wait is bounded: if the
+        // directory does not find it still locked. The wait is bounded: if the
         // thread is stuck in a stalled disk call, shutdown goes on without it
-        // and the thread finishes (and releases the database) on its own.
+        // and the thread finishes (and releases the database) on its own. An
+        // open that comes before that waits for it ([`wait_for_left`]).
         drop(self.stop.take());
         let Some(thread) = self.thread.take() else {
             return;
@@ -468,6 +500,9 @@ impl Drop for Flusher {
                     timeout_secs = STOP_TIMEOUT.as_secs(),
                     "flusher: thread did not stop in time; leaving it to finish on its own"
                 );
+                LEFT.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(thread);
             }
         }
     }
@@ -893,5 +928,24 @@ mod tests {
         let db = Database::builder(dir.path()).open().unwrap();
         let ks = db.keyspace("a", KeyspaceCreateOptions::default).unwrap();
         assert_eq!(ks.get("k").unwrap().as_deref(), Some(&b"v"[..]));
+    }
+
+    /// A flusher that outlasts [`STOP_TIMEOUT`], as one whose disk stalls does, still holds the
+    /// database. A store this process opens there again waits for it.
+    #[test]
+    fn a_store_opens_again_after_its_flusher_was_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::builder(dir.path()).open().unwrap();
+            let late = STOP_TIMEOUT + Duration::from_secs(2);
+            let stalls = move || std::thread::sleep(late);
+            let _flusher = Flusher::spawn_with(db, FlushPolicy::default(), stalls).unwrap();
+        }
+        let held = Database::builder(dir.path()).open();
+        assert!(matches!(held, Err(fjall::Error::Locked)));
+        super::super::LocalStore::open(&crate::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap();
     }
 }

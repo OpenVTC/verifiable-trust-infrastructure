@@ -1,24 +1,15 @@
 # DCO configuration (github.com/cncf/dco2).
 #
-# Skip the sign-off requirement for commits that are BOTH authored by an
-# OpenVTC organisation member AND cryptographically signed.
+# Every commit in a pull request needs a `Signed-off-by` line (`git commit -s`),
+# whoever wrote it. The check itself skips merge commits and commits by bots.
 #
-# This exists for the Release PR. release-plz assigns versions and writes
-# changelogs in a commit it makes itself, and it has no option to add a
-# `Signed-off-by` trailer — the whole config schema was checked. DCO is the
-# only required status check on main, so without this every release would fail
-# it, and the workaround would be clicking override on the one PR that
-# publishes to crates.io.
+# The Release PR's commit is the one that cannot carry the line: release-plz
+# makes it and has no option for a trailer. While that commit is made with a
+# person's token, a maintainer opens the failed DCO check on the Release PR and
+# chooses "Set DCO to pass" (RELEASING.md). With the optional release GitHub
+# App it is a bot's commit, and nothing needs to be done.
 #
-# The release commit qualifies on both counts: it is authored by the
-# RELEASE_PLZ_TOKEN identity (an org member) and GitHub signs it, because
-# release-plz pushes through the API. With the optional release GitHub App
-# the commit is authored by its bot account instead, which dco2 skips as a
-# bot commit.
-#
-# WHAT THIS DOES NOT DO: contributors outside the organisation are unaffected
-# and still need `git commit -s`. The DCO attestation for members is instead
-# carried by their employment or contributor agreement — which is the case this
-# option exists for.
+# The check reads this file from the default branch only, for pull requests into
+# any branch.
 require:
-  members: false
+  members: true

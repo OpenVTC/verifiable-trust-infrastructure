@@ -59,11 +59,20 @@ that context (VTI-PEV-010) — and only on a request of a party with standing (V
 Each invitation is **recorded before anything is sent** (VTI-PEV-011), with the `event`
 notification it carries: its identifier, the revision the invitee should hold, whether it is
 withdrawn, and the revision the first hop last accepted. One sender settles them: every change
-that may move one (inviting, revoking, updating, publishing, cancelling) settles the event at
-once, and the calendar sweeper settles every event each minute. A new revision is issued on
+that may move one (inviting, revoking, updating, publishing, cancelling) begins settling the
+event at once, and the calendar sweeper settles every event each minute. The task is answered
+without waiting for that, and nothing else waits while an invitee is slow to answer, so its
+answer does not say that anyone was told yet. A new revision is issued on
 every change of the event's `sequence`; the notification is withdrawn when the event is
 cancelled or the invitation revoked (VTI-PEV-012). A revision the first hop did not accept stays
 unsent and is sent again on the next pass (R1.1); nothing is sent once the event has ended.
+A revision may be sent twice, when the VTA stops between sending it and recording that; the
+invitee's VTA keeps one record per notification and changes nothing for a revision it holds.
+
+Inviting a revoked invitee again makes a fresh notification. A withdrawal of the earlier one
+that is not sent yet is kept with the invitation, at most eight of them. Beyond that the
+invitee cannot be invited again (`conflict`, and nobody named in the request is invited) until
+one withdrawal is sent.
 
 The notification is `notifications/notify/0.1`, kind `event`, naming the host as the thing's
 holder, the invitee as the audience, `vta/events/invitee/show/0.1` as the task that opens it and
@@ -139,8 +148,11 @@ none.
 | `vta/findtime/create/0.1` | Holds a request in the host persona's context: 2 – 30 candidate times (each resolving, none repeated), at most 64 invitees (contacts of the host only, each once, never the host), and a voters setting — `visible`, `hostsOnly` or `hidden` — fixed when made. Each invitee is told by a `findTime` notification sent as the host, recorded before it is sent |
 | `vta/findtime/show/0.1`, `list/0.1` | The request with every invitee's answers under `visible` and `hostsOnly`, only the count of each answer under `hidden`; never who gave an answer, agent or invitee (VTI-PEV-055) |
 | `vta/findtime/close/0.1` | Takes no further answer and withdraws every invitee's notification; `chosenSlotId` makes a **draft** event of that time held by the host — a `meeting`, open registration, `hidden` roster — and invites nobody (VTI-PEV-056) |
-| `vta/findtime/delete/0.1` | Removes the request, withdrawing any notification still standing |
+| `vta/findtime/delete/0.1` | Removes the request at once, and withdraws any notification still standing. Only what that needs is kept — the host, the request's identifier, and each invitee with the notification's identifier and revision — until it is sent, for at most 7 days and at most 256 deleted requests per context, the oldest given up first and logged |
 
+- **Create, close and delete are answered before the invitees are told**, as an event's changes
+  are. An invitee whose notification had begun to be sent counts as perhaps told, so a deletion
+  or a close at that moment, or after a restart, still withdraws it.
 - **Invitees reach the host through collection**, as an event's do: `vta/findtime/invitee/show`
   and `invitee/answer` are accepted only from an invitee the request names, for that request —
   every other sender is answered `notFound` — charged to the budget for senders without standing,
@@ -172,7 +184,7 @@ none.
   choice is turned on, and stops for good once the principal answered, the request closed or the
   host no longer shows it. Withdrawing the choice leaves answers already given as they stand.
 - **Records** (`calendar` keyspace, cleared with the context): `ftreq:<ctx>\0<requestId>`
-  (host), `ftset:<ctx>\0<host>`, `ftrun:<ctx>\0<host>\0<requestId>` and
+  and `ftgone:<ctx>\0<requestId>` (host), `ftset:<ctx>\0<host>`, `ftrun:<ctx>\0<host>\0<requestId>` and
   `ftout:<ctx>\0<key>` (invitee).
 - **CLI**: `pnm findtime {create,show,list,close,delete,invited,read,answer,auto}`.
 

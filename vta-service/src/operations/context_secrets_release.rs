@@ -1464,7 +1464,7 @@ async fn scan_keys(
     let mut withdrawn_only = true;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut fingerprint: Vec<String> = Vec::new();
-    let mut leaving: Vec<String> = Vec::new();
+    let mut leaving: Vec<Leaving> = Vec::new();
     let mut orphaned: Vec<String> = Vec::new();
     if doc.head.as_ref().is_some_and(|h| deactivated(&h.log)) {
         fingerprint.push("deactivated".into());
@@ -1624,7 +1624,17 @@ async fn scan_keys(
                     Ok(Some(Removal::Orphaned)) => orphaned.push(record.key_id.clone()),
                     // Gone since it was read: the change has just ended, and the
                     // next request reads what it left.
-                    Ok(Some(Removal::Change) | None) => leaving.push(kid),
+                    Ok(Some(Removal::Change) | None) => leaving.push(Leaving {
+                        due: due_but_for_change(
+                            role_binding.as_ref(),
+                            record,
+                            scheduled,
+                            messaging_of_this_identity,
+                            holder.is_some(),
+                        ),
+                        messaging: messaging_of_this_identity,
+                        kid,
+                    }),
                     Err(_) => return Err(("marks-unreadable", record.key_id.clone())),
                 }
             }
@@ -1706,17 +1716,45 @@ async fn scan_keys(
     })
 }
 
-/// The first key of `leaving` the DID's current document still lists for a use
-/// (key agreement, or signing) that no released `active` key serves: what
-/// makes a bundle incomplete while the change removing the key is unfinished
-/// (2.0 Conformance item 8). Under `messaging_only` key agreement alone
-/// counts, since no other key is released.
+/// Whether `record`, which only an unfinished change withholds, would be
+/// released to this caller without that change, in the state the key has: an
+/// `active` key to everyone, a `staged` one, and a `messaging` predecessor in
+/// its hold, to the holder of record alone. Never an `attestation` or `update`
+/// key, nor a signing predecessor past its switch, which no release carries.
 #[cfg(feature = "webvh")]
-fn left_without_a_key(
+fn due_but_for_change(
+    binding: Option<&vta_key_roles::role_keys::RoleBinding>,
+    record: &vta_sdk::keys::KeyRecord,
+    scheduled: Option<vta_key_roles::rotate::ScheduledState>,
+    messaging: bool,
+    to_holder: bool,
+) -> bool {
+    use vta_key_roles::rotate::ScheduledState;
+    if binding.is_some_and(|b| b.role == "attestation" || b.role == "update")
+        || record.effective_purpose() == Some(vta_sdk::keys::KeyPurpose::DidUpdate)
+    {
+        return false;
+    }
+    match scheduled {
+        Some(ScheduledState::Retiring | ScheduledState::Retired) => messaging && to_holder,
+        Some(ScheduledState::Staged) => to_holder,
+        _ => true,
+    }
+}
+
+/// The first key of `leaving` the DID's current document still lists, where
+/// the bundle would be incomplete without it (2.0 Conformance item 8): the
+/// caller would be released the key but for the unfinished change that removes
+/// it, whatever other keys serve the same use; or no released `active` key
+/// serves a use of it (key agreement, or signing). Under `messaging_only` only
+/// a `messaging` key whose one relationship is `keyAgreement` is due, and key
+/// agreement alone counts as a use, since no other key is released.
+#[cfg(feature = "webvh")]
+fn left_out_by_change(
     did: &str,
     doc: &DidDocument,
     candidates: &[Candidate],
-    leaving: &[String],
+    leaving: &[Leaving],
     messaging_only: bool,
 ) -> Option<String> {
     let (document, log_did) = (doc.document.as_ref()?, doc.log_did.as_deref()?);
@@ -1727,6 +1765,15 @@ fn left_without_a_key(
             .filter(|agreement| *agreement || !messaging_only)
             .collect()
     };
+    let due = |k: &Leaving| {
+        let listed = relationships_of(did, log_did, document, &k.kid);
+        k.due
+            && if messaging_only {
+                k.messaging && listed == ["keyAgreement"]
+            } else {
+                !listed.is_empty()
+            }
+    };
     let served: Vec<bool> = candidates
         .iter()
         .filter(|c| c.state == ReleaseState::Active && c.published.is_some())
@@ -1734,8 +1781,19 @@ fn left_without_a_key(
         .collect();
     leaving
         .iter()
-        .find(|kid| uses(kid).iter().any(|u| !served.contains(u)))
-        .cloned()
+        .find(|k| due(k) || uses(&k.kid).iter().any(|u| !served.contains(u)))
+        .map(|k| k.kid.clone())
+}
+
+/// A key withheld only because an unfinished change, not a revocation, removes
+/// it.
+#[cfg(feature = "webvh")]
+struct Leaving {
+    kid: String,
+    /// See [`due_but_for_change`].
+    due: bool,
+    /// Whether the key-role record gives it `messaging` for this identity.
+    messaging: bool,
 }
 
 /// What [`scan_keys`] reads of a DID's keys.
@@ -1748,9 +1806,7 @@ struct KeyScan {
     /// Whether key material is held for the DID and every such key is
     /// withdrawn.
     withdrawn_only: bool,
-    /// The keys withheld only because an unfinished change, not a revocation,
-    /// removes them.
-    leaving: Vec<String>,
+    leaving: Vec<Leaving>,
     /// The records of keys withheld because of a mark no plan owns any more.
     orphaned: Vec<String>,
 }
@@ -2052,7 +2108,7 @@ async fn read_did_keys(
     // the change removes. An answer without them would read as "destroy them"
     // to a holder that serves the DID now, so it is refused until the change
     // ends (2.0 Conformance item 8).
-    if let Some(kid) = left_without_a_key(
+    if let Some(kid) = left_out_by_change(
         &did,
         &doc,
         &candidates,

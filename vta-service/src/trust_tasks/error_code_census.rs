@@ -434,14 +434,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         // when step 6 lands. (`recoveryCommitmentRequired` is rotate's too,
         // baselined above for create.)
         s::vta::dids::keys::rotate::v1_2::error_codes::RECOVERY_PROOF_INVALID,
-        // `vta/dids/_shared/0.6` §22 (upgrade/1.5, posture/set/1.1, keys/retire/1.5,
-        // keys/revoke/1.5): the VTA serves these versions for the held-key
-        // guard's codes (`holder_guard`), which are witnessed, `notOwner`
-        // included. `capabilityStranded` (a change leaving a published
-        // capability no key) needs the lifecycle's capability check, design
-        // note `did-key-change-lifecycle.md` phase A, not built yet.
-        // Witnessed when it is.
-        s::vta::dids::upgrade::v1_5::error_codes::CAPABILITY_STRANDED,
         // BASELINE-END
     ]
 }
@@ -460,7 +452,8 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 ///
 /// 353: `notOwner` is emitted and witnessed (`dids::holder_record`).
 /// 352: `retire-orphan:notOrphaned` is witnessed (a slot another party owns).
-const UNWITNESSED_CEILING: usize = 352;
+/// 351: `capabilityStranded` is witnessed (a raise whose layout ends a service).
+const UNWITNESSED_CEILING: usize = 351;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

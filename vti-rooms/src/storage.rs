@@ -853,7 +853,8 @@ pub struct SharedVersionRepair {
 ///
 /// A mirror is left alone: its versions are the primary's to assign. The primary repairs
 /// its own copy, and the mirror's next pull brings the records at their new versions. The
-/// records of a room its owner archived stay until it is unarchived.
+/// records of a room its owner archived stay until it is unarchived, when the host runs
+/// [`repair_shared_versions_in`] on it.
 ///
 /// Holds each room's record lock while it works on that room. Safe to stop and run again.
 pub async fn repair_shared_versions(
@@ -875,6 +876,23 @@ pub async fn repair_shared_versions(
         }
     }
     Ok(out)
+}
+
+/// [`repair_shared_versions`] for one room, once its owner has unarchived it. A room this
+/// host does not hold is left alone.
+pub async fn repair_shared_versions_in(
+    rooms: &KeyspaceHandle,
+    records: &KeyspaceHandle,
+    files: &crate::blobs::BlobHost,
+    room_id: &str,
+) -> SharedVersionRepair {
+    let mut out = SharedVersionRepair::default();
+    let _lock = files.records_lock(room_id).await;
+    match repair_room(rooms, records, room_id, &mut out).await {
+        Ok(()) | Err(AppError::NotFound(_)) => {}
+        Err(e) => out.failed.push(format!("{room_id}: {e}")),
+    }
+    out
 }
 
 /// [`repair_shared_versions`] for one room, whose record lock the caller holds.

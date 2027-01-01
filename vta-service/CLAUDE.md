@@ -1192,8 +1192,9 @@ When adding a flow, add it here and a line to the root index.
   `vta-cli-common::render` prints the fix for both. The SDK sends §22's
   versions and falls back to the earlier one, carrying an acknowledgement as
   the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` is
-  emitted while another party owns the DID's key changes; `capabilityStranded`,
-  also declared, is not emitted yet (baselined in `error_code_census`). The
+  emitted while another party owns the DID's key changes; `capabilityStranded`
+  by `upgrade` for a `layout` that leaves a service without a key (the code at
+  1.5, a conflict that starts with it before). The
   webvh guard runs only for a
   caller with standing over the DID, so a refusal never tells a stranger
   what holds it. The offline revoke/apply command the refusals name does not
@@ -2231,7 +2232,10 @@ When adding a flow, add it here and a line to the root index.
 - **Invariants to preserve**: the voters setting is fixed when made; invitees are contacts of
   the host only (VTI-PEV-051, as VTI-PEV-010), ≤ 64, never the host; each `findTime` notice is
   recorded before it is sent and `findtime::settle` is the only sender (each change, and the
-  calendar sweeper each minute), signed and sent as the host; closing withdraws every notice and
+  calendar sweeper each minute), signed and sent as the host; the task is answered first and
+  **no lock is held while sending** — `begun_revision` is written before a sending begins, so a
+  notice perhaps told of is withdrawn; a deleted request leaves only its owed withdrawals
+  (`Removed`); closing withdraws every notice and
   takes no further answer; a chosen time makes a **draft** through `hosted_events::draft_from`
   and invites nobody (VTI-PEV-056). An invitee operation is answered only for an invitee the
   request names (everything else `notFound`), charged to the without-standing budget. The host
@@ -2243,7 +2247,7 @@ When adding a flow, add it here and a line to the root index.
   `poll_answering::answers_for`, and stops for good on the principal's answer, a close or
   `notFound` (`Run`). `invited/answer` keeps the signed document under the request key before
   sending. Audit by reference only. Records live in the `calendar` keyspace (`ftreq:` /
-  `ftset:` / `ftrun:` / `ftout:`), purged with the context.
+  `ftgone:` / `ftset:` / `ftrun:` / `ftout:`), purged with the context.
 - **Code**: `vta-service/src/operations/findtime.rs`,
   `vta-service/src/trust_tasks/findtime{,_tests}.rs`, `collection.rs` (`answer_invitee`),
   `vta-cli-common/src/commands/findtime.rs`, `vta-sdk/src/client/findtime.rs`.
@@ -2324,7 +2328,14 @@ When adding a flow, add it here and a line to the root index.
   `disclosures/summary/0.2` (per-grant `notice`; 0.1 is 0.2 with it
   stripped, `summary_0_1`). Per #1505 the Management Client is a list of keys
   (`hcp::enrolled`): any listed key governs, fetches and answers the HCP
-  consent; the request goes to the primary (`hcp::management_client`). The push engine's `attempt_settled` reaches
+  consent; the request goes to the primary (`hcp::management_client`). A listed
+  key its holder rotates (`acl/swap-key`, `rotate_claim_onto`; VTI-CLT-025) is
+  **followed, never dropped**: `after_rotation` at the swap, and
+  `operations::hcp::ListWrite::candidates` before every write of the list, since
+  the ACL and the list share no transaction. Read the candidates for a write
+  only through it, and hold the `ListWrite` until the list is written. Only a
+  `moved-to` row marked `rotation` counts (`acl_move::rotated_to`), so a new way
+  to move an entry must say whether it is one. The push engine's `attempt_settled` reaches
   `hcp::notice_settled`. `get`'s `reachable` reads `state.tsp_reach`.
 - **Invariants to preserve**: the agent client holds **no ACL entry** and is
   admitted only through `hcp::is_context_client_task` (grants/request,
@@ -2469,7 +2480,7 @@ When adding a flow, add it here and a line to the root index.
   #1506: logged on failure, never ending the sweep), holding every pending removal while `[hcp] management_client` names
   the Management Client and giving each a fresh removal delay once it no
   longer does (#1511). Each removal event (`set`, the sweep, `enrolled`'s
-  `drop_stale_with_events`) is told to the person's keys and the target by
+  `drop_stale_with_events`, a rotation that carries one) is told to the person's keys and the target by
   `operations::hcp::notify_removal_events` (`hcp/management-client/removal-notice`,
   pushed until answered, best effort: logged and audited
   `management_client.notice`, never undoing the change; the push sweep

@@ -2045,6 +2045,21 @@ async fn boot(
         });
     }
 
+    // The messaging key a refresh replaced: gone once the document stops listing it.
+    {
+        let state = state.clone();
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(crate::setup::retiring::RECHECK_EVERY) => {}
+                }
+                crate::setup::retiring::recheck(&state).await;
+            }
+        });
+    }
+
     // OpenID4VP wallet sessions: close each at `expiresAt` if no wallet
     // answered — dropping its response key, which the specification requires
     // of a closed session — and drop records nothing reads any more. Every
@@ -2926,25 +2941,33 @@ async fn init_auth(
             }
         };
 
-    // A did:webs VTC whose VTA rotated its key (`pnm webs rotate`) holds a key
-    // its document no longer lists, and a verifier refuses what that key signs
-    // (VTI-KEY-042): refuse to boot, naming `vtc keys request` / `refresh`. An
-    // unreachable host proves nothing, so it only warns.
-    if vtc_did.starts_with("did:webs:")
-        && let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored)
-    {
-        match did_resolver.resolve(&vtc_did).await {
-            Ok(resolved) => {
-                if let Ok(document) = serde_json::to_value(&resolved.doc)
-                    && let Some(why) = crate::setup::refresh::stale_signing_key(&bundle, &document)
-                {
+    // A VTC whose VTA replaced its key holds one its document no longer lists, and
+    // others refuse what it signs (VTI-KEY-042). A did:webs refuses to start on
+    // that, naming `vtc keys request` / `refresh`. A did:webvh at level 2 starts
+    // and says so: what does not need the key, such as sign-in with a passkey,
+    // works. A document that cannot be read proves nothing, so that is logged.
+    let mut retiring_messaging = Vec::new();
+    if let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored) {
+        use crate::setup::refresh;
+        match crate::setup::own_document::read(config, &did_resolver, &vtc_did).await {
+            Ok(document) => {
+                if let Some(why) = refresh::stale_signing_key(&bundle, &document) {
                     return Err(AppError::Config(why));
                 }
+                for finding in refresh::stale_bundle_findings(&bundle, &document) {
+                    error!("{}", finding.message);
+                }
+                let community = at_rest.keyspace(keyspaces::COMMUNITY)?;
+                match crate::setup::retiring::usable(&community, &vtc_did, &document).await {
+                    Ok(keys) => retiring_messaging = keys,
+                    Err(e) => error!(error = %e, "the replaced messaging key cannot be read"),
+                }
             }
-            Err(e) => warn!(
+            Err(e) => error!(
                 %vtc_did,
                 error = %e,
-                "could not resolve the VTC's did:webs to check its keys are current"
+                "could not check that this VTC's document still lists its keys, nor use a \
+                 messaging key that a refresh replaced"
             ),
         }
     }
@@ -2994,6 +3017,10 @@ async fn init_auth(
              `messaging` key"
         ),
         (_, Err(e)) => warn!("failed to create VTC key-agreement secret: {e}"),
+    }
+    // The one before it, to decrypt with alone: nothing names it as the VTC's.
+    for secret in retiring_messaging {
+        secrets_resolver.insert(secret).await;
     }
 
     // 3. JWT signing key from config (random key, not derived from VTC keys)

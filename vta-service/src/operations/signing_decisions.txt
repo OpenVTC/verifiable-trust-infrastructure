@@ -870,6 +870,7 @@ vta/pcs/vote/0.2
 vta/pcs/vote/0.3
 vta/pcs/vote/0.4
 vta/pcs/vote/0.6 = a member's client asks its own VTA, which checks the caller's access to the context; the ballot box takes the VTA's attestation, never this document
+vta/pcs/vote/0.7 = a member's client asks its own VTA, which checks the caller's access to the context; the ballot box takes the VTA's attestation, never this document
 vta/pcs/vote-encrypted/0.3
 vta/pcs/vote-encrypted/0.4
 vta/pcs/vote-encrypted/0.5
@@ -889,6 +890,7 @@ vta/pcs/voter/register/0.2
 vta/pcs/voter/register/0.3
 vta/pcs/voter/register/0.5
 vta/pcs/voter/register/0.6 = a member's client asks its own VTA, which checks the caller's access to the context; smallGroupConfirmed is that client's word that it told the member, taken for no more than that whoever signs, and reaches no third party
+vta/pcs/voter/register/0.7 = a member's client asks its own VTA, which checks the caller's access to the context; smallGroupConfirmed is that client's word that it told the member, taken for no more than that whoever signs, and reaches no third party
 vta/restore/status/0.1
 vta/services/disable/1.1
 vta/services/drain/cancel/1.0
@@ -1221,6 +1223,7 @@ vtc/members/list/0.2
 vtc/members/make-membership/0.1
 vtc/members/personhood/assert/0.1
 vtc/members/personhood/assert/0.2
+vtc/members/personhood/assert/0.3 = it decides nothing by itself: the presentation and each relationship proof inside carry their own signature, made for one challenge of the community
 vtc/members/personhood/challenge/0.1
 vtc/members/personhood/revoke/0.1
 vtc/members/purge/0.1

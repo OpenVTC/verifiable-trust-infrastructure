@@ -370,15 +370,16 @@ pub(crate) async fn apply_due_removals(
     state: &crate::server::AppState,
     now: std::time::SystemTime,
 ) {
+    let list = ListWrite::begin().await;
     let configured = state.config.read().await.hcp.management_client.clone();
-    let candidates = match crate::trust_tasks::hcp::management_candidates(state).await {
+    let candidates = match list.candidates(state).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "hcp management-client removals not checked; retrying next pass");
             return;
         }
     };
-    match vta_hcp::management_client::apply_due_with_events(
+    let due = vta_hcp::management_client::apply_due_with_events(
         &state.hcp.stores,
         &state.audit_sink,
         configured.as_deref(),
@@ -386,8 +387,9 @@ pub(crate) async fn apply_due_removals(
         &state.hcp.policy,
         now,
     )
-    .await
-    {
+    .await;
+    drop(list);
+    match due {
         Ok((o, _)) if o == vta_hcp::management_client::DueOutcome::default() => {}
         Ok((o, events)) => {
             tracing::info!(
@@ -776,6 +778,104 @@ pub(crate) async fn management_candidates_in(
     candidates.sort();
     candidates.dedup();
     Ok(candidates)
+}
+
+/// Held from reading the candidates in the ACL to writing the Management
+/// Client list they decide. A rotation moves the ACL entry and then the list
+/// ([`ListWrite::candidates`]): between the two, another writer that had read
+/// the candidates before the move would take the new key for one that is no
+/// longer an administrator, and drop it.
+pub(crate) struct ListWrite {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl ListWrite {
+    pub(crate) async fn begin() -> Self {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        Self {
+            _held: LOCK.lock().await,
+        }
+    }
+
+    /// The candidates for the person's Management Client, once the stored list
+    /// follows every listed key whose holder has rotated it (VTI-CLT-025;
+    /// `vta_hcp::management_client::follow_rotation`). Every path that writes
+    /// the list reads them here, so a rotated key is followed and not dropped,
+    /// also where the process ended between the ACL's move and the list's. An
+    /// error is returned, and the caller then drops nothing.
+    pub(crate) async fn candidates(
+        &self,
+        state: &crate::server::AppState,
+    ) -> Result<Vec<Vid>, HcpError> {
+        let configured = state.config.read().await.hcp.management_client.clone();
+        // Each round that goes on has followed a rotation, and an entry
+        // rotates twice in ten minutes at most.
+        for _ in 0..=2 * vta_hcp::management_client::MAX_KEYS {
+            let candidates = crate::trust_tasks::hcp::management_candidates(state).await?;
+            if configured.is_some() || !follow_one_rotation(state, &candidates).await? {
+                return Ok(candidates);
+            }
+        }
+        Err(HcpError::Internal(
+            "the HCP Management Client's keys kept rotating".into(),
+        ))
+    }
+}
+
+/// Follow the rotation of the first listed key that is not in `candidates` and
+/// has one the list can follow; whether there was one.
+async fn follow_one_rotation(
+    state: &crate::server::AppState,
+    candidates: &[Vid],
+) -> Result<bool, HcpError> {
+    let Some(stored) = state.hcp.stores.management_client_for_update().await? else {
+        return Ok(false);
+    };
+    for key in &stored.record.keys {
+        if candidates.contains(&key.did) {
+            continue;
+        }
+        let Some(to) = crate::trust_tasks::hcp::rotated_to(state, &key.did).await? else {
+            continue;
+        };
+        // Read after the move, so that they have the new DID.
+        let now = crate::trust_tasks::hcp::management_candidates(state).await?;
+        let followed = vta_hcp::management_client::follow_rotation(
+            &state.hcp.stores,
+            &state.audit_sink,
+            None,
+            &now,
+            &key.did,
+            &to,
+            crate::clock::now(),
+        )
+        .await?;
+        if let Some(events) = followed {
+            notify_removal_events(state, &events).await;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// After `acl/swap-key` moved `from`'s entry to `to`: the Management Client
+/// list follows. Best effort, since the entry has moved: what fails here is
+/// done by the next writer of the list, the sweep's pass at the latest
+/// ([`ListWrite::candidates`]). `[hcp] management_client` is the operator's to
+/// change (VTI-HCP-023), so one that names `from` is only reported.
+pub(crate) async fn after_rotation(state: &crate::server::AppState, from: &str, to: &str) {
+    let configured = state.config.read().await.hcp.management_client.clone();
+    if configured.as_deref() == Some(from) {
+        tracing::warn!(
+            from,
+            to,
+            "[hcp] management_client names a key that has rotated: HCP requests reach nobody \
+             until the configuration names its new DID"
+        );
+    }
+    if let Err(e) = ListWrite::begin().await.candidates(state).await {
+        tracing::warn!(error = %e, "the hcp management-client list has not followed a key swap; retrying next pass");
+    }
 }
 
 /// Whether `did` is a key on the Management Client list in effect (`config`,

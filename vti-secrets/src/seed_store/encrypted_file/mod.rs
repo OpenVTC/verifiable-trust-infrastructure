@@ -493,7 +493,7 @@ fn warn_if_not_owner_only(_: &Path, _: &File) {}
 /// [`vti_common::secure_file::write_secret_file`]) renamed over it, then the
 /// directory fsynced. A crash leaves the old file or the new one, never a torn
 /// one.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => PathBuf::from("."),
