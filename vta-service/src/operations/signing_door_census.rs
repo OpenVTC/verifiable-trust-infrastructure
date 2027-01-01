@@ -793,9 +793,10 @@ fn is_test_only(predicate: &str) -> bool {
 }
 
 /// A file's production code, with comments, literals and test items blanked.
-fn production_code(path: &Path) -> Option<String> {
+fn production_code(crate_dir: &Path, path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
-    let shown = path.to_string_lossy();
+    // Judged below the crate: the checkout itself may lie under a `tests` directory.
+    let shown = format!("/{}", rel(crate_dir, path));
     if name.ends_with("_tests.rs")
         || name == "tests.rs"
         || name == "signing_door_census.rs"
@@ -869,7 +870,7 @@ fn signing_sites(crate_dir: &Path) -> BTreeSet<(String, String)> {
     let files = production_files(&crate_dir.join("src"));
     let mut sites = BTreeSet::new();
     for path in files {
-        let Some(code) = production_code(&path) else {
+        let Some(code) = production_code(crate_dir, &path) else {
             continue;
         };
         let spans = fn_spans(&code);
@@ -917,7 +918,7 @@ fn signer_impls(crate_dir: &Path) -> BTreeSet<String> {
     let files = production_files(&crate_dir.join("src"));
     let mut types = BTreeSet::new();
     for path in files {
-        let Some(code) = production_code(&path) else {
+        let Some(code) = production_code(crate_dir, &path) else {
             continue;
         };
         for line in code.lines() {
@@ -944,7 +945,7 @@ fn signer_impls(crate_dir: &Path) -> BTreeSet<String> {
 
 /// The body of `function` in `file`, production code only.
 fn body_of(crate_dir: &Path, file: &str, function: &str) -> String {
-    let code = production_code(&crate_dir.join(file)).expect("door file");
+    let code = production_code(crate_dir, &crate_dir.join(file)).expect("door file");
     let spans = fn_spans(&code);
     let (_, start, end) = spans
         .iter()
@@ -1075,7 +1076,8 @@ fn every_door_names_a_method_of_the_signer_it_checked() {
 /// purpose it is signed for, and the wallet sign-in gate before the signer.
 #[test]
 fn the_vault_handler_reads_the_registry_before_signing() {
-    let src = production_code(&manifest_dir().join("src/trust_tasks/vault.rs")).unwrap();
+    let dir = manifest_dir();
+    let src = production_code(&dir, &dir.join("src/trust_tasks/vault.rs")).unwrap();
     let gate = src
         .find("signing_classification::vault_gate")
         .expect("vault_gate");
@@ -1210,6 +1212,19 @@ fn a_test_only_module_file_a_path_names_is_read() {
 }
 
 /// A pattern outside any function is listed, not skipped.
+#[test]
+fn a_checkout_under_a_tests_directory_is_still_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let crate_dir = temp.path().join("tests").join("test_support").join("crate");
+    let src = crate_dir.join("src");
+    std::fs::create_dir_all(src.join("tests")).unwrap();
+    for file in ["lib.rs", "tests/helper.rs"] {
+        std::fs::write(src.join(file), "fn f() {}").unwrap();
+    }
+    assert!(production_code(&crate_dir, &src.join("lib.rs")).is_some());
+    assert!(production_code(&crate_dir, &src.join("tests/helper.rs")).is_none());
+}
+
 #[test]
 fn a_pattern_outside_a_function_is_listed() {
     let dir = std::env::temp_dir().join(format!("door-census-{}", std::process::id()));

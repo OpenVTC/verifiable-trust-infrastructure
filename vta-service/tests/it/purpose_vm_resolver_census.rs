@@ -64,7 +64,7 @@ const TRAIT: &str = "PurposeVmResolver";
 
 const SKIP_DIRS: &[&str] = &["target", "node_modules", "tests", "benches", "examples"];
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+fn walk(workspace: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -75,11 +75,16 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
-            walk(&path, out);
+            walk(workspace, &path, out);
         } else if name.ends_with(".rs")
             && !name.ends_with("_tests.rs")
             && name != "tests.rs"
-            && path.components().any(|c| c.as_os_str() == "src")
+            // Judged below the workspace: the checkout may lie under a `src` directory.
+            && path
+                .strip_prefix(workspace)
+                .expect("a file of the workspace")
+                .components()
+                .any(|c| c.as_os_str() == "src")
         {
             out.push(path);
         }
@@ -281,12 +286,25 @@ fn defines(body: &str, name: &str) -> bool {
 }
 
 #[test]
+fn a_checkout_under_a_src_directory_reads_only_the_crates_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("src").join("checkout");
+    std::fs::create_dir_all(workspace.join("crate/src")).unwrap();
+    for file in ["crate/src/lib.rs", "crate/build.rs"] {
+        std::fs::write(workspace.join(file), "").unwrap();
+    }
+    let mut files = Vec::new();
+    walk(&workspace, &workspace, &mut files);
+    assert_eq!(files, [workspace.join("crate/src/lib.rs")]);
+}
+
+#[test]
 fn every_purpose_vm_resolver_refreshes_or_is_listed() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root");
     let mut files = Vec::new();
-    walk(workspace, &mut files);
+    walk(workspace, workspace, &mut files);
 
     let mut found: Vec<(String, String)> = Vec::new();
     let mut missing = Vec::new();
