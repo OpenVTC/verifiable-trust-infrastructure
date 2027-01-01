@@ -2708,8 +2708,10 @@ mod evidence_tests {
         }
 
         /// Stands in for the lookup of a `did:webvh`: it tells its log which DID
-        /// it reads, at every level, and finds the DID deactivated.
+        /// it reads, at every level, from itself and from a task and a thread it
+        /// starts, and finds the DID deactivated.
         struct Deactivated {
+            /// Set while it looks; it goes on once the test has cleared it.
             looking: std::sync::Arc<std::sync::atomic::AtomicBool>,
             lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         }
@@ -2732,12 +2734,19 @@ mod evidence_tests {
                     tracing::trace!("reading {did}");
                     tracing::debug!("reading {did}");
                     tracing::info!("reading {did}");
-                    for _ in 0..5 {
-                        tokio::task::yield_now().await;
+                    let named = did.to_string();
+                    tokio::spawn(async move { tracing::warn!("a task reads {named}") })
+                        .await
+                        .unwrap();
+                    let named = did.to_string();
+                    tokio::task::spawn_blocking(move || tracing::warn!("a thread reads {named}"))
+                        .await
+                        .unwrap();
+                    while self.looking.load(SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                     }
                     tracing::warn!("{did} is deactivated");
                     tracing::error!("{did} is deactivated");
-                    self.looking.store(false, SeqCst);
                     Some(Err(
                         affinidi_did_resolver_cache_sdk::ResolverError::ResolutionFailed(format!(
                             "{did} is deactivated"
@@ -2749,16 +2758,22 @@ mod evidence_tests {
 
         /// No line of the log, at any level, names the relationship DID or its
         /// host: whether it cannot be found, is deactivated, lists a key of a
-        /// type this build does not know, or did not sign the entry. A proof by
-        /// another DID is refused without reading that DID's document. What
-        /// others log meanwhile is not lost.
+        /// type this build does not know, or did not sign the entry, which makes
+        /// the verifier read the document a second time, in a task of its own.
+        /// The log is the whole process's, so a task or a thread started below
+        /// counts too. A proof by another DID is refused without reading that
+        /// DID's document. What others log meanwhile is not lost.
+        ///
+        /// The hosts are this test's own: a second reading is not made within
+        /// seconds of another one of the same DID, by whichever test.
         #[tokio::test]
         async fn the_log_never_names_a_relationship_did() {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+            let log = crate::test_support::ProcessLog::start();
             let mut fix = fixture().await;
-            let unread = "did:web:relationship.invalid";
-            let odd = "did:web:relationship.example";
-            let gone = "did:webvh:QmScid:relationship.test";
+            let unread = "did:web:unlogged.invalid";
+            let odd = "did:web:unlogged.example";
+            let gone = "did:webvh:QmScid:unlogged.test";
             let key = |did: &str| {
                 Secret::generate_ed25519(Some(&format!("{did}#key-0")), Some(&[0x44; 32]))
             };
@@ -2806,18 +2821,30 @@ mod evidence_tests {
             for (did, host) in [
                 ("did:web:control.invalid", "control.invalid"),
                 ("did:webvh:QmScid:control.test", "control.test"),
-                (odd, "relationship.example"),
+                (odd, "unlogged.example"),
             ] {
-                let logged = crate::test_support::CapturedWarnings::start_at(tracing::Level::TRACE);
-                let _ = vti_common::auth::PurposeVmResolver::published_key_types(
-                    &vm,
-                    did,
-                    vti_common::auth::ProofPurpose::Authentication,
-                )
-                .await;
-                assert!(logged.text().contains(host), "{did}: {}", logged.text());
+                log.clear();
+                tokio::select! {
+                    _ = vti_common::auth::PurposeVmResolver::published_key_types(
+                        &vm,
+                        did,
+                        vti_common::auth::ProofPurpose::Authentication,
+                    ) => {}
+                    () = async {
+                        loop {
+                            looking.store(false, SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    } => {}
+                }
+                assert!(log.text().contains(host), "{did}: {}", log.text());
+                if did.contains("webvh") {
+                    assert!(log.text().contains("a task reads"));
+                    assert!(log.text().contains("a thread reads"));
+                }
             }
 
+            let mut named: Vec<String> = Vec::new();
             for (case, did, signer, counts) in [
                 ("not found", unread, unread, false),
                 ("deactivated", gone, gone, false),
@@ -2839,7 +2866,7 @@ mod evidence_tests {
                 let evidence = std::slice::from_ref(&w.evidence);
                 let before = lookups.load(SeqCst);
                 let done = AtomicBool::new(false);
-                let logged = crate::test_support::CapturedWarnings::start_at(tracing::Level::TRACE);
+                log.clear();
                 let (answer, beside) = tokio::join!(
                     async {
                         let entries = [e];
@@ -2853,22 +2880,28 @@ mod evidence_tests {
                             if looking.load(SeqCst) {
                                 tracing::info!("logged beside a lookup");
                                 beside += 1;
+                                looking.store(false, SeqCst);
                             }
                             tokio::task::yield_now().await;
                         }
                         beside
                     }
                 );
-                let text = logged.text();
+                let text = log.text();
                 assert_eq!(answer.is_ok(), counts, "{case}: {answer:?}");
                 assert!(text.contains(&fix.member.did), "{case}: {text}");
-                assert!(!text.contains("relationship."), "{case}: {text}");
+                named.extend(
+                    text.lines()
+                        .filter(|line| line.contains("unlogged."))
+                        .map(|line| format!("{case}: {line}")),
+                );
                 assert_eq!(text.matches("logged beside a lookup").count(), beside);
                 assert_eq!(beside > 0, case == "deactivated", "{case}");
                 if case == "by another DID" {
                     assert_eq!(lookups.load(SeqCst), before);
                 }
             }
+            assert!(named.is_empty(), "{named:#?}");
         }
 
         /// The checks of a witness credential hold for one about a relationship

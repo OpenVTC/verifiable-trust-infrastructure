@@ -8,17 +8,20 @@
 //!
 //! **Nothing here is kept.** An entry joins a member to a relationship DID, so
 //! it lives as long as the assertion that carried it: it is not stored, not
-//! audited and not logged ([`RelationshipProof::verify`] says what an operator's
-//! debug logging can still show: the DID's host). The types have no `Debug`, and
-//! no message here names a DID, a digest or a challenge.
+//! audited and not logged ([`RelationshipProof::verify`] says where that ends).
+//! The types have no `Debug`, and no message here names a DID, a digest or a
+//! challenge.
 //!
 //! The community keeps no record of the relationship DIDs that counted, so one
 //! may count for more than one member; the shipped personhood policy says so,
 //! as the specification requires ([`NO_RECORD_STATEMENT`]).
 
+use std::sync::LazyLock;
+
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
-use tracing::instrument::WithSubscriber;
+use tokio::runtime::Runtime;
+use tokio::task::JoinSet;
 use tracing::subscriber::NoSubscriber;
 use vti_common::auth::{ProofPurpose, PurposeVmResolver, TrustTaskVmResolver};
 use vti_common::error::AppError;
@@ -144,6 +147,25 @@ pub fn entry_for<'p>(
         .find(|p| digests_match(&p.members.vwc_digest_multibase, &digest))
 }
 
+/// Where relationship proofs are checked: a runtime no thread of which logs. A
+/// subscriber set for the future alone would not reach the tasks that the
+/// resolver and the libraries below it start. `None` when it could not be
+/// started; then no proof verifies.
+static QUIET: LazyLock<Option<Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("relationship-proof")
+        .enable_all()
+        // For the threads that run blocking work as well.
+        .on_thread_start(|| {
+            // Never undone: it lasts as long as the thread.
+            std::mem::forget(tracing::subscriber::set_default(NoSubscriber::default()));
+        })
+        .build()
+        .inspect_err(|e| tracing::error!("relationship proofs cannot be checked: {e}"))
+        .ok()
+});
+
 impl RelationshipProof {
     /// The relationship DID, where the entry was made for `assertion` and for a
     /// credential about `subject`. Reads the entry only: its proof is still to
@@ -167,14 +189,27 @@ impl RelationshipProof {
     ///
     /// Nothing below this logs: a resolver names the DID it could not read, and
     /// a line that names it beside the caller's own about the member would keep
-    /// the link. What is lost is the reason why a proof did not verify. This
-    /// holds for this future alone, whenever it is polled; other tasks log on.
-    /// It does not hold for a task that a library below starts: an HTTP client's
-    /// connection task may name the host at debug level.
+    /// the link. What is lost is the reason why a proof did not verify. It runs
+    /// on threads of its own (`QUIET`), so this holds for the tasks started
+    /// below it too: the second reading of a document after a proof failed, the
+    /// download of a `did:webvh` log, a name lookup, a new connection. Every
+    /// other thread logs on.
+    ///
+    /// It does not hold for what another caller's lookup of the same DID
+    /// started: a lookup already running, or a connection still open to the
+    /// host, logs as that caller does.
     pub async fn verify(&self, resolver: &TrustTaskVmResolver) -> bool {
-        self.signed_by_its_did(resolver)
-            .with_subscriber(NoSubscriber::default())
-            .await
+        let Some(quiet) = QUIET.as_ref() else {
+            return false;
+        };
+        let (proof, resolver) = (self.clone(), resolver.clone());
+        // A set of one: it stops when the caller does.
+        let mut check = JoinSet::new();
+        check.spawn_on(
+            async move { proof.signed_by_its_did(&resolver).await },
+            quiet.handle(),
+        );
+        matches!(check.join_next().await, Some(Ok(true)))
     }
 
     async fn signed_by_its_did(&self, resolver: &TrustTaskVmResolver) -> bool {

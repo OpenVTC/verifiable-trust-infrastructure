@@ -3152,6 +3152,63 @@ pub fn dtg_json(dtg: &dtg_credentials::DTGCredential) -> serde_json::Value {
     serde_json::to_value(dtg.credential()).expect("catalog credential serialises")
 }
 
+/// What every thread of this process logs, at every level, while it is held:
+/// [`CapturedWarnings`] hears one thread. Only one test may hold it, and a test
+/// beside it is heard too, so look for a name only this one uses.
+#[cfg(test)]
+pub(crate) struct ProcessLog(());
+
+#[cfg(test)]
+static PROCESS_LOG: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+impl ProcessLog {
+    pub(crate) fn start() -> Self {
+        struct Sink;
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Some(kept) = PROCESS_LOG.lock().unwrap().as_mut() {
+                    kept.extend_from_slice(bytes);
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(|| Sink)
+                .finish(),
+        )
+        .expect("one test at a time listens to the whole process");
+        let log = Self(());
+        log.clear();
+        log
+    }
+
+    pub(crate) fn clear(&self) {
+        *PROCESS_LOG.lock().unwrap() = Some(Vec::new());
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let kept = PROCESS_LOG.lock().unwrap();
+        String::from_utf8_lossy(kept.as_deref().unwrap_or_default()).into_owned()
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProcessLog {
+    fn drop(&mut self) {
+        // A test that failed while it held the lock has said so already.
+        if let Ok(mut kept) = PROCESS_LOG.lock() {
+            *kept = None;
+        }
+    }
+}
+
 /// The warnings logged on this thread from [`CapturedWarnings::start`] on, for
 /// the crate's own tests; or everything down to a level
 /// ([`CapturedWarnings::start_at`]).

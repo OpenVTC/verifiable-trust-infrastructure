@@ -188,9 +188,9 @@ community ask for it**. A `did:key` or `did:peer` needs no host.
 
 Where a proof doesn't verify, the VTC's log names the member and that it didn't
 verify. It gives no reason, because the reason could name the relationship DID.
-One thing the VTC can't silence: a network library that keeps a connection open
-in the background may name the host, not the DID, if an operator turns on debug
-logging for it (`RUST_LOG=debug` or lower).
+The lookup and everything it starts in the background run without logging.
+Logging goes on for another request's own lookup of the same DID, and for a
+connection to its host that such a lookup opened and that is still in use.
 
 **Publishing the relationship is another matter.** The default policy counts a
 VWC only for a relationship credential this community holds. When a member
