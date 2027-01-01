@@ -115,6 +115,9 @@ const PREVIEW_STALE: &str = "vta/dids:previewStale";
 const ROTATION_IN_PROGRESS: &str = "vta/dids:rotationInProgress";
 const ASSURANCE_LEVEL_MISMATCH: &str = "vta/dids:assuranceLevelMismatch";
 const NOT_APPLICABLE_TO_ROLE: &str = "vta/dids:notApplicableToRole";
+/// The raise would leave a service of the identity with no key to serve it
+/// (CONVENTIONS §22.6).
+const CAPABILITY_STRANDED: &str = "vta/dids:capabilityStranded";
 const COMPROMISE_TIME_IN_FUTURE: &str = "vta/dids/upgrade:compromiseTimeInFuture";
 
 /// What a raise request came to.
@@ -1067,6 +1070,35 @@ async fn preview(
     }
 
     let requests = layout_to_mint(request, own_layout, level_one, mint_ml_kem)?;
+    // A raise changes no service, so a layout that takes away the last key one
+    // needs is refused, before anything is minted (CONVENTIONS §22.6).
+    let messaging: Vec<KeyType> = requests
+        .iter()
+        .filter(|r| r.role == IdentityKeyRole::Messaging)
+        .map(|r| r.key_type)
+        .chain(
+            held_over
+                .iter()
+                .filter(|k| k.role == IdentityKeyRole::Messaging.to_string())
+                .map(|k| k.key_type),
+        )
+        .collect();
+    if let Some((service, needs)) =
+        vta_key_roles::posture::stranded_transport(&head.document, &messaging)
+    {
+        let message = format!(
+            "the raise would leave the service {service} of {did} without a key: it needs {needs}. \
+             Name that algorithm for `messaging` in `layout` too, send the request without \
+             `layout`, or take the service out of the document first"
+        );
+        return Err(
+            if holder_guard::declares(request.type_uri, CAPABILITY_STRANDED) {
+                refused(CAPABILITY_STRANDED, message)
+            } else {
+                AppError::Conflict(format!("{CAPABILITY_STRANDED}: {message}")).into()
+            },
+        );
+    }
     let mut minted = mint_pending(
         deps.contexts_ks,
         deps.keys_ks,
