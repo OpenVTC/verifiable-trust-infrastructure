@@ -325,3 +325,54 @@ async fn a_member_never_issued_to_is_reported_as_such() {
         .unwrap();
     assert_eq!(plan.to_issue(), 1);
 }
+
+/// A role change that is written after the new credentials were signed, and before
+/// they are recorded, stands: nothing is recorded, and the next try has the new role.
+#[tokio::test]
+async fn a_role_change_during_a_reissue_stands() {
+    let vtc = community().await;
+    let (old, new) = keys();
+    let (state, did) = (&vtc.state, "did:key:zMoves");
+    let before = member(&vtc, &old, did, DAY, false).await;
+    start(&vtc).await;
+    let now = SystemTime::now();
+
+    // Whoever holds this lock writes the member row.
+    let moving = vtc_service::members::storage::edit_lock().await;
+    let sweep = reissue::sweep(state, now);
+    tokio::pin!(sweep);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut sweep).await;
+    assert!(early.is_err(), "{early:?}");
+
+    // What a role change writes.
+    crate::common::signed::seed_role(&vtc, did, VtcRole::Moderator, &[]).await;
+    let issuer = Issuer::of(state).await.unwrap();
+    let moderator = build_role_vac(
+        &issuer,
+        RoleVacParams::new(did, VtcRole::Moderator)
+            .with_id(format!("urn:uuid:{}", uuid::Uuid::new_v4())),
+    )
+    .await
+    .unwrap();
+    let mut moved = held(&vtc, did).await;
+    moved.record_role_vec(serde_json::to_value(moderator).unwrap());
+    store_member(&state.members_ks, &moved).await.unwrap();
+    drop(moving);
+    sweep.await.unwrap();
+
+    let after = held(&vtc, did).await;
+    assert_eq!(after.current_role_vac, moved.current_role_vac);
+    assert_eq!(after.current_vmc_id, before.current_vmc_id);
+    let waits = row(&vtc, did).await;
+    assert_eq!((waits.state, waits.attempts), (State::Waiting, 1));
+
+    reissue::sweep(state, now + DAY / 2).await.unwrap();
+    let after = held(&vtc, did).await;
+    assert_ne!(after.current_vmc_id, before.current_vmc_id);
+    assert!(verifies(&new, &after.current_vmc));
+    assert!(verifies(&new, &after.current_role_vac));
+    let role = |m: &Member| m.current_role_vac.as_ref().unwrap()["credentialSubject"].clone();
+    assert_ne!(after.current_role_vac_id, moved.current_role_vac_id);
+    assert_eq!(role(&after), role(&moved));
+    assert_ne!(role(&after), role(&before));
+}
