@@ -1172,7 +1172,8 @@ mod tests {
 
         let auth = auth_scoped(&["ctx-a"]);
         let delete = lifecycle_doc(uris::TASK_VAULT_CREDENTIALS_DELETE_0_1, "cred-kept", true);
-        let purge = lifecycle_doc(uris::TASK_VAULT_CREDENTIALS_PURGE_0_1, "cred-kept", false);
+        let mut purge = lifecycle_doc(uris::TASK_VAULT_CREDENTIALS_PURGE_0_1, "cred-kept", false);
+        purge.payload = json!({ "id": "cred-kept" });
         for out in [
             handle_delete(&state, &auth, delete).await,
             handle_purge(&state, &auth, purge).await,

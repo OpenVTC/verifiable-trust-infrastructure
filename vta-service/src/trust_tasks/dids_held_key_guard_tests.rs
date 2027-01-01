@@ -1612,7 +1612,8 @@ mod holder_records {
         let delete = async |h: &H| {
             let resolver = h.state.did_resolver.as_ref().unwrap();
             let deps = ops::WebvhDeps::from_app_state(&h.state, resolver);
-            ops::delete_did_webvh(&deps, &sa.auth, &did, None, "test").await
+            let vta_did = h.state.config.read().await.vta_did.clone();
+            ops::delete_did_webvh(&deps, &sa.auth, &did, vta_did.as_deref(), "test").await
         };
         delete(&h).await.expect_err("not recorded");
         assert_eq!(sink.refused(), ["did.delete.webvh requested"]);
@@ -1627,17 +1628,9 @@ mod holder_records {
         assert_eq!(b["payload"]["retired"], true, "{b}");
         delete(&h).await.expect("deleted");
         assert_eq!(host.deletes(), 2);
-        let rows = h.state.audit_ks.prefix_iter_raw("log:").await.unwrap();
-        let rows: Vec<Value> = rows
-            .iter()
-            .map(|(_, raw)| serde_json::from_slice(raw).unwrap())
-            .collect();
         for action in ["webvh.slot.retire_orphan", ops::DID_DELETED_ACTION] {
-            let outcomes: Vec<_> = rows
-                .iter()
-                .filter(|row| row["action"] == action)
-                .map(|row| row["outcome"].as_str().unwrap())
-                .collect();
+            let outcomes =
+                crate::trust_tasks::removal_audit_tests::outcomes(&h.state, action).await;
             assert_eq!(outcomes, ["requested", "success"], "{action}");
         }
     }

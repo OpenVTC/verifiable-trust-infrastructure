@@ -19,14 +19,21 @@ fn text(out: &TrustTaskOutcome) -> String {
     String::from_utf8_lossy(&out.body).into_owned()
 }
 
-/// The `requested` and then the closing row of `action`, as the trail has them.
-async fn outcomes(state: &crate::server::AppState, action: &str) -> Vec<String> {
+/// The outcomes the trail has for `action`, in alphabetical order: two rows of
+/// one moment have none of their own.
+pub(in crate::trust_tasks) async fn outcomes(
+    state: &crate::server::AppState,
+    action: &str,
+) -> Vec<String> {
     let rows = state.audit_ks.prefix_iter_raw("log:").await.unwrap();
-    rows.iter()
-        .map(|(_, raw)| serde_json::from_slice::<Value>(raw).unwrap())
-        .filter(|row| row["action"] == action)
-        .map(|row| row["outcome"].as_str().unwrap().to_string())
-        .collect()
+    let mut outcomes: Vec<_> = rows
+        .iter()
+        .filter_map(|(_, raw)| crate::operations::audit::read_row(raw))
+        .filter(|row| row.action == action)
+        .map(|row| row.outcome)
+        .collect();
+    outcomes.sort();
+    outcomes
 }
 
 #[tokio::test]
