@@ -16,6 +16,8 @@ use crate::render::{
 };
 use crate::render::{eprint_own, own_text};
 
+use super::did_applied::Applied;
+
 pub async fn cmd_webvh_server_add(
     client: &VtaClient,
     id: String,
@@ -944,26 +946,23 @@ pub async fn cmd_did_posture(
     loop {
         match await_apply(did, APPLY_ANSWER_WAIT, client.set_did_posture(&request)).await? {
             Ok(applied) => {
-                let version = applied.new_version_id.as_deref().unwrap_or("(unchanged)");
                 let now = applied.posture.to_string();
+                let answer = serde_json::to_value(&applied)?;
+                let applied = Applied::new(client, did, &answer);
                 if now == posture {
-                    println!(
-                        "{GREEN}{did} is {now}{RESET} at {version}: the document declares it.",
-                        did = shown(did),
-                        version = shown(version)
-                    );
+                    println!("{}", applied.declares(&now));
                 } else {
-                    // Published, but the suite is not whole (nothing declared,
+                    // Applied, but the suite is not whole (nothing declared,
                     // so readers take what the document publishes,
                     // CONVENTIONS §21.1).
                     println!(
-                        "{GREEN}Published{RESET} at {version}. {did} reads as {now}: the \
-                         {posture} suite is not complete on this VTA, so the document does not \
-                         declare {posture}.",
-                        version = shown(version),
+                        "{} {did} reads as {now}: the {posture} suite is not complete on this \
+                         VTA, so the document does not declare {posture}.",
+                        applied.line(),
                         did = shown(did)
                     );
                 }
+                applied.print_hint();
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
@@ -1045,16 +1044,15 @@ pub async fn cmd_did_upgrade(
     loop {
         match await_apply(did, APPLY_ANSWER_WAIT, client.upgrade_did(&request)).await? {
             Ok(applied) => {
-                let version = applied["newVersionId"].as_str().unwrap_or("(unchanged)");
                 let level = applied["assuranceLevel"]
                     .as_u64()
                     .map_or_else(|| to_level.to_string(), |l| l.to_string());
+                let applied = Applied::new(client, did, &applied);
                 println!(
-                    "{GREEN}{did} is at key assurance level {level}{RESET} at {version}: the \
-                     document declares it.",
-                    did = shown(did),
-                    version = shown(version)
+                    "{}",
+                    applied.declares(&format!("at key assurance level {level}"))
                 );
+                applied.print_hint();
                 println!(
                     "  Next, to set its posture: pnm did-mgmt dids posture --did {did} hybrid",
                     did = shown(did)

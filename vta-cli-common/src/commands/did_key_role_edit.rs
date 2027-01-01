@@ -7,9 +7,9 @@ use vta_sdk::prelude::*;
 use vta_sdk::protocols::did_management::update::UpdateDidWebvhBody;
 use vta_sdk::trust_tasks::{TASK_VTA_DIDS_UPDATE_1_2, TASK_VTA_DIDS_UPDATE_1_3};
 
-use super::services::{print_redeploy_hint, print_serverless_hint};
+use super::did_applied::Applied;
 use super::webvh::{APPLY_ANSWER_WAIT, ApprovalHold, await_apply};
-use crate::render::{CYAN, DIM, GREEN, RESET, YELLOW, shown};
+use crate::render::{CYAN, DIM, RESET, YELLOW, shown};
 use crate::tell;
 
 const UPDATE: &[&str] = &[TASK_VTA_DIDS_UPDATE_1_3, TASK_VTA_DIDS_UPDATE_1_2];
@@ -93,22 +93,6 @@ fn change_lines(prior: &Value, next: &Value) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// What became of an applied change. `own` is the VTA's own DID, whose log it
-/// serves itself; another self-hosted one is not published until its log is
-/// installed where it is served from.
-fn applied_line(applied: &Value, own: bool) -> String {
-    let version = shown(applied["newVersionId"].as_str().unwrap_or("(unchanged)"));
-    if self_published(applied) && !own {
-        format!("{YELLOW}Written{RESET} as {version}, and not published yet.")
-    } else {
-        format!("{GREEN}Published{RESET} at {version}.")
-    }
-}
-
-fn self_published(applied: &Value) -> bool {
-    applied["publication"]["selfPublish"] == true
-}
-
 /// Preview the change, show it, then apply it, resubmitting the same request
 /// while the VTA holds it for the caller's approval. `prior` is the document at
 /// `version`, and the change is made to that version only.
@@ -159,13 +143,9 @@ pub(super) async fn edit(
     loop {
         match await_apply(did, APPLY_ANSWER_WAIT, client.update_did(&request)).await? {
             Ok(applied) => {
-                let own = client.vta_did() == Some(did);
-                println!("{}", applied_line(&applied, own));
-                if own {
-                    print_serverless_hint(self_published(&applied), did);
-                } else {
-                    print_redeploy_hint(self_published(&applied), did);
-                }
+                let applied = Applied::new(client, did, &applied);
+                println!("{}", applied.line());
+                applied.print_hint();
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
@@ -339,20 +319,6 @@ mod tests {
         }
         assert!(!text.contains("kept"), "{text}");
         assert!(change_lines(&prior, &Value::Null).is_err());
-    }
-
-    /// A self-hosted DID is published by whoever serves it, not by the VTA.
-    #[test]
-    fn a_self_hosted_did_is_not_called_published() {
-        let applied = |own_host: bool| {
-            json!({ "newVersionId": "4-QmNew",
-                "publication": { "selfPublish": own_host } })
-        };
-        assert!(applied_line(&applied(true), false).contains("not published yet"));
-        for (own_host, own) in [(true, true), (false, false)] {
-            let line = applied_line(&applied(own_host), own);
-            assert!(line.contains("Published"), "{line}");
-        }
     }
 
     #[test]

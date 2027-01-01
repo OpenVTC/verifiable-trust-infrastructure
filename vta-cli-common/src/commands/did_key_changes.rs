@@ -8,6 +8,7 @@ use vta_sdk::client::RotateRoleRequest;
 use vta_sdk::prelude::*;
 use vta_sdk::trust_tasks::{TASK_VTA_DIDS_CHANGES_ADVANCE_0_1, TASK_VTA_DIDS_KEYS_ROTATE_1_6};
 
+use super::did_applied::Applied;
 use super::webvh::{APPLY_ANSWER_WAIT, ApprovalHold, await_apply};
 use crate::render::{CYAN, DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
 
@@ -75,10 +76,9 @@ pub async fn cmd_key_rotate(
                         request.did
                     );
                 } else {
-                    println!(
-                        "{GREEN}Published{RESET} at {}.",
-                        answer["newVersionId"].as_str().unwrap_or("(unchanged)")
-                    );
+                    let applied = Applied::new(client, &request.did, &answer);
+                    println!("{}", applied.line());
+                    applied.print_hint();
                 }
                 return Ok(());
             }
