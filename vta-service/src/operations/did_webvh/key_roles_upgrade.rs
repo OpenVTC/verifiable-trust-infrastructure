@@ -88,6 +88,9 @@ use crate::webvh_store;
 pub const DID_UPGRADE_ACTION: &str = "did.upgrade";
 
 const CHANNEL: &str = "trust-task";
+/// `vta did-mgmt dids upgrade` (`offline_key_change`): the held-key guard and
+/// the step-up are left to the operator.
+pub(super) const OFFLINE_CHANNEL: &str = "vta-cli-offline";
 
 /// What a refusal to raise the VTA's own identity at an earlier version says,
 /// on the wire and in the audit row: only `vta/dids/upgrade/1.3` and 1.5 raise
@@ -155,6 +158,18 @@ pub enum KeyRoleUpgradeError {
     /// Anything else, mapped as every operation's errors are.
     App(AppError),
 }
+
+impl std::fmt::Display for KeyRoleUpgradeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, message, .. } => write!(f, "{code}: {message}"),
+            Self::Denied(why) | Self::Unconfirmed(why) => f.write_str(why),
+            Self::App(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for KeyRoleUpgradeError {}
 
 impl From<AppError> for KeyRoleUpgradeError {
     fn from(e: AppError) -> Self {
@@ -239,8 +254,21 @@ pub async fn upgrade_identity(
     issued_at: Option<SystemTime>,
     raw: &Value,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
+    upgrade_from(deps, stores, auth, type_uri, issued_at, raw, CHANNEL).await
+}
+
+/// [`upgrade_identity`], asked for over `channel`.
+pub(super) async fn upgrade_from(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    type_uri: &str,
+    issued_at: Option<SystemTime>,
+    raw: &Value,
+    channel: &'static str,
+) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
-    let outcome = upgrade(deps, stores, auth, type_uri, issued_at, did, raw).await;
+    let outcome = upgrade(deps, stores, auth, type_uri, issued_at, did, raw, channel).await;
     let to_level = raw.get("toLevel").and_then(Value::as_u64).unwrap_or(0);
     let previous = raw
         .get("previousKeys")
@@ -302,7 +330,7 @@ pub async fn upgrade_identity(
         &auth.did,
         Some(did),
         result,
-        Some(CHANNEL),
+        Some(channel),
         None,
         Some(&detail),
     )
@@ -329,6 +357,15 @@ impl Request<'_> {
             PreviousKeys::Retire | PreviousKeys::Keep => ChangePurpose::Routine,
         }
     }
+
+    fn offline(&self) -> bool {
+        self.channel == OFFLINE_CHANNEL
+    }
+
+    /// Whether the raise waits for its plan-bound step-up.
+    fn step_up(&self) -> bool {
+        !self.offline() && requires_bound_step_up(KeyChange::Upgrade, self.to_level)
+    }
 }
 
 /// The request, read.
@@ -342,6 +379,7 @@ struct Request<'a> {
     dry_run: bool,
     preview_id: Option<&'a str>,
     expected_version_id: Option<&'a str>,
+    channel: &'static str,
 }
 
 fn read_request<'a>(
@@ -349,6 +387,7 @@ fn read_request<'a>(
     type_uri: &'a str,
     did: &'a str,
     issued_at: Option<SystemTime>,
+    channel: &'static str,
 ) -> Result<Request<'a>, KeyRoleUpgradeError> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let to_level = raw
@@ -423,6 +462,7 @@ fn read_request<'a>(
         dry_run: raw.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
         preview_id: s("previewId"),
         expected_version_id: s("expectedVersionId"),
+        channel,
     })
 }
 
@@ -472,6 +512,7 @@ async fn upgrade(
     issued_at: Option<SystemTime>,
     did: &str,
     raw: &Value,
+    channel: &'static str,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
     // §7: held and reachable, or `notFound` — the two answered alike.
     let Some(summary) = dids::get(stores, auth, did).await? else {
@@ -506,7 +547,7 @@ async fn upgrade(
         }
         .into());
     }
-    let request = read_request(raw, type_uri, did, issued_at)?;
+    let request = read_request(raw, type_uri, did, issued_at, channel)?;
     let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
         return Err(not_found(did));
     };
@@ -546,9 +587,18 @@ async fn upgrade(
     // included — so it strands that holder until it reloads (VTI-KEY-233,
     // VTI-KEY-231; `holder_guard`). At the preview and again at the apply.
     // The VTA's own identity is its own holder (`own_raise`).
-    let mut holder_break = None;
-    if !own {
-        holder_break = holder_guard::check(
+    let brk = raise_break(request.previous);
+    let holder_break = if own {
+        None
+    } else if request.offline() {
+        // The one raise `check` does not judge. It would refuse the connected
+        // mediator whatever is acknowledged, as its keys cannot be delivered
+        // over the connection the raise cuts. The operator of the stopped VTA
+        // delivers them, and answers for the break (`offline_key_change`).
+        let stores = deps.guard_stores();
+        Some(holder_guard::answered_offline(stores, auth, did, &log_did, brk).await?)
+    } else {
+        holder_guard::check(
             deps.guard_stores(),
             Family::Dids,
             &auth.did,
@@ -556,10 +606,10 @@ async fn upgrade(
             &log_did,
             type_uri,
             raw,
-            raise_break(request.previous),
+            brk,
         )
-        .await?;
-    }
+        .await?
+    };
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against
@@ -638,7 +688,7 @@ async fn upgrade(
     )
     .await?;
     Ok(KeyRoleUpgrade::Previewed {
-        held: !request.dry_run && requires_bound_step_up(KeyChange::Upgrade, request.to_level),
+        held: !request.dry_run && request.step_up(),
         response,
     })
 }
@@ -1385,7 +1435,7 @@ async fn preview(
         &auth.did,
         Some(did),
         "success",
-        Some(CHANNEL),
+        Some(request.channel),
         Some(context_id),
         Some(&format!(
             "task={} previewId={preview_id} baseVersionId={} toLevel={} previousKeys={} \
@@ -1434,7 +1484,7 @@ async fn apply(
         preview_id,
         request_digest: &digest,
         head_version_id: &head.version_id,
-        step_up: requires_bound_step_up(KeyChange::Upgrade, request.to_level),
+        step_up: request.step_up(),
         authority: EntryAuthority::RaiseFromLevelOne,
         holder_break,
     };
@@ -1452,7 +1502,7 @@ async fn apply(
         args,
         request.purpose(),
         change,
-        CHANNEL,
+        request.channel,
     )
     .await
     {

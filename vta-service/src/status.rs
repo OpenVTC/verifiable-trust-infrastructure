@@ -239,6 +239,16 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         }
     }
 
+    // A key change that waits for the operator.
+    #[cfg(feature = "webvh")]
+    {
+        let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
+        for w in crate::operations::did_webvh::offline_key_change::waiting(&plans_ks).await? {
+            section("Key change not finished");
+            eprintln!("  {YELLOW}!{RESET} {}", shown(&w.advice()));
+        }
+    }
+
     // 8. Gather stats from store
     let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;

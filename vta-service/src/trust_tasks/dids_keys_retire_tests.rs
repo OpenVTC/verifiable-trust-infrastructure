@@ -461,7 +461,7 @@ async fn level_one_and_the_vtas_own_identity_are_refused() {
 
 // ---- #3271 review ----
 
-const HOST_ID: &str = "stub-host";
+pub(super) const HOST_ID: &str = "stub-host";
 
 /// Register the stub DID hosting service as [`HOST_ID`], its DID resolvable,
 /// so identities created with it are published there.

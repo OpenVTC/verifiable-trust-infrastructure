@@ -36,6 +36,11 @@
 //! | yes | neither (behind the base, or the base missing) | — | the host is read and recorded; left, `security_alert` |
 //! | unreadable | — | — | the host is read and recorded; left, `security_alert` |
 //!
+//! One entry is never published here: one an offline command signed for the
+//! mediator this VTA connects through (`super::offline_key_change`). It is kept
+//! and warned of, at each start and daily, until the command is run again. If
+//! the host serves it after all, it is committed as any other.
+//!
 //! Each host read and each publish attempt is recorded beside the plan
 //! ([`Observation`], `obs:<previewId>` in `dids_plans`), the attempt
 //! **before** it is sent, so a crash after the send still counts it. Every
@@ -232,6 +237,12 @@ pub enum Reconciled {
         /// Publish attempts so far, in all.
         attempts: u32,
     },
+    /// An offline command signed its entry, and only that command publishes it
+    /// (`offline_key_change`): kept, its keys as the plan holds them.
+    ForOperator {
+        /// What the host last served, when it answered.
+        host_version_id: Option<String>,
+    },
     /// The identity's local or hosted head is neither the plan's base nor its
     /// entry: left for an operator, with a `security_alert`.
     Diverged { head: String },
@@ -289,7 +300,7 @@ impl Reconciled {
             | Self::Superseded { .. }
             | Self::Restored { .. }
             | Self::Abandoned => "success",
-            Self::Waiting { .. } => "pending",
+            Self::Waiting { .. } | Self::ForOperator { .. } => "pending",
             Self::Diverged { .. }
             | Self::Unreadable { .. }
             | Self::SetAside
@@ -313,6 +324,10 @@ impl Reconciled {
                 "outcome=waiting hostVersionId={} publishAttempts={attempts}",
                 host_version_id.as_deref().unwrap_or("unknown")
             ),
+            Self::ForOperator { host_version_id } => format!(
+                "outcome=waiting reason=offlineCommand hostVersionId={}",
+                host_version_id.as_deref().unwrap_or("unknown")
+            ),
             Self::Diverged { head } => format!("outcome=diverged head={head}"),
             Self::Unreadable { host_version_id } => format!(
                 "outcome=unreadable hostVersionId={}",
@@ -331,7 +346,10 @@ impl Reconciled {
     /// Whether the plan is stuck where only an operator moves it on.
     fn is_stuck(&self) -> bool {
         match self {
-            Self::Diverged { .. } | Self::Unreadable { .. } | Self::Published { .. } => true,
+            Self::Diverged { .. }
+            | Self::Unreadable { .. }
+            | Self::Published { .. }
+            | Self::ForOperator { .. } => true,
             Self::Waiting { attempts, .. } => *attempts >= REPUBLISH_ATTEMPTS,
             _ => false,
         }
@@ -345,6 +363,11 @@ pub fn spawn(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if let Some(resolver) = state.did_resolver.as_ref() {
+            let config = state.config.read().await.clone();
+            let deps = AppendDeps::from_app_state(&state, &config, resolver);
+            super::offline_key_change::warn_of_waiting(deps.plans_ks).await;
+        }
         let mut wait = FIRST_PASS_DELAY;
         loop {
             tokio::select! {
@@ -1124,6 +1147,8 @@ async fn report(
                  dropped; the same request sent again commits it. `vta key-roles plans discard` \
                  refuses it while the host serves it"
             );
+        } else if matches!(outcome, Reconciled::ForOperator { .. }) {
+            super::offline_key_change::warn_of_waiting(deps.plans_ks).await;
         } else {
             error!(
             security_alert = true,
@@ -1298,7 +1323,13 @@ async fn settle(
         });
     }
     let full_log = format!("{}{}\n", with_newline(&head.log), entry.log_entry);
+    let for_operator = super::offline_key_change::finished_by_operator(claimed.plan());
     if head.record.server_id == "serverless" {
+        if for_operator {
+            return Ok(Reconciled::ForOperator {
+                host_version_id: None,
+            });
+        }
         // Nothing left the VTA: a self-published entry leaves only in the
         // reply to the request that committed it. The change was approved;
         // commit it.
@@ -1340,11 +1371,23 @@ async fn settle(
             if super::own_raise::host_serves_log(&head.record.did, &head.log, &full_log).await {
                 return complete(deps, plans, claimed, &head, &entry, &full_log).await;
             }
+            if for_operator {
+                return Ok(Reconciled::ForOperator {
+                    host_version_id: None,
+                });
+            }
             return Ok(Reconciled::Waiting {
                 host_version_id: None,
                 attempts: obs.publish_attempts,
             });
         }
+    }
+    // The host serves the base: the entry is not out, and this VTA does not
+    // send it.
+    if for_operator {
+        return Ok(Reconciled::ForOperator {
+            host_version_id: obs.host_version_id,
+        });
     }
     if obs.publish_attempts >= REPUBLISH_ATTEMPTS {
         return Ok(Reconciled::Waiting {

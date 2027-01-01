@@ -24,9 +24,10 @@
 //!   `--identity-missing` discards one whose identity is no longer held, and
 //!   destroys its keys at once: there is no identity to fork.
 //!
-//! There is no command that completes a change: starting the VTA does, the
-//! reconciler publishing the change's own signed entry (nothing is signed
-//! here).
+//! No command here completes a change: starting the VTA does, the reconciler
+//! publishing the change's own signed entry (nothing is signed here). A change
+//! the offline `vta did-mgmt dids upgrade` signed is completed by that command;
+//! `list` names it.
 //!
 //! Not for TEE deployments, as every offline surface.
 
@@ -48,6 +49,7 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
     let cs = CliStore::open(&config).await?;
     let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     let plans = PlanStore::new(&plans_ks);
+    let waiting = crate::operations::did_webvh::offline_key_change::waiting(&plans_ks).await?;
     let mut any = false;
     for plan in plans.stalled(i64::MAX, 0).await? {
         any = true;
@@ -100,6 +102,9 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
             shown(obs.host_version_id.as_deref().unwrap_or("unknown")),
             did = shown(did)
         );
+        if let Some(w) = waiting.iter().find(|w| w.preview_id == plan.preview_id) {
+            println!("  finish with: {}", shown(&w.command()));
+        }
     }
     if !any {
         println!("No change to a key-role identity is being applied.");

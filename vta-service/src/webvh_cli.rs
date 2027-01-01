@@ -1134,6 +1134,187 @@ async fn edit_key_role_profile(
     }
 }
 
+/// `--previous-keys` of `vta did-mgmt dids upgrade`. No `revoke`: a key that may
+/// be exposed is not a planned change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PreviousKeysArg {
+    Keep,
+    Retire,
+}
+
+/// `vta did-mgmt dids upgrade`: raise the mediator this VTA connects through to
+/// level 2, or finish such a raise (`offline_key_change`).
+pub async fn run_upgrade_did(
+    config_path: Option<PathBuf>,
+    did: String,
+    previous_keys: PreviousKeysArg,
+    no_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let webs_ks = cs.keyspace(crate::keyspaces::WEBS)?;
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    let imported_ks = cs.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
+    let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
+    let audit_ks = cs.keyspace(crate::keyspaces::AUDIT)?;
+    let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
+    let did_resolver = vta_sdk::resolver::shared_did_resolver_from_env().await?;
+    let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
+        Arc::from(create_seed_store(&config)?);
+    let didcomm_bridge = offline_signing_bridge(
+        &config,
+        &keys_ks,
+        &imported_ks,
+        &contexts_ks,
+        &webvh_ks,
+        Some(&webs_ks),
+        cs.keyspace(crate::keyspaces::SERVICE_STATE)?,
+        &seed_store,
+        &audit,
+    )
+    .await;
+    let deps = operations::did_webvh::key_role_append::AppendDeps {
+        keys_ks: &keys_ks,
+        imported_ks: &imported_ks,
+        internal_ks: &cs.keyspace(crate::keyspaces::INTERNAL_KEYS)?,
+        contexts_ks: &contexts_ks,
+        acl_ks: &cs.keyspace(crate::keyspaces::ACL)?,
+        webvh_ks: &webvh_ks,
+        plans_ks: &cs.keyspace(crate::keyspaces::DIDS_PLANS)?,
+        vault_ks: &cs.keyspace(crate::keyspaces::VAULT)?,
+        collection_ks: &cs.keyspace(crate::keyspaces::COLLECTION)?,
+        audit_ks: &audit_ks,
+        audit: &audit,
+        key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
+        config: &config,
+        did_resolver: &did_resolver,
+        didcomm_bridge: &didcomm_bridge,
+        own_keys: None,
+        #[cfg(feature = "tsp")]
+        tsp: None,
+    };
+    let stores = operations::dids::DidStores {
+        keys_ks: &keys_ks,
+        contexts_ks: &contexts_ks,
+        webvh_ks: &webvh_ks,
+        webs_ks: &webs_ks,
+    };
+    let keep = previous_keys == PreviousKeysArg::Keep;
+    let done = raise_mediator(&deps, stores, &did, keep, no_confirm).await;
+    // Also after an error: a signed entry that waits is kept.
+    cs.persist().await?;
+    done
+}
+
+async fn raise_mediator(
+    deps: &operations::did_webvh::key_role_append::AppendDeps<'_>,
+    stores: operations::dids::DidStores<'_>,
+    did: &str,
+    keep_single_key: bool,
+    no_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use operations::did_webvh::offline_key_change::OfflineRaise;
+    let auth = cli_super_admin();
+    let raise = OfflineRaise::preview(deps, stores, &auth, did, keep_single_key).await?;
+    if raise.resumes {
+        eprintln!(
+            "\nThe raise of {} was signed earlier and not confirmed as published. This publishes \
+             that same entry; --previous-keys is not read.",
+            shown(did)
+        );
+    }
+    eprintln!("\nPlanned change to {}:", shown(did));
+    eprintln!(
+        "  Version: a new entry after {}",
+        shown(raise.preview["baseVersionId"].as_str().unwrap_or("?"))
+    );
+    for line in planned_changes(&raise.preview) {
+        eprintln!("  • {line}");
+    }
+    eprintln!("\n{MEDIATOR_RAISE_CONSEQUENCE}\n");
+    if !no_confirm {
+        let typed: String = dialoguer::Input::new()
+            .with_prompt("Type the DID to go on (--no-confirm skips this)")
+            .allow_empty(true)
+            .interact_text()?;
+        if !confirms(&typed, did) {
+            return Err("not confirmed: that is not the DID. Nothing was changed now".into());
+        }
+    }
+    let wait = raise.held_for(deps).await?;
+    if wait > 0 {
+        eprintln!("Waiting {wait} seconds for the earlier attempt to lapse.");
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+    }
+    match raise.apply(deps, stores, &auth).await {
+        Ok(applied) => {
+            eprintln!("DID raised to level 2.");
+            eprintln!("  DID:             {}", shown(did));
+            eprintln!(
+                "  New version ID:  {}",
+                shown(applied["newVersionId"].as_str().unwrap_or("?"))
+            );
+            if applied["publication"]["selfPublish"] == true {
+                eprintln!(
+                    "  No registered hosting server has this DID: put its new did.jsonl where it \
+                     is served, which may be the mediator itself (`vta did-mgmt dids get-log`)."
+                );
+            }
+            eprintln!(
+                "\nNext: `vta contexts reprovision --id <context> --recipient <request.json>`, \
+                 install the bundle on the mediator, start the mediator, then the VTA."
+            );
+            Ok(())
+        }
+        Err(e) if raise.waits(deps).await? => Err(format!(
+            "{e}\n\nThe new entry of {did} is signed and kept, but not confirmed as published. \
+             Run this command again: it finishes this same entry. Until then the VTA hands out \
+             none of the keys the entry removes, so do not start the mediator and the VTA yet: \
+             they may not connect.",
+            did = shown(did)
+        )
+        .into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What the operator reads before the change, in one piece.
+const MEDIATOR_RAISE_CONSEQUENCE: &str = "\
+The mediator has none of the new keys until you deliver them. Until then it cannot read what is \
+sent to it, and nothing sent through it arrives, for this VTA or for anyone else who uses it. Stop \
+it before you go on, and have its key request ready (`mediator-setup`, phase 1). Senders that hold \
+the old document fail until their copy expires.\n\
+If this command is interrupted after it has signed, the mediator and the VTA may not connect until \
+it has been run again.";
+
+/// Each change of an `IdentityChangePreview`, for the operator.
+fn planned_changes(preview: &serde_json::Value) -> Vec<String> {
+    let text = |c: &serde_json::Value, k: &str| shown(c[k].as_str().unwrap_or("?")).to_string();
+    preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| match c["op"].as_str().unwrap_or_default() {
+            "addKey" => format!(
+                "adds the {} `{}` key {}",
+                text(c, "keyType"),
+                text(c, "role"),
+                text(c, "verificationMethod")
+            ),
+            "retireKey" => format!(
+                "removes the {} key {}",
+                text(c, "keyType"),
+                text(c, "verificationMethod")
+            ),
+            "rotateUpdateKey" => "the update key rotates".into(),
+            "commitUpdateKey" => "commits to the next update key".into(),
+            "declareAssuranceLevel" => "declares key assurance level 2".into(),
+            other => format!("{} {}", shown(other), text(c, "role")),
+        })
+        .collect()
+}
+
 /// Whether what the operator typed names `did`: exactly, but for the space
 /// around it.
 fn confirms(typed: &str, did: &str) -> bool {
