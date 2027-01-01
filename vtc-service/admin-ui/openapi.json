@@ -1717,7 +1717,8 @@
           "noDidcommFallback",
           "servedNotAdvertised",
           "signingKeyNotListed",
-          "messagingKeyNotListed"
+          "messagingKeyNotListed",
+          "identityEnded"
         ]
       },
       "GenerationRow": {

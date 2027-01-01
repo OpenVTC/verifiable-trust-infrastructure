@@ -27,6 +27,19 @@ const HOST: &str = "vtc.example.com";
 /// A signed log for `did:webvh:<scid>:vtc.example.com`: genesis plus one
 /// entry adding a TSP service — the VTI-35 change.
 async fn mint() -> (String, Vec<String>) {
+    let (did, state, _) = mint_state().await;
+    (did, lines_of(&state))
+}
+
+fn lines_of(state: &DIDWebVHState) -> Vec<String> {
+    state
+        .log_entries()
+        .iter()
+        .map(|e| serde_json::to_string(&e.log_entry).unwrap())
+        .collect()
+}
+
+async fn mint_state() -> (String, DIDWebVHState, Secret) {
     let (_, key) = didwebvh_rs::did_key::generate_did_key(KeyType::Ed25519).unwrap();
     let pk = key.get_public_keymultibase().unwrap();
     let document = json!({
@@ -60,12 +73,7 @@ async fn mint() -> (String, Vec<String>) {
     doc["service"] = json!([{ "id": format!("{did}#tsp"), "type": "TSPTransport",
                               "serviceEndpoint": "did:example:mediator" }]);
     state.update_document(doc, &key).await.unwrap();
-    let lines = state
-        .log_entries()
-        .iter()
-        .map(|e| serde_json::to_string(&e.log_entry).unwrap())
-        .collect();
-    (did, lines)
+    (did, state, key)
 }
 
 fn log(lines: &[String]) -> String {
@@ -132,6 +140,38 @@ async fn a_delivered_extension_is_served() {
     let (status, body) = post(&vtc, &token, register(&log(&lines))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(served(&vtc).await, log(&lines));
+}
+
+/// A delivered log that ends the DID stops the signing, with no restart, and the
+/// administrator can still read why.
+#[tokio::test]
+async fn a_delivered_deactivation_stops_the_signing() {
+    const DIAGNOSTICS: &str = "https://trusttasks.org/spec/vtc/registry/diagnostics/0.1";
+    let (did, mut state, key) = mint_state().await;
+    let vtc = vtc_serving(&did, &log(&lines_of(&state))).await;
+    vtc.state.config.write().await.public_url = Some(format!("https://{HOST}"));
+    let admin = crate::common::signed::admin(&vtc).await;
+    let (_, before) = crate::common::signed::call(&vtc, &admin, DIAGNOSTICS, json!({})).await;
+    assert!(before["proof"].is_object(), "{before}");
+
+    state.deactivate(&key).await.unwrap();
+    let (status, body) = post(&vtc, &admin, register(&log(&lines_of(&state)))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(served(&vtc).await, log(&lines_of(&state)));
+
+    let signer = vtc.state.credential_signer.clone().expect("a signer");
+    let mut tries = 0;
+    while signer.sign_doc(&mut json!({ "id": "urn:x" })).await.is_ok() {
+        tries += 1;
+        assert!(tries < 300, "it goes on signing");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let (status, after) = crate::common::signed::call(&vtc, &admin, DIAGNOSTICS, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert!(after.get("proof").is_none(), "{after}");
+    let finding = &after["payload"]["ext"]["org.openvtc"]["transportFindings"][0];
+    assert_eq!(finding["code"], "identityEnded", "{after}");
 }
 
 /// Only a super-admin delivers — and the log still has to verify.

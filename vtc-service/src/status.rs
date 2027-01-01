@@ -85,6 +85,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     // Captured from the same resolution so the transport section below can
     // report without resolving twice.
     let mut resolved_caps: Option<vta_sdk::protocol::matching::ServiceCapabilities> = None;
+    let mut ended = None;
     if let Some(ref did) = config.vtc_did {
         eprintln!("  {CYAN}{:<13}{RESET} {did}", "VTC DID", did = shown(did));
         if let Some(ref resolver) = did_resolver {
@@ -145,11 +146,24 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                         }
                     }
                 }
-                Err(e) => eprintln!(
-                    "                {RED}✗ resolution failed: {e}{RESET}",
-                    e = shown(&e.to_string())
-                ),
+                Err(e) => {
+                    eprintln!(
+                        "                {RED}✗ resolution failed: {e}{RESET}",
+                        e = shown(&e.to_string())
+                    );
+                    // A DID that has ended does not resolve either.
+                    ended = crate::did_ended::read_now(&config, did).await;
+                }
             }
+        }
+        if let Some(ended) = &ended {
+            print_findings(&[ended.finding()]);
+        }
+        if !crate::did_ended::covered(did) {
+            eprintln!(
+                "                {DIM}{}{RESET}",
+                shown(&crate::did_ended::not_covered(did))
+            );
         }
     } else {
         eprintln!("  {CYAN}{:<13}{RESET} {DIM}(not set){RESET}", "VTC DID");
@@ -262,8 +276,28 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         }
     };
 
+    // The end of the DID that the VTC found earlier, where its log cannot be read
+    // now. After that no ping: nothing is signed as the DID.
+    if ended.is_none()
+        && let Some(did) = &config.vtc_did
+    {
+        let community_ks = store.keyspace(keyspaces::COMMUNITY)?;
+        match crate::did_ended::stored(&community_ks, did).await {
+            Ok(Some(found)) => {
+                section("DID");
+                print_findings(&[found.finding()]);
+                ended = Some(found);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "  {YELLOW}!{RESET} whether the DID has ended could not be read: {e}",
+                e = shown(&e.to_string())
+            ),
+        }
+    }
+
     // 7. Trust-ping to mediator
-    if let (Some(vtc_did), Some(mediator)) = (&config.vtc_did, mediator_did) {
+    if let (Some(vtc_did), Some(mediator), None) = (&config.vtc_did, mediator_did, &ended) {
         match tokio::time::timeout(
             Duration::from_secs(10),
             send_trust_ping(&config, vtc_did, mediator),

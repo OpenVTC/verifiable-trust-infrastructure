@@ -532,6 +532,14 @@ async fn import(
                 crate::credentials::issuer::merge_restored_floor(ks, &key, &val).await?;
                 continue;
             }
+            // What this node knows about the end of its DID was kept: the
+            // backup's is older, and counts only where this node knows nothing.
+            if dump.name == keyspaces::COMMUNITY
+                && key.starts_with(crate::did_ended::PREFIX.as_bytes())
+                && ks.get_raw(key.clone()).await?.is_some()
+            {
+                continue;
+            }
             // A suspension belongs to the action list of the node that raised
             // it, which no backup carries. This node's were kept, so nobody
             // under one acts at any moment of the restore, however it ends;
@@ -1032,13 +1040,17 @@ fn backed_up_handle<'a>(state: &'a AppState, name: &str) -> Option<&'a KeyspaceH
     })
 }
 
-/// Clear keyspace `name` before a replay, keeping the key assurance floors and
-/// the suspensions this node's own action list holds.
+/// Clear keyspace `name` before a replay, keeping the key assurance floors, what
+/// this node knows about the end of its DID and the suspensions its own action
+/// list holds.
 async fn clear_backed_up(name: &str, ks: &KeyspaceHandle) -> Result<(), AppError> {
-    let keep: &[u8] = if name == keyspaces::COMMUNITY {
-        crate::credentials::issuer::FLOOR_PREFIX.as_bytes()
+    let keep: &[&[u8]] = if name == keyspaces::COMMUNITY {
+        &[
+            crate::credentials::issuer::FLOOR_PREFIX.as_bytes(),
+            crate::did_ended::PREFIX.as_bytes(),
+        ]
     } else if name == keyspaces::ACL {
-        crate::acl::storage::SUSPENSION_PREFIX.as_bytes()
+        &[crate::acl::storage::SUSPENSION_PREFIX.as_bytes()]
     } else {
         &[]
     };
@@ -1051,15 +1063,14 @@ async fn clear_keyspace(ks: &KeyspaceHandle) -> Result<(), AppError> {
     clear_keyspace_keeping(ks, &[]).await
 }
 
-/// [`clear_keyspace`], keeping every row whose key starts with `keep` (none
-/// when `keep` is empty).
-async fn clear_keyspace_keeping(ks: &KeyspaceHandle, keep: &[u8]) -> Result<(), AppError> {
+/// [`clear_keyspace`], keeping every row whose key starts with one of `keep`.
+async fn clear_keyspace_keeping(ks: &KeyspaceHandle, keep: &[&[u8]]) -> Result<(), AppError> {
     let keys: Vec<Vec<u8>> = ks
         .prefix_iter_raw(Vec::<u8>::new())
         .await?
         .into_iter()
         .map(|(k, _)| k)
-        .filter(|k| keep.is_empty() || !k.starts_with(keep))
+        .filter(|k| !keep.iter().any(|prefix| k.starts_with(prefix)))
         .collect();
     for k in keys {
         ks.remove(k).await?;

@@ -204,6 +204,23 @@ import-backup` refuse the damaged file and print the command that puts the copy 
 and `vtc admin invite`, run before the service is started, prints the link a first administrator
 starts from.
 
+## When the community's DID has ended
+
+A deactivated DID is over for good. The VTC reads its DID's log at the start, every five minutes and
+when a new log is installed. Once the whole log verifies and ends in a deactivation, it signs and sends
+nothing any more, also after a restart:
+
+- It issues and renews no credential, and messaging stops. Its answers over HTTPS carry no signature.
+- Signing in to the console with a passkey and reading there still work.
+- `cnm` no longer reaches it, so there is no backup export. To keep the data, stop the VTC and copy its
+  data folder, its configuration and the keys in its secret store.
+
+It deletes none of its keys. A log that cannot be reached or verified, or an older copy of it, changes
+nothing: the VTC says so in its log and goes on. `vtc status`, the log and the diagnostics say when the
+DID has ended (`identityEnded`). This covers `did:webvh` and `did:webs`; for another method `vtc status`
+says that it is not checked. A host may stop serving the log of a `did:webs` once it has ended, and then
+the VTC cannot notice it.
+
 ## Signed documents: the chunked `backup/*` transfer
 
 Export and restore are signed Trust Task documents, sent over DIDComm or TSP and

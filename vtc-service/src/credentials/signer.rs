@@ -86,6 +86,9 @@ pub struct LocalSigner {
     /// The `issuerScope` the community declares for its own identifier on the
     /// DTG credentials it issues as itself ([`Self::issuer_scope`]).
     issuer_scope: dtg_credentials::IssuerScope,
+    /// Set once this VTC's DID has ended: nothing is signed after that
+    /// ([`crate::did_ended`]). Shared by every copy.
+    ended: crate::did_ended::EndedSwitch,
 }
 
 /// The 32-byte secret the community's long-lived keys derive from
@@ -125,6 +128,23 @@ impl LocalSigner {
             key_role_ids: None,
             derivation_root: None,
             issuer_scope: dtg_credentials::IssuerScope::Public,
+            ended: Default::default(),
+        }
+    }
+
+    /// What says that this VTC's DID has ended.
+    pub(crate) fn ended_switch(&self) -> &crate::did_ended::EndedSwitch {
+        &self.ended
+    }
+
+    /// Refuses once this VTC's DID has ended: every signature goes through here.
+    pub(crate) fn check_not_ended(&self) -> Result<(), AppError> {
+        match self.ended.get() {
+            None => Ok(()),
+            Some(ended) => Err(AppError::ServiceError {
+                status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                message: ended.to_string(),
+            }),
         }
     }
 
@@ -260,6 +280,7 @@ impl LocalSigner {
             key_role_ids: None,
             derivation_root: None,
             issuer_scope: dtg_credentials::IssuerScope::Public,
+            ended: Default::default(),
         }
     }
 
@@ -340,6 +361,7 @@ impl LocalSigner {
         doc: &(impl serde::Serialize + Sync),
         options: SignOptions,
     ) -> Result<serde_json::Value, AppError> {
+        self.check_not_ended()?;
         let signers: Vec<&dyn affinidi_data_integrity::signer::Signer> = secrets
             .iter()
             .map(|s| s as &dyn affinidi_data_integrity::signer::Signer)
@@ -390,8 +412,10 @@ impl LocalSigner {
     /// CLAUDE.md). A checkpoint asserts "the log had this head and this many
     /// entries", which is tamper-evidence, not a grant.
     ///
-    /// `None` if the underlying secret is not a 32-byte Ed25519 key.
+    /// `None` if the underlying secret is not a 32-byte Ed25519 key, or this
+    /// VTC's DID has ended.
     pub fn ed25519_signing_key(&self) -> Option<ed25519_dalek::SigningKey> {
+        self.check_not_ended().ok()?;
         let bytes = self.primary().get_private_bytes();
         <[u8; 32]>::try_from(bytes)
             .ok()
@@ -407,8 +431,10 @@ impl LocalSigner {
     /// The raw Ed25519 key this VTC authenticates with: the `operational` key
     /// of a key-role identity, the primary otherwise. For audit checkpoints at
     /// key assurance level 2 or 3, which VTI-KEY-081 puts on the operational
-    /// key. `None` if it is not a 32-byte Ed25519 key.
+    /// key. `None` if it is not a 32-byte Ed25519 key, or this VTC's DID has
+    /// ended.
     pub fn authentication_ed25519_key(&self) -> Option<ed25519_dalek::SigningKey> {
+        self.check_not_ended().ok()?;
         let bytes = self.authentication_key().get_private_bytes();
         <[u8; 32]>::try_from(bytes)
             .ok()

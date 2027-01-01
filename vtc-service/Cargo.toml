@@ -412,6 +412,8 @@ clap = { workspace = true }
 # Not only setup's: `did_log_install` verifies a delivered log in every build
 # (vtc/admin/did-log/install, Keyring VTI-35).
 didwebvh-rs = { workspace = true }
+# Whether this VTC's own did:webs has ended (`did_ended`): its key event log, verified.
+affinidi-did-webs = { workspace = true }
 rand = { workspace = true }
 dialoguer = { workspace = true, optional = true }
 serde_json_canonicalizer = { workspace = true }
@@ -490,8 +492,7 @@ vta-test-support = { path = "../vta-test-support", features = ["transport-harnes
 vta-cli-common = { path = "../vta-cli-common" }
 # A key-role did:webs document for the VTC's own keys-by-role tests
 # (`setup::bundle` key_role_tests): the VTA mints a did:webs VTC this way, and
-# `vta-service` above already builds these.
-affinidi-did-webs = { workspace = true }
+# `vta-service` above already builds these. `affinidi-did-webs` is a dependency above.
 affinidi-keri = { workspace = true }
 affinidi-keri-core = { workspace = true }
 affinidi-keri-crypto = { workspace = true }

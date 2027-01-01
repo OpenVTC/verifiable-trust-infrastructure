@@ -418,6 +418,7 @@ a `trust-tasks-rs` spec release, not a change in this repo.
 | `servedNotAdvertised` | `info` | The binary serves more than it promises. Normal mid-rollout — ship the capable binary, then add the service entry. Never a fault. |
 | `signingKeyNotListed` | `error` | The document no longer lists the key this VTC signs with: others refuse what it signs. Run `vtc keys request`, then `vtc keys refresh`. |
 | `messagingKeyNotListed` | `error` | The document no longer lists the key this VTC decrypts with: it cannot read new messages. Same remedy. |
+| `identityEnded` | `error` | The community's DID is deactivated, which cannot be undone. This VTC signs and sends nothing any more, so it issues and renews no credential. Signing in to the console with a passkey and reading there still work; `cnm` and its backup export do not ([when the DID has ended](backup-restore.md#when-the-communitys-did-has-ended)). |
 
 `noMessagingAdvertised` and `noDidcommFallback` are statements about the *shape* of the advertised set,
 not about any one protocol, so they cannot be reconstructed from the

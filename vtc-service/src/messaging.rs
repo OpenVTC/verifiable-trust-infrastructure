@@ -101,9 +101,18 @@ pub struct VtcMessaging {
     /// Recipients the mediator refused `limits.queue.peer` for: reported once
     /// each rather than once per reply, and spared optional sends.
     pub uncollected: Arc<vti_common::inbox::UncollectedPeers>,
+    /// The ids of the keys it was given.
+    pub(crate) key_ids: Vec<String>,
 }
 
 impl VtcMessaging {
+    /// Pack and decrypt nothing more: this VTC's DID has ended.
+    pub(crate) async fn forget_own_keys(&self) {
+        for id in &self.key_ids {
+            self.forget_key(id).await;
+        }
+    }
+
     /// Decrypt no more with the key `id`.
     pub(crate) async fn forget_key(&self, id: &str) {
         self.atm
@@ -691,6 +700,11 @@ pub async fn run_didcomm_service(
         mediator_did: mediator_did.clone(),
         inbox: inbox.clone(),
         uncollected: uncollected.clone(),
+        key_ids: secrets
+            .iter()
+            .map(|s| s.id.clone())
+            .chain(given.iter().cloned())
+            .collect(),
     });
     #[cfg(feature = "tsp")]
     let tsp_messaging = messaging.clone();

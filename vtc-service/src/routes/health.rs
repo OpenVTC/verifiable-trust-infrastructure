@@ -196,13 +196,17 @@ pub struct DiagnosticsExt {
 }
 
 /// Whether the VTC's document still lists the keys it holds, read from the
-/// document at each call. Nothing while the document cannot be read.
+/// document at each call. Nothing while the document cannot be read. That its
+/// DID has ended stands alone: then no document says anything about its keys.
 async fn stale_key_findings(state: &AppState) -> Vec<crate::transport_capability::Finding> {
     use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-    let (Some(signer), Some(resolver)) = (
-        state.credential_signer.as_ref(),
-        state.did_resolver.as_ref(),
-    ) else {
+    let Some(signer) = state.credential_signer.as_ref() else {
+        return Vec::new();
+    };
+    if let Some(ended) = signer.ended_switch().get() {
+        return vec![ended.finding()];
+    }
+    let Some(resolver) = state.did_resolver.as_ref() else {
         return Vec::new();
     };
     let did = signer.issuer_did();

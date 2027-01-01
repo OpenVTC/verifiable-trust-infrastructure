@@ -541,6 +541,7 @@ mod tests {
             mediator_did: "did:web:mediator.example".into(),
             inbox: vti_common::inbox::InboxWatch::new(),
             uncollected: std::sync::Arc::new(vti_common::inbox::UncollectedPeers::new()),
+            key_ids: Vec::new(),
         });
         let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
         assert!(cell.set(messaging).is_ok());
@@ -693,6 +694,7 @@ mod tests {
             mediator_did: "did:web:mediator.example".into(),
             inbox: vti_common::inbox::InboxWatch::new(),
             uncollected: std::sync::Arc::new(vti_common::inbox::UncollectedPeers::new()),
+            key_ids: Vec::new(),
         });
         let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
         assert!(cell.set(messaging).is_ok());
