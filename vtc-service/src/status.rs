@@ -612,6 +612,31 @@ fn print_findings(findings: &[crate::transport_capability::Finding]) {
 /// What is wrong between the keys this VTC holds and its document, which was
 /// just resolved. Says nothing when the key store cannot be read, or when all
 /// is well.
+async fn print_stale_keys(config: &AppConfig, document: &serde_json::Value) {
+    let Ok(store) = create_secret_store(config) else {
+        return;
+    };
+    let Ok(Some(stored)) = store.get().await else {
+        return;
+    };
+    let Ok(bundle) = crate::setup::VtcKeyBundle::from_secret_store_bytes(&stored) else {
+        return;
+    };
+    print_findings(&crate::setup::refresh::stale_bundle_findings(
+        &bundle, document,
+    ));
+    if let Some(old) = crate::setup::refresh::signing_key_listed_before(&bundle, document) {
+        eprintln!(
+            "  {YELLOW}!{RESET} the DID document still lists an old signing key first: {}",
+            shown(&old)
+        );
+        eprintln!(
+            "    {DIM}Others refuse what this VTC sends over TSP until it is retired at the VTA: \
+             `pnm did-mgmt role-keys retire`{RESET}"
+        );
+    }
+}
+
 /// The step that is missing after a refresh of the keys at key assurance level 1.
 async fn print_reissue_due(config: &AppConfig, store: &crate::store::at_rest::AtRestStore) {
     use crate::members::reissue;
@@ -637,30 +662,5 @@ async fn print_reissue_due(config: &AppConfig, store: &crate::store::at_rest::At
             "  {YELLOW}!{RESET} could not tell whether members need new credentials: {}",
             shown(&e.to_string())
         ),
-    }
-}
-
-async fn print_stale_keys(config: &AppConfig, document: &serde_json::Value) {
-    let Ok(store) = create_secret_store(config) else {
-        return;
-    };
-    let Ok(Some(stored)) = store.get().await else {
-        return;
-    };
-    let Ok(bundle) = crate::setup::VtcKeyBundle::from_secret_store_bytes(&stored) else {
-        return;
-    };
-    print_findings(&crate::setup::refresh::stale_bundle_findings(
-        &bundle, document,
-    ));
-    if let Some(old) = crate::setup::refresh::signing_key_listed_before(&bundle, document) {
-        eprintln!(
-            "  {YELLOW}!{RESET} the DID document still lists an old signing key first: {}",
-            shown(&old)
-        );
-        eprintln!(
-            "    {DIM}Others refuse what this VTC sends over TSP until it is retired at the VTA: \
-             `pnm did-mgmt role-keys retire`{RESET}"
-        );
     }
 }

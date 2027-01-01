@@ -15,8 +15,9 @@
 //!    reads this VTC's document afresh, checks each key against it, and
 //!    replaces the stored bundle, keeping its derivation root.
 //! 4. Where the VTC signs credentials with its own key, those it signed before no
-//!    longer verify. For a `did:webvh`, step 3 says so and changes nothing until it is
-//!    given `--acknowledge-credential-break`. `vtc members reissue` is next; until it
+//!    longer verify. Except for a `did:webs`, which cannot start before the refresh,
+//!    step 3 says so and changes nothing until it is given
+//!    `--acknowledge-credential-break`. `vtc members reissue` is next; until it
 //!    was run, `vtc status`, the log and the console say that it is missing.
 //!
 //! Offline: run on a **stopped** daemon, which loads the bundle at boot.
@@ -56,6 +57,9 @@ WARNING: the VTA has replaced the key this VTC signs credentials with. Every cre
 signed before no longer verifies: the members' membership and role credentials, and the \
 endorsements, invitations, badges and group and room credentials this VTC issued. Taking \
 over the new key does not bring them back.";
+const MESSAGES_LOST: &str = "\
+Messages sent to the old key agreement key and not read before the new one is taken over \
+cannot be read any more.";
 const NEXT_STEPS: &str = "\
 Next, before you start the VTC, run `vtc members reissue --yes`. Once the VTC runs, it \
 gives every member a new membership and role credential. It does not cover endorsements, \
@@ -150,19 +154,28 @@ pub async fn run_refresh(
     take_over(config, &did, &secrets, &document, options).await
 }
 
-/// What no longer works once the VTA replaced a level 1 key, and what comes next.
-fn say_what_ends(current: &VtcKeyBundle, next: &VtcKeyBundle) {
-    println!("{CREDENTIAL_BREAK}");
-    if next.x25519_key_id == current.x25519_key_id
-        && next.x25519_public_multibase != current.x25519_public_multibase
-    {
-        println!(
-            "Messages sent to the old key and not read before the new one is taken over cannot \
-             be read any more."
-        );
+/// What becomes of the messaging key that this VTC holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OldMessagingKey {
+    InUse,
+    /// Replaced, and kept beside the new one while the document lists it.
+    Kept,
+    /// Replaced, and nothing sealed to it can be read any more.
+    Gone,
+}
+
+impl OldMessagingKey {
+    fn after(current: &VtcKeyBundle, next: &VtcKeyBundle, document: &serde_json::Value) -> Self {
+        let (id, public) = (&current.x25519_key_id, &current.x25519_public_multibase);
+        // Two keys cannot be held under one id.
+        if next.x25519_key_id != *id && publishes(document, &current.integration_did, id, public) {
+            Self::Kept
+        } else if next.x25519_public_multibase != *public {
+            Self::Gone
+        } else {
+            Self::InUse
+        }
     }
-    println!();
-    println!("{NEXT_STEPS}");
 }
 
 /// Replace the stored bundle by one of the keys in `secrets`, each checked against
@@ -217,10 +230,17 @@ async fn take_over(
         Refresh::Successor(next) => next,
     };
 
+    let old_messaging = OldMessagingKey::after(&current, &next, document);
+    let keeps_old = old_messaging == OldMessagingKey::Kept;
     let breaks_credentials = signs_credentials(document)
         && next.ed25519_public_multibase != current.ed25519_public_multibase;
-    if breaks_credentials && did.starts_with("did:webvh:") && !options.credential_break {
-        say_what_ends(&current, &next);
+    if breaks_credentials && !did.starts_with("did:webs:") && !options.credential_break {
+        println!("{CREDENTIAL_BREAK}");
+        if old_messaging == OldMessagingKey::Gone {
+            println!("{MESSAGES_LOST}");
+        }
+        println!();
+        println!("{NEXT_STEPS}");
         return Err(
             "nothing was changed, and the request still works. To take over the new key, run \
              this again with --acknowledge-credential-break"
@@ -232,13 +252,6 @@ async fn take_over(
     // may write its configuration, which can hold them, over the new ones.
     let store =
         AtRestStore::offline(open_offline(&config.store)?, &config, secret_store.as_ref()).await?;
-    let keeps_old = next.x25519_key_id != current.x25519_key_id
-        && publishes(
-            document,
-            did,
-            &current.x25519_key_id,
-            &current.x25519_public_multibase,
-        );
     if keeps_old {
         // Before the bundle is replaced, so the key is never in neither place.
         retiring::keep(&store.keyspace(keyspaces::COMMUNITY)?, &current).await?;
@@ -270,10 +283,15 @@ async fn take_over(
             shown(&current.x25519_key_id)
         );
     }
+    if old_messaging == OldMessagingKey::Gone {
+        println!("{MESSAGES_LOST}");
+    }
     println!("The at-rest storage, install-token and audit keys are unchanged.");
     if breaks_credentials {
         println!();
-        say_what_ends(&current, &next);
+        println!("{CREDENTIAL_BREAK}");
+        println!();
+        println!("{NEXT_STEPS}");
     } else {
         println!("Start the VTC to load them.");
     }
@@ -844,15 +862,72 @@ mod tests {
 
     #[tokio::test]
     async fn a_key_that_ends_credentials_is_taken_over_only_when_that_is_acknowledged() {
+        for did in [WEBVH, "did:scid:vh:1:QmX"] {
+            taken_over_only_when_acknowledged(did).await;
+        }
+    }
+
+    /// It cannot start before the refresh, which worked without the option before.
+    #[tokio::test]
+    async fn a_did_webs_is_not_asked() {
         let dir = tempfile::tempdir().unwrap();
-        let (config, new, secrets, document) = rotated(dir.path(), WEBVH).await;
+        let (config, new, secrets, document) = rotated(dir.path(), DID).await;
+        take_over(
+            config.clone(),
+            DID,
+            &secrets,
+            &document,
+            RefreshOptions::default(),
+        )
+        .await
+        .unwrap();
+        let now = held(&config).await;
+        assert_eq!(now.ed25519_public_multibase, new.ed25519_public_multibase);
+        assert!(reissue_is_due(&config).await);
+    }
+
+    #[test]
+    fn a_replaced_messaging_key_is_gone_unless_the_document_lists_it_beside_the_new_one() {
+        let key = |id: &str, seed: u8| {
+            let mut bundle = crate::setup::bundle::bundle_from_raw(WEBVH, &[9; 32], &[seed; 32]);
+            bundle.x25519_key_id = format!("{WEBVH}#{id}");
+            bundle
+        };
+        let lists = |keys: &[&VtcKeyBundle]| {
+            let methods = keys.iter().map(|k| {
+                serde_json::json!({
+                    "id": k.x25519_key_id, "type": "Multikey", "controller": WEBVH,
+                    "publicKeyMultibase": k.x25519_public_multibase,
+                })
+            });
+            serde_json::json!({
+                "id": WEBVH,
+                "verificationMethod": methods.collect::<Vec<_>>(),
+                "keyAgreement": keys.iter().map(|k| &k.x25519_key_id).collect::<Vec<_>>(),
+            })
+        };
+        let old = key("key-1", 1);
+        let (same_id, other_id) = (key("key-1", 2), key("key-2", 2));
+        for (next, document, expected) in [
+            (&old, lists(&[&old]), OldMessagingKey::InUse),
+            (&same_id, lists(&[&same_id]), OldMessagingKey::Gone),
+            (&other_id, lists(&[&old, &other_id]), OldMessagingKey::Kept),
+            (&other_id, lists(&[&other_id]), OldMessagingKey::Gone),
+        ] {
+            assert_eq!(OldMessagingKey::after(&old, next, &document), expected);
+        }
+    }
+
+    async fn taken_over_only_when_acknowledged(did: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, new, secrets, document) = rotated(dir.path(), did).await;
         let request = request_key_path(&config);
         std::fs::create_dir_all(request.parent().unwrap()).unwrap();
         std::fs::write(&request, [0; 48]).unwrap();
         let old = held(&config).await;
 
         let options = RefreshOptions::default();
-        let err = take_over(config.clone(), WEBVH, &secrets, &document, options)
+        let err = take_over(config.clone(), did, &secrets, &document, options)
             .await
             .unwrap_err();
         assert!(
@@ -868,7 +943,7 @@ mod tests {
             credential_break: true,
             ..options
         };
-        take_over(config.clone(), WEBVH, &secrets, &document, options)
+        take_over(config.clone(), did, &secrets, &document, options)
             .await
             .unwrap();
         assert_eq!(public(&held(&config).await), public(&new));

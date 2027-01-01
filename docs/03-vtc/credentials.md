@@ -400,9 +400,10 @@ key, the new one has the old one's id, and credentials that the old key signed
 no longer verify. At level 2 the VTA signs them with a key that a refresh does
 not touch, so nothing is needed there.
 
-The VTA has ended those credentials already when it rotated the key. For a
-`did:webvh`, `vtc keys refresh` therefore says what is affected and changes nothing
-until it is run with `--acknowledge-credential-break`.
+The VTA has ended those credentials already when it rotated the key. `vtc keys refresh`
+therefore says what is affected and changes nothing until it is run with
+`--acknowledge-credential-break`. For a `did:webs` it does not ask, and says it at the end.
+The post-quantum signing key (`#key-2`) is taken over with the others.
 
 ```sh
 # With the VTC stopped, after `vtc keys request` and `vtc keys refresh`:

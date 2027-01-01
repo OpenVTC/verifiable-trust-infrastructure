@@ -447,7 +447,7 @@ export function Dashboard() {
             )}
             {reissueDue && (
               <HealthRow
-                label="Member credentials"
+                label="New member credentials"
                 value="Not issued again"
                 detail={REISSUE_DUE}
                 tone="warn"
