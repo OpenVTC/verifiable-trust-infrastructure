@@ -8,7 +8,8 @@
 //! **Only a verified end counts.** A log that cannot be reached or verified, or
 //! that lacks the latest entry this VTC has seen, changes nothing
 //! ([`continues`]). An end that was found is stored, so a restart does not sign
-//! again while the log cannot be read.
+//! again while the log cannot be read. If what was stored cannot be read at a
+//! start, nothing is signed until that or the log can be ([`Standing::Unclear`]).
 //!
 //! **Nothing is destroyed.** The keys stay in the secret store: the store's own
 //! key may come from one of them.
@@ -37,7 +38,9 @@ const ENDED: &str = "own_did:ended";
 const LATEST: &str = "own_did:latest_version";
 
 /// How often a running VTC reads the log.
-pub(crate) const RECHECK_EVERY: Duration = Duration::from_secs(300);
+const RECHECK_EVERY: Duration = Duration::from_secs(300);
+/// The same while it does not know whether its DID has ended, and so signs nothing.
+const RECHECK_UNCLEAR: Duration = Duration::from_secs(30);
 /// How long one reading may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -77,36 +80,104 @@ impl Ended {
     }
 }
 
-/// Set once, when the DID has ended, and shared by every copy of the signer.
+/// What is known of this VTC's DID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// Nothing says that it has ended.
+    #[default]
+    Live,
+    /// At the start, neither what this VTC has stored about an end nor the log
+    /// could be read. It says why.
+    Unclear(String),
+    Ended(Ended),
+}
+
+impl Standing {
+    /// Why nothing is signed, if so.
+    pub(crate) fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Live => None,
+            Self::Unclear(why) => Some(format!(
+                "{why}. This VTC signs nothing until it can read one of them, and tries again \
+                 every {} seconds. Make sure that it can reach its DID's log. If its store is \
+                 damaged, restore a backup into an empty data folder",
+                RECHECK_UNCLEAR.as_secs()
+            )),
+            Self::Ended(ended) => Some(ended.to_string()),
+        }
+    }
+
+    /// The same for the console.
+    pub(crate) fn finding(&self) -> Option<Finding> {
+        match self {
+            Self::Live => None,
+            Self::Unclear(_) => Some(Finding {
+                code: FindingCode::IdentityUnclear,
+                severity: Severity::Error,
+                protocol: None,
+                summary: "this VTC cannot tell whether its DID has ended, so it does not sign"
+                    .into(),
+                message: self.refusal()?,
+            }),
+            Self::Ended(ended) => Some(ended.finding()),
+        }
+    }
+}
+
+/// The [`Standing`] of the DID, shared by every copy of the signer.
 #[derive(Debug, Clone)]
-pub(crate) struct EndedSwitch(Arc<watch::Sender<Option<Ended>>>);
+pub(crate) struct EndedSwitch(Arc<watch::Sender<Standing>>);
 
 impl Default for EndedSwitch {
     fn default() -> Self {
-        Self(Arc::new(watch::channel(None).0))
+        Self(Arc::new(watch::channel(Standing::Live).0))
     }
 }
 
 impl EndedSwitch {
-    pub(crate) fn get(&self) -> Option<Ended> {
+    pub(crate) fn standing(&self) -> Standing {
         self.0.borrow().clone()
     }
 
-    /// Whether this call set it.
-    pub(crate) fn set(&self, ended: Ended) -> bool {
+    pub(crate) fn has_ended(&self) -> bool {
+        matches!(*self.0.borrow(), Standing::Ended(_))
+    }
+
+    fn is_unclear(&self) -> bool {
+        matches!(*self.0.borrow(), Standing::Unclear(_))
+    }
+
+    /// Whether this call changed it. An end is final.
+    pub(crate) fn set(&self, standing: Standing) -> bool {
         self.0.send_if_modified(|now| {
-            let first = now.is_none();
-            if first {
-                *now = Some(ended);
+            let changes = !matches!(now, Standing::Ended(_)) && *now != standing;
+            if changes {
+                *now = standing;
             }
-            first
+            changes
         })
     }
 
     /// Returns once the DID has ended.
     pub(crate) async fn wait(&self) {
         // The sender is `self`'s, so the channel is open while this waits.
-        let _ = self.0.subscribe().wait_for(Option::is_some).await;
+        let ended = |now: &Standing| matches!(now, Standing::Ended(_));
+        let _ = self.0.subscribe().wait_for(ended).await;
+    }
+
+    /// Returns once it is known whether the DID has ended.
+    pub(crate) async fn known(&self) {
+        let known = |now: &Standing| !matches!(now, Standing::Unclear(_));
+        let _ = self.0.subscribe().wait_for(known).await;
+    }
+
+    /// When a running VTC checks next.
+    pub(crate) fn check_again_in(&self) -> Duration {
+        if self.is_unclear() {
+            RECHECK_UNCLEAR
+        } else {
+            RECHECK_EVERY
+        }
     }
 }
 
@@ -242,21 +313,62 @@ async fn readings(
     Ok(good)
 }
 
-/// The end of `did`, read from its log now, without the store: for `vtc status`.
+/// A log of `did` that deactivates it, not yet compared with the latest version
+/// this VTC has seen: for `vtc status`, which reads the log before the store.
+pub(crate) struct Claimed {
+    did: String,
+    readings: Vec<Reading>,
+}
+
 /// `None` also where the log cannot be read.
-pub(crate) async fn read_now(config: &AppConfig, did: &str) -> Option<Ended> {
+pub(crate) async fn claimed(config: &AppConfig, did: &str) -> Option<Claimed> {
     if !covered(did) {
         return None;
     }
-    let readings = readings(config, did, None).await.ok()?;
-    end_in(did, &readings)
+    let mut readings = readings(config, did, None).await.ok()?;
+    readings.retain(|r| r.ended);
+    (!readings.is_empty()).then(|| Claimed {
+        did: did.to_string(),
+        readings,
+    })
+}
+
+impl Claimed {
+    /// The end, if the log goes on from the latest version this VTC has seen.
+    pub(crate) async fn confirm(&self, community: &KeyspaceHandle) -> Result<Ended, String> {
+        let seen = latest_seen(community, &self.did).await?;
+        let mut why = String::new();
+        for reading in &self.readings {
+            match seen
+                .as_deref()
+                .map_or(Ok(()), |seen| continues(&self.did, reading, seen))
+            {
+                Ok(()) => return Ok(end_of(&self.did, reading)),
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
+    }
+
+    /// Said where it is not confirmed.
+    pub(crate) fn unconfirmed(&self, why: &str) -> String {
+        format!(
+            "a verified log of {} deactivates it, but this could not be confirmed as the end of \
+             this VTC's DID: {why}",
+            self.did
+        )
+    }
 }
 
 fn end_in(did: &str, readings: &[Reading]) -> Option<Ended> {
-    readings.iter().find(|r| r.ended).map(|r| Ended {
+    readings.iter().find(|r| r.ended).map(|r| end_of(did, r))
+}
+
+fn end_of(did: &str, reading: &Reading) -> Ended {
+    Ended {
         did: did.to_string(),
-        version_id: r.latest().to_string(),
-    })
+        version_id: reading.latest().to_string(),
+    }
 }
 
 /// The stored end of `did`, if one was found.
@@ -275,63 +387,104 @@ struct Latest {
     version_id: String,
 }
 
+async fn latest_seen(community: &KeyspaceHandle, did: &str) -> Result<Option<String>, String> {
+    let latest: Option<Latest> = community
+        .get(LATEST)
+        .await
+        .map_err(|e| format!("the latest version seen of {did}'s log cannot be read: {e}"))?;
+    Ok(latest.filter(|l| l.did == did).map(|l| l.version_id))
+}
+
+/// Why it is not known whether the DID has ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unknown {
+    /// The log could not be read. Nothing stored says that it has ended.
+    Log(String),
+    /// Nor could what is stored, which may be an end.
+    Stored(String),
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Log(why) | Self::Stored(why)) = self;
+        f.write_str(why)
+    }
+}
+
 /// Whether `did` has ended: as stored, or as its log says now.
 ///
 /// # Errors
-/// Why that is not known. Nothing changes then.
+/// Why that is not known.
 pub(crate) async fn check(
     config: &AppConfig,
     community: &KeyspaceHandle,
     did: &str,
-) -> Result<Option<Ended>, String> {
-    if let Some(ended) = stored(community, did)
-        .await
-        .map_err(|e| format!("whether {did} has ended cannot be read from the store: {e}"))?
-    {
-        return Ok(Some(ended));
-    }
+) -> Result<Option<Ended>, Unknown> {
     if !covered(did) {
         return Ok(None);
     }
-    let seen = community
-        .get::<Latest>(LATEST)
-        .await
-        .map_err(|e| format!("the latest version seen of {did}'s log cannot be read: {e}"))?
-        .filter(|l| l.did == did)
-        .map(|l| l.version_id);
-    let readings = readings(config, did, seen.as_deref()).await?;
-    Ok(record(community, did, seen.as_deref(), &readings).await)
+    let unread = match stored(community, did).await {
+        Ok(Some(ended)) => return Ok(Some(ended)),
+        Ok(None) => None,
+        Err(e) => Some(e),
+    };
+    let from_log = async {
+        let seen = latest_seen(community, did).await?;
+        let readings = readings(config, did, seen.as_deref()).await?;
+        Ok(record(community, did, seen.as_deref(), &readings).await)
+    };
+    match (from_log.await, unread) {
+        (Ok(None), Some(_)) => {
+            // The log goes on from the latest version seen, which after an end is
+            // the one that deactivates: so what cannot be read is no end.
+            if let Err(e) = community.remove(ENDED).await {
+                warn!(error = %e, "an unreadable entry on the end of this VTC's DID stays");
+            }
+            Ok(None)
+        }
+        (Ok(ended), _) => Ok(ended),
+        (Err(log), None) => Err(Unknown::Log(log)),
+        (Err(log), Some(e)) => Err(Unknown::Stored(format!(
+            "whether {did} has ended cannot be read from this VTC's store ({e}), nor from the \
+             DID's log ({log})"
+        ))),
+    }
 }
 
-/// Store what `readings` say. An end counts also where it cannot be stored: the
-/// next check finds it again.
+/// Store what `readings` say: the latest version, and then an end. An end counts
+/// also where it cannot be stored: the next check finds it again.
 async fn record(
     community: &KeyspaceHandle,
     did: &str,
     seen: Option<&str>,
     readings: &[Reading],
 ) -> Option<Ended> {
-    if let Some(ended) = end_in(did, readings) {
-        if let Err(e) = community.insert(ENDED, &ended).await {
-            error!(error = %e, "that this VTC's DID has ended could not be stored; trying again");
-        }
-        return Some(ended);
-    }
-    // The log with the most entries. The others contain `seen` too, so going on
-    // from the longest cannot step back.
-    let longest = readings
-        .iter()
-        .max_by_key(|r| (r.versions.len(), r.latest().parse::<u64>().unwrap_or(0)))?;
-    if seen != Some(longest.latest()) {
+    let ended = end_in(did, readings);
+    // Without an end, the log with the most entries. The others contain `seen` too,
+    // so going on from the longest cannot step back.
+    let version_id = match &ended {
+        Some(ended) => ended.version_id.clone(),
+        None => readings
+            .iter()
+            .max_by_key(|r| (r.versions.len(), r.latest().parse::<u64>().unwrap_or(0)))?
+            .latest()
+            .to_string(),
+    };
+    if seen != Some(version_id.as_str()) {
         let latest = Latest {
             did: did.to_string(),
-            version_id: longest.latest().to_string(),
+            version_id,
         };
         if let Err(e) = community.insert(LATEST, &latest).await {
             warn!(error = %e, "the latest version of this VTC's DID log could not be stored");
         }
     }
-    None
+    if let Some(ended) = &ended
+        && let Err(e) = community.insert(ENDED, ended).await
+    {
+        error!(error = %e, "that this VTC's DID has ended could not be stored; trying again");
+    }
+    ended
 }
 
 /// [`check`] for a VTC that starts, with its outcome in the log.
@@ -339,21 +492,23 @@ pub(crate) async fn at_start(
     config: &AppConfig,
     community: &KeyspaceHandle,
     did: &str,
-) -> Option<Ended> {
+) -> Standing {
     if !covered(did) {
         info!(did, "{}", not_covered(did));
     }
-    match check(config, community, did).await {
-        Ok(Some(ended)) => {
-            error!("{ended}");
-            Some(ended)
-        }
-        Ok(None) => None,
-        Err(e) => {
+    let standing = match check(config, community, did).await {
+        Ok(Some(ended)) => Standing::Ended(ended),
+        Ok(None) => Standing::Live,
+        Err(Unknown::Log(e)) => {
             warn!(error = %e, "could not check whether this VTC's DID has ended");
-            None
+            Standing::Live
         }
+        Err(Unknown::Stored(e)) => Standing::Unclear(e),
+    };
+    if let Some(why) = standing.refusal() {
+        error!("{why}");
     }
+    standing
 }
 
 /// Said where the end of `did` cannot be noticed.
@@ -369,13 +524,19 @@ pub(crate) async fn recheck(state: &AppState) {
         return;
     };
     let config = state.config.read().await.clone();
+    let switch = signer.ended_switch();
     match check(&config, &state.community_ks, signer.issuer_did()).await {
         Ok(Some(ended)) => {
-            if signer.ended_switch().set(ended.clone()) {
+            if switch.set(Standing::Ended(ended.clone())) {
                 error!("{ended}");
             }
         }
-        Ok(None) => {}
+        Ok(None) => {
+            if switch.set(Standing::Live) {
+                info!("this VTC's DID has not ended, as its log says: it signs from now on");
+            }
+        }
+        // While it runs it knows what was stored, so only an unclear start stays so.
         Err(e) => warn!(error = %e, "could not check whether this VTC's DID has ended"),
     }
 }

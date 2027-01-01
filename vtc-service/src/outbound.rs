@@ -442,7 +442,7 @@ pub(crate) fn seal_trust_task_tsp(doc: &TrustTask<Value>) -> Result<Vec<u8>, Out
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A transport that is never asked to carry anything: [`PeerTasks::select`]
@@ -542,6 +542,7 @@ mod tests {
             inbox: vti_common::inbox::InboxWatch::new(),
             uncollected: std::sync::Arc::new(vti_common::inbox::UncollectedPeers::new()),
             key_ids: Vec::new(),
+            answering: std::sync::Arc::default(),
         });
         let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
         assert!(cell.set(messaging).is_ok());
@@ -606,6 +607,12 @@ mod tests {
         ) -> Result<(), affinidi_messaging_core::MessagingError> {
             Ok(())
         }
+    }
+
+    /// Messaging over a transport that delivers nothing.
+    pub(crate) async fn silent_messaging() -> std::sync::Arc<VtcMessaging> {
+        let (peers, _, _) = silent_peer().await;
+        peers.didcomm.get().expect("messaging").clone()
     }
 
     /// A real [`PeerTasks`] — selection, signing, authcrypt packing, the
@@ -695,6 +702,7 @@ mod tests {
             inbox: vti_common::inbox::InboxWatch::new(),
             uncollected: std::sync::Arc::new(vti_common::inbox::UncollectedPeers::new()),
             key_ids: Vec::new(),
+            answering: std::sync::Arc::default(),
         });
         let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
         assert!(cell.set(messaging).is_ok());

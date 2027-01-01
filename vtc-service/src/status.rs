@@ -85,7 +85,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     // Captured from the same resolution so the transport section below can
     // report without resolving twice.
     let mut resolved_caps: Option<vta_sdk::protocol::matching::ServiceCapabilities> = None;
-    let mut ended = None;
+    let mut claimed = None;
     if let Some(ref did) = config.vtc_did {
         eprintln!("  {CYAN}{:<13}{RESET} {did}", "VTC DID", did = shown(did));
         if let Some(ref resolver) = did_resolver {
@@ -152,12 +152,9 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
                         e = shown(&e.to_string())
                     );
                     // A DID that has ended does not resolve either.
-                    ended = crate::did_ended::read_now(&config, did).await;
+                    claimed = crate::did_ended::claimed(&config, did).await;
                 }
             }
-        }
-        if let Some(ended) = &ended {
-            print_findings(&[ended.finding()]);
         }
         if !crate::did_ended::covered(did) {
             eprintln!(
@@ -234,9 +231,19 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     // `open_offline` distinguishes a held store from every other failure, so
     // this no longer has to guess: a permissions error or a damaged directory
     // used to be reported as "is VTC already running?" too.
+    let unconfirmed = |why: &str| {
+        if let Some(claimed) = &claimed {
+            section("DID");
+            eprintln!("  {YELLOW}!{RESET} {}", shown(&claimed.unconfirmed(why)));
+        }
+    };
     let store = match crate::store::offline::open_offline(&config.store) {
         Ok(s) => s,
         Err(crate::store::offline::OfflineStoreError::DaemonRunning { .. }) => {
+            unconfirmed(
+                "the running VTC holds the store with the latest version it has seen. Its log and \
+                 the console's diagnostics say what it found",
+            );
             eprintln!();
             eprintln!("  {YELLOW}Note:{RESET} The VTC daemon is running and holds the data store.");
             eprintln!("        Stop the VTC service and re-run `vtc status` for full diagnostics.");
@@ -248,6 +255,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
             return Ok(());
         }
         Err(crate::store::offline::OfflineStoreError::Other(e)) => {
+            unconfirmed("the store could not be opened");
             eprintln!();
             eprintln!(
                 "  {YELLOW}Note:{RESET} Could not open the data store: {e}",
@@ -265,6 +273,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     {
         Ok(s) => s,
         Err(e) => {
+            unconfirmed("the store could not be opened");
             eprintln!();
             eprintln!(
                 "  {YELLOW}Note:{RESET} Could not open the encrypted keyspaces (storage key \
@@ -276,23 +285,29 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         }
     };
 
-    // The end of the DID that the VTC found earlier, where its log cannot be read
-    // now. After that no ping: nothing is signed as the DID.
-    if ended.is_none()
-        && let Some(did) = &config.vtc_did
-    {
+    // The end of the DID: what the VTC found earlier, or what the log says now if it
+    // goes on from the latest version the VTC has seen. After that no ping: nothing
+    // is signed as the DID.
+    let mut ended = None;
+    if let Some(did) = &config.vtc_did {
         let community_ks = store.keyspace(keyspaces::COMMUNITY)?;
-        match crate::did_ended::stored(&community_ks, did).await {
-            Ok(Some(found)) => {
-                section("DID");
-                print_findings(&[found.finding()]);
-                ended = Some(found);
-            }
-            Ok(None) => {}
-            Err(e) => eprintln!(
-                "  {YELLOW}!{RESET} whether the DID has ended could not be read: {e}",
+        let stored = crate::did_ended::stored(&community_ks, did).await;
+        if let Err(e) = &stored {
+            eprintln!(
+                "  {YELLOW}!{RESET} whether the DID has ended could not be read from the store: {e}",
                 e = shown(&e.to_string())
-            ),
+            );
+        }
+        ended = stored.ok().flatten();
+        if let (None, Some(claimed)) = (&ended, &claimed) {
+            match claimed.confirm(&community_ks).await {
+                Ok(found) => ended = Some(found),
+                Err(why) => unconfirmed(&why),
+            }
+        }
+        if let Some(ended) = &ended {
+            section("DID");
+            print_findings(&[ended.finding()]);
         }
     }
 

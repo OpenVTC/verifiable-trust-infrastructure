@@ -2065,10 +2065,13 @@ async fn boot(
         let state = state.clone();
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
+            let Some(signer) = state.credential_signer.clone() else {
+                return;
+            };
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => return,
-                    _ = tokio::time::sleep(crate::did_ended::RECHECK_EVERY) => {}
+                    _ = tokio::time::sleep(signer.ended_switch().check_again_in()) => {}
                 }
                 crate::did_ended::recheck(&state).await;
             }
@@ -2154,7 +2157,7 @@ async fn boot(
                         return;
                     }
                     // Nothing signs them any more: the DID has ended.
-                    Err(_) if signer.check_not_ended().is_err() => return,
+                    Err(_) if signer.ended_switch().has_ended() => return,
                     Err(e) => {
                         tracing::warn!(
                             error = %e,
@@ -2709,7 +2712,16 @@ fn run_didcomm_thread(
             }
         };
 
-        messaging::run_didcomm_service(&config, sr, did, state, &mut shutdown_rx.clone()).await;
+        let mut shutdown_rx = shutdown_rx.clone();
+        // Nothing is sent as a DID that may have ended.
+        if let Some(signer) = &signer {
+            tokio::select! {
+                _ = signer.ended_switch().known() => {}
+                _ = shutdown_rx.changed() => return,
+            }
+        }
+
+        messaging::run_didcomm_service(&config, sr, did, state, &mut shutdown_rx).await;
 
         info!("DIDComm thread shutting down");
     };
@@ -2729,15 +2741,17 @@ fn run_didcomm_thread(
     if !stopped_for_good {
         return;
     }
-    // The DID has ended: the mediator session, its outbox and whatever else uses
-    // the keys go with this runtime. A sender that still has the handle finds no
-    // key to pack with.
-    info!("messaging stopped: this VTC's DID has ended");
+    // The DID has ended. No new request is read, and those being handled are still
+    // answered: one of them may have delivered the deactivation. Then the mediator
+    // session, its outbox and whatever else uses the keys go with this runtime. A
+    // sender that still has the handle finds no key to pack with.
     rt.block_on(async {
         if let Some(messaging) = messaging.get() {
+            messaging.finish_answers().await;
             messaging.forget_own_keys().await;
         }
     });
+    info!("messaging stopped: this VTC's DID has ended");
     drop(rt);
     wait_for_shutdown(shutdown_rx);
 }
@@ -3009,15 +3023,16 @@ async fn init_auth(
     // is all there is to say, and nothing is signed.
     let mut retiring_messaging = Vec::new();
     let community = at_rest.keyspace(keyspaces::COMMUNITY)?;
-    let (ended, own_document) = tokio::join!(
+    let (standing, own_document) = tokio::join!(
         crate::did_ended::at_start(config, &community, &vtc_did),
         crate::setup::own_document::read(config, &did_resolver, &vtc_did),
     );
-    if let Some(ended) = ended {
-        if let Some(signer) = credential_signer.as_ref() {
-            signer.ended_switch().set(ended);
-        }
-    } else if let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored)
+    let has_ended = matches!(standing, crate::did_ended::Standing::Ended(_));
+    if let Some(signer) = credential_signer.as_ref() {
+        signer.ended_switch().set(standing);
+    }
+    if !has_ended
+        && let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored)
     {
         use crate::setup::refresh;
         match own_document {
@@ -4050,11 +4065,64 @@ mod p0_9_init_auth_tests {
         let row = serde_json::json!({ "did": did, "versionId": "3-Qm" });
         let community = first.7.keyspace(keyspaces::COMMUNITY).unwrap();
         community.insert("own_did:ended", &row).await.unwrap();
-        let second = init_auth(&config, &FixedStore(raw), &store)
+        let second = init_auth(&config, &FixedStore(raw.clone()), &store)
             .await
             .map_err(|e| e.to_string())
             .expect("starts, so that the data can be read");
         assert!(!signs(second.6).await);
+
+        // Nor while that entry cannot be read.
+        community
+            .insert_raw("own_did:ended", b"{".to_vec())
+            .await
+            .unwrap();
+        let third = init_auth(&config, &FixedStore(raw), &store)
+            .await
+            .map_err(|e| e.to_string())
+            .expect("starts");
+        assert!(!signs(third.6).await);
+    }
+
+    /// What is being handled when the DID ends, such as the delivery of its
+    /// deactivation, is answered before messaging stops.
+    #[tokio::test]
+    async fn messaging_answers_what_it_is_handling_before_it_stops() {
+        let vtc = crate::test_support::TestVtc::builder()
+            .with_signers(true)
+            .build()
+            .await;
+        let messaging = crate::outbound::tests::silent_messaging().await;
+        let state = vtc.state.clone();
+        assert!(state.didcomm.set(messaging.clone()).is_ok());
+        let handling = messaging.answering.clone().read_owned().await;
+        let signer = vtc.state.credential_signer.clone().expect("a signer");
+        let ended = serde_json::json!({ "did": signer.issuer_did(), "versionId": "3-Qm" });
+        signer.ended_switch().set(crate::did_ended::Standing::Ended(
+            serde_json::from_value(ended).unwrap(),
+        ));
+        let (stop, mut stopped) = watch::channel(true);
+        let thread = std::thread::spawn(move || {
+            run_didcomm_thread(config_with_did(None), None, None, state, &mut stopped)
+        });
+        let wait = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        for _ in 0..40 {
+            // What waits for this one lets no other begin.
+            if messaging.answering.try_read().is_err() {
+                break;
+            }
+            wait().await;
+        }
+        assert!(messaging.answering.try_read().is_err());
+        assert!(!thread.is_finished());
+        drop(handling);
+        for _ in 0..40 {
+            if thread.is_finished() {
+                break;
+            }
+            wait().await;
+        }
+        assert!(thread.is_finished(), "nothing is left to answer");
+        drop(stop);
     }
 
     /// The messaging thread ends its work with the DID, and stays until the VTC
@@ -4073,12 +4141,10 @@ mod p0_9_init_auth_tests {
         });
         crate::did_ended::recheck(&vtc.state).await;
         assert!(!thread.is_finished(), "nothing has ended");
-        signer.ended_switch().set(
-            serde_json::from_value(
-                serde_json::json!({ "did": signer.issuer_did(), "versionId": "3-Qm" }),
-            )
-            .unwrap(),
-        );
+        let ended = serde_json::json!({ "did": signer.issuer_did(), "versionId": "3-Qm" });
+        signer.ended_switch().set(crate::did_ended::Standing::Ended(
+            serde_json::from_value(ended).unwrap(),
+        ));
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(!thread.is_finished(), "the VTC runs on");
         stop.send(true).unwrap();

@@ -57,6 +57,16 @@ async fn change(state: &mut DIDWebVHState, key: &Secret, name: &str) {
     state.update_document(doc, key).await.unwrap();
 }
 
+/// Signed by the same key, from the first entry on: another log that deactivates.
+async fn fork(lines: &[String], key: &Secret) -> Vec<String> {
+    let first = LogEntry::deserialize_string(&lines[0], None).unwrap();
+    let mut fork = DIDWebVHState::from_log_entries(vec![first]);
+    fork.validate().unwrap().assert_complete().unwrap();
+    change(&mut fork, key, "two").await;
+    fork.deactivate(key).await.unwrap();
+    text_lines(&fork)
+}
+
 fn text_lines(state: &DIDWebVHState) -> Vec<String> {
     state
         .log_entries()
@@ -100,7 +110,20 @@ impl Community {
     }
 
     async fn check(&self) -> Result<Option<Ended>, String> {
-        check(&self.config, &self.vtc.state.community_ks, &self.did).await
+        check(&self.config, &self.vtc.state.community_ks, &self.did)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn at_start(&self) -> Standing {
+        at_start(&self.config, &self.vtc.state.community_ks, &self.did).await
+    }
+
+    /// Put an entry in the store that cannot be read.
+    async fn damage(&self, entry: &str) {
+        let ks = &self.vtc.state.community_ks;
+        ks.insert_raw(entry, b"{".to_vec()).await.unwrap();
+        assert!(ks.get::<serde_json::Value>(entry).await.is_err());
     }
 
     async fn stored(&self) -> Option<Ended> {
@@ -163,13 +186,7 @@ async fn an_older_or_another_copy_of_the_log_ends_nothing() {
     let why = c.check().await.unwrap_err();
     assert!(why.contains("does not contain version 2-"), "{why}");
 
-    // Signed by the same key, from the first entry on: a fork that deactivates.
-    let first = LogEntry::deserialize_string(&lines[0], None).unwrap();
-    let mut fork = DIDWebVHState::from_log_entries(vec![first]);
-    fork.validate().unwrap().assert_complete().unwrap();
-    change(&mut fork, &key, "two").await;
-    fork.deactivate(&key).await.unwrap();
-    c.serve(&text_lines(&fork));
+    c.serve(&fork(&lines, &key).await);
     let why = c.check().await.unwrap_err();
     assert!(why.contains("does not contain version 2-"), "{why}");
     assert_eq!(c.stored().await, None);
@@ -231,8 +248,10 @@ async fn an_ended_signer_signs_nothing() {
                       "recipient": "did:key:z6Mk", "payload": {} });
     signer.sign_doc(&mut doc.clone()).await.expect("signs");
 
-    assert!(signer.ended_switch().set(ended(did)));
-    assert!(!signer.ended_switch().set(ended(did)), "once");
+    let end = || Standing::Ended(ended(did));
+    assert!(signer.ended_switch().set(end()));
+    assert!(!signer.ended_switch().set(end()), "once");
+    assert!(!signer.ended_switch().set(Standing::Live), "for good");
     for s in [&signer, &copy] {
         let refused = s.sign_doc(&mut doc.clone()).await.unwrap_err();
         assert!(refused.to_string().contains("has ended"), "{refused}");
@@ -248,6 +267,89 @@ async fn an_ended_signer_signs_nothing() {
     tokio::time::timeout(Duration::from_secs(5), copy.ended_switch().wait())
         .await
         .expect("whoever waits is told");
+}
+
+/// An end that was stored and cannot be read any more: nothing is signed until the
+/// log says more, and an older copy of the log does not.
+#[tokio::test]
+async fn a_start_that_cannot_read_what_it_stored_does_not_sign() {
+    let (did, _, lines) = mint().await;
+    let c = Community::new(&did).await;
+    c.serve(&lines);
+    let end = c.check().await.unwrap().expect("the log ends the DID");
+    c.damage(ENDED).await;
+
+    std::fs::remove_file(c.path()).unwrap();
+    let standing = c.at_start().await;
+    assert!(matches!(standing, Standing::Unclear(_)), "{standing:?}");
+    let finding = serde_json::to_value(standing.finding().unwrap()).unwrap();
+    assert_eq!(finding["code"], "identityUnclear");
+    let signer = LocalSigner::from_ed25519_seed(did.clone(), &[7; 32]);
+    signer.ended_switch().set(standing);
+    let refused = signer.sign_doc(&mut json!({ "id": "urn:x" })).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("tries again"), "{refused}");
+    assert!(signer.ed25519_signing_key().is_none());
+
+    c.serve(&lines[..2]);
+    let standing = c.at_start().await;
+    assert!(matches!(standing, Standing::Unclear(_)), "{standing:?}");
+
+    c.serve(&lines);
+    assert_eq!(c.at_start().await, Standing::Ended(end));
+}
+
+/// A damaged entry does not stop a VTC whose DID lives: its log settles it.
+#[tokio::test]
+async fn a_log_that_goes_on_clears_an_entry_that_cannot_be_read() {
+    let (did, _, lines) = mint().await;
+    let c = Community::new(&did).await;
+    c.serve(&lines[..2]);
+    assert_eq!(c.check().await, Ok(None));
+    c.damage(ENDED).await;
+    std::fs::remove_file(c.path()).unwrap();
+    let standing = c.at_start().await;
+    assert!(matches!(standing, Standing::Unclear(_)), "{standing:?}");
+
+    // The next check of the running VTC finds the log again.
+    let mut state = c.vtc.state.clone();
+    state.config = Arc::new(tokio::sync::RwLock::new(c.config.clone()));
+    let signer = Arc::new(LocalSigner::from_ed25519_seed(did.clone(), &[7; 32]));
+    signer.ended_switch().set(standing);
+    assert_eq!(signer.ended_switch().check_again_in(), RECHECK_UNCLEAR);
+    state.credential_signer = Some(signer.clone());
+    recheck(&state).await;
+    assert!(signer.check_may_sign().is_err());
+    c.serve(&lines[..2]);
+    recheck(&state).await;
+    assert!(signer.check_may_sign().is_ok());
+    assert_eq!(signer.ended_switch().check_again_in(), RECHECK_EVERY);
+    assert_eq!(c.stored().await, None, "the damaged entry is gone");
+}
+
+/// `vtc status` names an end only if the log goes on from what the VTC has seen.
+#[tokio::test]
+async fn status_does_not_take_a_forked_log_for_the_end() {
+    let (did, key, lines) = mint().await;
+    let c = Community::new(&did).await;
+    let ks = &c.vtc.state.community_ks;
+    c.serve(&lines[..2]);
+    assert!(claimed(&c.config, &did).await.is_none());
+    assert_eq!(c.check().await, Ok(None));
+
+    c.serve(&lines);
+    let real = claimed(&c.config, &did).await.expect("a deactivation");
+    assert_eq!(real.confirm(ks).await.unwrap().did, did);
+
+    c.serve(&fork(&lines, &key).await);
+    let forked = claimed(&c.config, &did).await.expect("a deactivation");
+    let why = forked.confirm(ks).await.unwrap_err();
+    let said = forked.unconfirmed(&why);
+    assert!(said.contains("could not be confirmed"), "{said}");
+    assert!(said.contains("does not contain version 2-"), "{said}");
+
+    c.damage(LATEST).await;
+    assert!(real.confirm(ks).await.is_err());
 }
 
 /// The document of a deactivated log is not one to judge the keys by.

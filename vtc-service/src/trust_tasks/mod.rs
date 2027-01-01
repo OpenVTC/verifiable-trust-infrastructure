@@ -664,7 +664,7 @@ fn response_signer(state: &AppState) -> Option<&dyn vti_trust_task_server::Respo
     state
         .credential_signer
         .as_deref()
-        .filter(|s| s.check_not_ended().is_ok())
+        .filter(|s| s.check_may_sign().is_ok())
         .map(|s| s as &dyn vti_trust_task_server::ResponseSigner)
 }
 

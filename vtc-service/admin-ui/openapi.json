@@ -1718,7 +1718,8 @@
           "servedNotAdvertised",
           "signingKeyNotListed",
           "messagingKeyNotListed",
-          "identityEnded"
+          "identityEnded",
+          "identityUnclear"
         ]
       },
       "GenerationRow": {

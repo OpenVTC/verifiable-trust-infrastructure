@@ -215,11 +215,21 @@ nothing any more, also after a restart:
 - `cnm` no longer reaches it, so there is no backup export. To keep the data, stop the VTC and copy its
   data folder, its configuration and the keys in its secret store.
 
+Messages it is handling when it finds the end are still answered, for at most five seconds, without a
+signature. One of them may be the delivery of the deactivation itself.
+
 It deletes none of its keys. A log that cannot be reached or verified, or an older copy of it, changes
-nothing: the VTC says so in its log and goes on. `vtc status`, the log and the diagnostics say when the
-DID has ended (`identityEnded`). This covers `did:webvh` and `did:webs`; for another method `vtc status`
-says that it is not checked. A host may stop serving the log of a `did:webs` once it has ended, and then
-the VTC cannot notice it.
+nothing: the VTC says so in its log and goes on. This covers `did:webvh` and `did:webs`; for another
+method `vtc status` says that it is not checked. A host may stop serving the log of a `did:webs` once
+it has ended, and then the VTC cannot notice it.
+
+`vtc status`, the log and the diagnostics say when the DID has ended (`identityEnded`). `vtc status`
+reports it only if the log goes on from the latest version the VTC has seen, and otherwise says that it
+could not be confirmed.
+
+If, at a start, the VTC can read neither the log nor what it has stored about an end, it signs and
+sends nothing (`identityUnclear`) and tries again every 30 seconds. Make sure that it can reach its
+DID's log. If its store is damaged, restore a backup into an empty data folder.
 
 ## Signed documents: the chunked `backup/*` transfer
 

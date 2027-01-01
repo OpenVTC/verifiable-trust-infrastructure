@@ -203,8 +203,8 @@ async fn stale_key_findings(state: &AppState) -> Vec<crate::transport_capability
     let Some(signer) = state.credential_signer.as_ref() else {
         return Vec::new();
     };
-    if let Some(ended) = signer.ended_switch().get() {
-        return vec![ended.finding()];
+    if let Some(finding) = signer.ended_switch().standing().finding() {
+        return vec![finding];
     }
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Vec::new();
