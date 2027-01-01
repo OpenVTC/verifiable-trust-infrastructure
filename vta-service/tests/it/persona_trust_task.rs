@@ -4215,7 +4215,7 @@ async fn a_face_is_worn_here_as_the_persona_the_holder_already_uses() {
 #[tokio::test]
 async fn a_null_profile_clears_the_binding() {
     let (router, ctx) = build_test_app().await;
-    let holder = authed(&ctx, "null-clears", "admin", &[]).await;
+    let holder = authed_holder(&ctx, "null-clears", &[]).await;
     for (put, set, persona, mut profile) in [
         (
             PROFILE_PUT,
