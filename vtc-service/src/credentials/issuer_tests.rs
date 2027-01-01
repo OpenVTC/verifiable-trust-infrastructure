@@ -271,13 +271,12 @@ pub(crate) fn holder(vta: Arc<FakeVta>) -> KeyHolder {
     let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
         data_dir: ks_dir.path().to_path_buf(),
     })
-    .unwrap();
+    .unwrap()
+    .holding(ks_dir);
     let rooms = crate::rooms::community::CommunityRooms::new(
         store.keyspace("community_rooms").unwrap(),
         Some(vta as Arc<dyn VtaChannel>),
     );
-    // The tempdir may go: the holder never touches the keyspace.
-    std::mem::forget(ks_dir);
     rooms.key_holder().unwrap()
 }
 

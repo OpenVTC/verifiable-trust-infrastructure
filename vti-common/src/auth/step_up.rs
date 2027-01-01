@@ -209,12 +209,11 @@ mod tests {
 
     async fn ks() -> KeyspaceHandle {
         let dir = tempfile::tempdir().expect("tempdir");
-        // Leak the tempdir for the test's lifetime so the fjall files survive.
-        let dir = Box::leak(Box::new(dir));
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .holding(dir);
         store.keyspace("sessions").expect("keyspace")
     }
 

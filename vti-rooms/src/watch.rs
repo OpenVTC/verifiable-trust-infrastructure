@@ -928,7 +928,7 @@ mod tests {
             PRESENTER,
             1_800_000_000,
             &Reads(until),
-            crate::revocation::test_keyspace(),
+            &crate::revocation::test_keyspace(),
         )
         .await
         .map_err(Refusal::App)?;
@@ -1110,7 +1110,7 @@ mod tests {
             PRESENTER,
             1_800_000_000,
             &Reads(None),
-            crate::revocation::test_keyspace(),
+            &crate::revocation::test_keyspace(),
         )
         .await
         .unwrap();
@@ -1219,7 +1219,7 @@ mod tests {
             PRESENTER,
             1_800_000_000,
             &Reads(None),
-            crate::revocation::test_keyspace(),
+            &crate::revocation::test_keyspace(),
         )
         .await
         .map_err(Refusal::App)?;

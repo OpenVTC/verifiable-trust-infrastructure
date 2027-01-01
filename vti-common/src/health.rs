@@ -539,6 +539,9 @@ mod tests {
     /// Start [`poisoned_service_child`] and return its exit code, having
     /// checked that it printed `reached` first.
     fn exit_code_of_poisoned_service(kind: &str, reached: &str) -> Option<i32> {
+        // The child ends without dropping its store, so it is given a place
+        // that goes when this process is done with it.
+        let place = tempfile::tempdir().unwrap();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -547,6 +550,7 @@ mod tests {
                 "--nocapture",
             ])
             .env(CHILD, kind)
+            .env("TMPDIR", place.path())
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

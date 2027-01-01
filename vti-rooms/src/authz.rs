@@ -783,7 +783,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .expect("a read is what a mirror is for");
@@ -796,7 +796,7 @@ mod tests {
                 PRESENTER,
                 NOW,
                 &Vouches::for_all(),
-                revs(),
+                &revs(),
             )
             .await
             .expect_err("a mirror performs no writes");
@@ -832,7 +832,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .expect_err("renewal happens at the primary");
@@ -860,7 +860,7 @@ mod tests {
                 PRESENTER,
                 NOW,
                 &Vouches::for_all(),
-                revs(),
+                &revs(),
             )
             .await
             .unwrap_or_else(|e| panic!("{action:?} must pass a freeze: {e:?}"));
@@ -874,7 +874,7 @@ mod tests {
                 PRESENTER,
                 NOW,
                 &Vouches::for_all(),
-                revs(),
+                &revs(),
             )
             .await
             .expect_err("a frozen room accepts no writes");
@@ -899,7 +899,7 @@ mod tests {
                 PRESENTER,
                 NOW,
                 &Vouches::for_all(),
-                revs(),
+                &revs(),
             )
             .await
             .unwrap_or_else(|e| panic!("{action:?}: {e:?}"));
@@ -992,7 +992,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .expect("should authorize");
@@ -1016,7 +1016,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::read_only(),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1032,7 +1032,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::read_only(),
-            revs(),
+            &revs(),
         )
         .await
         .expect("but it reads");
@@ -1048,7 +1048,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches(vec!["read".into(), "write".into(), "curate".into()]),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1068,7 +1068,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1084,7 +1084,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1121,7 +1121,7 @@ mod tests {
                     PRESENTER,
                     NOW,
                     &Panics,
-                    revs()
+                    &revs()
                 )
                 .await
                 .is_err()
@@ -1139,7 +1139,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1162,7 +1162,7 @@ mod tests {
                 PRESENTER,
                 NOW,
                 &RefusesEverything,
-                revs(),
+                &revs(),
             )
             .await
             .unwrap_err();
@@ -1184,7 +1184,7 @@ mod tests {
             "   ",
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1204,7 +1204,7 @@ mod tests {
             PRESENTER,
             NOW,
             &VouchesForSomeoneElse,
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1225,7 +1225,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1248,7 +1248,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();
@@ -1266,7 +1266,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .expect("a lapse hides nothing — reads keep working");
@@ -1296,7 +1296,7 @@ mod tests {
                 PRESENTER,
                 NOW,
                 &Vouches::for_all(),
-                revs(),
+                &revs(),
             )
             .await
             .unwrap_or_else(|e| panic!("a {state} room must still accept a renewal: {e}"));
@@ -1308,7 +1308,7 @@ mod tests {
                 PRESENTER,
                 NOW,
                 &Vouches::for_all(),
-                revs(),
+                &revs(),
             )
             .await
             .unwrap_err();
@@ -1331,7 +1331,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches::for_all(),
-            revs(),
+            &revs(),
         )
         .await
         .unwrap_err();

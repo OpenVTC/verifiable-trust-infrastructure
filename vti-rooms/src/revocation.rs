@@ -582,12 +582,13 @@ mod host {
         ks.remove(key(room_id)).await
     }
 
-    /// An empty revocation keyspace for tests, one per process: nothing withdrawn unless a
-    /// test stores a list for a room of its own.
+    /// An empty revocation keyspace for tests, one per test thread: nothing withdrawn unless a
+    /// test stores a list for a room of its own. Its folder goes with the thread.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn test_keyspace() -> &'static KeyspaceHandle {
-        static REVS: std::sync::LazyLock<(tempfile::TempDir, KeyspaceHandle)> =
-            std::sync::LazyLock::new(|| {
+    pub fn test_keyspace() -> KeyspaceHandle {
+        thread_local! {
+            // The keyspace first: it is dropped, and the database closed, before the folder goes.
+            static REVS: (KeyspaceHandle, tempfile::TempDir) = {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
                     data_dir: dir.path().to_path_buf(),
@@ -596,9 +597,10 @@ mod host {
                 let ks = store
                     .keyspace(crate::ROOM_REVOCATIONS_KEYSPACE)
                     .expect("keyspace");
-                (dir, ks)
-            });
-        &REVS.1
+                (ks, dir)
+            };
+        }
+        REVS.with(|(ks, _)| ks.clone())
     }
 
     /// The per-room gate serializing list acceptance against authorization

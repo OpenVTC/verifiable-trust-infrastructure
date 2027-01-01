@@ -405,11 +405,9 @@ mod tests {
             &dir.path().join("db"),
             &["community"],
         )
-        .unwrap();
-        let ks = store.keyspace("community").unwrap();
-        std::mem::forget(dir);
-        std::mem::forget(store);
-        ks
+        .unwrap()
+        .holding(dir);
+        store.keyspace("community").unwrap()
     }
 
     fn meta_for(bytes: &[u8]) -> LogoMeta {

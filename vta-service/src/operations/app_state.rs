@@ -2632,11 +2632,12 @@ mod tests {
     /// of its own store, as production does: audit rows in the app-state
     /// keyspace would be keys of no app-state family.
     fn test_audit_sink(_ks: &KeyspaceHandle) -> vta_audit::SharedAuditSink {
-        let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
         .unwrap()
+        .holding(dir)
         .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         vta_audit::shared_keyspace_sink(store.keyspace(crate::keyspaces::AUDIT).unwrap())
     }

@@ -1229,7 +1229,7 @@ mod issuer_binding {
                 &mallory.did,
                 clock::unix_secs(clock::now()),
                 &verifier(),
-                vti_rooms::revocation::test_keyspace(),
+                &vti_rooms::revocation::test_keyspace(),
             )
             .await
             .expect_err("a room grant the room did not sign confers nothing");

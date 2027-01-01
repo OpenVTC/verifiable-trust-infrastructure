@@ -12,9 +12,8 @@ use super::*;
 fn witnessing() -> crate::witness::Witnessing {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = vti_common::store::test_fixture::open_with_keyspaces(dir.path(), crate::store::ALL)
-        .expect("store");
-    // The store outlives the test; the directory is reclaimed with $TMPDIR.
-    std::mem::forget(dir);
+        .expect("store")
+        .holding(dir);
     crate::witness::Witnessing::new(
         crate::witness::WitnessPolicy::new(
             vec![crate::config::ANY_COMMUNITY.to_string()],

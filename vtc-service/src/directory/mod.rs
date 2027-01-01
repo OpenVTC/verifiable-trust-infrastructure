@@ -144,19 +144,17 @@ impl Directory {
 pub(crate) mod tests {
     use vti_common::store::KeyspaceHandle;
 
-    /// A fresh `directory` keyspace in a temporary store that lives for the
-    /// rest of the test process.
+    /// A fresh `directory` keyspace in a temporary store that lives as long as
+    /// the keyspace.
     pub(crate) async fn scratch() -> KeyspaceHandle {
         let dir = tempfile::tempdir().unwrap();
         let store = vti_common::store::test_fixture::open_with_keyspaces(
             &dir.path().join("db"),
             &["directory"],
         )
-        .unwrap();
-        let ks = store.keyspace("directory").unwrap();
-        std::mem::forget(dir);
-        std::mem::forget(store);
-        ks
+        .unwrap()
+        .holding(dir);
+        store.keyspace("directory").unwrap()
     }
 
     #[test]
