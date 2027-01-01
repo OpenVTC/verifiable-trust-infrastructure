@@ -4821,26 +4821,40 @@ mod tests {
         assert!(d.approve(&id).await.is_ok());
     }
 
+    /// Holds an approval at its `started` row: it has the record and made the
+    /// presentation, and has not deleted the record.
+    struct StopsAtStarted(std::sync::Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl vta_audit::AuditSink for StopsAtStarted {
+        async fn record(
+            &self,
+            entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+        ) -> Result<(), AppError> {
+            if entry.outcome == "started" {
+                self.0.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
     /// An approval that ends in the middle presented nothing. Its record waits
     /// again for the operator, and is presented only when they decide.
     #[tokio::test]
     async fn an_approval_cut_short_waits_again() {
-        let d = Deferrals::new().await;
+        let mut d = Deferrals::new().await;
         let id = d.defer(ASKED, "thread", &query_with("n")).await.unwrap().id;
-        {
-            let approval = d.approve(&id);
-            tokio::pin!(approval);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut approval => panic!("the approval was over before it was seen"),
-                    _ = tokio::task::yield_now() => {}
-                }
-                if d.status(&id).await != Some(pending::PendingStatus::Pending) {
-                    break;
-                }
-            }
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let audit = std::mem::replace(
+            &mut d.audit,
+            std::sync::Arc::new(StopsAtStarted(started.clone())),
+        );
+        tokio::select! {
+            done = d.approve(&id) => panic!("the approval was not held: {done:?}"),
+            () = started.notified() => {}
         }
+        d.audit = audit;
         assert_eq!(d.status(&id).await, Some(pending::PendingStatus::Approved));
         assert_eq!(
             pending::sweep(&d.vault, crate::clock::now()).await.unwrap(),
