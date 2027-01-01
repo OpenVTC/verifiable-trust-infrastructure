@@ -414,3 +414,46 @@ async fn vti_ntf_095_settings_show_and_set_reach_the_wire() {
     .await;
     assert_eq!(code(&out), "malformedRequest");
 }
+
+/// A setting last changed by a client whose DID the version asked for cannot
+/// carry is answered without `changedBy` and `changedAt`, for the change itself
+/// and for every later read.
+#[tokio::test]
+async fn vti_ntf_096_a_setting_a_long_did_changed_is_answered_without_its_name() {
+    let (state, _dir, _me) = setup().await;
+    let mut long = admin_claims_for_context(CTX);
+    long.did = crate::test_support::long_client_did();
+    let out = handle_settings_set(
+        &state,
+        &long,
+        task(
+            uris::TASK_VTA_COLLECTION_SETTINGS_SET_0_1,
+            json!({ "contextId": CTX, "collectByDefault": false }),
+        ),
+    )
+    .await;
+    let setting = json!({
+        "contextId": CTX, "collectByDefault": false, "suspendedByOperator": false
+    });
+    assert_eq!(body(&out), json!({ "setting": setting, "changed": true }));
+
+    let show = || {
+        task(
+            uris::TASK_VTA_COLLECTION_SETTINGS_SHOW_0_1,
+            json!({ "contextId": CTX }),
+        )
+    };
+    let admin = admin_claims_for_context(CTX);
+    let out = handle_settings_show(&state, &admin, show()).await;
+    assert_eq!(body(&out), json!({ "setting": setting }));
+
+    // The next change names its own caller again.
+    let on = task(
+        uris::TASK_VTA_COLLECTION_SETTINGS_SET_0_1,
+        json!({ "contextId": CTX, "collectByDefault": true }),
+    );
+    handle_settings_set(&state, &admin, on).await;
+    let out = handle_settings_show(&state, &admin, show()).await;
+    assert_eq!(body(&out)["setting"]["changedBy"], admin.did);
+    assert!(body(&out)["setting"]["changedAt"].is_string());
+}

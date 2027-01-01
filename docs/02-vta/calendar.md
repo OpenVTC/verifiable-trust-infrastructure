@@ -14,7 +14,7 @@ VTI-OPS-111 – 113); the design is [`docs/05-design-notes/vtc-events.md`](../05
 | `vta/calendar/list/0.3` | The calendar, earliest first, across the contexts the caller has standing in — with the events the principal hosts, events a person invited them to, and their action items |
 | `vta/calendar/list/0.1` | Still served; leaves out every entry it cannot state (a host's event, an action item) |
 | `vta/calendar/sync/0.1` | Read the communities now, where each context's setting allows |
-| `vta/calendar/settings/show/0.1`, `settings/update/0.1` | One context's settings: reading on or off, default reminders, quiet hours |
+| `vta/calendar/settings/show/0.1`, `settings/update/0.1` | One context's settings: reading on or off, default reminders, quiet hours; `updatedBy` is left out where that DID is longer than the version carries (2,048 characters) |
 | `vta/calendar/alerts/set/0.1`, `alerts/clear/0.1` | One event's own reminders |
 | `vta/calendar/feeds/create/0.1`, `feeds/list/0.1`, `feeds/revoke/0.1` | Private iCalendar feeds |
 | `vta/calendar/export/0.1` | The calendar as iCalendar, and the receipts kept |

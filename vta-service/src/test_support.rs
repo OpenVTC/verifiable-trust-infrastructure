@@ -407,6 +407,13 @@ pub fn admin_claims_for_context(context: &str) -> AuthClaims {
     }
 }
 
+/// A `did:peer:2` as long as a post-quantum client's, about 5,100 characters.
+/// It names no real key: for tests that store or answer a DID, not for ones
+/// that resolve it.
+pub fn long_client_did() -> String {
+    format!("did:peer:2.Vz6Mk{}", "k".repeat(5_084))
+}
+
 /// Build + sign + verify a template-driven `BootstrapRequest` with no
 /// admin rollover and no extra template vars.
 pub async fn signed_request(template_name: &str, context_hint: &str) -> VerifiedBootstrapRequest {

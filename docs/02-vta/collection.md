@@ -71,8 +71,8 @@ pnm collection enable  --context personal   # start again
 ```
 
 - **Reading** (`vta/collection/settings/show/0.1`) needs standing in the context. It answers the
-  setting, the DID that last changed it and when (absent while it never has been), and whether the
-  operator's suspension is in force.
+  setting, the DID that last changed it and when (absent while it never has been, or where the DID is
+  longer than the 2,048 characters 0.1 carries), and whether the operator's suspension is in force.
 - **Changing** (`vta/collection/settings/set/0.1`, VTI-NTF-095) needs **administrative authority
   over the context** (VTI-ACL-022): an admin entry whose contexts include it or an ancestor of it,
   or a super-admin. Standing alone — enough to claim, list or read the setting — is not: the
