@@ -293,45 +293,14 @@ pub async fn run_keys_seeds_list(
     Ok(())
 }
 
+/// `vta keys rotate-seed`: refused before the configuration is read, so nothing
+/// is opened (`SEED_ROTATION_REFUSED`).
 pub async fn run_rotate_seed(
     config_path: Option<PathBuf>,
     mnemonic: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let config = AppConfig::load(config_path)?;
-    let cs = CliStore::open(&config).await?;
-    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
-    let seed_store = create_seed_store(&config)?;
-
-    let current_id = keys::seeds::get_active_seed_id(&keys_ks).await?;
-
-    eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════╗");
-    eprintln!("║  WARNING: Seed rotation is irreversible.                 ║");
-    eprintln!("║  The current seed will be archived in the local store.   ║");
-    eprintln!("║  All new keys will use the new seed.                     ║");
-    eprintln!("╚══════════════════════════════════════════════════════════╝\x1b[0m");
-    eprintln!();
-    eprintln!("  Current active seed ID: {current_id}");
-    eprintln!();
-
-    let confirmed = dialoguer::Confirm::new()
-        .with_prompt("Proceed with seed rotation?")
-        .default(false)
-        .interact()?;
-    if !confirmed {
-        eprintln!("Seed rotation cancelled.");
-        return Ok(());
-    }
-
-    let new_id = keys::seeds::rotate_seed(&keys_ks, &*seed_store, mnemonic.as_deref()).await?;
-
-    cs.persist().await?;
-
-    eprintln!();
-    eprintln!("\x1b[1;32mSeed rotated successfully.\x1b[0m");
-    eprintln!("  Previous seed ID: {current_id} (retired, archived)");
-    eprintln!("  New active seed ID: {new_id}");
-
-    Ok(())
+    let _ = (config_path, mnemonic);
+    Err(vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED.into())
 }
 
 fn print_key_record(record: &KeyRecord) {
@@ -353,4 +322,24 @@ fn print_key_record(record: &KeyRecord) {
         format_local_datetime(record.created_at)
     );
     eprintln!();
+}
+
+#[cfg(test)]
+mod seed_rotation_tests {
+    use super::run_rotate_seed;
+    use vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED;
+
+    /// Refused before the configuration is read: this one does not exist, and
+    /// nothing is made beside it.
+    #[tokio::test]
+    async fn the_offline_rotation_is_refused_and_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for mnemonic in [None, Some("no mnemonic".to_string())] {
+            let refused = run_rotate_seed(Some(dir.path().join("config.toml")), mnemonic)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.to_string(), SEED_ROTATION_REFUSED);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

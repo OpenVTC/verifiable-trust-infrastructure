@@ -36,12 +36,39 @@ originator (VTI-NTF-031) — is:
 
 - a party holding an ACL entry at the VTA;
 - the issuer of a membership credential held in the context (a community, group or network the
-  principal belongs to), or a party to a relationship credential held there;
+  principal belongs to), or a party to a relationship credential held there, when the principal
+  accepted that credential (below);
 - a DID in `[notifications] accept_from`;
 
 or `[notifications] accept_any = true`. Everything else is declined. A verified document is
 answered with the same receipt (`notificationId`, `revision`) whether it was held, declined or
 discarded, so a sender learns nothing of the principal's relationships (VTI-NTF-023).
+
+Anyone may send this VTA a credential (`credential-exchange/issue`), and it is kept, but one that
+only arrived gives its sender nothing. A credential counts:
+
+- when a client deposited it (`vault/credentials/receive`), or the VTA obtained it itself (a
+  witness's);
+- when it is the membership or role credential of a community that this VTA signed a join request
+  to, about the DID that asked, in the context of that DID. This lasts for 30 days after the
+  request (or a renewal) was signed, and from the membership credential on for as long as that is
+  not revoked or deleted, up to 30 days after its end. Signing a withdrawal or a departure ends it
+  at once.
+
+The VTA does not learn of a refusal, and does not act on a community's notice that it removed the
+member. It finds a membership credential revoked only when it presents that very credential. So a
+community that removed its member can still count: until 30 days after the end of the membership
+credential, or without limit if that names no end. To end it earlier, delete the credential. After
+a change of the member's DID (`vtc/members/rotate`), deposit the credentials that the community
+issues to the new DID.
+
+A party declined for this reason is named in the log. To accept it, deposit the credential or list
+the party in `accept_from`. The credentials of a group are issued by the group, not by its
+community, so they count when deposited.
+
+The VTA keeps at most 256 arrived credentials from any one sender and 4,096 in all, and answers a
+further one as unavailable. A community that was asked, or that has a deposited credential here, is
+held only to its own 256. Deposited credentials are not counted, nor are deleted ones.
 
 What is held:
 

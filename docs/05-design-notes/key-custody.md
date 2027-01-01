@@ -52,6 +52,14 @@ authorization had passed. #2–#4 were not blocked by anything.
    subtree.** Loading "internally" is safe only when the VTA fixed the key id
    (`{vta_did}#key-0`). An id that came from stored caller data is held to the
    resource's context.
+8. **No path is handed out twice, over a restore too.** A restore puts the
+   counters back, so it draws a random branch, and new paths are
+   `{base}/{branch}'/{n}'` (`vti_common::store::branch`). A branch is an index
+   from 2^30 on and a counter stops below that, so the two never meet. Go
+   through `paths::allocate_path` and `contexts::allocate_context_index`; a
+   plan pins the base in force with the counter (`paths::peek_pin`). Once a
+   branch is in force, a chosen path (rule 4) from before it is refused unless
+   a record has it.
 
 Every refusal is audited (`key.custody_violation`,
 `authority.instance_required`, outcome `denied`, reason in `detail`;

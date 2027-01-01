@@ -67,6 +67,14 @@ pub fn unretrievable(detail: impl std::fmt::Display) -> DataIntegrityError {
     DataIntegrityError::Resolver(format!("{UNRETRIEVABLE}{detail}"))
 }
 
+/// [`unretrievable`] for a DID whose host was asked: `what`, and the resolver's
+/// own words in the log only. A refusal is often returned to whoever sent the
+/// proof, and the detail is for this party's operator.
+fn unresolved(what: &str, did: &str, e: &dyn std::fmt::Display) -> DataIntegrityError {
+    tracing::info!(did, error = %e, "{what}");
+    unretrievable(what)
+}
+
 /// Prefix of the refusal for a signer whose DID method this build does not
 /// resolve (VTI-KEY-009); the method follows it.
 const UNSUPPORTED_METHOD: &str = "the signer's DID method is not one this party resolves: ";
@@ -110,6 +118,8 @@ pub struct TrustTaskVmResolver {
     /// ([`Self::refresh_if_cached`]). A document just fetched is not refetched:
     /// it is as current as a second fetch would be.
     served_from_cache: Arc<Mutex<HashSet<String>>>,
+    /// The one DID and document this resolver answers with ([`Self::for_document`]).
+    fixed: Option<Arc<(String, affinidi_did_common::Document)>>,
 }
 
 impl std::fmt::Debug for TrustTaskVmResolver {
@@ -128,6 +138,7 @@ impl TrustTaskVmResolver {
         Self {
             resolver: Some(resolver),
             served_from_cache: Arc::default(),
+            fixed: None,
         }
     }
 
@@ -143,6 +154,24 @@ impl TrustTaskVmResolver {
         Self::default()
     }
 
+    /// A resolver that answers for `did` with `document`, as a caller kept it, and for no other DID
+    /// that needs a document. It asks the network nothing, and never asks for a newer document: a
+    /// failed proof neither fetches one nor uses up the DID's forced refresh
+    /// ([`crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL`]).
+    #[must_use]
+    pub fn for_document(did: impl Into<String>, document: affinidi_did_common::Document) -> Self {
+        Self {
+            fixed: Some(Arc::new((did.into(), document))),
+            ..Self::default()
+        }
+    }
+
+    /// The document [`Self::for_document`] was given, if it is `did`'s.
+    fn fixed(&self, did: &str) -> Option<&affinidi_did_common::Document> {
+        let (of, document) = self.fixed.as_deref()?;
+        crate::did_scid::same_reference(of, did).then_some(document)
+    }
+
     /// A resolver from an optional cache client — network resolution when
     /// `Some`, `did:key`-only when `None`.
     #[must_use]
@@ -150,6 +179,7 @@ impl TrustTaskVmResolver {
         Self {
             resolver,
             served_from_cache: Arc::default(),
+            fixed: None,
         }
     }
 
@@ -230,6 +260,9 @@ impl TrustTaskVmResolver {
             )));
         }
 
+        if let Some(document) = self.fixed(base_did) {
+            return key_of(document, base_did, vm, purpose);
+        }
         let resolver = self.resolver.as_ref().ok_or_else(|| {
             unretrievable(
                 "resolving this verificationMethod needs a DID resolver, but this verifier is \
@@ -239,9 +272,7 @@ impl TrustTaskVmResolver {
         // VTI-KEY-134: a cached document that does not define the method is
         // re-resolved once, fresh, before the method is refused.
         let resolved = resolve_for_vm(resolver, base_did, vm).await.map_err(|e| {
-            unretrievable(format_args!(
-                "the verificationMethod's DID did not resolve: {e}"
-            ))
+            unresolved("the verificationMethod's DID did not resolve", base_did, &e)
         })?;
         // Recorded before the purpose check, so a refusal against a cached
         // document (a key moved into this relationship since it was cached)
@@ -348,7 +379,7 @@ fn declared_key_type(
         return jwk_key_type(entry);
     };
 
-    let (_base, bytes) = multibase::decode(multibase).map_err(|e| {
+    let (_base, bytes) = crate::bounded_multibase::decode(multibase).map_err(|e| {
         DataIntegrityError::Resolver(format!(
             "the verificationMethod's public key is not valid multibase: {e}"
         ))
@@ -471,6 +502,31 @@ mod tests {
         vm.property_set
             .insert("publicKeyMultibase".to_string(), serde_json::json!(mb));
         vm
+    }
+
+    /// The length of a published key is decided before the key is decoded.
+    #[test]
+    fn a_published_key_is_held_to_a_length() {
+        let mut vm = vm_with(LocalKeyType::Ed25519, 32);
+        vm.property_set.insert(
+            "publicKeyMultibase".to_string(),
+            serde_json::json!(format!("z{}", "2".repeat(1_000_000))),
+        );
+        let doc: affinidi_did_common::Document = serde_json::from_value(serde_json::json!({
+            "id": "did:example:alice",
+            "verificationMethod": [vm],
+            "authentication": ["did:example:alice#key-0"],
+        }))
+        .expect("a DID document");
+        let started = std::time::Instant::now();
+        super::key_of(
+            &doc,
+            "did:example:alice",
+            "did:example:alice#key-0",
+            super::ProofPurpose::Authentication,
+        )
+        .expect_err("no key is that long");
+        assert!(started.elapsed().as_secs() < 2);
     }
 
     /// **The regression this exists for.** An ML-DSA key must not come back

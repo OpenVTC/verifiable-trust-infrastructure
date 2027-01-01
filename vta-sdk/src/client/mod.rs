@@ -2550,7 +2550,10 @@ impl VtaClient {
     /// Requires **both** `code` and `message` to be strings: `code` alone is a
     /// plausible field on a legitimate result body, so demanding the pair keeps
     /// a successful response from being mistaken for a failure.
-    fn trust_task_error(payload: &serde_json::Value) -> Option<VtaError> {
+    ///
+    /// Public for the tests of what a client makes of a VTA's real refusal.
+    #[doc(hidden)]
+    pub fn trust_task_error(payload: &serde_json::Value) -> Option<VtaError> {
         let code = payload.get("code")?.as_str()?;
         let message = payload.get("message")?.as_str()?;
 
@@ -2723,6 +2726,12 @@ impl VtaClient {
         // terminal error, so it gets its own variant carrying the server's
         // `retryAfter` hint.
         if code == "unavailable" {
+            use crate::protocols::trust_task_reject_details as d;
+            if payload["details"][d::REASON] == d::NOT_KNOWN_YET {
+                return Some(VtaError::NotKnownYet {
+                    message: message.to_string(),
+                });
+            }
             let retry_after = payload
                 .get("retryAfter")
                 .and_then(|v| v.as_str())

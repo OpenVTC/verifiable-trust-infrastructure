@@ -139,6 +139,12 @@ fn shape<R: serde::de::DeserializeOwned>(task: &str, answer: &Value) -> Result<R
 ///
 /// A host that did not accept the withdrawal is a refusal or an unknown outcome — never a
 /// removal.
+///
+/// This does not say whether the room's profile was carried on by the advance; where it was
+/// not, that is logged. A warning is enough: the VTA decides it, and has withheld the profile
+/// before it answers, so no caller has an older one written by asking here. What the caller
+/// does not get is the write that is then owed, which the community's own removals make
+/// (`remove_member_answered`).
 pub async fn remove_member(
     holder: &KeyHolder,
     room: &OwnedRoom,
@@ -147,14 +153,42 @@ pub async fn remove_member(
     offered: bool,
     reason: &str,
 ) -> Result<Removed, HolderError> {
+    let (removed, answer) =
+        remove_member_answered(holder, room, host, member, offered, reason).await?;
+    log_not_carried(&room.room_id, answer.as_ref());
+    Ok(removed)
+}
+
+/// Log that an advance did not carry `room_id`'s profile on, where `answer` says so.
+fn log_not_carried(room_id: &str, answer: Option<&Value>) {
+    if let Some(why) = answer.and_then(super::community_profile::not_carried) {
+        tracing::warn!(
+            room = room_id,
+            why,
+            "a community room's profile was not carried on; it has to be written again"
+        );
+    }
+}
+
+/// [`remove_member`], with what the VTA answered to the advance, where it made one, for
+/// [`super::community_profile::after_advance`].
+pub(crate) async fn remove_member_answered(
+    holder: &KeyHolder,
+    room: &OwnedRoom,
+    host: &str,
+    member: &str,
+    offered: bool,
+    reason: &str,
+) -> Result<(Removed, Option<Value>), HolderError> {
     let room_id = room.room_id.as_str();
     if room.visibility == "private" {
-        return remove_from_group(holder, room_id, host, member, reason)
-            .await
-            .map(|epoch| Removed {
-                epoch,
-                revocation: None,
-            });
+        let (epoch, answer) =
+            remove_from_group_answered(holder, room_id, host, member, reason).await?;
+        let removed = Removed {
+            epoch,
+            revocation: None,
+        };
+        return Ok((removed, answer));
     }
     if room.visibility != "open" && !offered {
         // 0.4 settles an earlier removal the VTA was still settling first, and never
@@ -177,13 +211,14 @@ pub async fn remove_member(
                          but withdrew nothing at the host, which an attributed room requires"
                     )));
                 }
-                return Ok(Removed {
+                let removed = Removed {
                     epoch: u64::try_from(r.epoch).ok(),
                     revocation: Some((
                         answer["revocation"].clone(),
                         answer["revokedAt"].as_str().unwrap_or_default().to_string(),
                     )),
-                });
+                };
+                return Ok((removed, Some(answer)));
             }
             // No leaf — admitted here, never joined at the VTA: withdrawn alone, below.
             Err(HolderError::Refused { code, .. })
@@ -209,10 +244,11 @@ pub async fn remove_member(
     let revoked_at = latest_revoked_at(&answer, |e| {
         e["kind"] == "subject" && e["subject"] == member
     });
-    Ok(Removed {
+    let removed = Removed {
         epoch: None,
         revocation: Some((answer["head"].clone(), revoked_at)),
-    })
+    };
+    Ok((removed, None))
 }
 
 /// Have the community's VTA sign the room's next revocation list carrying `withdraw` and
@@ -286,7 +322,8 @@ fn rfc3339(t: DateTime<Utc>) -> String {
 /// without them when the VTA said; `Ok(None)` too when they hold no leaf — nothing to
 /// advance past, and removed is what is true. A host that did not answer the VTA, or an
 /// answer that cannot be read, is [`HolderError::Unavailable`]: the outcome is unknown and
-/// the VTA settles its own pending advance on the next request.
+/// the VTA settles its own pending advance on the next request. Where the advance did not carry
+/// the room's profile on, that is logged ([`remove_member`]).
 pub async fn remove_from_group(
     holder: &KeyHolder,
     room_id: &str,
@@ -294,6 +331,19 @@ pub async fn remove_from_group(
     member: &str,
     reason: &str,
 ) -> Result<Option<u64>, HolderError> {
+    let (epoch, answer) = remove_from_group_answered(holder, room_id, host, member, reason).await?;
+    log_not_carried(room_id, answer.as_ref());
+    Ok(epoch)
+}
+
+/// [`remove_from_group`], with what the VTA answered to the advance, where it made one.
+async fn remove_from_group_answered(
+    holder: &KeyHolder,
+    room_id: &str,
+    host: &str,
+    member: &str,
+    reason: &str,
+) -> Result<(Option<u64>, Option<Value>), HolderError> {
     let request = request::<owner_remove::Payload>(json!({
         "roomId": room_id,
         "host": host,
@@ -304,12 +354,14 @@ pub async fn remove_from_group(
         .ask(OWNER_GROUP_REMOVE, request, ADVANCE_TIMEOUT)
         .await
     {
-        Ok(answer) => shape::<owner_remove::Response>("rooms/owner/group/remove", &answer)
-            .map(|r| u64::try_from(r.epoch).ok()),
+        Ok(answer) => {
+            let r: owner_remove::Response = shape("rooms/owner/group/remove", &answer)?;
+            Ok((u64::try_from(r.epoch).ok(), Some(answer)))
+        }
         Err(HolderError::Refused { code, .. })
             if code == owner_remove::error_codes::NOT_MEMBER.code =>
         {
-            Ok(None)
+            Ok((None, None))
         }
         Err(HolderError::Refused { code, message })
             if code == owner_remove::error_codes::HOST_UNREACHABLE.code =>
@@ -486,7 +538,7 @@ async fn drive_one(
                     .vtc_did
                     .clone()
                     .unwrap_or_default();
-                match remove_member(
+                match remove_member_answered(
                     &holder,
                     &room,
                     &host,
@@ -496,9 +548,12 @@ async fn drive_one(
                 )
                 .await
                 {
-                    Ok(r) => {
+                    Ok((r, answer)) => {
                         epoch = r.epoch;
                         withdrawn_at_host = r.revocation.is_some();
+                        if let Some(answer) = &answer {
+                            super::community_profile::after_advance(cr, room_id, answer).await;
+                        }
                         None
                     }
                     Err(HolderError::Unavailable(why)) => {

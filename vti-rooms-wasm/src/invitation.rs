@@ -103,6 +103,10 @@ fn verification_key(verification_method: &str, supplied: Option<&[u8]>) -> Resul
     // it can make entirely on its own.
 
     if let Some(multibase) = did.strip_prefix("did:key:") {
+        // An Ed25519 key is far shorter; base58 takes time in the square of the length.
+        if multibase.len() > 1_024 {
+            return Err("the did:key is longer than an Ed25519 key".into());
+        }
         let (_base, bytes) =
             multibase::decode(multibase).map_err(|e| format!("decode `{did}`: {e}"))?;
         return match bytes.split_at_checked(2) {

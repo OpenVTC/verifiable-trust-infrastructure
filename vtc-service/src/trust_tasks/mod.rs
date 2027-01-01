@@ -491,8 +491,8 @@ async fn receive(
 }
 
 /// This community's hooks and routing table for the spine.
-struct VtcSpine<'a> {
-    state: &'a AppState,
+pub(crate) struct VtcSpine<'a> {
+    pub(crate) state: &'a AppState,
 }
 
 #[async_trait::async_trait]

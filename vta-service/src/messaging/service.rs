@@ -24,7 +24,7 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_core::{Inbound, InboundKind, MessageTransport, Protocol, ReceivedMessage};
 #[cfg(feature = "didcomm")]
 use affinidi_messaging_delivery::Delivery;
-use affinidi_messaging_delivery::{MessagingService, OutboxStore};
+use affinidi_messaging_delivery::{InboxStore, MessagingService, OutboxStore};
 #[cfg(feature = "didcomm")]
 use affinidi_messaging_didcomm::Message;
 use affinidi_tdk::common::TDKSharedState;
@@ -47,6 +47,9 @@ use crate::messaging::sender_order::{FrameOrder, SenderOrder};
 use crate::messaging::shim::{DIDCommResponse, ProblemReport, ServiceProblemReport};
 use crate::server::AppState;
 use crate::store::KeyspaceHandle;
+use vta_sdk::did_scid::identity;
+use vti_common::inbound_places::InboundPlaces;
+use vti_common::placed_inbox::PlacedInbox;
 
 /// The live delivery-layer wiring for the VTA's mediator socket, returned by
 /// [`build_messaging`]. The `service` is published into the outbound bridge and
@@ -235,14 +238,19 @@ pub async fn build_messaging(
     // own DID (VTI-TRN-061); consumed ones settle the VTA's sends (VTI-TRN-062).
     // Clone transport + outbox before the constructor consumes them: the
     // background loops need their own handles.
-    let service = Arc::new(MessagingService::with_receipts(
-        transport.clone(),
-        outbox.clone(),
-        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-            (*atm).clone(),
-            profile.clone(),
-        )),
-    ));
+    let service = Arc::new(
+        MessagingService::with_receipts(
+            transport.clone(),
+            outbox.clone(),
+            Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+                (*atm).clone(),
+                profile.clone(),
+            )),
+        )
+        // It takes a message when there is room for it. Whom this VTA knows is
+        // said by [`run_inbound_loop`]; until then every sender is a stranger.
+        .with_inbox(PlacedInbox::for_strangers(InboundPlaces::default())),
+    );
     // Durable outbox: drain sends due entries + retries; outbox-drain confirms
     // Delivered on recipient pickup; confirmation sweep settles expired entries.
     // Dormant in P2a (no Guaranteed sends yet) but wired for P2b + restart
@@ -362,6 +370,9 @@ pub async fn run_inbound_loop(
     // build never assembles this.
     #[cfg(feature = "didcomm")]
     let vta_state = Arc::new(VtaState::from(&app_state));
+    // Before `subscribe`: until then no message is offered to the inbox, so none
+    // is decided on as if the VTA knew nobody.
+    let placed = placed_inbox(&messaging.service.inbox(), &app_state);
     let mut stream = messaging.service.subscribe();
     info!("VTA messaging connected to mediator — inbound messages will be processed");
 
@@ -378,11 +389,15 @@ pub async fn run_inbound_loop(
     // serialisation, so handlers cannot have been relying on it.
     //
     // Bounded rather than unbounded: an unbounded spawn turns a burst (or a
-    // hostile sender) into unbounded task and memory growth. At the cap, the
-    // loop waits for a permit — degrading to the old serialised behaviour under
-    // extreme load instead of falling over.
-    const MAX_INFLIGHT_INBOUND: usize = 32;
-    let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_INBOUND));
+    // hostile sender) into unbounded task and memory growth
+    // ([`vti_common::inbound_places`]). What there is no room for stays with
+    // the mediator, and is asked for again.
+    let ask_for_left = tokio::spawn(vti_common::inbox::ask_for_left(
+        messaging.atm.clone(),
+        messaging.profile.clone(),
+        placed.places(),
+        messaging.inbox.clone(),
+    ));
 
     // Spawning gives up arrival order, and one ordering matters: a TSP
     // relationship request must be answered before the traffic its sender sent
@@ -445,14 +460,9 @@ pub async fn run_inbound_loop(
                     break;
                 };
 
-                // Acquire before spawning so the cap actually bounds in-flight
-                // work; the permit is released when the handler task ends.
-                let permit = match Arc::clone(&inflight).acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => {
-                        warn!("inbound concurrency semaphore closed — stopping");
-                        break;
-                    }
+                // Admitted before spawning, so the caps bound the tasks too.
+                let Some(admission) = placed.admit(&inbound).await else {
+                    continue;
                 };
 
                 let ticket = sender_order
@@ -464,11 +474,11 @@ pub async fn run_inbound_loop(
                 let vta_state = Arc::clone(&vta_state);
                 let vta_did = vta_did.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
                     // Held to the end of the handler: dropping a barrier's
                     // ticket is what releases the frames queued behind it.
                     ticket.ready().await;
                     let _ticket = ticket;
+                    let _place = admission.place().await;
                     // Two call sites rather than one with a `#[cfg]` argument:
                     // attributes on call arguments are not stable, while
                     // attributes on the parameter (below) and on a statement
@@ -486,10 +496,72 @@ pub async fn run_inbound_loop(
         }
     }
     watch.abort();
+    ask_for_left.abort();
     if let Some(unprocessable) = unprocessable {
         unprocessable.abort();
     }
     info!("VTA messaging stopped");
+}
+
+/// The inbox that decides which messages there is room for, knowing whom this
+/// VTA knows; `inbox` is the one the messaging service has.
+///
+/// [`VtaMessaging`] has public members only, so a caller may have made one
+/// without [`build_messaging`], over a service with another inbox. Its messages
+/// get places all the same: the loop asks this one for each before it handles
+/// it. What there is no room for is then dropped rather than left with the
+/// mediator, because that inbox has acknowledged it.
+fn placed_inbox(inbox: &Arc<dyn InboxStore>, state: &AppState) -> Arc<PlacedInbox> {
+    let placed = PlacedInbox::of(inbox).unwrap_or_else(|| {
+        warn!(
+            "this messaging session was not made by build_messaging: \
+             a message there is no room for is dropped"
+        );
+        PlacedInbox::for_strangers(InboundPlaces::default())
+    });
+    placed.set_known(known_senders(state));
+    placed
+}
+
+/// Whom this VTA knows, for the places of its inbound messages
+/// ([`vti_common::inbound_places`]).
+fn known_senders(state: &AppState) -> vti_common::placed_inbox::Known {
+    let state = state.clone();
+    Arc::new(move |sender| {
+        let state = state.clone();
+        Box::pin(async move { is_known(&state, &sender).await })
+    })
+}
+
+/// Whether `sender`, a DID the transport proved, holds a live access-control
+/// entry, is this VTA's mediator, owes it a reply, or is named in its
+/// configuration as a party to deal with. A failed read is a no.
+///
+/// A credential the VTA holds makes nobody known: anyone may send it one.
+async fn is_known(state: &AppState, sender: &str) -> bool {
+    let party = identity(sender);
+    if state.pending_replies.awaits(sender) || state.pending_replies.awaits(&party) {
+        return true;
+    }
+    {
+        let config = state.config.read().await;
+        let named = |dids: &[String]| dids.iter().any(|d| identity(d) == party);
+        if config
+            .messaging
+            .as_ref()
+            .is_some_and(|m| identity(&m.mediator_did) == party)
+            || named(&config.notifications.accept_from)
+            || named(&config.trusted_presentation_verifiers)
+        {
+            return true;
+        }
+    }
+    let now = vti_common::auth::session::now_epoch();
+    crate::acl::get_acl_entry(&state.acl_ks, &party)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|entry| !entry.is_expired(now))
 }
 
 /// How one inbound frame takes part in per-sender ordering.
@@ -1015,6 +1087,76 @@ mod tests {
             protocol: Protocol::DIDComm,
             verified,
             encrypted,
+        }
+    }
+
+    /// Who counts as known is what the operator or this VTA itself set down.
+    #[tokio::test]
+    async fn known_are_those_the_operator_or_the_vta_named() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let known = super::known_senders(&state);
+        assert!(!known(SENDER.to_string()).await);
+
+        state.config.write().await.notifications.accept_from = vec![SENDER.to_string()];
+        assert!(known(format!("{SENDER}#key-0")).await);
+        state.config.write().await.notifications.accept_from.clear();
+
+        state.config.write().await.trusted_presentation_verifiers = vec![SENDER.to_string()];
+        assert!(known(SENDER.to_string()).await);
+        state
+            .config
+            .write()
+            .await
+            .trusted_presentation_verifiers
+            .clear();
+        assert!(!known(SENDER.to_string()).await);
+
+        // A `did:scid` with a source is the DID its entry names.
+        let bare = format!("did:scid:vh:1:{}", "Q".repeat(46));
+        vti_common::acl::store_acl_entry(
+            &state.acl_ks,
+            &vti_common::acl::AclEntry::new(&bare, vti_common::acl::Role::Application, "test"),
+        )
+        .await
+        .unwrap();
+        assert!(known(format!("{bare}?src=example.com#key-0")).await);
+    }
+
+    fn signed_message(sender: &str, n: usize) -> affinidi_messaging_core::Inbound {
+        let mut message = received(true, Some(sender), true);
+        message.id = format!("{sender}-{n}");
+        let ack = affinidi_messaging_core::InboundAck(message.id.clone());
+        affinidi_messaging_core::Inbound::new(message, None, ack)
+    }
+
+    /// A session with another inbox, which only a caller that did not use
+    /// `build_messaging` has: one sender takes no more places than it may, and
+    /// one the VTA knows still gets one.
+    #[tokio::test]
+    async fn a_session_with_another_inbox_gets_places_too() {
+        use affinidi_messaging_delivery::{InMemoryInboxStore, InboxStore};
+        use std::sync::Arc;
+        use vti_common::inbound_places::{InboundPlaces, UNKNOWN};
+        use vti_common::placed_inbox::PlacedInbox;
+
+        const FRIEND: &str = "did:key:z6MkFriendUnderTest";
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        state.config.write().await.notifications.accept_from = vec![FRIEND.to_string()];
+
+        let made: Arc<dyn InboxStore> = PlacedInbox::for_strangers(InboundPlaces::default());
+        let its_own = super::placed_inbox(&made, &state);
+        assert!(Arc::ptr_eq(&its_own, &PlacedInbox::of(&made).unwrap()));
+
+        let another: Arc<dyn InboxStore> = Arc::new(InMemoryInboxStore::new());
+        for inbox in [made, another] {
+            let placed = super::placed_inbox(&inbox, &state);
+            let mut held = Vec::new();
+            for n in 0..UNKNOWN.held.frames {
+                held.extend(placed.admit(&signed_message(SENDER, n)).await);
+            }
+            // A sender's share counts from half full on.
+            assert_eq!(held.len(), UNKNOWN.held.frames / 2);
+            assert!(placed.admit(&signed_message(FRIEND, 0)).await.is_some());
         }
     }
 

@@ -194,8 +194,8 @@ pub fn verify_document(secured: &Value, key: &PublicKey) -> Result<(), VerifyErr
         .ok_or_else(|| malformed("the proof has no proofValue"))?;
     // eddsa-jcs-2022 carries the signature as base58btc (`z`), and only that:
     // a proof whose value is the same bytes in another base is not one.
-    let (base, signature) =
-        multibase::decode(proof_value).map_err(|_| malformed("the proofValue is not multibase"))?;
+    let (base, signature) = crate::bounded_multibase::decode(proof_value)
+        .map_err(|_| malformed("the proofValue is not multibase"))?;
     if base != multibase::Base::Base58Btc {
         return Err(malformed("the proofValue is not base58btc multibase"));
     }

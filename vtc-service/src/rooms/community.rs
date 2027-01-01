@@ -495,6 +495,23 @@ impl KeyHolder {
         payload: Value,
         timeout: Duration,
     ) -> Result<Value, HolderError> {
+        match self.ask_answered(type_uri, payload, timeout).await? {
+            Ok(response) => Ok(response),
+            Err(error) => Err(HolderError::Refused {
+                code: error["code"].as_str().unwrap_or("unknown").to_string(),
+                message: error["message"].as_str().unwrap_or("").to_string(),
+            }),
+        }
+    }
+
+    /// [`Self::ask`], with a refusal's whole `trust-task-error` payload — `details`
+    /// included — for a caller that must read more than its code.
+    pub async fn ask_answered(
+        &self,
+        type_uri: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Result<Value, Value>, HolderError> {
         let reply = self
             .0
             .exchange(type_uri, &payload, timeout)
@@ -508,13 +525,7 @@ impl KeyHolder {
                 )),
             })?;
         if reply.type_uri.slug() == "trust-task-error" {
-            return Err(HolderError::Refused {
-                code: reply.payload["code"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string(),
-                message: reply.payload["message"].as_str().unwrap_or("").to_string(),
-            });
+            return Ok(Err(reply.payload));
         }
         if reply.type_uri.to_string() != format!("{type_uri}#response") {
             return Err(HolderError::Unavailable(format!(
@@ -522,7 +533,7 @@ impl KeyHolder {
                 reply.type_uri
             )));
         }
-        Ok(reply.payload)
+        Ok(Ok(reply.payload))
     }
 }
 
@@ -544,6 +555,11 @@ pub struct CommunityRooms {
     /// renewal moving the authority's expiry and an administrator changing the details
     /// never write back each other's stale copy. Never held across a call to the VTA.
     record_lock: tokio::sync::Mutex<()>,
+    /// How many advances have left each room owing a profile write
+    /// (`community_profile::after_advance`). An attempt that finds it raised at its end wrote
+    /// before that advance, so another write is still owed. In memory only: an attempt never
+    /// outlives the process, and the room's stored profile record says a write is owed.
+    advances_owing: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 /// Wakes the departure worker: a departure was recorded.
@@ -615,7 +631,20 @@ impl CommunityRooms {
             write_lock: tokio::sync::Mutex::new(()),
             seen_inactive: Default::default(),
             record_lock: tokio::sync::Mutex::new(()),
+            advances_owing: Default::default(),
         })
+    }
+
+    /// How many advances have left `room_id` owing a profile write since this service started.
+    pub(super) fn advances_owing(&self, room_id: &str) -> u64 {
+        let advances = self.advances_owing.lock().expect("advances lock");
+        advances.get(room_id).copied().unwrap_or_default()
+    }
+
+    /// Count one more ([`Self::advances_owing`]).
+    pub(super) fn count_advance_owing(&self, room_id: &str) {
+        let mut advances = self.advances_owing.lock().expect("advances lock");
+        *advances.entry(room_id.to_string()).or_default() += 1;
     }
 
     /// The keyspace, for the backup.

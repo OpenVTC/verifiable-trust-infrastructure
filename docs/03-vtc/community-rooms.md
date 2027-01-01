@@ -177,7 +177,32 @@ only these versions; an older VTC that does not serve them answers `unsupportedT
   it — the tags, emoji, `recordMembers` and `ext` a member holding `curate` may have set in
   the room — is read back and kept. If that read fails nothing is written and the profile
   stays `pending`: a profile written without its `recordMembers` would stop the room's
-  members replying and reacting.
+  members replying and reacting. Nor is anything carried over where the VTA answers that
+  a newer record, which could not be checked, may be the room's current profile
+  (`ext["org.openvtc.rooms"].newerInDoubt`), or that the profile is not known yet because its
+  author's DID does not answer. Then:
+  - If a record that could not be checked names the community as its author, as after a change of the community's own
+    keys, the write carries the label, the description and the record members the community
+    last wrote. They come from the community's own store, never from that record.
+  - If an administrator sets the record members, the write carries the label, the description
+    and that set, and nothing else.
+  - Otherwise it stays `pending`, and its error says so. To settle it, in the console edit the
+    room's details and change **Replies and reactions** or **Members' names**, and change it
+    back once the profile is written; or give the whole set with `cnm rooms update <room>
+    --record-member …`. Tags and emoji set in the room are not kept. The other way is `pnm`
+    connected to the community's own VTA, writing as the community:
+
+    ```bash
+    pnm rooms profile set --replace --room <room-did> --host-did <community-did> \
+                          --member <community-did> --name … --description … \
+                          --record-members kind,inReplyTo,writtenAt,memberProfile
+    ```
+
+    Give `--record-members`: without it replies, reactions and names are switched off in the
+    room.
+- **After a member joins or leaves**: where the VTA's answer says that the profile was not
+  carried on to the new epoch (`profileNotCarried`), the profile goes `pending` and the
+  sweeper writes it.
 - **Never the request's to fail.** The answer's `roomProfile` is `written` when the VTA wrote
   it, `pending` when it did not — the room is created, the change stands — and, for an update,
   `unchanged` when nothing asked for a write (a tags-only change). A pending profile is

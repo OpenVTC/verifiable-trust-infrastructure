@@ -244,6 +244,8 @@ pub struct StoredCredential {
     /// RFC 3339 timestamp the credential was received/stored.
     pub received_at: String,
     /// Free-form provenance string (e.g. the exchange thread / source DID).
+    /// It also says whether the holder accepted the credential
+    /// ([`Self::is_accepted`]), so never store a text that somebody else chose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Holder-applied labels. Not indexed in this task (search by tag is a
@@ -288,7 +290,25 @@ pub struct StoredCredential {
     pub grace_until: Option<String>,
 }
 
+/// The [`StoredCredential::source`] of a credential a client deposited.
+pub const DEPOSIT_SOURCE: &str = "vault/credentials/receive/0.1";
+/// How the [`StoredCredential::source`] of a witness's credential begins.
+pub const WITNESS_SOURCE_PREFIX: &str = "witness/session ";
+
 impl StoredCredential {
+    /// Whether a client deposited the credential or this VTA obtained it. One
+    /// that an issuer sent is held, but says nothing of what the holder wants.
+    ///
+    /// Its `source` says so, which this VTA writes: one of the two fixed texts,
+    /// or the sender's DID. Every Fig release has written it so, and it is stored,
+    /// copied and backed up with the record. Any other `source`, and none, is
+    /// not accepted: nobody has said that the holder wants the credential.
+    pub fn is_accepted(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|s| s == DEPOSIT_SOURCE || s.starts_with(WITNESS_SOURCE_PREFIX))
+    }
+
     /// `true` when the credential is in normal use (not archived/deleted) —
     /// the only state from which it may be presented.
     pub fn is_active(&self) -> bool {
@@ -350,29 +370,42 @@ impl StoredCredential {
 impl StoredCredential {
     /// The set of `(field, value)` pairs this credential is indexed under.
     /// Drives both index insertion and removal so the two can never drift.
+    /// The field is the one that an index key has ([`IndexField::token`]).
     /// Only **present** (`Some`) fields are emitted — a credential with no
     /// issuer DID simply isn't reachable via an issuer-DID scan.
     ///
     /// Each `types` tag is emitted as its own `type` entry (a credential
     /// with two type tags is reachable by either).
-    pub(crate) fn index_terms(&self) -> Vec<(IndexField, String)> {
+    pub(crate) fn index_terms(&self) -> Vec<(&'static str, String)> {
         let mut terms = Vec::new();
         for t in &self.types {
-            terms.push((IndexField::Type, t.clone()));
+            terms.push((IndexField::Type.token(), t.clone()));
         }
         if let Some(c) = &self.community_did {
-            terms.push((IndexField::CommunityDid, c.clone()));
+            terms.push((IndexField::CommunityDid.token(), c.clone()));
         }
         if let Some(i) = &self.issuer_did {
-            terms.push((IndexField::IssuerDid, i.clone()));
+            terms.push((IndexField::IssuerDid.token(), i.clone()));
         }
         if let Some(p) = &self.purpose {
-            terms.push((IndexField::Purpose, p.as_index_token()));
+            terms.push((IndexField::Purpose.token(), p.as_index_token()));
         }
-        terms.push((IndexField::Status, self.status.as_index_token().to_string()));
+        terms.push((
+            IndexField::Status.token(),
+            self.status.as_index_token().to_string(),
+        ));
+        if !self.is_accepted() && self.lifecycle != VaultStatus::Deleted {
+            let sender = self.source.clone().unwrap_or_default();
+            terms.push((ARRIVED_FROM, sender));
+        }
         terms
     }
 }
+
+/// The field segment of the index rows that say who sent a credential that is
+/// not accepted ([`StoredCredential::is_accepted`]) and not deleted. Beside
+/// [`IndexField`], because it only serves to count them.
+pub(crate) const ARRIVED_FROM: &str = "arrived";
 
 /// The fields the vault maintains a secondary index over, per task 1.1:
 /// `{type, community_did, issuer_did, purpose, status}`. Each variant maps
@@ -428,6 +461,44 @@ mod tests {
             deleted_at: None,
             grace_until: None,
         }
+    }
+
+    /// The `source` says who accepted a credential, and only the texts this VTA
+    /// writes do.
+    #[test]
+    fn a_credential_is_accepted_by_a_source_this_vta_wrote() {
+        let from = |source: Option<&str>| StoredCredential {
+            source: source.map(str::to_string),
+            ..sample()
+        };
+        assert!(from(Some(DEPOSIT_SOURCE)).is_accepted());
+        assert!(from(Some("witness/session s-1")).is_accepted());
+        for source in [
+            None,
+            Some(""),
+            Some("did:example:sender"),
+            Some("self-minted"),
+            Some("vault/credentials/receive/0.2"),
+            Some(" vault/credentials/receive/0.1"),
+            Some("did:example:witness/session s-1"),
+        ] {
+            let held = from(source);
+            assert!(!held.is_accepted(), "{source:?}");
+            // Read and written again, as before.
+            let again: StoredCredential =
+                serde_json::from_value(serde_json::to_value(&held).unwrap()).unwrap();
+            assert_eq!(again, held);
+            assert!(!again.is_accepted(), "{source:?}");
+        }
+    }
+
+    /// Another member of a stored record does not say it.
+    #[test]
+    fn a_stored_member_beside_the_source_accepts_nothing() {
+        let mut stored = serde_json::to_value(sample()).unwrap();
+        stored["accepted"] = true.into();
+        let read: StoredCredential = serde_json::from_value(stored).unwrap();
+        assert!(!read.is_accepted());
     }
 
     #[test]

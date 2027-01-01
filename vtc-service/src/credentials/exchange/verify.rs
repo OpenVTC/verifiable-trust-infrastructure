@@ -516,8 +516,53 @@ pub(crate) async fn verify_vp_token_from(
     now: DateTime<Utc>,
     document_signer: Option<&str>,
 ) -> Result<VerifiedPresentationSet, AppError> {
+    in_time(
+        tokio::time::Instant::now() + VERIFY_TIME,
+        verify_vp_token_entries(
+            vp_token,
+            expected_aud,
+            expected_nonce,
+            did_resolver,
+            anchors,
+            now,
+            document_signer,
+        ),
+    )
+    .await
+}
+
+/// The longest checking one answer may take. The same time an HTTPS request
+/// has.
+pub(crate) const VERIFY_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `check`, refused at `deadline`. Checking only reads, so it can be dropped.
+pub(crate) async fn in_time<T>(
+    deadline: tokio::time::Instant,
+    check: impl Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    tokio::time::timeout_at(deadline, check)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::Validation(
+                "the presentation could not be checked in time".into(),
+            ))
+        })
+}
+
+/// [`verify_vp_token_from`], without its time limit.
+async fn verify_vp_token_entries(
+    vp_token: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    anchors: &X509TrustAnchors,
+    now: DateTime<Utc>,
+    document_signer: Option<&str>,
+) -> Result<VerifiedPresentationSet, AppError> {
     // Flatten the vp_token into the individual presentation values to verify.
     let entries = flatten_vp_token(vp_token)?;
+    crate::join::refuse_excess_credentials(entries.iter().copied())
+        .map_err(AppError::Validation)?;
 
     let mut presentations = Vec::with_capacity(entries.len());
     let mut holder: Option<String> = None;
@@ -679,9 +724,19 @@ async fn verify_di_vp(
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     now: DateTime<Utc>,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
-    use affinidi_data_integrity::DataIntegrityProof;
-
     let resolver = DidVmResolver::new(did_resolver.cloned());
+    verify_di_vp_with(vp, expected_aud, expected_nonce, &resolver, now).await
+}
+
+/// [`verify_di_vp`] over a resolver the caller supplies.
+pub(super) async fn verify_di_vp_with(
+    vp: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    resolver: &dyn vti_common::auth::PurposeVmResolver,
+    now: DateTime<Utc>,
+) -> Result<Vec<VerifiedPresentation>, AppError> {
+    use affinidi_data_integrity::DataIntegrityProof;
 
     // 1. Holder proof over the VP (minus its proof).
     let proof_val = vp
@@ -705,6 +760,12 @@ async fn verify_di_vp(
         }
     }
 
+    // One holder, and no more credentials than a submitted presentation may
+    // carry: both before anything one of them names is resolved.
+    crate::credentials::proof_set::one_signer(&proofs)
+        .map_err(|e| AppError::Validation(format!("DI VP holder proof did not verify: {e}")))?;
+    crate::join::refuse_excess_credentials([vp]).map_err(AppError::Validation)?;
+
     let mut vp_unsigned = vp.clone();
     if let Some(obj) = vp_unsigned.as_object_mut() {
         obj.remove("proof");
@@ -716,7 +777,7 @@ async fn verify_di_vp(
         let r = crate::credentials::proof_set::verify_one(
             proof,
             &vp_unsigned,
-            &resolver,
+            resolver,
             vti_common::auth::ProofPurpose::Authentication,
         )
         .await;
@@ -769,7 +830,7 @@ async fn verify_di_vp(
         crate::credentials::proof_set::verify_one(
             &vc_proof,
             &vc_unsigned,
-            &resolver,
+            resolver,
             vti_common::auth::ProofPurpose::AssertionMethod,
         )
         .await
@@ -912,7 +973,7 @@ fn bbs_inspect_derived_proof(vc: &Value) -> Result<(Vec<u8>, bool), AppError> {
         .and_then(|p| p.get("proofValue"))
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::Validation("bbs-2023 presentation has no `proofValue`".into()))?;
-    let (_base, bytes) = multibase::decode(pv).map_err(|e| {
+    let (_base, bytes) = vta_sdk::bounded_multibase::decode(pv).map_err(|e| {
         AppError::Validation(format!("bbs-2023 `proofValue` is not multibase: {e}"))
     })?;
     // 0xd95d03 = basic derived, 0xd95d09 = pseudonym derived. Reject base proofs

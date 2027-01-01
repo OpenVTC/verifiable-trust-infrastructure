@@ -487,8 +487,6 @@ pub async fn decide(
     extensions: &serde_json::Value,
     now: DateTime<Utc>,
 ) -> Result<Option<Decision>, DecideError> {
-    use predicate_credential_system::serialization::{from_bytes, from_multibase};
-
     let Some(wire) = SubmissionWire::from_extensions(extensions)? else {
         return Ok(None);
     };
@@ -535,8 +533,8 @@ pub async fn decide(
     }
 
     // 2. Decide against those.
-    let hvk = from_bytes(&from_multibase(&config.hvk)?)?;
-    let tvk = from_bytes(&from_multibase(&config.tvk)?)?;
+    let hvk = vti_vetting_pcs::scheme::dec(&config.hvk)?;
+    let tvk = vti_vetting_pcs::scheme::dec(&config.tvk)?;
     let accepted_labels = accepted_token_labels(config, now);
     let tokens = TokenVerifier::new(community_did, tvk, accepted_labels.clone())?;
     let mut verifier = Verifier::new(
@@ -715,6 +713,30 @@ mod tests {
             .with_signers(true)
             .build()
             .await;
+
+        // A text longer than any the scheme uses is refused before it is decoded, and spends
+        // nothing.
+        for (member, len) in [("/proof", 32_769), ("/statements/0/token/shown", 2_049)] {
+            let mut long = extensions.clone();
+            *long["hiddenVetting"].pointer_mut(member).unwrap() =
+                serde_json::json!(format!("z{}", "2".repeat(len - 1)));
+            let err = decide(
+                &tv.state,
+                community,
+                applicant,
+                &requirements,
+                digest,
+                &config,
+                &long,
+                now,
+            )
+            .await
+            .expect_err("a long text");
+            assert!(
+                err.to_string().contains("longer than any"),
+                "{member}: {err}"
+            );
+        }
 
         // No challenge yet: the proof verifies, and it is refused anyway.
         let err = decide(

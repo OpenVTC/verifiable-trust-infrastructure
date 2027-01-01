@@ -1592,9 +1592,13 @@ async fn build_test_app_inner(
     // cache. Without the chain entry, that forced re-resolution of a stub DID
     // has nothing to answer it.
     let did_resolver = {
-        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .ok();
+        let mut resolver = DIDCacheClient::new(
+            DIDCacheConfigBuilder::default()
+                .with_host_policy(vta_sdk::resolver::webvh_host_policy())
+                .build(),
+        )
+        .await
+        .ok();
         if let Some(client) = resolver.as_mut() {
             let mut preseeded_docs = std::collections::HashMap::new();
             for (did, doc_json) in &opts.preseed_did_docs {
@@ -2313,7 +2317,7 @@ pub async fn seed_held_credential(
         vault_ks,
         &body,
         None,
-        None,
+        Some(vta_vault::model::DEPOSIT_SOURCE.to_string()),
         chrono::Utc::now(),
     )
     .await
@@ -2376,6 +2380,21 @@ pub async fn seed_holder_key(
         .await
         .expect("store the holder key record");
     did
+}
+
+/// The secret of the key [`seed_holder_key`] made for `did`.
+#[cfg(test)]
+pub(crate) async fn did_key_secret(state: &crate::server::AppState, did: &str) -> [u8; 32] {
+    use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
+
+    let id = did.strip_prefix("did:key:").expect("a did:key");
+    let key = crate::keys::store_key(&format!("{did}#{id}"));
+    let record: vta_sdk::keys::KeyRecord =
+        state.keys_ks.get(key).await.unwrap().expect("its record");
+    let seed = state.seed_store.get().await.unwrap().expect("a seed");
+    let path: DerivationPath = record.derivation_path.parse().expect("a path");
+    let root = ExtendedSigningKey::from_seed(&seed).expect("a root");
+    root.derive(&path).expect("derive").signing_key.to_bytes()
 }
 
 /// Keep an internal key as `internal` and an imported one as `imported` in

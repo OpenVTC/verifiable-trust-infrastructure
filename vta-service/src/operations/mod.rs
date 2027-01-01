@@ -21,6 +21,7 @@ pub mod audit;
 /// `descriptor_deps_from_app_state` below), and the deployment glue — how a
 /// restored seed is committed — in `crate::restore`.
 pub use vta_backup::ops as backup;
+pub mod accepted_credentials;
 /// Collection for the principal's identifiers (`vta/collection/*`,
 /// VTI-NTF-080 – 093): who holds each persona DID's mediator connection.
 pub mod collection;

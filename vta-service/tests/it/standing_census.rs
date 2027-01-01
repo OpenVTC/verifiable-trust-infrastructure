@@ -105,8 +105,9 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         ASKS_SENDER,
         "operations/pcs_voter.rs",
-        1,
-        "the trustees were looked up; the ballot is cast",
+        5,
+        "the ballot box or the trustees were looked up; a ticket is asked for or kept, the ballot \
+         is cast, or what was read is kept",
     ),
     (
         ASKS,
@@ -208,9 +209,9 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "standing::with_dispatch(",
-        "routes/passkey_vms.rs",
-        3,
-        "a passkey added to or taken from a DID over REST",
+        "trust_tasks/rest_gate.rs",
+        1,
+        "every REST route that does a task's work: a passkey added to or taken from a DID",
     ),
     (
         "standing::to_its_end(",
@@ -320,6 +321,9 @@ const WAITS: &[&str] = &[
     "verify_proof_set(",
     "verify_trust_task_issuer(",
     "verify_trust_task_proof_value(",
+    "unretrievable_signer(",
+    // Who vouches for a credential.
+    ".resolve_vm_for_purpose(",
     // Who a secret is sealed to.
     "authcrypt_to_holder(",
     // Another party's answer to a request sent as an identifier.
@@ -472,6 +476,18 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
         "resolve_vm",
         CallerAsks,
         "the document of who signs in",
+    ),
+    (
+        "operations/pcs_voter.rs",
+        "look_up",
+        CallerAsks,
+        "a ballot box's or a trustee's DID document",
+    ),
+    (
+        "operations/pcs_voter.rs",
+        "look_up_trustees",
+        CallerAsks,
+        "the trustees' DID documents",
     ),
     (
         "operations/persona.rs",
@@ -661,9 +677,15 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/pcs_voter.rs",
-        "proven_issuer",
+        "ballot_box_proof",
         Nothing,
-        "evidence about a cast that is made already",
+        "checked against a kept document or the did:key itself; nobody is asked",
+    ),
+    (
+        "operations/pcs_voter.rs",
+        "step_signer",
+        Nothing,
+        "checked against a kept document or the did:key itself; nobody is asked",
     ),
     (
         "operations/pcs_trustee.rs",
@@ -685,9 +707,27 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/room_profile.rs",
-        "check_statement",
+        "judge_statement",
         Nothing,
         "part of a profile's reading, which asks before it answers",
+    ),
+    (
+        "operations/room_profile.rs",
+        "judge_unproven",
+        CallerAsks,
+        "part of `judge_statement`",
+    ),
+    (
+        "operations/room_profile.rs",
+        "prove_author",
+        CallerAsks,
+        "part of `judge_statement`: the author's keys",
+    ),
+    (
+        "operations/room_profile.rs",
+        "read_chain",
+        CallerAsks,
+        "part of `judge_statement`: the keys of who granted the author's authority",
     ),
     (
         "operations/witness.rs",

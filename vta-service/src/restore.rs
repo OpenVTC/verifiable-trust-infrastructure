@@ -108,8 +108,9 @@ pub async fn audit_restore_once(state: &AppState) -> Result<(), AppError> {
     if p.audited {
         return Ok(());
     }
+    let damaged_rows = vta_backup::restore::damaged_rows(&target, &p).await?;
     let detail = format!(
-        "restore={} source={} source_env={} target_env={} staged_at={}{}{}{}",
+        "restore={} source={} source_env={} target_env={} staged_at={}{}{}{}{}",
         p.restore_id,
         p.source_did.as_deref().unwrap_or("unknown"),
         p.source_environment
@@ -131,6 +132,11 @@ pub async fn audit_restore_once(state: &AppState) -> Result<(), AppError> {
             " key_names_lost=true"
         } else {
             ""
+        },
+        if damaged_rows.is_empty() {
+            String::new()
+        } else {
+            format!(" damaged_rows={}", damaged_rows.join(","))
         },
     );
     crate::audit::record_with_detail(
@@ -772,5 +778,46 @@ mod tests {
             vta_backup::restore::HARDENED_JWT_KEY,
             crate::hardened_bootstrap::HARDENED_JWT_KEY
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use vta_sdk::protocols::backup_management::types::BackupEnvironment;
+
+    /// The audit row of a restore names the rows that were damaged.
+    #[tokio::test]
+    async fn the_audit_row_of_a_restore_names_damaged_rows() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let provenance = vta_backup::restore::RestoreProvenance {
+            restore_id: "restore-1".into(),
+            applied_at: chrono::Utc::now(),
+            staged_at: chrono::Utc::now(),
+            staged_by: "did:key:z6MkStager".into(),
+            source_did: None,
+            source_environment: None,
+            target_environment: BackupEnvironment::Plain,
+            internal_keys_lost: vec![],
+            hosted_dids_detached: vec![],
+            audited: false,
+        };
+        state
+            .keys_ks
+            .insert(vta_backup::restore::PROVENANCE_KEY, &provenance)
+            .await
+            .unwrap();
+        let rows = ("restore-1", ["`ties:key:broken` of the backup"]);
+        state
+            .keys_ks
+            .insert("restore:damaged-rows", &rows)
+            .await
+            .unwrap();
+        super::audit_restore_once(&state).await.unwrap();
+        let rows = state.audit_ks.prefix_iter_raw("").await.unwrap();
+        assert!(rows.iter().any(|(_, row)| {
+            let row = String::from_utf8_lossy(row);
+            row.contains("backup.restore.applied")
+                && row.contains("damaged_rows=`ties:key:broken` of the backup")
+        }));
     }
 }

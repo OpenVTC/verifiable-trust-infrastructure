@@ -565,6 +565,8 @@ pub struct AuthorizedPcsSearch {
     base: DerivationPath,
     base_str: String,
     count: u32,
+    /// The branches below the base a restore drew, each with its counter.
+    branches: Vec<(u32, u32)>,
 }
 
 /// What an [`AuthorizedPcsSearch`] found.
@@ -604,10 +606,22 @@ pub fn authorize_pcs_search(
         base,
         base_str: context_base.to_string(),
         count,
+        branches: Vec::new(),
     })
 }
 
 impl AuthorizedPcsSearch {
+    /// Search `{base}/{branch}'/{i}'` for every `i < count` too: what the
+    /// context handed out below a branch a restore drew
+    /// (`paths::counted_bases`). A number that is no branch is left out.
+    #[must_use]
+    pub fn and_branch(mut self, branch: u32, count: u32) -> Self {
+        if vti_common::store::branch::is_branch(branch) {
+            self.branches.push((branch, count));
+        }
+        self
+    }
+
     /// Search every seed generation the VTA still holds for the candidate
     /// whose PCS member seed `matches` accepts, skipping the paths in `skip`
     /// (keys other engines hold). The first match wins.
@@ -640,10 +654,33 @@ impl AuthorizedPcsSearch {
         // Newest first: a lost record is likelier to name a recent generation.
         generations.reverse();
 
-        let indices: Vec<u32> = (0..self.count)
-            .filter(|i| !skip.contains(&crate::paths::path_at(&self.base_str, *i)))
+        // The base's own paths, then each branch's.
+        let mut ranges = vec![(None, self.base_str.clone(), self.count)];
+        for (branch, count) in self.branches {
+            let base = crate::paths::path_at(&self.base_str, branch);
+            ranges.push((Some(branch), base, count));
+        }
+        // Counted before any path is spelled out: a count may be large.
+        let least = ranges
+            .iter()
+            .map(|(_, _, count)| u64::from(*count))
+            .sum::<u64>()
+            .saturating_sub(skip.len() as u64)
+            .saturating_mul(generations.len() as u64);
+        if least > PCS_SEARCH_MAX_DERIVATIONS {
+            return Ok(PcsSearchOutcome::TooMany { candidates: least });
+        }
+        let ranges: Vec<(Option<u32>, String, Vec<u32>)> = ranges
+            .into_iter()
+            .map(|(branch, base, count)| {
+                let indices = (0..count)
+                    .filter(|i| !skip.contains(&crate::paths::path_at(&base, *i)))
+                    .collect();
+                (branch, base, indices)
+            })
             .collect();
-        let candidates = indices.len() as u64 * generations.len() as u64;
+        let per_generation: usize = ranges.iter().map(|(_, _, indices)| indices.len()).sum();
+        let candidates = per_generation as u64 * generations.len() as u64;
         if candidates > PCS_SEARCH_MAX_DERIVATIONS {
             return Ok(PcsSearchOutcome::TooMany { candidates });
         }
@@ -673,23 +710,28 @@ impl AuthorizedPcsSearch {
             bases.push((seed_id, node));
         }
 
-        let base_str = self.base_str;
         tokio::task::spawn_blocking(move || {
+            let step = |node: &ExtendedSigningKey, i: u32| {
+                let child = ChildIndex::hardened(i)
+                    .map_err(|e| key_derivation_error(format!("index {i}: {e}")))?;
+                node.derive_child(child)
+                    .map_err(|e| key_derivation_error(format!("derivation failed: {e}")))
+            };
             let mut derived = 0u64;
-            for (seed_id, node) in &bases {
-                for &i in &indices {
-                    let child = ChildIndex::hardened(i)
-                        .map_err(|e| key_derivation_error(format!("index {i}: {e}")))?;
-                    let leaf = node
-                        .derive_child(child)
-                        .map_err(|e| key_derivation_error(format!("derivation failed: {e}")))?;
-                    derived += 1;
-                    let seed = pcs_member_seed_of(&leaf);
-                    if matches(&seed) {
-                        return Ok(PcsSearchOutcome::Found {
-                            path: crate::paths::path_at(&base_str, i),
-                            seed_id: *seed_id,
-                        });
+            for (seed_id, context_node) in &bases {
+                for (branch, base, indices) in &ranges {
+                    let below = branch.map(|b| step(context_node, b)).transpose()?;
+                    let node = below.as_ref().unwrap_or(context_node);
+                    for &i in indices {
+                        let leaf = step(node, i)?;
+                        derived += 1;
+                        let seed = pcs_member_seed_of(&leaf);
+                        if matches(&seed) {
+                            return Ok(PcsSearchOutcome::Found {
+                                path: crate::paths::path_at(base, i),
+                                seed_id: *seed_id,
+                            });
+                        }
                     }
                 }
             }

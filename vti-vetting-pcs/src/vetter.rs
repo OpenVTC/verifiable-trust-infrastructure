@@ -158,9 +158,7 @@ impl VetterEngine {
         }
         let mut log = Vec::new();
         for (raw, meta) in &snap.log {
-            let id: G1 = predicate_credential_system::serialization::from_bytes(
-                &predicate_credential_system::serialization::from_multibase(raw)?,
-            )?;
+            let id: G1 = crate::scheme::dec(raw)?;
             log.push((id, meta.clone()));
         }
         let mut wallet = TokenWallet::restore(community, &snap.tokens)?;

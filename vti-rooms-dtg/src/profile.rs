@@ -21,6 +21,7 @@
 //! Nothing is fetched: a link the statement does not carry is not looked for.
 
 use chrono::{DateTime, Utc};
+use dtg_credentials::DTGCredential;
 use dtg_credentials::authority::verify_chain;
 use vti_common::error::AppError;
 
@@ -76,17 +77,31 @@ pub async fn verify_profile_authority(
         );
     }
 
+    let action = names_the_room(&chain, room_id, author, issued_at)?;
+    Ok(ProfileAuthority {
+        action,
+        link_ids: chain
+            .iter()
+            .filter_map(|c| c.credential().id.clone())
+            .collect(),
+    })
+}
+
+/// The naming action `chain` (leaf first) says it confers on `author` at room `room_id`,
+/// **going by what its links say alone**: no proof is checked here, so this grants nothing.
+/// [`verify_profile_authority`] is what does; a reader that cannot retrieve a link's keys asks
+/// this to learn whether they would matter.
+pub fn names_the_room(
+    chain: &[DTGCredential],
+    room_id: &str,
+    author: &str,
+    issued_at: DateTime<Utc>,
+) -> Result<&'static str, AppError> {
     let mut refusals = Vec::new();
     for action in NAMING_ACTIONS {
-        match verify_chain(&chain, room_id, room_id, action, author, issued_at) {
+        match verify_chain(chain, room_id, room_id, action, author, issued_at) {
             Ok(_) => {
-                return Ok(ProfileAuthority {
-                    action,
-                    link_ids: chain
-                        .iter()
-                        .filter_map(|c| c.credential().id.clone())
-                        .collect(),
-                });
+                return Ok(action);
             }
             Err(e) => refusals.push(format!("{action}: {e}")),
         }
@@ -103,7 +118,7 @@ mod tests {
     use super::*;
     use crate::test_support::{Party, RoomFixture};
     use chrono::Duration;
-    use dtg_credentials::{DTGCredential, IssuerScope};
+    use dtg_credentials::IssuerScope;
     use vti_common::auth::ProofPurpose;
     use vti_rooms::Visibility;
 

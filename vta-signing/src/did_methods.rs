@@ -183,7 +183,7 @@ pub fn did_key_methods(did: &str) -> Option<Vec<SignerMethod>> {
     let mb = did.strip_prefix("did:key:")?;
     let key = decode_ed25519_public_key_multibase(mb).ok()?;
     // An X25519 did:key decodes to 32 bytes too; only the Ed25519 codec signs.
-    let (_, raw) = multibase::decode(mb).ok()?;
+    let (_, raw) = crate::bounded_multibase::decode(mb).ok()?;
     if raw.get(..2) != Some(&[0xed, 0x01]) {
         return None;
     }

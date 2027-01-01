@@ -31,7 +31,7 @@ pub fn is_ed25519_did_key(did: &str) -> bool {
     if !did.starts_with("did:key:z6Mk") {
         return false;
     }
-    let Ok((base, bytes)) = multibase::decode(&did["did:key:".len()..]) else {
+    let Ok((base, bytes)) = vti_common::bounded_multibase::decode(&did["did:key:".len()..]) else {
         return false;
     };
     base == multibase::Base::Base58Btc && bytes.len() == 34 && bytes[..2] == [0xed, 0x01]
@@ -61,7 +61,7 @@ pub fn context_digest(signed_step2: &serde_json::Value) -> Result<String, AppErr
 /// (contract C9).
 pub fn same_digest(a: &str, b: &str) -> bool {
     fn bytes(s: &str) -> Option<Vec<u8>> {
-        match multibase::decode(s) {
+        match vti_common::bounded_multibase::decode(s) {
             Ok((multibase::Base::Base58Btc | multibase::Base::Base64Url, b)) => Some(b),
             _ => None,
         }

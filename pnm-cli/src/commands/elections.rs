@@ -75,8 +75,9 @@ pub(crate) async fn run(
         }
         ElectionCommands::Verify {
             election_id,
+            no_delay,
             target: t,
-        } => elections::cmd_verify(client, target(&t), &election_id).await,
+        } => elections::cmd_verify_pausing(client, target(&t), &election_id, no_delay).await,
         ElectionCommands::Trustee(TrusteeCommands::Status {
             election_id,
             target: t,

@@ -1752,3 +1752,433 @@ async fn acl_purposes_are_stated_and_bounded_by_the_writer() {
     assert!(status.is_success(), "{b}");
     assert_eq!(b["entry"]["purposes"], task_execution, "{b}");
 }
+
+// ── Approval rules and the versions of a task ───────────────────────
+
+/// `pnm approvals require`, over the wire: the reserved row, with the module
+/// the rules synthesize to, written with `policy/upsert`.
+async fn require(app: &TestApp, ctx: &TestContext, admin: &Caller, task: &str, consent: bool) {
+    use vta_sdk::approvals::{
+        ApprovalRule, DECLARATIVE_POLICY_ID, DECLARATIVE_POLICY_NAME, DECLARATIVE_POLICY_PRIORITY,
+        EXT_KEY_APPROVER_SETS, EXT_KEY_RULES, synthesize_rego,
+    };
+    let approver = did_for_seed(0x32).0;
+    let mut entry = vti_common::acl::AclEntry::new(&approver, Role::Monitor, "test");
+    entry.approve_scope = vta_sdk::acl::ApproveScope::All;
+    vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+        .await
+        .unwrap();
+    vta_service::policy::install_default_policy(&ctx.inner.policy_ks, "2026-07-14T00:00:00Z")
+        .await
+        .unwrap();
+    ctx.inner.config.write().await.policy.enforcement = true;
+
+    let rules = vec![if consent {
+        ApprovalRule::consent(task, "ops")
+    } else {
+        ApprovalRule::reauth(task)
+    }];
+    let (status, body) = app
+        .task(
+            ctx,
+            admin,
+            vta_sdk::trust_tasks::TASK_POLICY_UPSERT_0_3,
+            json!({
+                "id": DECLARATIVE_POLICY_ID,
+                "name": DECLARATIVE_POLICY_NAME,
+                "module": synthesize_rego(&rules),
+                "appliesTo": [],
+                "priority": DECLARATIVE_POLICY_PRIORITY,
+                "enabled": true,
+                "ext": { EXT_KEY_RULES: rules, EXT_KEY_APPROVER_SETS: { "ops": [approver] } },
+            }),
+        )
+        .await;
+    assert!(status.is_success(), "the rule for {task}: {status} {body}");
+}
+
+/// An approval rule holds its task in every version this VTA serves: the
+/// requester picks the version, so it must not pick whether approval is asked.
+#[tokio::test]
+async fn a_rule_holds_every_version_of_its_task() {
+    const DELETE: [&str; 2] = [
+        vta_sdk::trust_tasks::TASK_VTA_MEMORY_DELETE_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_MEMORY_DELETE_0_2,
+    ];
+    let mut passed = Vec::new();
+    for consent in [false, true] {
+        for named in DELETE {
+            for asked in DELETE {
+                let (app, ctx) = TestApp::new().await;
+                let admin = setup_context(&app, &ctx, "ver").await;
+                let (status, body) = app
+                    .task(
+                        &ctx,
+                        &admin,
+                        vta_sdk::trust_tasks::TASK_VTA_MEMORY_PUT_0_1,
+                        json!({ "contextId": "ver", "key": "k", "value": "v" }),
+                    )
+                    .await;
+                assert!(status.is_success(), "{body}");
+                require(&app, &ctx, &admin, named, consent).await;
+                let (status, body) = app
+                    .task(
+                        &ctx,
+                        &admin,
+                        asked,
+                        json!({ "contextId": "ver", "key": "k" }),
+                    )
+                    .await;
+                let short = |u: &str| u.rsplit("/spec/").next().unwrap().to_string();
+                let kind = if consent { "consent" } else { "reauth" };
+                if status.is_success() {
+                    passed.push(format!(
+                        "{kind} rule on {}, asked as {}: deleted",
+                        short(named),
+                        short(asked)
+                    ));
+                } else {
+                    let said = body.to_string();
+                    let wanted = if consent {
+                        "consent"
+                    } else {
+                        "step_up_required"
+                    };
+                    assert!(
+                        said.contains(wanted),
+                        "{kind} {named} asked as {asked}: refused for another reason: {said}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        passed.is_empty(),
+        "ran without approval:\n{}",
+        passed.join("\n")
+    );
+}
+
+/// A task and the other name of what it does. The rule for the one holds the
+/// other, and nothing changes until it is met.
+#[tokio::test]
+async fn a_rule_holds_the_act_under_its_other_name() {
+    use vta_sdk::trust_tasks as t;
+    let put = json!({ "contextId": "act", "namespace": "n", "key": "k", "value": 1 });
+    let many = json!({ "contextId": "act", "namespace": "n",
+        "writes": [{ "key": "k", "value": 1 }] });
+    let subject = did_for_seed(SEED_READER).0;
+    let act = json!({ "scope": "contexts", "contexts": ["act"] });
+    let widen = json!({ "subject": subject, "act": act });
+    let again = json!({ "entry": {
+        "subject": subject, "role": "application", "act": act, "keys": { "scope": "all" },
+        "capabilities": { "scope": "ceiling" }, "purposes": { "scope": "any" },
+    }});
+    let destroy = json!({ "id": "v", "force": true });
+    let mut ran = Vec::new();
+    for consent in [false, true] {
+        for (named, asked, payload) in [
+            (t::TASK_ACL_GRANT_0_3, t::TASK_ACL_UPDATE_0_3, &widen),
+            (t::TASK_ACL_UPDATE_0_3, t::TASK_ACL_GRANT_0_3, &again),
+            (t::TASK_VAULT_PURGE_0_1, t::TASK_VAULT_DELETE_0_1, &destroy),
+            (
+                t::TASK_VAULT_DELETE_0_1,
+                t::TASK_VAULT_PURGE_0_1,
+                &json!({ "id": "v" }),
+            ),
+            (
+                t::TASK_VTA_APP_STATE_PUT_1_1,
+                t::TASK_VTA_APP_STATE_PUT_MANY_1_1,
+                &many,
+            ),
+            (
+                t::TASK_VTA_APP_STATE_PUT_MANY_1_1,
+                t::TASK_VTA_APP_STATE_PUT_1_1,
+                &put,
+            ),
+        ] {
+            let (app, ctx) = TestApp::new().await;
+            let admin = setup_context(&app, &ctx, "act").await;
+            let entry = vti_common::acl::AclEntry::new(&subject, Role::Application, "test");
+            vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+                .await
+                .unwrap();
+            let stored = serde_json::from_value(json!({
+                "entry": {
+                    "id": "v", "contextId": "act", "label": "v", "secretKind": "password",
+                    "targets": [{ "kind": "web-origin", "origin": "https://rp.example" }],
+                    "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+                    "version": 1, "status": "active",
+                },
+                "secret": { "kind": "password", "password": "x" },
+            }))
+            .unwrap();
+            vti_common::vault::put_stored_vault_entry(&ctx.inner.vault_ks, &stored)
+                .await
+                .unwrap();
+            require(&app, &ctx, &admin, named, consent).await;
+            let (status, body) = app.task(&ctx, &admin, asked, payload.clone()).await;
+
+            let contexts = vti_common::acl::get_acl_entry(ctx.acl_ks(), &subject)
+                .await
+                .unwrap()
+                .unwrap()
+                .allowed_contexts;
+            let kept = vti_common::vault::get_stored_vault_entry(&ctx.inner.vault_ks, "v")
+                .await
+                .unwrap()
+                .is_some();
+            if status.is_success() {
+                ran.push(format!(
+                    "rule for {named} (consent: {consent}), asked as {asked}: contexts \
+                     {contexts:?}, vault entry kept: {kept}, {body}"
+                ));
+                continue;
+            }
+            let wanted = if consent {
+                "consent"
+            } else {
+                "step_up_required"
+            };
+            assert!(body.to_string().contains(wanted), "{named} {asked}: {body}");
+            assert!(contexts.is_empty() && kept, "{named} {asked}: changed");
+        }
+    }
+    assert!(ran.is_empty(), "ran without approval:\n{}", ran.join("\n"));
+}
+
+/// The rules themselves stay in reach: the only administrator, held to an
+/// approval nobody gives, takes the rule back and goes on.
+#[tokio::test]
+async fn a_rule_under_another_name_never_holds_the_rules_themselves() {
+    use vta_sdk::trust_tasks as t;
+    let (app, ctx) = TestApp::new().await;
+    let admin = setup_context(&app, &ctx, "act").await;
+    let subject = did_for_seed(SEED_READER).0;
+    let entry = vti_common::acl::AclEntry::new(&subject, Role::Application, "test");
+    vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+        .await
+        .unwrap();
+    let widen = json!({ "subject": subject, "act": { "scope": "contexts", "contexts": ["act"] } });
+    for by_writing in [true, false] {
+        require(&app, &ctx, &admin, t::TASK_ACL_GRANT_0_3, true).await;
+        let (status, body) = app
+            .task(&ctx, &admin, t::TASK_ACL_UPDATE_0_3, widen.clone())
+            .await;
+        assert!(!status.is_success(), "{body}");
+        if by_writing {
+            // The same row with a rule for something else.
+            require(&app, &ctx, &admin, t::TASK_KEYS_REVOKE_0_1, true).await;
+        } else {
+            let id = json!({ "id": vta_sdk::approvals::DECLARATIVE_POLICY_ID });
+            let (status, body) = app.task(&ctx, &admin, t::TASK_POLICY_DELETE_0_1, id).await;
+            assert!(status.is_success(), "{body}");
+        }
+        let (status, body) = app
+            .task(&ctx, &admin, t::TASK_ACL_UPDATE_0_3, widen.clone())
+            .await;
+        assert!(status.is_success(), "{body}");
+        vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+            .await
+            .unwrap();
+    }
+}
+
+/// A rule for `acl/grant` holds an `acl/update` that gives the entry more, and
+/// one that only changes its label goes through.
+#[tokio::test]
+async fn a_rule_for_grants_holds_an_update_that_adds_rights() {
+    let update = vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3;
+    let (app, ctx) = TestApp::new().await;
+    let admin = setup_context(&app, &ctx, "act").await;
+    let subject = did_for_seed(SEED_READER).0;
+    let entry = vti_common::acl::AclEntry::new(&subject, Role::Application, "test");
+    vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+        .await
+        .unwrap();
+    let grant = vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3;
+    require(&app, &ctx, &admin, grant, false).await;
+
+    let widen = json!({ "subject": subject, "act": { "scope": "contexts", "contexts": ["act"] } });
+    let (status, body) = app.task(&ctx, &admin, update, widen).await;
+    assert!(!status.is_success(), "ran without approval: {body}");
+    assert!(body.to_string().contains("step_up_required"), "{body}");
+    let label = json!({ "subject": subject, "label": "renamed" });
+    let (status, body) = app.task(&ctx, &admin, update, label).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let now = vti_common::acl::get_acl_entry(ctx.acl_ks(), &subject)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(now.allowed_contexts.is_empty(), "{now:?}");
+    assert_eq!(now.label.as_deref(), Some("renamed"));
+}
+
+/// Whatever a policy says of another version, or of a version alone, and also
+/// when it fails, an administrator of the whole VTA writes and deletes policies
+/// with an ordinary session. One of a single context does not, and a rule for
+/// the served version itself holds the task.
+#[tokio::test]
+async fn the_policies_stay_within_an_administrator_s_reach() {
+    use vta_sdk::trust_tasks as t;
+    let task = t::TASK_POLICY_UPSERT_0_3.trim_end_matches("/upsert/0.3");
+    let row = |id: &str, module: String| vta_service::policy::PolicyModule {
+        id: id.into(),
+        name: id.into(),
+        description: None,
+        module,
+        applies_to: vec![],
+        priority: 300,
+        enabled: true,
+        version: 1,
+        created_at: "2026-07-14T00:00:00Z".into(),
+        updated_at: "2026-07-14T00:00:00Z".into(),
+        ext: Value::Null,
+    };
+    let write = json!({
+        "id": "another", "name": "another", "appliesTo": [], "priority": 1, "enabled": true,
+        "module": "package vta.policy\nimport rego.v1\ndecision := {\"decision\": \"allow\"}",
+    });
+    let delete = json!({ "id": "another" });
+    let deny = |named: &str| format!("decision := {{\"decision\": \"deny\"}} if {named}");
+    let served = format!(r#"startswith(input.request.typeUri, "{task}/")"#);
+    let mut cases = vec![(deny(&served), false)];
+    for named in [
+        format!(r#"input.request.typeUri == "{task}/upsert/0.2""#),
+        format!(r#"input.request.typeUri == "{task}/delete/0.9""#),
+        r#"endswith(input.request.typeUri, "/0.2")"#.to_string(),
+        r#"endswith(input.request.typeUri, "/upsert/0.4")"#.to_string(),
+    ] {
+        let fails = format!(
+            "{}\ndecision := {{\"decision\": \"allow\"}} if {named}",
+            deny(&named)
+        );
+        cases.extend([(deny(&named), true), (fails, true)]);
+    }
+    for (body, reached) in cases {
+        let (app, ctx) = TestApp::new().await;
+        let admin = setup_context(&app, &ctx, "act").await;
+        let scoped = ctx
+            .login(SEED_SCOPED, "admin", vec!["act".to_string()])
+            .await;
+        // A rule kept from when an earlier version was served.
+        require(&app, &ctx, &admin, t::TASK_ACL_GRANT_0_3, true).await;
+        let id = vta_sdk::approvals::DECLARATIVE_POLICY_ID;
+        let mut kept = vta_service::policy::storage::get_policy(&ctx.inner.policy_ks, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let earlier = format!("{task}/upsert/0.2");
+        kept.module = kept.module.replace(t::TASK_ACL_GRANT_0_3, &earlier);
+        assert!(kept.module.contains(&earlier));
+        kept.ext = serde_json::from_str(
+            &kept
+                .ext
+                .to_string()
+                .replace(t::TASK_ACL_GRANT_0_3, &earlier),
+        )
+        .unwrap();
+        vta_service::policy::storage::store_policy(&ctx.inner.policy_ks, &kept)
+            .await
+            .unwrap();
+        let mine = row(
+            "mine",
+            format!("package vta.policy\nimport rego.v1\n{body}"),
+        );
+        vta_service::policy::storage::store_policy(&ctx.inner.policy_ks, &mine)
+            .await
+            .unwrap();
+        let another = || async {
+            vta_service::policy::storage::get_policy(&ctx.inner.policy_ks, "another")
+                .await
+                .unwrap()
+                .is_some()
+        };
+
+        for (uri, payload, there_after) in [
+            (t::TASK_POLICY_UPSERT_0_3, &write, true),
+            (t::TASK_POLICY_DELETE_0_1, &delete, false),
+        ] {
+            let before = another().await;
+            let (status, said) = app.task(&ctx, &scoped, uri, payload.clone()).await;
+            assert!(!status.is_success(), "one context, {uri}: {said}");
+            assert_eq!(another().await, before, "one context, {uri}");
+
+            let (status, said) = app.task(&ctx, &admin, uri, payload.clone()).await;
+            assert_eq!(status.is_success(), reached, "{uri} under {body}: {said}");
+            if reached {
+                assert_eq!(another().await, there_after, "{uri} under {body}");
+            }
+        }
+    }
+}
+
+/// An administrator of another context is told the same of an entry as if
+/// there were none, whatever the rules hold. One of its own context changes it.
+#[tokio::test]
+async fn an_entry_out_of_reach_is_answered_as_none() {
+    use vta_sdk::trust_tasks as t;
+    // Without the ids, times and signatures that are new in each answer.
+    fn told(mut body: Value) -> Value {
+        match &mut body {
+            Value::Object(members) => {
+                for member in ["id", "threadId", "issuedAt", "approveRequest", "proof"] {
+                    members.remove(member);
+                }
+                for value in members.values_mut() {
+                    *value = told(value.take());
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| *v = told(v.take())),
+            _ => {}
+        }
+        body
+    }
+    let subject = did_for_seed(SEED_READER).0;
+    for named in [t::TASK_ACL_GRANT_0_3, t::TASK_ACL_UPDATE_0_3] {
+        let (app, ctx) = TestApp::new().await;
+        let admin = setup_context(&app, &ctx, "act").await;
+        setup_context(&app, &ctx, "other").await;
+        let elsewhere = ctx
+            .login(SEED_SCOPED_A, "admin", vec!["other".to_string()])
+            .await;
+        let of_context = ctx
+            .login(SEED_SCOPED_B, "admin", vec!["act".to_string()])
+            .await;
+        require(&app, &ctx, &admin, named, false).await;
+        let label = json!({ "subject": subject, "label": "renamed" });
+        let same = json!({ "subject": subject,
+            "act": { "scope": "contexts", "contexts": ["act"] } });
+        let mut answers = Vec::new();
+        for there in [false, true] {
+            if there {
+                let entry = vti_common::acl::AclEntry::new(&subject, Role::Application, "test")
+                    .with_contexts(vec!["act".into()]);
+                vti_common::acl::store_acl_entry(ctx.acl_ks(), &entry)
+                    .await
+                    .unwrap();
+            }
+            for payload in [&label, &same] {
+                let (status, body) = app
+                    .task(&ctx, &elsewhere, t::TASK_ACL_UPDATE_0_3, payload.clone())
+                    .await;
+                assert!(!status.is_success(), "{body}");
+                answers.push((there, status, told(body)));
+            }
+        }
+        for i in 0..2 {
+            let (none, entry) = (&answers[i], &answers[i + 2]);
+            assert_eq!((none.1, &none.2), (entry.1, &entry.2), "under {named}");
+        }
+        // Within reach, and under a rule for `acl/grant` nothing is added.
+        let (status, body) = app
+            .task(&ctx, &of_context, t::TASK_ACL_UPDATE_0_3, label)
+            .await;
+        assert_eq!(
+            status.is_success(),
+            named == t::TASK_ACL_GRANT_0_3,
+            "{body}"
+        );
+    }
+}

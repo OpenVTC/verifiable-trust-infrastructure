@@ -109,6 +109,12 @@ impl PendingReplies {
         self.lock().remove(thread);
     }
 
+    /// Whether a request to `peer` is still waiting for its reply.
+    pub(crate) fn awaits(&self, peer: &str) -> bool {
+        let peer = base_did(peer);
+        self.lock().values().any(|w| w.peer == peer)
+    }
+
     /// Whether anyone is waiting on the thread `document` names. A cheap
     /// pre-check so the caller verifies a document's proof for
     /// [`Self::complete`] only when it could release a waiter (#2624); a

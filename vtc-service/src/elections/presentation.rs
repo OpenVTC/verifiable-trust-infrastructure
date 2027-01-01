@@ -239,7 +239,9 @@ async fn check_di(
         let Ok(proofs) = proof_set::proof_set(proof_value) else {
             break 'b Step::Fail;
         };
-        if proofs.iter().any(|p| p.proof_purpose != "authentication") {
+        if proofs.iter().any(|p| p.proof_purpose != "authentication")
+            || proof_set::one_signer(&proofs).is_err()
+        {
             break 'b Step::Fail;
         }
         let mut unsigned = vp.clone();

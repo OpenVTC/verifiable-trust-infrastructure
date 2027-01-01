@@ -256,7 +256,7 @@ vta create-did-webvh --context ID       Create a did:webvh interactively
                      [--admin]          Create admin ACL entry for the new DID
 vta import-did --did DID [--role ...]   Import external DID into ACL
 vta acl list / get / update / delete    ACL management
-vta keys list / secrets / seeds / rotate-seed   Key + seed management
+vta keys list / secrets / seeds   Key + seed management
 
 # Sealed-transfer bootstrap (consumer side — cold-start without pnm)
 vta bootstrap request --out FILE [--label TEXT] [--seed-dir PATH]
@@ -285,8 +285,7 @@ without prompts (CI / sealed images / unattended bootstrap — see
    [`02-vta/secret-backends.md`](../02-vta/secret-backends.md)).
    The wizard does not accept an operator-supplied mnemonic — pasting
    one into a terminal exposes it to history, scrollback, and clipboard.
-   Use `vta keys rotate-seed --mnemonic "<phrase>"` post-setup if a
-   known seed is required.
+   Nor is the seed replaced after setup (`keys rotate-seed` is refused).
 4. Generate a random JWT signing key.
 5. Create mediator did:webvh (signing + key-agreement keys, DID log file).
 6. Create VTA did:webvh with DIDComm service pointing to the mediator.

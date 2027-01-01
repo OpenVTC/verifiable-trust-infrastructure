@@ -16,6 +16,7 @@ use vti_common::store::KeyspaceHandle;
 
 use super::engine::{self, CompiledPolicy};
 use super::types::PolicyModule;
+use super::versions::VersionedPolicy;
 
 const POLICY_PREFIX: &[u8] = b"policy:";
 
@@ -102,7 +103,7 @@ pub async fn load_active_for_context(
 struct CompiledEntry {
     priority: i32,
     applies_to: Vec<String>,
-    compiled: CompiledPolicy,
+    policy: VersionedPolicy,
 }
 
 /// Every enabled policy in the keyspace, compiled, kept until the keyspace is
@@ -143,6 +144,21 @@ impl PolicyCache {
         ks: &KeyspaceHandle,
         context_id: &str,
     ) -> Result<Vec<(i32, CompiledPolicy)>, AppError> {
+        Ok(self
+            .versioned_for_context(ks, context_id)
+            .await?
+            .into_iter()
+            .map(|(priority, policy)| (priority, policy.compiled().clone()))
+            .collect())
+    }
+
+    /// [`Self::active_for_context`] with the task versions each policy names,
+    /// for [`crate::decide_every_version`].
+    pub async fn versioned_for_context(
+        &self,
+        ks: &KeyspaceHandle,
+        context_id: &str,
+    ) -> Result<Vec<(i32, VersionedPolicy)>, AppError> {
         let ticket = ks.cache_ticket();
         let hit = ticket.and_then(|t| {
             self.lock()
@@ -169,7 +185,7 @@ impl PolicyCache {
         Ok(set
             .iter()
             .filter(|e| e.applies_to.is_empty() || e.applies_to.iter().any(|c| c == context_id))
-            .map(|e| (e.priority, e.compiled.clone()))
+            .map(|e| (e.priority, e.policy.clone()))
             .collect())
     }
 
@@ -184,11 +200,11 @@ fn compile_enabled(modules: Vec<PolicyModule>) -> Vec<CompiledEntry> {
     modules
         .into_iter()
         .filter(|m| m.enabled)
-        .filter_map(|m| match engine::compile(&m.module, &m.id) {
-            Ok(compiled) => Some(CompiledEntry {
+        .filter_map(|m| match VersionedPolicy::compile(&m.module, &m.id) {
+            Ok(policy) => Some(CompiledEntry {
                 priority: m.priority,
                 applies_to: m.applies_to,
-                compiled,
+                policy,
             }),
             Err(err) => {
                 tracing::error!(

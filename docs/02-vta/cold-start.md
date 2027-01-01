@@ -333,7 +333,6 @@ vta keys list [--context <id>] [--status active|revoked]
 vta keys secrets <key-id...> [--context <id>]
 vta keys check
 vta keys seeds
-vta keys rotate-seed [--mnemonic <phrase>]
 
 # DID creation (offline, no server required)
 vta create-did-key    --context <id> [--admin] [--label <text>]

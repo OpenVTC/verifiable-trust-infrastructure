@@ -33,6 +33,10 @@ use std::time::{Duration, Instant};
 /// one fetch per DID per window.
 pub const FRESH_RESOLVE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long a verification waits for a document it asks for again. Shorter than
+/// a first look-up may take: the verifier has a document already.
+const FRESH_RESOLVE_WAIT: Duration = Duration::from_secs(5);
+
 /// Most DIDs tracked for [`FRESH_RESOLVE_MIN_INTERVAL`] at once.
 const FRESH_RESOLVE_TRACKED_MAX: usize = 4096;
 
@@ -134,6 +138,11 @@ pub async fn evict_for_fresh_resolve(resolver: &DIDCacheClient, did: &str) -> bo
     true
 }
 
+/// `fetch` a document again, or `None` past [`FRESH_RESOLVE_WAIT`].
+pub(crate) async fn in_fresh_resolve_time<F: std::future::Future>(fetch: F) -> Option<F::Output> {
+    tokio::time::timeout(FRESH_RESOLVE_WAIT, fetch).await.ok()
+}
+
 /// Whether `doc` lists the verification method `vm`, absolutely or relatively.
 fn lists_vm(doc: &affinidi_did_common::Document, vm: &str) -> bool {
     let relative = vm
@@ -163,7 +172,13 @@ pub async fn resolve_for_vm(
         && !lists_vm(&resolved.doc, vm)
         && evict_for_fresh_resolve(resolver, did).await
     {
-        return resolver.resolve(did).await;
+        return in_fresh_resolve_time(resolver.resolve(did))
+            .await
+            .unwrap_or_else(|| {
+                Err(DIDCacheError::DIDError(
+                    "the DID document could not be fetched again in time".to_string(),
+                ))
+            });
     }
     Ok(resolved)
 }
@@ -295,6 +310,97 @@ mod tests {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         format!("did:web:{tag}-{}-{n}.example", std::process::id())
+    }
+
+    /// A host whose answer is pending.
+    struct Pending;
+
+    impl affinidi_did_resolver_cache_sdk::AsyncResolver for Pending {
+        fn name(&self) -> &str {
+            "pending"
+        }
+        fn resolve<'a>(
+            &'a self,
+            _: &'a affinidi_did_common::DID,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = affinidi_did_resolver_cache_sdk::Resolution>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A check waits [`FRESH_RESOLVE_WAIT`] for the answer.
+    #[tokio::test]
+    async fn a_refresh_is_waited_for_so_long() {
+        let did = unique_did("pending");
+        let mut client = resolver_caching(&[&did]).await;
+        client.set_resolver(
+            affinidi_did_resolver_cache_sdk::MethodName::Web,
+            Box::new(Pending),
+        );
+        let vm = format!("{did}#made-up");
+        let asking = resolve_for_vm(&client, &did, &vm);
+        tokio::time::timeout(FRESH_RESOLVE_WAIT * 2, asking)
+            .await
+            .expect("waited for no longer")
+            .expect_err("the host did not answer");
+    }
+
+    /// A host that answers with one document, after 8 seconds.
+    struct Slow(affinidi_did_common::Document);
+
+    impl affinidi_did_resolver_cache_sdk::AsyncResolver for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn resolve<'a>(
+            &'a self,
+            _: &'a affinidi_did_common::DID,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = affinidi_did_resolver_cache_sdk::Resolution>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                Some(Ok(self.0.clone()))
+            })
+        }
+    }
+
+    /// A host slower than [`FRESH_RESOLVE_WAIT`] whose party has just changed
+    /// its key: the first message is refused, the same one sent again at once
+    /// is not.
+    #[tokio::test]
+    async fn a_message_sent_again_finds_a_slow_hosts_new_key() {
+        let did = unique_did("slow");
+        let new = format!("{did}#key-2");
+        let document = serde_json::from_value(serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": new,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            }],
+        }))
+        .unwrap();
+        let mut client = resolver_caching(&[&did]).await;
+        client.set_resolver(
+            affinidi_did_resolver_cache_sdk::MethodName::Web,
+            Box::new(Slow(document)),
+        );
+        resolve_for_vm(&client, &did, &new)
+            .await
+            .expect_err("not in time");
+        let again = resolve_for_vm(&client, &did, &new).await;
+        assert!(lists_vm(&again.expect("sent again").doc, &new));
     }
 
     /// The refresh floor: a second forced re-resolution of the same DID inside

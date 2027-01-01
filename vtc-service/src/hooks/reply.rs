@@ -59,6 +59,12 @@ impl PendingReplies {
         self.lock().remove(request_id);
     }
 
+    /// Whether a request to `peer` is still waiting for its reply.
+    pub(crate) fn awaits(&self, peer: &str) -> bool {
+        let peer = base_did(peer);
+        self.lock().values().any(|w| w.peer == peer)
+    }
+
     /// Complete the waiter registered under `document`'s `threadId` — only when
     /// `verified_signer` (the DID the document's own proof verifies as, bound to
     /// its `issuer`) is the peer the request went to. Returns `true` if a waiter

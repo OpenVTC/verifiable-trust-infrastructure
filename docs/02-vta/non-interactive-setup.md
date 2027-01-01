@@ -274,12 +274,21 @@ way to provide your own at setup time — pasting a mnemonic into a
 terminal exposes it to shell history, scrollback, and clipboard, and
 that risk isn't worth the convenience.
 
-If you need a known seed (disaster-recovery import, controlled key
-ceremony), run after setup:
+The seed is not replaced after setup either: `keys rotate-seed` is refused. To
+replace the keys of a DID, rotate that DID's keys.
 
-```bash
-vta keys rotate-seed --mnemonic "<your 24 words>"
-```
+If an earlier version rotated the seed, what to do depends on whether the VTA is
+hardened, that is, whether its `config.toml` has `enabled = true` under
+`[hardened]`. If you cannot tell, treat it as hardened.
+
+- **Hardened:** the VTA cannot open its own store when it starts again after the
+  rotation. If it has not been stopped since, do not stop it, not even to
+  upgrade it: export a backup, set up a new VTA, and import the backup there
+  with `pnm backup import --replace-identity`. That detaches the DIDs on a
+  hosting server: register each again with `pnm did-mgmt dids register --did
+  <did> --server <id>`.
+- **Not hardened** (the default): the VTA starts again. Upgrading it is enough,
+  also for imported keys, which did not sign after a rotation.
 
 If you want a backup of the generated seed, run after the first admin
 connects:

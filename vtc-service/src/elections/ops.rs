@@ -846,7 +846,7 @@ pub async fn issue_ticket(
         vti_vetting_pcs::scheme::point_from_text(ask.request["id"].as_str().unwrap_or_default())
             .map_err(|e| IssueError::RequestInvalid(format!("id: {e}")))?;
     let request: vti_voting::voter::TicketRequest =
-        serde_json::from_value(ask.request["request"].clone())
+        vti_vetting_pcs::scheme::value_from_json(&ask.request["request"])
             .map_err(|e| IssueError::RequestInvalid(format!("request: {e}")))?;
     let digest = rules::digest_from_multibase(&rec.manifest_digest)
         .ok_or_else(|| AppError::Internal("a stored manifest digest does not decode".into()))?;

@@ -9,7 +9,7 @@
 //! VTC's own [`DidVmResolver`](super::vm_resolver::DidVmResolver) to it.
 
 pub(crate) use vta_sdk::trust_task_proof::proof_set::{
-    accept_all, proof_set, proof_signer_did, verify_one,
+    accept_all, one_signer, proof_set, proof_signer_did, verify_one,
 };
 
 use serde_json::Value as JsonValue;

@@ -16,7 +16,7 @@ use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
 use super::index;
-use super::model::{IndexField, StoredCredential};
+use super::model::{ARRIVED_FROM, IndexField, StoredCredential};
 
 /// Primary-key prefix for credential records. Disjoint from `idx:` (the
 /// secondary index) and `vault:` (the password-manager `VaultEntry` records
@@ -102,6 +102,18 @@ pub async fn put_received(
         }
     }
     Err(kept_changing(&cred.id))
+}
+
+/// How many credentials that are not accepted
+/// ([`StoredCredential::is_accepted`]) the vault holds from `sender`, and in
+/// all. Counted from the index, so one that an earlier release stored counts
+/// only once it has been written again.
+pub async fn count_arrived(
+    vault: &KeyspaceHandle,
+    sender: &str,
+) -> Result<(usize, usize), AppError> {
+    let from_sender = index::scan(vault, ARRIVED_FROM, sender).await?.len();
+    Ok((from_sender, index::count(vault, ARRIVED_FROM).await?))
 }
 
 /// The primary key for `id`, refusing an empty one.
@@ -220,7 +232,7 @@ pub async fn find_by_index(
     field: IndexField,
     value: &str,
 ) -> Result<Vec<StoredCredential>, AppError> {
-    let ids = index::scan(vault, field, value).await?;
+    let ids = index::scan(vault, field.token(), value).await?;
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         if let Some(rec) = get(vault, &id).await? {

@@ -181,7 +181,7 @@ pub async fn send_reply(
     let started = std::time::Instant::now();
     let peer_mediator = match tokio::time::timeout(
         PEER_MEDIATOR_LOOKUP_TIMEOUT,
-        atm.tsp().peer_mediator(profile, peer),
+        reachable_mediator(atm, profile, own_mediator, peer),
     )
     .await
     {
@@ -232,6 +232,25 @@ pub async fn send_reply(
         }
     }
     sent
+}
+
+/// `peer`'s mediator. One that is not ours is looked up here, where the wait is
+/// bounded: the reply is sealed to it.
+async fn reachable_mediator(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    own_mediator: &str,
+    peer: &str,
+) -> Result<Option<String>, ATMError> {
+    let found = atm.tsp().peer_mediator(profile, peer).await?;
+    if let Some(theirs) = cross_mediator(own_mediator, found.as_deref()) {
+        atm.get_tdk()
+            .did_resolver()
+            .resolve(theirs)
+            .await
+            .map_err(|e| ATMError::DIDError(format!("the peer's mediator {theirs}: {e}")))?;
+    }
+    Ok(found)
 }
 
 /// The bounds of [`retry_rate_limited`]: give up once `budget` is spent, and

@@ -840,6 +840,18 @@ impl MockVta {
         )));
     }
 
+    /// The places of the VTA's messaging loop, for a test to fill.
+    #[cfg(feature = "transport-harness")]
+    pub fn inbound_places(&self) -> Arc<vti_common::inbound_places::InboundPlaces> {
+        let transports = self
+            .transports
+            .as_ref()
+            .expect("inbound_places() requires start_with_transports()");
+        vti_common::placed_inbox::PlacedInbox::of(&transports.messaging.service.inbox())
+            .expect("build_messaging gives the service a placed inbox")
+            .places()
+    }
+
     /// How many messages the embedded mediator holds for `did`, waiting for it
     /// to collect them.
     #[cfg(feature = "transport-harness")]

@@ -275,7 +275,7 @@ impl KeyType {
     /// one this build knows. Both are answers a caller must handle: a key it
     /// cannot classify is not a key it should install.
     pub fn from_public_multibase(multibase_str: &str) -> Option<Self> {
-        let (_base, bytes) = multibase::decode(multibase_str).ok()?;
+        let (_base, bytes) = crate::bounded_multibase::decode(multibase_str).ok()?;
         [
             KeyType::Ed25519,
             KeyType::X25519,

@@ -9,8 +9,7 @@
 //!
 //! Design choices (stable; change with care):
 //! - Mnemonic input is intentionally absent. Setup always generates
-//!   fresh. Operators who need a known seed should run
-//!   `vta keys rotate-seed --mnemonic <phrase>` post-setup.
+//!   fresh, and the seed is not replaced afterwards.
 //! - VTA DID and mediator DID creation only support "simple mode"
 //!   (operations layer with VTA-managed keys). The interactive
 //!   wizard's advanced options (template-from-file, pre-signed log

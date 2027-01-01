@@ -2457,7 +2457,7 @@ fn run_rest_thread(
             .layer(host_layer)
             .layer(hsts)
             .layer(cors_layer)
-            .layer(TraceLayer::new_for_http())
+            .layer(request_log())
             .layer(TimeoutLayer::with_status_code(
                 axum::http::StatusCode::REQUEST_TIMEOUT,
                 REST_REQUEST_TIMEOUT,
@@ -2468,7 +2468,7 @@ fn run_rest_thread(
             .layer(host_layer)
             .layer(hsts)
             .layer(cors_layer)
-            .layer(TraceLayer::new_for_http())
+            .layer(request_log())
             .layer(TimeoutLayer::with_status_code(
                 axum::http::StatusCode::REQUEST_TIMEOUT,
                 REST_REQUEST_TIMEOUT,
@@ -3210,6 +3210,80 @@ async fn audit_offline_change(state: &AppState, w: &crate::install::PendingBreak
     written.is_ok()
 }
 
+/// The layer that logs every request at debug, under its route.
+fn request_log<B>() -> TraceLayer<
+    tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
+    fn(&axum::http::Request<B>) -> tracing::Span,
+> {
+    TraceLayer::new_for_http().make_span_with(
+        (|request: &axum::http::Request<B>| {
+            vti_common::request_log::request_span(request, tracing::Level::DEBUG)
+        }) as fn(&axum::http::Request<B>) -> tracing::Span,
+    )
+}
+
+#[cfg(test)]
+mod request_log_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_secret_in_an_address_is_not_logged() {
+        const SECRET: &str = "5ec3e75ec3e75ec3e7";
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let ok = || axum::routing::get(|| async { "" });
+                    let app = axum::Router::new()
+                        .route("/badges/shared/{token}", ok())
+                        .route("/admin/install", ok())
+                        .layer(request_log());
+                    for path in [
+                        format!("/badges/shared/{SECRET}"),
+                        format!("/admin/install?token={SECRET}"),
+                        format!("/badge/shared/{SECRET}"),
+                    ] {
+                        let request = axum::http::Request::get(path)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                        app.clone().oneshot(request).await.unwrap();
+                    }
+                });
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains(SECRET), "{log}");
+        for route in ["/badges/shared/{token}", "/admin/install", "unmatched"] {
+            assert!(
+                log.contains(&format!("route=\"{route}\"")),
+                "{route}: {log}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod handle_wait_tests {
     use super::*;
@@ -3463,6 +3537,76 @@ mod p0_9_init_auth_tests {
         // Empty plaintext store → get() yields Ok(None).
         let secret = PlaintextSecretStore::new(dir.path());
         assert_hard_fails(&config_with_did(Some("did:key:zVtc")), &secret, &store).await;
+    }
+
+    /// A secret store holding the legacy 64-byte `[Ed25519 ‖ X25519]` shape.
+    struct FixedStore(Vec<u8>);
+    impl SecretStore for FixedStore {
+        fn get(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, AppError>> + Send + '_>> {
+            let v = self.0.clone();
+            Box::pin(async move { Ok(Some(v)) })
+        }
+        fn set(
+            &self,
+            _secret: &[u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// The DID that join requests are addressed to issues the membership and the
+    /// role. A member's VTA relies on it: it knows the credentials of a community
+    /// it asked by that DID (`vta-service`'s `operations::accepted_credentials`).
+    #[tokio::test]
+    async fn a_community_issues_as_the_did_that_join_requests_go_to() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vti_trust_task_server::SpineHooks;
+        let seed = [0x11u8; 32];
+        let key = Secret::generate_ed25519(None, Some(&seed));
+        let community = format!("did:key:{}", key.get_public_keymultibase().unwrap());
+        let secret = FixedStore([seed, [0x22u8; 32]].concat());
+        let (store, _dir) = temp_store();
+        let config = config_with_did(Some(&community));
+        // The signer as a start makes it, in a community of the same DID.
+        let Ok(started) = init_auth(
+            &config,
+            &secret,
+            store.keyspace("audit").unwrap(),
+            store.keyspace("audit_key").unwrap(),
+        )
+        .await
+        else {
+            panic!("the community starts")
+        };
+        let vtc = crate::test_support::TestVtc::builder()
+            .with_credential_signer(started.6.expect("a credential signer"))
+            .build()
+            .await;
+        vtc.state.config.write().await.vtc_did = config.vtc_did.clone();
+        crate::status_list::ensure_initial(
+            &vtc.state.status_lists_ks,
+            affinidi_status_list::StatusPurpose::Revocation,
+            "https://community.example/status".to_string(),
+        )
+        .await
+        .unwrap();
+
+        let spine = crate::trust_tasks::VtcSpine { state: &vtc.state };
+        let recipient = spine.recipient().await.expect("a recipient");
+        assert_eq!(recipient, community);
+        let issued = crate::ceremony::execute::issue_member_credentials(
+            &vtc.state,
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            crate::acl::VtcRole::Member,
+        )
+        .await
+        .expect("issue");
+        for credential in [&issued.0, &issued.1] {
+            let credential = serde_json::to_value(credential).unwrap();
+            assert_eq!(credential["issuer"], recipient, "{credential}");
+        }
     }
 
     #[tokio::test]

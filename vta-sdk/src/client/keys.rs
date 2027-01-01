@@ -3,7 +3,7 @@
 use super::{
     CreateKeyRequest, CreateKeyResponse, GetKeySecretResponse, ImportKeyRequest, ImportKeyResponse,
     InvalidateKeyResponse, ListKeysResponse, ListSeedsResponse, RenameKeyResponse,
-    RotateSeedRequest, RotateSeedResponse, SignResponse, VtaClient, WrappingKeyResponse,
+    RotateSeedResponse, SignResponse, VtaClient, WrappingKeyResponse,
 };
 use crate::error::VtaError;
 use crate::keys::{KeyRecord, KeyType};
@@ -530,19 +530,17 @@ impl VtaClient {
             .await
     }
 
+    /// Refused here, and nothing is sent, whatever the VTA's version
+    /// (`SEED_ROTATION_REFUSED`): an earlier VTA would carry it out and, if it is
+    /// hardened, not start again.
     pub async fn rotate_seed(
         &self,
         mnemonic: Option<String>,
     ) -> Result<RotateSeedResponse, VtaError> {
-        let _body = RotateSeedRequest {
-            mnemonic: mnemonic.clone(),
-        };
-        self.rpc_tt(
-            trust_tasks::TASK_SEEDS_ROTATE_1_0,
-            serde_json::json!({ "mnemonic": mnemonic }),
-            30,
-        )
-        .await
+        let _ = mnemonic;
+        Err(VtaError::Conflict(
+            crate::protocols::seed_management::rotate::SEED_ROTATION_REFUSED.into(),
+        ))
     }
 }
 

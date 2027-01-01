@@ -27,6 +27,7 @@ use vti_common::auth::session::{SessionState, get_session};
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::server::AppState;
+use crate::trust_tasks::same_act::{self, Seen};
 
 /// Where a dispatch's claims came from, and so how they are read again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,8 @@ struct Dispatch {
     given: Option<String>,
     /// Whether [`recheck`] has refused in this dispatch.
     refused: Arc<AtomicBool>,
+    /// What the gate went by, for the write to ask about again.
+    noted: Option<Seen>,
 }
 
 tokio::task_local! {
@@ -130,6 +133,7 @@ pub(crate) fn with_dispatch<F: Future>(
     f: F,
 ) -> impl Future<Output = F::Output> + use<F> {
     let f = Box::pin(f);
+    let noted = same_act::noted();
     let state = shared(state);
     let auth = auth.clone();
     async move {
@@ -149,6 +153,7 @@ pub(crate) fn with_dispatch<F: Future>(
             vta_did,
             given,
             refused: Arc::default(),
+            noted,
         };
         DISPATCH.scope(dispatch, f).await
     }
@@ -211,6 +216,12 @@ where
             None => f.await,
         }
     }
+}
+
+/// What the gate noted of the request this dispatch answers
+/// ([`same_act::require_still`]).
+pub(crate) fn noted() -> Option<Seen> {
+    DISPATCH.try_with(|d| d.noted).ok().flatten()
 }
 
 /// The dispatch under way, for a check that reads more of the store than its

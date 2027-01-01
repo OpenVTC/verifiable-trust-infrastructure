@@ -344,8 +344,11 @@ async fn verify_core(
         if !resolver.refresh_if_cached(&signer_did).await {
             return Err(classify(first));
         }
-        di.verify(unsigned, &bound, VerifyOptions::new())
+        // The document is fetched again in here.
+        let again = di.verify(unsigned, &bound, VerifyOptions::new());
+        crate::did_refresh::in_fresh_resolve_time(again)
             .await
+            .unwrap_or(Err(first))
             .map_err(classify)?;
     }
 

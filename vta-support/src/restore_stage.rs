@@ -59,6 +59,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::key_counters::CarriedCounters;
 use crate::ties::CarriedRow;
 use vta_sdk::protocols::backup_management::types::{BackupEnvironment, BackupPayload};
 use vti_common::error::AppError;
@@ -123,6 +124,23 @@ pub struct StageMeta {
     pub anchor: Option<AnchorBinding>,
 }
 
+/// What a stage carries beside the backup, sealed with it
+/// ([`write_stage_with`]).
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Carried {
+    /// What the store the restore replaces knew of DIDs and keys
+    /// ([`crate::ties`]); `None` where the stage does not say.
+    pub ties: Option<Vec<CarriedRow>>,
+    /// The counters of that store, read when the restore is staged, like the
+    /// ties: a path it handed out is not handed out again
+    /// ([`crate::key_counters`]).
+    pub counters: CarriedCounters,
+    /// The rows of the backup and of that store that could not be read, for the
+    /// audit row of the restore.
+    pub damaged_rows: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct StagedBody {
     meta: StageMeta,
@@ -134,6 +152,12 @@ struct StagedBody {
     /// included: not known, which is not the same as nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ties: Option<Vec<CarriedRow>>,
+    /// [`Carried::counters`].
+    #[serde(default, skip_serializing_if = "CarriedCounters::is_empty")]
+    counters: CarriedCounters,
+    /// [`Carried::damaged_rows`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    damaged_rows: Vec<String>,
 }
 
 /// A staged restore whose body opened under the current seed.
@@ -196,7 +220,7 @@ pub async fn write_stage(
     meta: StageMeta,
     payload: BackupPayload,
 ) -> Result<(), AppError> {
-    write(bootstrap_ks, seed, meta, payload, None).await
+    write_stage_with(bootstrap_ks, seed, meta, payload, Carried::default()).await
 }
 
 /// [`write_stage`] with what the replaced store knew of DIDs and keys, sealed
@@ -208,21 +232,28 @@ pub async fn write_stage_with_ties(
     payload: BackupPayload,
     ties: Vec<CarriedRow>,
 ) -> Result<(), AppError> {
-    write(bootstrap_ks, seed, meta, payload, Some(ties)).await
+    let carried = Carried {
+        ties: Some(ties),
+        ..Carried::default()
+    };
+    write_stage_with(bootstrap_ks, seed, meta, payload, carried).await
 }
 
-async fn write(
+/// [`write_stage`] with all that a stage can carry beside the backup.
+pub async fn write_stage_with(
     bootstrap_ks: &KeyspaceHandle,
     seed: &[u8],
     meta: StageMeta,
     payload: BackupPayload,
-    ties: Option<Vec<CarriedRow>>,
+    carried: Carried,
 ) -> Result<(), AppError> {
     let restore_id = meta.restore_id.clone();
     let body = StagedBody {
         meta,
         payload,
-        ties,
+        ties: carried.ties,
+        counters: carried.counters,
+        damaged_rows: carried.damaged_rows,
     };
     let mut plaintext = Zeroizing::new(
         serde_json::to_vec(&body)
@@ -317,12 +348,22 @@ pub async fn open_stage_with_ties(
     bootstrap_ks: &KeyspaceHandle,
     seed: &[u8],
 ) -> Result<(StageState, Option<Vec<CarriedRow>>), AppError> {
+    let (state, carried) = open_stage_with(bootstrap_ks, seed).await?;
+    Ok((state, carried.ties))
+}
+
+/// [`open_stage`] with all that a committed stage carries beside the backup
+/// ([`write_stage_with`]).
+pub async fn open_stage_with(
+    bootstrap_ks: &KeyspaceHandle,
+    seed: &[u8],
+) -> Result<(StageState, Carried), AppError> {
     let Some(header) = read_stage_header(bootstrap_ks).await? else {
-        return Ok((StageState::None, None));
+        return Ok((StageState::None, Carried::default()));
     };
     let uncommitted = || {
         let restore_id = header.restore_id.clone();
-        (StageState::Uncommitted { restore_id }, None)
+        (StageState::Uncommitted { restore_id }, Carried::default())
     };
 
     let mut ciphertext = Vec::new();
@@ -371,7 +412,12 @@ pub async fn open_stage_with_ties(
         meta: body.meta,
         payload: body.payload,
     };
-    Ok((StageState::Committed(Box::new(stage)), body.ties))
+    let carried = Carried {
+        ties: body.ties,
+        counters: body.counters,
+        damaged_rows: body.damaged_rows,
+    };
+    Ok((StageState::Committed(Box::new(stage)), carried))
 }
 
 /// Remove the staged restore (header first, so a crash part-way leaves only
@@ -534,9 +580,27 @@ mod tests {
             meta: meta("r3"),
             payload: payload(1),
             ties: None,
+            counters: CarriedCounters::default(),
+            damaged_rows: Vec::new(),
         })
         .unwrap();
-        assert!(body.get("ties").is_none());
+        for member in ["ties", "counters", "damaged_rows"] {
+            assert!(body.get(member).is_none(), "{member}");
+        }
+
+        // All of it comes back as it went in.
+        let mut carried = Carried {
+            damaged_rows: vec!["`ctx_counter` of the backup".into()],
+            ..Carried::default()
+        };
+        carried.counters.paths.insert("path_counter:m/1'".into(), 7);
+        write_stage_with(&bs, &[1u8; 32], meta("r4"), payload(1), carried.clone())
+            .await
+            .unwrap();
+        let (_, back) = open_stage_with(&bs, &[1u8; 32]).await.unwrap();
+        assert_eq!(back.ties, None);
+        assert_eq!(back.counters.paths, carried.counters.paths);
+        assert_eq!(back.damaged_rows, carried.damaged_rows);
     }
 
     /// The whole crash-consistency argument rests on this: until the restored

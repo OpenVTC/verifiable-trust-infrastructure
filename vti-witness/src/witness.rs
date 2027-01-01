@@ -168,6 +168,13 @@ impl WitnessPolicy {
         self.allowed_parties.is_none()
     }
 
+    /// Whether the operator's allow-list names `did`.
+    pub(crate) fn names_opener(&self, did: &str) -> bool {
+        self.allowed_parties
+            .as_ref()
+            .is_some_and(|allowed| allowed.contains(did))
+    }
+
     fn admits_opener(&self, opener: &str) -> bool {
         self.allowed_parties
             .as_ref()

@@ -40,6 +40,8 @@ dispatched!(
     handle_trustee_keys,
     handle_trustee_justify,
     handle_vote_encrypted,
+    handle_voter_register,
+    handle_voter_accept,
 );
 
 /// The community, as a `did:key` that signs: its decryption authorization must verify as it.

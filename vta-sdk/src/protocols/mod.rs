@@ -179,6 +179,12 @@ pub mod trust_task_reject_details {
     /// Type URIs of the **same family** the consumer does serve, sorted.
     /// Present only on `unsupportedVersion`.
     pub const SERVED_VERSIONS: &str = "servedVersions";
+    /// Why, in a word a client may act on.
+    pub const REASON: &str = "reason";
+    /// [`REASON`] of an `unavailable` that is not a wait for the consumer: what
+    /// was asked depends on another party it could not read, which the message
+    /// names. Read as [`VtaError::NotKnownYet`](crate::error::VtaError::NotKnownYet).
+    pub const NOT_KNOWN_YET: &str = "notKnownYet";
 }
 
 /// Extract code and comment from a problem-report message body.

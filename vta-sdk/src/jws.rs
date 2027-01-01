@@ -175,7 +175,7 @@ impl JwsKey {
         let mb = id
             .strip_prefix("did:key:")
             .ok_or_else(|| JwsError::Key(format!("{id} is not a did:key")))?;
-        let (base, bytes) = multibase::decode(mb)
+        let (base, bytes) = crate::bounded_multibase::decode(mb)
             .map_err(|e| JwsError::Key(format!("{id} is not valid multibase: {e}")))?;
         if base != multibase::Base::Base58Btc {
             return Err(JwsError::Key(format!("{id} is not base58btc")));

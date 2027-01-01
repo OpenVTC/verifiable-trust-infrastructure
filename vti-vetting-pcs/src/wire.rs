@@ -10,7 +10,7 @@
 
 use predicate_credential_system::{
     pcs::IssuanceProof,
-    serialization::{from_bytes, from_multibase, to_bytes, to_multibase},
+    serialization::{from_bytes, to_bytes, to_multibase},
 };
 use serde::{Deserialize, Serialize};
 
@@ -80,8 +80,8 @@ impl TokenWire {
     pub fn to_spend(&self) -> Result<TokenSpend, ProtoError> {
         Ok(TokenSpend {
             label: self.label.clone(),
-            serial: from_bytes::<Fr>(&from_multibase(&self.serial)?)?,
-            shown: from_bytes(&from_multibase(&self.shown)?)?,
+            serial: crate::scheme::dec::<Fr>(&self.serial)?,
+            shown: crate::scheme::dec(&self.shown)?,
         })
     }
 }
@@ -119,7 +119,10 @@ impl SubmissionWire {
                 self.suite
             )));
         }
-        let proof: IssuanceProof<E, Base> = from_bytes(&from_multibase(&self.proof)?)?;
+        let proof: IssuanceProof<E, Base> = from_bytes(&crate::scheme::bytes_from_text(
+            &self.proof,
+            crate::scheme::MAX_LIST_LEN,
+        )?)?;
         if proof.attestations.len() != self.statements.len() {
             return Err(ProtoError::CountMismatch {
                 statements: self.statements.len(),
@@ -127,7 +130,7 @@ impl SubmissionWire {
             });
         }
         Ok(Submission {
-            id: from_bytes::<G1>(&from_multibase(&self.id)?)?,
+            id: crate::scheme::dec::<G1>(&self.id)?,
             join_did: self.join_did.clone(),
             id_binding: self.id_binding.clone(),
             challenge: self.challenge.clone(),

@@ -10,6 +10,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[package.metadata.cargo-machete]
+# A lowest version only, see the dependency.
+ignored = ["affinidi-encoding"]
+
 [features]
 # In-process Trust-Task transport for tests (`client::loopback`). Lets a test
 # drive the real client methods and observe the payloads they build without a
@@ -27,6 +31,7 @@ test-loopback = []
 # what a real agent is — cannot be verified without resolving its document.
 proof-verify = [
   "dep:async-trait",
+  "dep:tracing",
   "dep:affinidi-data-integrity",
   "dep:affinidi-did-resolver-cache-sdk",
   # `resolver::shared_did_resolver` keys its per-process resolver on the tokio
@@ -39,6 +44,7 @@ proof-verify = [
   # (P-256) and ES256K (secp256k1), the signature algorithms SD-JWT-VC issuers
   # and holders use (#1988).
   "dep:affinidi-crypto",
+  "dep:affinidi-encoding",
   "dep:ed25519-dalek",
   # `token_status_list` — the IETF Token Status List (`statuslist+jwt`) those
   # credentials reference, verified against the credential's issuer.
@@ -133,6 +139,7 @@ client = [
   # `didcomm_light::pack_anoncrypt` (gated on `client`) names that type,
   # so `client` must pull `affinidi-crypto` in its own right.
   "dep:affinidi-crypto",
+  "dep:affinidi-encoding",
   "dep:tokio",
   "dep:ed25519-dalek",
   "dep:curve25519-dalek",
@@ -192,6 +199,7 @@ sealed-transfer = [
   # gives us raw-bytes entry points (vs. the multikey-string shape in
   # `affinidi-crypto::ed25519`) that fit the HPKE key shapes directly.
   "dep:affinidi-crypto",
+  "dep:affinidi-encoding",
 ]
 # Provision-integration: VP-framed bootstrap requests + VC-issued admin
 # authorization + TemplateBootstrap payload. Pulls in `sealed-transfer` so
@@ -218,6 +226,7 @@ attest-verify = [
   "sealed-transfer",
   "dep:time",
   "dep:affinidi-crypto",
+  "dep:affinidi-encoding",
   "dep:sha2",
   "dep:coset",
   "dep:aws-nitro-enclaves-nsm-api",
@@ -345,6 +354,8 @@ hpke = { workspace = true, optional = true }
 # `jose` carries the ECDSA verifiers (`verify_p256`, `verify_secp256k1`) the
 # `jws` module uses; the TDK keeps the curve code in one place.
 affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
+# Not used here: it sets the lowest version that `affinidi-crypto` may read keys with.
+affinidi-encoding = { workspace = true, optional = true }
 didwebvh-rs = { workspace = true, optional = true }
 affinidi-vc = { workspace = true, optional = true }
 affinidi-data-integrity = { workspace = true, optional = true }
