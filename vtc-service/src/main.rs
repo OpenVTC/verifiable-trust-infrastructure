@@ -190,7 +190,7 @@ enum Commands {
     },
     /// This VTC's own keys (offline — run on a **stopped** daemon).
     ///
-    /// When the VTA rotates a did:webs VTC's key (`pnm webs rotate`), the VTC
+    /// When the VTA rotates this VTC's keys, the VTC
     /// takes over the new keys by a sealed hand-off: `request` writes a
     /// request, `pnm keys bundle <context> --recipient <request>` seals the
     /// keys to it, `refresh` checks them against the VTC's resolved document
@@ -259,8 +259,10 @@ enum KeysCommands {
     },
     /// Open the bundle `pnm keys bundle <context>` sealed to the request,
     /// check its keys against this VTC's DID document, and store them in place
-    /// of the keys the VTA rotated out. For a did:webs, and for a did:webvh at
-    /// key assurance level 2. Run it with the VTC stopped.
+    /// of the keys the VTA rotated out. Run it with the VTC stopped.
+    ///
+    /// At key assurance level 1, credentials that this VTC signed before the
+    /// rotation no longer verify.
     Refresh {
         /// The armored bundle file.
         #[arg(long)]

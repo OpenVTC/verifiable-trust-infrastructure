@@ -284,6 +284,9 @@ When adding a flow, add it here and a line to the root index.
   (`carry_derivation_root_to` — the first signing key stays the root, or the
   store becomes unreadable), or trusting the bundle's ids over the resolved
   document's. A did:webs bundle with key roles is refused.
+- **The same for a level 1 `did:webvh`**, with the ids of the old keys
+  (`#key-0`, `#key-1`): what the old key signed no longer verifies, and the
+  replaced messaging key cannot be kept, since its id names the new one.
 - **The same at level 2** (`did:webvh`, `setup/refresh.rs`): the *document*
   says which kind a VTC is, never the bundle, whose shape is the same for both
   levels. Keys are matched by role against what the document lists, the key held

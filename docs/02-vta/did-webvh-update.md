@@ -550,10 +550,11 @@ the new convention; subsequent updates use the fast path.
   resent.
 - **Other services holding a rotated DID's keys must reload them.** A mediator
   or other integration that fetched its DID's secrets (`vta/contexts/secrets`)
-  keeps using the old keys until it fetches again. **Do not rotate a VTC's
-  `vtc-host` DID yet:** the VTC derives its at-rest storage key, audit key and
-  install-token key from its DID's `#key-0` seed, so adopting rotated keys would
-  leave it unable to read its own encrypted state.
+  keeps using the old keys until it fetches again. **A VTC** takes them over with
+  `vtc keys request` and `vtc keys refresh`, and goes on deriving its at-rest
+  storage key, audit key and install-token key from its first key. At level 1
+  the new keys have the ids of the old ones, so credentials that the VTC signed
+  before no longer verify. Rotate the DID of a level 1 VTC only when you have to.
 - **Concurrent updates** are detected via optimistic concurrency on
   `WebvhDidRecord.log_entry_count`. Within one VTA process, updates to the
   same DID are serialized from log-head read through persistence and publish,

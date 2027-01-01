@@ -1,5 +1,6 @@
 //! Taking over the keys of a VTC after its VTA rotated them: of a level-1
-//! `did:webs`, and of a `did:webvh` that separates its keys by role (level 2).
+//! `did:webs` or `did:webvh`, and of a `did:webvh` that separates its keys by
+//! role (level 2).
 //!
 //! # `did:webs`
 //!
@@ -24,6 +25,13 @@
 //!   ([`VtcKeyBundle::carry_derivation_root_to`]). The successor carries that
 //!   root, so the store stays readable.
 //!
+//! # Level 1 `did:webvh`
+//!
+//! The same rules, with one difference that matters to others: the new keys take
+//! the ids of the old ones (`#key-0`, `#key-1`). A verifier reads the current
+//! document, so what the old key signed no longer verifies, and the old messaging
+//! key cannot be kept beside the new one.
+//!
 //! # Level 2 `did:webvh`
 //!
 //! The VTC holds the document's `operational` and `messaging` keys; the VTA
@@ -38,7 +46,7 @@
 //! # At boot
 //!
 //! [`stale_signing_key`]: a `did:webs` VTC whose document no longer lists its
-//! signing key refuses to start, naming the command that fixes it. A level 2
+//! signing key refuses to start, naming the command that fixes it. A
 //! `did:webvh` VTC starts, since what does not need the key still works
 //! ([`stale_key_findings`]: logged, and shown by `vtc status` and the console).
 
@@ -88,7 +96,7 @@ pub enum Take {
 /// (`secrets`) and the VTC's freshly resolved `document`.
 ///
 /// # Errors
-/// [`AppError::Validation`] when the VTC is not a level-1 `did:webs`, the
+/// [`AppError::Validation`] when the VTC holds keys this cannot replace, the
 /// bundle is for another DID, or a key it holds is not the one the document
 /// publishes for its role; [`AppError::Conflict`] from
 /// [`VtcKeyBundle::carry_derivation_root_to`].
@@ -99,13 +107,15 @@ pub fn successor_bundle(
     take: Take,
 ) -> Result<Refresh, AppError> {
     let did = current.integration_did.as_str();
-    if !did.starts_with("did:webs:") {
+    if !did.starts_with("did:webs:")
+        && vta_sdk::key_assurance::separates_keys_by_role(document) != Ok(false)
+    {
         return level_two_successor(current, secrets, document, take);
     }
     if current.has_key_roles() || !current.additional_signing_keys.is_empty() {
         return Err(AppError::Validation(format!(
-            "{did} holds keys by role or more than one signing key; taking over rotated keys \
-             is implemented for a level-1 did:webs VTC (VTI-KEY-146) only"
+            "{did} holds keys by role or more than one signing key; at key assurance level 1, \
+             taking over rotated keys is implemented for a VTC with one signing key only"
         )));
     }
     if secrets.did != did {
@@ -125,8 +135,8 @@ pub fn successor_bundle(
         .map_err(|e| AppError::Validation(format!("{did}'s document: {e}")))?;
     if ids.authentication != ids.signing {
         return Err(AppError::Validation(format!(
-            "{did}'s document authenticates with {} and signs with {}; a level-1 did:webs \
-             does both with its one key",
+            "{did}'s document authenticates with {} and signs with {}; at key assurance level 1 \
+             one key does both",
             ids.authentication, ids.signing
         )));
     }
@@ -181,10 +191,8 @@ fn level_two_successor(
     let did = current.integration_did.as_str();
     if vta_sdk::key_assurance::separates_keys_by_role(document) != Ok(true) {
         return Err(AppError::Validation(format!(
-            "{did}'s document does not separate its keys by role (key assurance level 2). Taking \
-             over rotated keys is implemented for such a did:webvh and for a did:webs only: at \
-             level 1 the new keys have the ids of the old ones, and credentials signed before \
-             no longer verify"
+            "the `keyRoles` or `keyAssurance` in {did}'s document cannot be read, so which key \
+             does what cannot be told"
         )));
     }
     if current.has_key_roles() {
@@ -339,7 +347,7 @@ pub(crate) fn publishes(document: &Value, did: &str, id: &str, public: &str) -> 
 }
 
 /// What is wrong between the keys this VTC holds and its `document`, for a
-/// `did:webvh` at level 2: the same words for the log, `vtc status` and the
+/// `did:webvh` at level 1 or 2: the same words for the log, `vtc status` and the
 /// console. `messaging` is the public key it receives under.
 pub(crate) fn stale_key_findings(
     did: &str,
@@ -347,7 +355,9 @@ pub(crate) fn stale_key_findings(
     messaging: Option<(&str, &[u8])>,
     document: &Value,
 ) -> Vec<Finding> {
-    if !is_level_two(did, document) {
+    if did.starts_with("did:webs:")
+        || vta_sdk::key_assurance::separates_keys_by_role(document).is_err()
+    {
         return Vec::new();
     }
     let finding = |code, summary: &str, message: String| Finding {
@@ -432,6 +442,12 @@ fn lists_key(document: &Value, did: &str, relationship: &str, key: &[u8]) -> boo
     })
 }
 
+/// Whether a VTC with this `document` signs credentials with its own key: at key
+/// assurance level 1. Above it the VTA signs them, with a key a refresh leaves alone.
+pub(crate) fn signs_credentials(document: &Value) -> bool {
+    vta_sdk::key_assurance::separates_keys_by_role(document) == Ok(false)
+}
+
 fn is_level_two(did: &str, document: &Value) -> bool {
     !did.starts_with("did:webs:")
         && vta_sdk::key_assurance::separates_keys_by_role(document) == Ok(true)
@@ -441,8 +457,8 @@ fn is_level_two(did: &str, document: &Value) -> bool {
 /// the document still publishes it under the id the bundle stores.
 ///
 /// Judged for a level-1 `did:webs` alone, whose key ids are its keys (`<did>#<CESR
-/// key>`), so that a rotation changes them. A `did:webvh` at level 2 is judged by
-/// [`stale_key_findings`]; any other bundle by neither.
+/// key>`), so that a rotation changes them. A `did:webvh` is judged by
+/// [`stale_key_findings`].
 pub fn stale_signing_key(bundle: &VtcKeyBundle, document: &Value) -> Option<String> {
     let did = bundle.integration_did.as_str();
     if !did.starts_with("did:webs:") || bundle.has_key_roles() {
@@ -740,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn a_level_1_did_webvh_is_not_judged_and_takes_nothing_over() {
+    fn a_document_that_lists_no_key_gives_nothing_to_take_over() {
         let current = bundle_from_raw("did:webvh:QmX:vtc.example", &SIGNING, &KA);
         let secrets = DidSecretsBundle {
             did: current.integration_did.clone(),
@@ -748,8 +764,96 @@ mod tests {
         };
         let err =
             successor_bundle(&current, &secrets, &serde_json::json!({}), Take::Held).unwrap_err();
-        assert!(err.to_string().contains("level 2"), "{err}");
+        assert!(err.to_string().contains("no signing key"), "{err}");
         assert_eq!(stale_signing_key(&current, &serde_json::json!({})), None);
+        // Nor one whose key roles cannot be read: it is never taken for level 1.
+        let err = successor_bundle(
+            &current,
+            &secrets,
+            &serde_json::json!({ "keyRoles": "none" }),
+            Take::Held,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cannot be read"), "{err}");
+    }
+
+    // ── did:webvh at level 1 ────────────────────────────────────────────
+
+    /// A level 1 document: one signing key and one for messages, whose ids a
+    /// rotation keeps.
+    fn level_one(signing: &SecretEntry, messaging: &SecretEntry) -> Value {
+        serde_json::json!({
+            "id": WEBVH,
+            "verificationMethod": [
+                { "id": signing.key_id, "type": "Multikey", "controller": WEBVH,
+                  "publicKeyMultibase": public(signing) },
+                { "id": messaging.key_id, "type": "Multikey", "controller": WEBVH,
+                  "publicKeyMultibase": public(messaging) },
+            ],
+            "authentication": [signing.key_id],
+            "assertionMethod": [signing.key_id],
+            "keyAgreement": [messaging.key_id],
+        })
+    }
+
+    #[test]
+    fn a_level_1_did_webvh_takes_over_keys_under_the_same_ids() {
+        let current = bundle_from_raw(WEBVH, &SIGNING, &KA);
+        let (signing, messaging) = (
+            webvh_key("key-0", KeyType::Ed25519, &NEXT),
+            webvh_key("key-1", KeyType::X25519, &NEXT_KA),
+        );
+        let document = level_one(&signing, &messaging);
+        // Before it takes them over, others refuse what it signs: that is reported.
+        let findings = stale_bundle_findings(&current, &document);
+        let codes: Vec<_> = findings.iter().map(|f| f.code).collect();
+        assert_eq!(
+            codes,
+            [
+                FindingCode::SigningKeyNotListed,
+                FindingCode::MessagingKeyNotListed
+            ]
+        );
+
+        let secrets = sealed(&[&signing, &messaging]);
+        let Refresh::Successor(next) =
+            successor_bundle(&current, &secrets, &document, Take::Held).unwrap()
+        else {
+            panic!("the keys changed");
+        };
+        assert_eq!(next.ed25519_key_id, current.ed25519_key_id);
+        assert_eq!(next.x25519_key_id, current.x25519_key_id);
+        assert_eq!(next.ed25519_public_multibase, public(&signing));
+        assert_eq!(next.x25519_public_multibase, public(&messaging));
+        // What derives from the old signing key goes on deriving from it.
+        assert_eq!(*next.derivation_root().unwrap(), SIGNING);
+        assert!(stale_bundle_findings(&next, &document).is_empty());
+        assert!(matches!(
+            successor_bundle(&next, &secrets, &document, Take::Held).unwrap(),
+            Refresh::Current
+        ));
+    }
+
+    #[test]
+    fn a_level_1_did_webvh_takes_no_key_its_document_does_not_publish() {
+        let current = bundle_from_raw(WEBVH, &SIGNING, &KA);
+        let (signing, messaging) = (
+            webvh_key("key-0", KeyType::Ed25519, &NEXT),
+            webvh_key("key-1", KeyType::X25519, &NEXT_KA),
+        );
+        // The ids are the same before and after, so only the keys tell the two apart.
+        let old = (
+            webvh_key("key-0", KeyType::Ed25519, &SIGNING),
+            webvh_key("key-1", KeyType::X25519, &KA),
+        );
+        let err = successor_bundle(
+            &current,
+            &sealed(&[&old.0, &old.1]),
+            &level_one(&signing, &messaging),
+            Take::Held,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("is not the key"), "{err}");
     }
 
     // ── did:webvh at level 2 ────────────────────────────────────────────

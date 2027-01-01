@@ -1,6 +1,6 @@
 //! `vtc keys {request,refresh}` — take over the keys of a VTC after its VTA
 //! rotated them: of a `did:webs` (`pnm webs rotate`), and of a `did:webvh` at key
-//! assurance level 2.
+//! assurance level 1 or 2.
 //!
 //! The VTC keeps no VTA credential, so the new keys reach it by the sealed
 //! hand-off every other secret between these tools uses
@@ -36,7 +36,7 @@ use crate::keys::seed_store::{
     SecretStore, create_secret_store, secret_is_in_config, variable_supplies_keys,
 };
 use crate::setup::VtcKeyBundle;
-use crate::setup::refresh::{Refresh, Take, publishes, successor_bundle};
+use crate::setup::refresh::{Refresh, Take, publishes, signs_credentials, successor_bundle};
 use crate::setup::retiring;
 use crate::store::at_rest::AtRestStore;
 use crate::store::keyspaces;
@@ -199,6 +199,20 @@ pub async fn run_refresh(
         );
     }
     println!("The at-rest storage, install-token and audit keys are unchanged.");
+    if signs_credentials(&document)
+        && next.ed25519_public_multibase != current.ed25519_public_multibase
+    {
+        println!();
+        println!(
+            "WARNING: credentials signed before this rotation no longer verify. This VTC signed \
+             them with the key that is gone: every member's membership and role credential, and \
+             the endorsements and invitations it issued."
+        );
+        if next.x25519_key_id == current.x25519_key_id {
+            println!("Messages sent to the old key and not read yet cannot be read any more.");
+        }
+        println!();
+    }
     println!("Start the VTC to load them.");
     if take_newest {
         println!(
