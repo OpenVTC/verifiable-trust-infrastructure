@@ -584,6 +584,8 @@ mod host {
 
     /// An empty revocation keyspace for tests, one per test thread: nothing withdrawn unless a
     /// test stores a list for a room of its own. Its folder goes with the thread.
+    /// A test with more than one thread takes it once and clones it: another thread would get a
+    /// keyspace of its own.
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_keyspace() -> KeyspaceHandle {
         thread_local! {
