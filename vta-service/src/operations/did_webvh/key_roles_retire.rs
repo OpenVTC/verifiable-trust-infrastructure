@@ -74,7 +74,7 @@ use vta_key_roles::retire::{
     would_empty,
 };
 use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleKeyRequest};
-use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
+use vta_key_roles::rotate::{KeySchedule, ScheduleSide, ScheduledState, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
@@ -647,7 +647,7 @@ async fn judge(
             rfc3339(s.switch_at)
         )));
     }
-    let mut remaining = Vec::new();
+    let mut remaining = 0;
     for other in role_keys(&head.document, key.role)
         .map_err(|e| AppError::Internal(format!("the identity's `{}` keys: {e}", key.role)))?
     {
@@ -656,31 +656,81 @@ async fn judge(
                 .await
                 .is_none()
         {
-            remaining.push(other.key_type);
+            remaining += 1;
         }
     }
-    would_empty(key.role, remaining.len())?;
-    // A retirement changes no service, so one that takes away the last key a
-    // service needs is refused, whatever else the role keeps (CONVENTIONS
-    // §22.6): an ML-KEM-1024 key serves neither plain `didcomm/v2` nor TSP.
-    if key.role == IdentityKeyRole::Messaging
-        && let Some((service, needs)) =
-            vta_key_roles::posture::stranded_transport(&head.document, &remaining)
-    {
-        // No version of the task declares the code: the conflict starts with it.
-        return Err(conflict(format!(
-            "{CAPABILITY_STRANDED}: retiring {} would leave the service {service} without a \
-             key: it needs {needs}. Add such a key to `messaging` first, or take the service \
-             out of the document",
-            key.verification_method
-        )));
-    }
+    would_empty(key.role, remaining)?;
+    refuse_stranded_service(deps, head, &key, retirement, now).await?;
     Ok(Target {
         key,
         schedule,
         retirement,
-        remaining: remaining.len(),
+        remaining,
     })
+}
+
+/// Refuse a retirement that takes away the last key a service needs
+/// (`vta/dids/_shared/0.7` CONVENTIONS §22.6): it changes no service, and the
+/// role's other keys may not serve it. An ML-KEM-1024 key serves neither plain
+/// `didcomm/v2` nor TSP.
+///
+/// Judged on the keys the role is left with once its rotations have ended: a
+/// staged successor counts and the predecessor it replaces does not, unless
+/// this retirement aborts that rotation before its switch, which gives the
+/// predecessor back. A service that has no such key already is not this
+/// retirement's to refuse.
+async fn refuse_stranded_service(
+    deps: &AppendDeps<'_>,
+    head: &IdentityHead,
+    key: &PublishedRoleKey,
+    retirement: Retirement,
+    now: i64,
+) -> Result<(), KeyRoleRetireError> {
+    if key.role != IdentityKeyRole::Messaging {
+        return Ok(());
+    }
+    let aborts = matches!(
+        retirement,
+        Retirement::Aborts {
+            before_switch: true
+        }
+    );
+    let mut staying = Vec::new();
+    for other in role_keys(&head.document, key.role)
+        .map_err(|e| AppError::Internal(format!("the identity's `{}` keys: {e}", key.role)))?
+    {
+        if other.verification_method == key.verification_method {
+            continue;
+        }
+        let stays = match schedule(deps.keys_ks, &other.verification_method).await? {
+            Some(s) if s.side == ScheduleSide::Predecessor => {
+                aborts && s.counterpart == key.verification_method
+            }
+            Some(s) if s.state_at(now) == ScheduledState::Staged => true,
+            _ => key_out_of_force(deps.keys_ks, &other.verification_method)
+                .await
+                .is_none(),
+        };
+        if stays {
+            staying.push(other.key_type);
+        }
+    }
+    let Some((service, needs)) =
+        vta_key_roles::posture::stranded_transport(&head.document, &staying)
+    else {
+        return Ok(());
+    };
+    staying.push(key.key_type);
+    if vta_key_roles::posture::stranded_transport(&head.document, &staying).is_some() {
+        return Ok(());
+    }
+    // No version of the task declares the code: the conflict starts with it.
+    Err(conflict(format!(
+        "{CAPABILITY_STRANDED}: retiring {} would leave the service {service} without a key: it \
+         needs {needs}. Add such a key to `messaging` first, or take the service out of the \
+         document",
+        key.verification_method
+    )))
 }
 
 /// What a plan holding a signed entry retires, read from its own previewed

@@ -730,7 +730,8 @@ async fn active_keys(
 
 /// Refuse a rotation whose end would take away the last key a service needs
 /// (`vta/dids/_shared/0.7` CONVENTIONS §22.6): the predecessors stop being used
-/// at the overlap's end, whatever becomes of their retirement.
+/// at the overlap's end, whatever becomes of their retirement. A service the
+/// keys in use do not serve already is not this rotation's to refuse.
 fn refuse_stranded_service(
     role: IdentityKeyRole,
     head: &IdentityHead,
@@ -755,6 +756,10 @@ fn refuse_stranded_service(
     else {
         return Ok(());
     };
+    let in_use: Vec<KeyType> = active.iter().map(|k| k.key_type).collect();
+    if vta_key_roles::posture::stranded_transport(&head.document, &in_use).is_some() {
+        return Ok(());
+    }
     // No version of the task declares the code: the conflict starts with it.
     Err(AppError::Conflict(format!(
         "{CAPABILITY_STRANDED}: the rotation would leave the service {service} without a key: \
