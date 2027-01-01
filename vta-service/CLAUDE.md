@@ -1194,7 +1194,9 @@ When adding a flow, add it here and a line to the root index.
   the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` is
   emitted while another party owns the DID's key changes; `capabilityStranded`
   by `upgrade` for a `layout` that leaves a service without a key (the code at
-  1.5, a conflict that starts with it before). The
+  1.5, a conflict that starts with it before), and by `keys/retire` and
+  `keys/rotate` for the last `messaging` key a service needs (always that
+  conflict: they declare no such code). The
   webvh guard runs only for a
   caller with standing over the DID, so a refusal never tells a stranger
   what holds it. The offline revoke/apply command the refusals name does not

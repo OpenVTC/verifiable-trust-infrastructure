@@ -107,6 +107,7 @@ const CHANNEL: &str = "trust-task";
 const NOT_FOUND: &str = "vta/dids:notFound";
 const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
 const PREVIEW_STALE: &str = "vta/dids:previewStale";
+const CAPABILITY_STRANDED: &str = "vta/dids:capabilityStranded";
 
 /// What a retirement request came to.
 #[derive(Debug)]
@@ -646,7 +647,7 @@ async fn judge(
             rfc3339(s.switch_at)
         )));
     }
-    let mut remaining = 0;
+    let mut remaining = Vec::new();
     for other in role_keys(&head.document, key.role)
         .map_err(|e| AppError::Internal(format!("the identity's `{}` keys: {e}", key.role)))?
     {
@@ -655,15 +656,30 @@ async fn judge(
                 .await
                 .is_none()
         {
-            remaining += 1;
+            remaining.push(other.key_type);
         }
     }
-    would_empty(key.role, remaining)?;
+    would_empty(key.role, remaining.len())?;
+    // A retirement changes no service, so one that takes away the last key a
+    // service needs is refused, whatever else the role keeps (CONVENTIONS
+    // §22.6): an ML-KEM-1024 key serves neither plain `didcomm/v2` nor TSP.
+    if key.role == IdentityKeyRole::Messaging
+        && let Some((service, needs)) =
+            vta_key_roles::posture::stranded_transport(&head.document, &remaining)
+    {
+        // No version of the task declares the code: the conflict starts with it.
+        return Err(conflict(format!(
+            "{CAPABILITY_STRANDED}: retiring {} would leave the service {service} without a \
+             key: it needs {needs}. Add such a key to `messaging` first, or take the service \
+             out of the document",
+            key.verification_method
+        )));
+    }
     Ok(Target {
         key,
         schedule,
         retirement,
-        remaining,
+        remaining: remaining.len(),
     })
 }
 

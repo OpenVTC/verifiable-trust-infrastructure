@@ -93,6 +93,7 @@ const CHANNEL: &str = "trust-task";
 const NOT_FOUND: &str = "vta/dids:notFound";
 const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
 const PREVIEW_STALE: &str = "vta/dids:previewStale";
+const CAPABILITY_STRANDED: &str = "vta/dids:capabilityStranded";
 const ROTATION_IN_PROGRESS: &str = "vta/dids:rotationInProgress";
 const ASSURANCE_LEVEL_MISMATCH: &str = "vta/dids:assuranceLevelMismatch";
 
@@ -727,6 +728,42 @@ async fn active_keys(
     Ok(active)
 }
 
+/// Refuse a rotation whose end would take away the last key a service needs
+/// (`vta/dids/_shared/0.7` CONVENTIONS §22.6): the predecessors stop being used
+/// at the overlap's end, whatever becomes of their retirement.
+fn refuse_stranded_service(
+    role: IdentityKeyRole,
+    head: &IdentityHead,
+    active: &[PublishedKey],
+    predecessors: &[PublishedKey],
+    successors: &[KeyType],
+) -> Result<(), KeyRoleRotateError> {
+    if role != IdentityKeyRole::Messaging {
+        return Ok(());
+    }
+    let left: Vec<KeyType> = active
+        .iter()
+        .filter(|k| {
+            !predecessors
+                .iter()
+                .any(|p| p.verification_method == k.verification_method)
+        })
+        .map(|k| k.key_type)
+        .chain(successors.iter().copied())
+        .collect();
+    let Some((service, needs)) = vta_key_roles::posture::stranded_transport(&head.document, &left)
+    else {
+        return Ok(());
+    };
+    // No version of the task declares the code: the conflict starts with it.
+    Err(AppError::Conflict(format!(
+        "{CAPABILITY_STRANDED}: the rotation would leave the service {service} without a key: \
+         it needs {needs}. Send it without `keyType` to keep each key's algorithm, or take the \
+         service out of the document first"
+    ))
+    .into())
+}
+
 /// Mint the successors, render the document, and hold the plan.
 async fn preview(
     deps: &AppendDeps<'_>,
@@ -757,6 +794,7 @@ async fn preview(
         let predecessors = choose_predecessors(request.role, &active, request.replace.as_deref())?;
         let types = successor_types(request.role, &predecessors, request.key_type)?;
         refuse_unlisted_key_type(request, &types)?;
+        refuse_stranded_service(request.role, head, &active, &predecessors, &types)?;
         check_requested_schedule(now, horizon, request.activates_at, request.overlap_until)?;
         (predecessors, types)
     };
