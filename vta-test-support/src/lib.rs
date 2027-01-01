@@ -79,6 +79,9 @@ pub struct StubWebvhHost {
     /// When `did/list` says a slot was reserved, where a test named a time
     /// ([`StubWebvhHost::slot_created`]).
     created: StubHeads,
+    /// When a slot last changed, where not when it was reserved
+    /// ([`StubWebvhHost::slot_changed`]).
+    changed: StubHeads,
     /// When set, replies are signed by a key that is not the host's, while
     /// still naming the host's verification method — a forged answer.
     forge_replies: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -147,6 +150,7 @@ impl StubWebvhHost {
         let logs = StubHeads::default();
         let listed = StubListing::default();
         let created = StubHeads::default();
+        let changed = StubHeads::default();
 
         // Bound first, so `did/info` can name the URL this host serves its
         // logs at.
@@ -172,6 +176,7 @@ impl StubWebvhHost {
                     let logs = logs.clone();
                     let listed = listed.clone();
                     let created = created.clone();
+                    let changed = changed.clone();
                     let base_url = base_url.clone();
                     let forge_replies = forge_replies.clone();
                     move |axum::Json(doc): axum::Json<serde_json::Value>| {
@@ -182,6 +187,7 @@ impl StubWebvhHost {
                         let logs = logs.clone();
                         let listed = listed.clone();
                         let created = created.clone();
+                        let changed = changed.clone();
                         let base_url = base_url.clone();
                         let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
                         async move {
@@ -195,6 +201,7 @@ impl StubWebvhHost {
                                     &logs,
                                     &listed,
                                     &created,
+                                    &changed,
                                     &base_url,
                                     forge,
                                 )
@@ -238,6 +245,7 @@ impl StubWebvhHost {
             logs,
             listed,
             created,
+            changed,
             forge_replies,
             shutdown: Some(tx),
             handle: Some(handle),
@@ -280,6 +288,15 @@ impl StubWebvhHost {
     /// Say in `did/list` that `slot` was reserved at `at` (RFC 3339).
     pub fn slot_created(&self, slot: &str, at: &str) {
         self.created
+            .lock()
+            .unwrap()
+            .insert(slot.to_string(), at.to_string());
+    }
+
+    /// Say in `did/list` that `slot` last changed at `at` (RFC 3339), and not
+    /// when it was reserved.
+    pub fn slot_changed(&self, slot: &str, at: &str) {
+        self.changed
             .lock()
             .unwrap()
             .insert(slot.to_string(), at.to_string());
@@ -467,6 +484,7 @@ async fn stub_host_answer(
     logs: &StubHeads,
     listed: &StubListing,
     created: &StubHeads,
+    changed: &StubHeads,
     base_url: &str,
     forge: bool,
 ) -> serde_json::Value {
@@ -732,13 +750,19 @@ async fn stub_host_answer(
                         .get(&slot)
                         .cloned()
                         .unwrap_or_else(|| CREATED.into());
+                    let changed = changed
+                        .lock()
+                        .unwrap()
+                        .get(&slot)
+                        .cloned()
+                        .unwrap_or_else(|| created.clone());
                     let mut record = json!({
                         "mnemonic": slot,
                         "owner": requester,
                         "domain": "webvh-host.test",
                         "disabled": false,
                         "createdAt": created,
-                        "updatedAt": created,
+                        "updatedAt": changed,
                         "versionCount": 0,
                     });
                     if let Some(did) = did {

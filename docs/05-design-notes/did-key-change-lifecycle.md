@@ -443,8 +443,9 @@ restore of another identity's backup detaches every record from its server.
 `servers/reconcile` names such slots in `ext["org.openvtc.held-here"]`, and
 `servers/retire-orphan` refuses them (`notOrphaned`).
 
-Nor is a slot known to be one that was reserved after the backup this VTA was
-restored from: the restore forgot any DID created since, and a hand-over of it.
+Nor is a slot known to be one that the host says was changed after the backup
+this VTA was restored from, whenever it was reserved, or for which it gives no
+time: the restore forgot any DID created or taken over since, and a hand-over of it.
 A restore records when its backup was made (`webvh ▸ restored:gap`), the report
 names such slots in `ext["org.openvtc.after-backup"]`, and `retire-orphan`
 refuses them until an operator ends that. See

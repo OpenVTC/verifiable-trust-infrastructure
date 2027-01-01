@@ -357,19 +357,28 @@ async fn cmd_reconcile(
         );
         for e in &newer {
             let did = e.did.as_deref().unwrap_or("(slot never published)");
-            let created = after
+            let times = after
                 .iter()
                 .find(|a| a.slot_id == e.slot_id)
-                .map_or("", |a| a.created_at.as_str());
-            println!("  {:<20} {did}  (reserved {created})", e.slot_id);
+                .map(|a| match &a.changed_at {
+                    Some(at) => format!("reserved {}, last changed {at}", a.created_at),
+                    None => format!("reserved {}", a.created_at),
+                })
+                .unwrap_or_default();
+            println!(
+                "  {:<20} {}  ({})",
+                shown(&e.slot_id),
+                shown(did),
+                shown(&times)
+            );
         }
         println!(
-            "\n  This VTA would have no record of a DID created since the backup, and somebody\n  \
-             may be using it. Record who, on the VTA's host with the VTA stopped:\n  \
-             `vta holders set-owner <did> --vta|--service <did> --reason <text>`. When every\n  \
-             slot is accounted for, `vta did-mgmt servers end-restore-protection --reason\n  \
-             <text>` lets the rest be removed as orphans. In an enclave neither command\n  \
-             runs: remove a slot nobody uses at the server."
+            "\n  This VTA would have no record of a DID created or taken over since the backup,\n  \
+             and somebody may be using it. Record who, on the VTA's host with the VTA\n  \
+             stopped: `vta holders set-owner <did> --vta|--service <did> --reason <text>`.\n  \
+             When every slot is accounted for, `vta did-mgmt servers end-restore-protection\n  \
+             --reason <text>` lets the rest be removed as orphans. In an enclave neither\n  \
+             command runs: remove a slot nobody uses at the server."
         );
         if !orphans.is_empty() {
             println!();

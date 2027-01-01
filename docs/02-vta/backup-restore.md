@@ -69,14 +69,15 @@ so the two agree.
 
 ### DIDs created after the backup
 
-The restored VTA has no record of a DID created after its backup was made, while
-the DID-hosting server still lists the DID's slot under this VTA. The DID may be
-in use: another VTA or a service may have been given it.
+The restored VTA has no record of a DID created or taken over after its backup
+was made, while the DID-hosting server still lists the DID's slot under this VTA.
+The DID may be in use: another VTA or a service may have been given it.
 
 So such slots are not orphans to a restored VTA. `pnm did-mgmt servers
 reconcile` lists them apart, and `vta/webvh/servers/retire-orphan` refuses to
-remove them. A slot counts when the server says it was reserved after the
-backup, or up to a day before it, since the two clocks may differ. A backup from
+remove them. A slot counts when the server says it was last changed (reserved,
+published or given to another owner) after the backup, or up to a day before it,
+since the two clocks may differ, and when the server does not say when that was. A backup from
 a VTA that did not yet record when it was made says nothing of its time: then
 every slot without a record counts.
 

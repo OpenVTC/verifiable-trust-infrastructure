@@ -1780,6 +1780,55 @@ mod holder_records {
         assert_eq!(b["payload"]["retired"], true, "{b}");
     }
 
+    /// A slot reserved before the backup can have been taken over or published
+    /// after it: when it last changed decides, and where the host gives no
+    /// usable time of that, the slot counts as newer.
+    #[tokio::test]
+    async fn a_slot_changed_since_the_restored_backup_is_not_retired() {
+        use vta_sdk::protocols::did_management::servers::AFTER_BACKUP_EXT;
+        use vta_support::restore_gap;
+        let mut h = H::new().await;
+        let host = super::super::retire::hosted(&mut h).await;
+        let sa = Caller::super_admin();
+        for (slot, did, changed) in [
+            (
+                "taken-over",
+                Some("did:webvh:QmTaken:webvh-host.test:taken-over"),
+                "2026-03-12T00:00:00Z",
+            ),
+            ("undated", None, "1970-01-01T00:00:00Z"),
+            ("untouched", None, "2026-03-02T00:00:00Z"),
+        ] {
+            host.list_slot(slot, did);
+            host.slot_created(slot, "2026-03-01T00:00:00Z");
+            host.slot_changed(slot, changed);
+        }
+        let backup = affinidi_time::parse_rfc3339("2026-03-10T00:00:00Z").unwrap();
+        restore_gap::widen(&h.state.webvh_ks, Some(backup))
+            .await
+            .unwrap();
+
+        for slot in ["taken-over", "undated"] {
+            let b = retire_orphan(&h, &sa, slot).await;
+            assert_eq!(b["payload"]["details"]["reason"], NOT_ORPHANED, "{b}");
+            assert!(message(&b).contains("end-restore-protection"), "{b}");
+        }
+        assert_eq!(host.deletes(), 0);
+
+        let b = reconcile(&h, &sa).await;
+        let marked = b["payload"]["ext"][AFTER_BACKUP_EXT].as_array().unwrap();
+        assert_eq!(marked.len(), 2, "{b}");
+        let of = |slot: &str| marked.iter().find(|m| m["slotId"] == slot).unwrap();
+        let day = |v: &serde_json::Value| v.as_str().unwrap()[..10].to_string();
+        assert_eq!(day(&of("taken-over")["changedAt"]), "2026-03-12", "{b}");
+        assert_eq!(day(&of("taken-over")["createdAt"]), "2026-03-01", "{b}");
+        assert!(of("undated").get("changedAt").is_none(), "{b}");
+
+        let b = retire_orphan(&h, &sa, "untouched").await;
+        assert_eq!(b["payload"]["retired"], true, "{b}");
+        assert_eq!(host.deletes(), 1);
+    }
+
     /// Registering an imported log with `force` may replace a newer one of the
     /// party that signs it: whoever asked for it is told.
     #[tokio::test]

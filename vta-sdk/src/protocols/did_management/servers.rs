@@ -200,6 +200,11 @@ pub struct AfterBackupSlot {
     pub slot_id: String,
     /// When it was reserved, by the host's clock (RFC 3339).
     pub created_at: String,
+    /// When it was last changed, by the host's clock (RFC 3339): this decides.
+    /// Absent: the host does not say, or the VTA is an older one that looked at
+    /// `created_at` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<String>,
     /// When the backup was made (RFC 3339). Absent: it does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_at: Option<String>,
@@ -214,8 +219,16 @@ impl AfterBackupSlot {
         Self {
             slot_id: slot_id.into(),
             created_at: created_at.into(),
+            changed_at: None,
             backup_at,
         }
+    }
+
+    /// With the time the host says the slot was last changed (RFC 3339).
+    #[must_use]
+    pub fn with_changed_at(mut self, changed_at: impl Into<String>) -> Self {
+        self.changed_at = Some(changed_at.into());
+        self
     }
 }
 

@@ -407,25 +407,32 @@ fn held_here(slot: &HostOnlyDid, all_local: &[WebvhDidRecord]) -> Option<HeldHer
     ))
 }
 
-/// `slot`, where it may be one this VTA created after the backup it was
-/// restored from, by when the host says it was reserved.
+/// `slot`, where it may be one this VTA created or took over after the backup
+/// it was restored from. The host's time of the last change decides, and not
+/// that of the reservation: a slot reserved long before the backup can have
+/// come to this VTA after it. Without that time it may be newer.
 fn after_backup(
     hosted: &[crate::webvh_host::HostedDidEntry],
     slot: &HostOnlyDid,
     gap: &RestoreGap,
 ) -> Option<AfterBackupSlot> {
     // Every entry of that name, where several domains use it.
-    let created_at = hosted
-        .iter()
-        .filter(|e| e.mnemonic == slot.slot_id)
-        .map(|e| e.created_at)
-        .max()?;
-    gap.may_hide(created_at).then(|| {
-        AfterBackupSlot::new(
+    let entries = || hosted.iter().filter(|e| e.mnemonic == slot.slot_id);
+    let created_at = entries().map(|e| e.created_at).max()?;
+    let changed_at = entries()
+        .map(|e| e.changed_at)
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().max());
+    changed_at.is_none_or(|at| gap.may_hide(at)).then(|| {
+        let newer = AfterBackupSlot::new(
             &slot.slot_id,
             crate::clock::rfc3339(created_at),
             gap.since.map(crate::clock::rfc3339),
-        )
+        );
+        match changed_at {
+            Some(at) => newer.with_changed_at(crate::clock::rfc3339(at)),
+            None => newer,
+        }
     })
 }
 
@@ -540,6 +547,7 @@ mod reconcile_tests {
             domain: Some("webvh.example".into()),
             disabled: false,
             created_at: crate::clock::now(),
+            changed_at: Some(crate::clock::now()),
         }
     }
 
@@ -734,8 +742,8 @@ pub enum RetireOrphanRefusal {
     /// The slot serves a DID this VTA holds, though not as one of this
     /// server's.
     HeldHere(HeldHereSlot),
-    /// The slot may be of a DID this VTA created after the backup it was
-    /// restored from, so having no record of it says nothing.
+    /// The slot may be of a DID this VTA created or took over after the backup
+    /// it was restored from, so having no record of it says nothing.
     AfterBackup(AfterBackupSlot),
     /// Orphanhood could not be confirmed, so the VTA will not act on the
     /// caller's word for it.
@@ -793,14 +801,18 @@ impl RetireOrphanRefusal {
                 s.slot_id, s.did, s.owner
             ),
             Self::AfterBackup(s) => format!(
-                "slot `{}` was reserved at {}, and this VTA was restored from a backup made at \
-                 {}: it would have no record of a DID created since, so the slot is not known \
+                "slot `{}` was reserved at {} and last changed at {}, and this VTA was restored \
+                 from a backup made at {}: it would have no record of a DID created or taken \
+                 over since, so the slot is not known \
                  to be an orphan. Find out who uses it. If another party does, record that \
                  offline with `vta holders set-owner`; when every such slot is accounted for, \
                  end this protection with `vta did-mgmt servers end-restore-protection`. In an \
                  enclave neither command runs: remove a slot nobody uses at the server.",
                 s.slot_id,
                 s.created_at,
+                s.changed_at
+                    .as_deref()
+                    .unwrap_or("a time the server does not say"),
                 s.backup_at.as_deref().unwrap_or("a time it does not say")
             ),
             Self::HeldHere(s) => match &s.server_id {
@@ -1028,6 +1040,7 @@ mod retire_orphan_tests {
             domain: Some("webvh.example".into()),
             disabled: false,
             created_at: crate::clock::now(),
+            changed_at: Some(crate::clock::now()),
         }
     }
 
