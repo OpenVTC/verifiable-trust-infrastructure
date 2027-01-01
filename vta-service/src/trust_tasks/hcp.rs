@@ -860,6 +860,17 @@ pub(crate) async fn management_candidates(state: &AppState) -> Result<Vec<Vid>, 
     crate::operations::hcp::management_candidates_in(&state.acl_ks).await
 }
 
+/// The DID that `did`'s holder has rotated its ACL entry to (VTI-CLT-025), if
+/// it has and that entry stands (`operations::acl_move::rotated_to`).
+pub(crate) async fn rotated_to(state: &AppState, did: &Vid) -> Result<Option<Vid>, HcpError> {
+    Ok(
+        crate::operations::acl_move::rotated_to(&state.acl_ks, did.as_str())
+            .await
+            .map_err(|e| HcpError::Internal(format!("acl: {e}")))?
+            .map(Vid::new),
+    )
+}
+
 /// Whether `did` is one of the VTA's admins, in any scope, unexpired: who may
 /// read `hcp/management-client/get`.
 async fn is_administrator(state: &AppState, did: &str) -> Result<bool, HcpError> {
@@ -888,6 +899,30 @@ async fn resolve_management_client(
     let configured = state.config.read().await.hcp.management_client.clone();
     let candidates = management_candidates(state).await?;
     vta_hcp::management_client::resolve(&state.hcp.stores, configured.as_deref(), &candidates).await
+}
+
+/// [`resolve_management_client`] on a mutating path: a listed key that has
+/// rotated is followed (`operations::hcp::ListWrite::candidates`), and one that
+/// is no longer a candidate is dropped from the stored list, its events told.
+/// An error following a rotation is returned, and nothing is dropped.
+async fn settled_management_client(
+    state: &AppState,
+) -> Result<vta_hcp::management_client::Resolution, HcpError> {
+    let resolution = resolve_management_client(state).await?;
+    if resolution.dropped.is_empty() {
+        return Ok(resolution);
+    }
+    let list = crate::operations::hcp::ListWrite::begin().await;
+    let configured = state.config.read().await.hcp.management_client.clone();
+    let candidates = list.candidates(state).await?;
+    let resolution =
+        vta_hcp::management_client::resolve(&state.hcp.stores, configured.as_deref(), &candidates)
+            .await?;
+    let events =
+        vta_hcp::management_client::drop_stale_with_events(&state.hcp.stores, &resolution).await;
+    drop(list);
+    crate::operations::hcp::notify_removal_events(state, &events).await;
+    Ok(resolution)
 }
 
 /// Who a `vta/memory` write into the person's HCP context source is, for the
@@ -1037,10 +1072,7 @@ async fn management_client(state: &AppState) -> Result<String, HcpError> {
 pub(crate) async fn enrolled(
     state: &AppState,
 ) -> Result<vta_hcp::management_client::Enrolled, HcpError> {
-    let resolution = resolve_management_client(state).await?;
-    let events =
-        vta_hcp::management_client::drop_stale_with_events(&state.hcp.stores, &resolution).await;
-    crate::operations::hcp::notify_removal_events(state, &events).await;
+    let resolution = settled_management_client(state).await?;
     match resolution.enrolled() {
         Ok(e) => Ok(e),
         Err(e) => {
@@ -2396,8 +2428,9 @@ pub(super) async fn handle_management_client_set(
             );
         }
     };
+    let list = crate::operations::hcp::ListWrite::begin().await;
     let configured = state.config.read().await.hcp.management_client.clone();
-    let candidates = match management_candidates(state).await {
+    let candidates = match list.candidates(state).await {
         Ok(c) => c,
         Err(e) => return refuse(state, &ctx, &doc, e).await,
     };
@@ -2410,6 +2443,7 @@ pub(super) async fn handle_management_client_set(
                 let events = std::mem::take(&mut done.events);
                 done.into_response().map(|response| (response, events))
             });
+    drop(list);
     let outcome = match outcome {
         Ok((response, events)) => {
             crate::operations::hcp::notify_removal_events(state, &events).await;
