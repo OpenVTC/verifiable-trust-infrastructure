@@ -819,7 +819,7 @@ impl VtaClient {
             options,
         )
         .await
-        .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
+        .map_err(|e| crate::error::session_error(e, VtaError::DidcommTransport))?;
 
         Ok(Self::didcomm_transport(
             session,
@@ -945,7 +945,7 @@ impl VtaClient {
             options,
         )
         .await
-        .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
+        .map_err(|e| crate::error::session_error(e, VtaError::DidcommTransport))?;
 
         Ok(Self::didcomm_transport(
             session,
@@ -1019,7 +1019,7 @@ impl VtaClient {
             options,
         )
         .await
-        .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
+        .map_err(|e| crate::error::session_error(e, VtaError::DidcommTransport))?;
 
         Ok(Self::didcomm_transport(
             session,
@@ -1077,7 +1077,7 @@ impl VtaClient {
             options,
         )
         .await
-        .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
+        .map_err(|e| crate::error::session_error(e, VtaError::DidcommTransport))?;
 
         Ok(Self::didcomm_transport(
             session,
@@ -1133,7 +1133,7 @@ impl VtaClient {
         let session =
             crate::session::TspSession::connect(client_did, private_key_multibase, mediator_did)
                 .await
-                .map_err(|e| VtaError::TspTransport(e.to_string()))?;
+                .map_err(|e| crate::error::session_error(e, VtaError::TspTransport))?;
 
         // §7.2.2: the VTA drops an application message from a VID it holds no
         // relationship with, so the control exchange is a precondition of every
@@ -1202,7 +1202,7 @@ impl VtaClient {
         let session =
             crate::session::TspSession::connect_with_secrets(&bundle.did, secrets, mediator_did)
                 .await
-                .map_err(|e| VtaError::TspTransport(e.to_string()))?;
+                .map_err(|e| crate::error::session_error(e, VtaError::TspTransport))?;
         // §7.2.2: relate before any Trust Task, as `connect_tsp` does.
         // Cancelled during the relate, the finished session would be dropped
         // without `shutdown()`: tear it down then too (`connect_teardown`).
@@ -1253,7 +1253,7 @@ impl VtaClient {
             mediator_did,
         )
         .await
-        .map_err(|e| VtaError::TspTransport(e.to_string()))?;
+        .map_err(|e| crate::error::session_error(e, VtaError::TspTransport))?;
 
         // §7.2.2: the VTA drops an application message from a VID it holds no
         // relationship with, so the control exchange is a precondition of every
@@ -1479,7 +1479,7 @@ impl VtaClient {
                 .await
                 {
                     Ok(s) => client.attach_tsp_leg(std::sync::Arc::new(s), tsp_mediator_did),
-                    Err(e) => Err(VtaError::TspTransport(e.to_string())),
+                    Err(e) => Err(crate::error::session_error(e, VtaError::TspTransport)),
                 }
             }
         };
@@ -2584,7 +2584,7 @@ impl VtaClient {
                             session
                                 .request(vta_did, mediator_did, &body, timeout)
                                 .await
-                                .map_err(|e| VtaError::TspTransport(e.to_string()))
+                                .map_err(|e| crate::error::session_error(e, VtaError::TspTransport))
                         },
                         || async { session.force_relate(vta_did).await.is_ok() },
                     )
@@ -2635,7 +2635,9 @@ impl VtaClient {
                                     tsp_session
                                         .request(&session.vta_did, mediator_did, &body, timeout)
                                         .await
-                                        .map_err(|e| VtaError::TspTransport(e.to_string()))
+                                        .map_err(|e| {
+                                            crate::error::session_error(e, VtaError::TspTransport)
+                                        })
                                 },
                                 || async {
                                     tsp_session.force_relate(&session.vta_did).await.is_ok()

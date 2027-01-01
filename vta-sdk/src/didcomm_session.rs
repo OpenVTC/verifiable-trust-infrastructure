@@ -443,7 +443,7 @@ impl DIDCommSession {
         crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = SessionHub::new().await?;
         let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
-        // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
+        // Made `Send` before the shutdown await: a `Box<dyn Error>` is not,
         // and one held across an await makes this whole future non-`Send` —
         // which breaks every caller that `tokio::spawn`s a connect.
         let outcome = Self::attach(
@@ -456,19 +456,19 @@ impl DIDCommSession {
             options,
         )
         .await
-        .map_err(|e| e.to_string());
+        .map_err(crate::error::keep);
 
         match outcome {
             Ok(session) => {
                 hub_teardown.disarm();
                 Ok(session)
             }
-            Err(msg) => {
+            Err(e) => {
                 // The hub owns live background tasks from the moment it exists;
                 // a failed connect must not leave them running.
                 hub.shutdown().await;
                 hub_teardown.disarm();
-                Err(msg.into())
+                Err(e)
             }
         }
     }
@@ -533,7 +533,7 @@ impl DIDCommSession {
     /// a failure detaches the identity here. One place to get right, rather than
     /// one per `?` (a timeout arm that forgot this is exactly how a service that
     /// reconnects on a schedule accumulates duelling ghost sockets). `map_err`
-    /// to a `String` before the match: the boxed error is not `Send`, so holding
+    /// to a `Send` box before the match: a plain one is not `Send`, so holding
     /// it across the `detach().await` below would make this whole future
     /// non-`Send` and break callers that `tokio::spawn` a connect.
     async fn attach(
@@ -554,17 +554,17 @@ impl DIDCommSession {
 
         let outcome = Self::finish_connect(hub, &identity, ownership, vta_did, options)
             .await
-            .map_err(|e| e.to_string());
+            .map_err(crate::error::keep);
 
         match outcome {
             Ok(session) => {
                 teardown.disarm();
                 Ok(session)
             }
-            Err(msg) => {
+            Err(e) => {
                 identity.detach().await;
                 teardown.disarm();
-                Err(msg.into())
+                Err(e)
             }
         }
     }
@@ -909,7 +909,11 @@ impl DIDCommSession {
         self.service
             .send(recipient_did, packed.into_bytes(), Delivery::BestEffort)
             .await
-            .map_err(|e| VtaError::DidcommTransport(format!("failed to send message: {e}")))?;
+            .map_err(|e| {
+                crate::error::mediator_rate_limit(&e).unwrap_or_else(|| {
+                    VtaError::DidcommTransport(format!("failed to send message: {e}"))
+                })
+            })?;
         Ok(())
     }
 
@@ -1038,9 +1042,9 @@ impl DIDCommSession {
             }
             // A send or pickup failure says nothing about the receive leg.
             Err(e) => {
-                return Err(VtaError::DidcommTransport(format!(
-                    "message pickup error: {e}"
-                )));
+                return Err(crate::error::mediator_rate_limit(&e).unwrap_or_else(|| {
+                    VtaError::DidcommTransport(format!("message pickup error: {e}"))
+                }));
             }
         };
 
@@ -1336,7 +1340,10 @@ impl DIDCommSession {
                 &framed,
             )
             .await
-            .map_err(|e| VtaError::TspTransport(format!("TSP send failed: {e}")))
+            .map_err(|e| {
+                crate::error::mediator_rate_limit(&e)
+                    .unwrap_or_else(|| VtaError::TspTransport(format!("TSP send failed: {e}")))
+            })
     }
 
     /// Send `document` to `recipient_did` over TSP and wait for **its** reply.

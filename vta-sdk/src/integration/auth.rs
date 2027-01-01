@@ -27,6 +27,12 @@
 //! leave REST out with [`TransportPreference::Allow`]: a transport left out is
 //! never used, whatever fails.
 //!
+//! **A mediator's rate limiter refusing (HTTP 429) is not silence**: the route
+//! works, and the message was not taken. The step waits as long as the mediator
+//! asks and tries again, within its own share of the time (`Patience`). Only
+//! then does the next transport get its turn. Over REST the refusal is the
+//! VTA's own, so it is final like any other.
+//!
 //! Every step has a deadline: an equal share of the time left among the steps
 //! left, closing its session included, so a dead route cannot use up what the
 //! next one needs. The time, for all of them together, is
@@ -36,6 +42,7 @@
 //! [`VtaAuthConfig::timeout`]: super::VtaAuthConfig::timeout
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use tokio::time::Instant;
 
@@ -49,6 +56,16 @@ use super::{AllowedTransports, DEFAULT_STARTUP_TIMEOUT, TransportPreference, Vta
 /// How long, in seconds, the reachability check waits for the VTA. The step's
 /// own deadline usually comes first.
 const PROBE_TIMEOUT_SECS: u64 = 15;
+
+/// The first wait after a rate limiter refused, doubled each time; the wait it
+/// asks for counts when it is longer. A mediator that asks for none, or for zero
+/// seconds, is still not asked again at once.
+const RATE_LIMIT_BASE: Duration = Duration::from_secs(1);
+
+/// The longest single wait. A mediator that asks for more is given up on: asked
+/// sooner it would only refuse again, and it does not get to say how long a
+/// service takes to start.
+const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(10);
 
 /// One transport to try, with the mediator it goes through.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +89,12 @@ impl Step {
             Self::Tsp { mediator_did } | Self::DidComm { mediator_did } => Some(mediator_did),
             Self::Rest => None,
         }
+    }
+
+    /// Whether `e` leaves the VTA's answer open, so that another transport may do
+    /// better: silence, or a refusal by the mediator's rate limiter.
+    fn gave_no_answer(&self, e: &VtaError) -> bool {
+        went_unanswered(e) || (self.mediator_did().is_some() && e.is_rate_limited())
     }
 
     /// The error for a deadline that passed on this transport.
@@ -202,7 +225,9 @@ impl Ask for Ping {
             )
             .await;
         match answer {
-            Err(e) if went_unanswered(&e) => Err(e),
+            // Asked on a mediator transport only, so a rate limit is the
+            // mediator's: the VTA has not seen the message.
+            Err(e) if went_unanswered(&e) || e.is_rate_limited() => Err(e),
             // Any answer shows the route works, a refusal too: what this DID
             // may do is for the caller's own request to find out.
             _ => Ok(()),
@@ -237,26 +262,10 @@ pub(super) async fn first_to_answer<Q: Ask + Sync>(
     while let Some(step) = steps.pop_front() {
         let next = steps.front().map(Step::protocol);
         let until = share_of(deadline, 1 + steps.len());
-        let failed = match tokio::time::timeout_at(until, connect(config, &step)).await {
-            Err(_) => step.timed_out("connecting to the VTA"),
-            Ok(Err(e)) => e,
-            Ok(Ok(client)) => {
-                let live = Live::new(client, &step, &config.auth.credential.did);
-                let outcome =
-                    tokio::time::timeout_at(until, question.ask(live.client(), next.is_none()))
-                        .await
-                        .unwrap_or_else(|_| Err(step.timed_out("waiting for the VTA's answer")));
-                match outcome {
-                    Ok(answer) => return Ok((live, answer)),
-                    Err(e) => {
-                        live.close(until).await;
-                        if !went_unanswered(&e) {
-                            return Err(all_errors(given_up, step.protocol(), e));
-                        }
-                        e
-                    }
-                }
-            }
+        let failed = match try_step(config, &step, question, next.is_none(), until).await {
+            Ok(answered) => return Ok(answered),
+            Err(e) if step.gave_no_answer(&e) => e,
+            Err(e) => return Err(all_errors(given_up, step.protocol(), e)),
         };
         let Some(next) = next else {
             if config.context.transport_preference == TransportPreference::DidCommOnly {
@@ -288,6 +297,102 @@ pub(super) async fn first_to_answer<Q: Ask + Sync>(
         given_up.push((step.protocol(), failed));
     }
     unreachable!("plan() returns at least one step, and the last one returns")
+}
+
+/// Connect over `step` and put `question` to the VTA, by `until`: again while
+/// the mediator's rate limiter refuses and there is time to wait for it.
+///
+/// A client that got no answer is shut down before this returns. A refused
+/// question is asked again on the session it has, since connecting again would
+/// cost more of what the limiter counts.
+async fn try_step<Q: Ask + Sync>(
+    config: &VtaServiceConfig,
+    step: &Step,
+    question: &Q,
+    last: bool,
+    until: Instant,
+) -> Result<(Live, Q::Answer), VtaError> {
+    let mut patience = Patience::new(until);
+    let client = loop {
+        match tokio::time::timeout_at(until, connect(config, step)).await {
+            Ok(Ok(client)) => break client,
+            Ok(Err(e)) => patience.after(step, e).await?,
+            Err(_) => return Err(patience.out_of_time(step.timed_out("connecting to the VTA"))),
+        }
+    };
+    let live = Live::new(client, step, &config.auth.credential.did);
+    loop {
+        let asked = tokio::time::timeout_at(until, question.ask(live.client(), last)).await;
+        let failed = match asked {
+            Ok(Ok(answer)) => return Ok((live, answer)),
+            Ok(Err(e)) => match patience.after(step, e).await {
+                Ok(()) => continue,
+                Err(e) => e,
+            },
+            Err(_) => patience.out_of_time(step.timed_out("waiting for the VTA's answer")),
+        };
+        live.close(until).await;
+        return Err(failed);
+    }
+}
+
+/// Waiting for a mediator's rate limiter, never past the step's own deadline.
+///
+/// Every wait is at least [`RATE_LIMIT_BASE`] and ends before the deadline, so
+/// refusals without end cost a step its share of the time and no more, in a
+/// number of attempts that the time bounds.
+struct Patience {
+    until: Instant,
+    /// The next wait, unless the mediator asks for longer.
+    next: Duration,
+    /// The refusal last waited for.
+    refused: Option<VtaError>,
+}
+
+impl Patience {
+    fn new(until: Instant) -> Self {
+        Self {
+            until,
+            next: RATE_LIMIT_BASE,
+            refused: None,
+        }
+    }
+
+    /// Wait before trying again after `e`, or give `e` back when that would not
+    /// help: it is no rate limit of the mediator, or asks for longer than there
+    /// is.
+    async fn after(&mut self, step: &Step, e: VtaError) -> Result<(), VtaError> {
+        let VtaError::RateLimited { retry_after, .. } = &e else {
+            return Err(e);
+        };
+        if step.mediator_did().is_none() {
+            return Err(e);
+        }
+        let asked = retry_after
+            .and_then(|at| at.duration_since(affinidi_time::now()).ok())
+            .unwrap_or_default();
+        let wait = asked.max(self.next);
+        let left = self.until.saturating_duration_since(Instant::now());
+        if wait > RATE_LIMIT_MAX_WAIT || wait >= left {
+            return Err(e);
+        }
+        tracing::info!(
+            transport = %step.protocol(),
+            wait_ms = wait.as_millis(),
+            error = %e,
+            "the mediator limits how fast it is asked; waiting before the next attempt",
+        );
+        self.next = (self.next * 2).min(RATE_LIMIT_MAX_WAIT);
+        self.refused = Some(e);
+        tokio::time::sleep(wait).await;
+        Ok(())
+    }
+
+    /// The error when the deadline passed: the refusal that used the time up, if
+    /// there was one, since "timed out" would not name the cause.
+    fn out_of_time(&mut self, timed_out: VtaError) -> VtaError {
+        self.refused.take().unwrap_or(timed_out)
+    }
 }
 
 /// `last`, with the errors of the transports given up on before it.
@@ -577,7 +682,6 @@ async fn try_rest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     const VTA: &str = "did:example:vta";
 
@@ -722,6 +826,85 @@ mod tests {
         ] {
             assert!(!went_unanswered(&e), "{e}");
         }
+    }
+
+    fn limited(secs: Option<u64>) -> VtaError {
+        VtaError::RateLimited {
+            limited_by: crate::error::RateLimitSource::Mediator,
+            retry_after: secs.map(|s| affinidi_time::now() + Duration::from_secs(s)),
+            limiter: None,
+            url: None,
+        }
+    }
+
+    fn tsp() -> Step {
+        Step::Tsp {
+            mediator_did: "did:example:mediator".into(),
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_is_an_answer_only_over_rest() {
+        assert!(tsp().gave_no_answer(&limited(None)));
+        assert!(!Step::Rest.gave_no_answer(&limited(None)));
+        assert!(!tsp().gave_no_answer(&VtaError::Forbidden("x".into())));
+    }
+
+    /// Whatever the mediator asks for, refusals without end stop at the step's
+    /// deadline, after few attempts.
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_of_refusals_ends_with_the_step() {
+        for asked in [None, Some(0), Some(1), Some(3)] {
+            for share in [10, 200] {
+                let start = Instant::now();
+                let share = Duration::from_secs(share);
+                let mut patience = Patience::new(start + share);
+                let mut attempts = 1;
+                let last = loop {
+                    match patience.after(&tsp(), limited(asked)).await {
+                        Ok(()) => attempts += 1,
+                        Err(e) => break e,
+                    }
+                };
+                assert!(last.is_rate_limited(), "{last}");
+                assert!(start.elapsed() < share, "{asked:?} in {share:?}");
+                assert!((3..=25).contains(&attempts), "{asked:?}: {attempts}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_is_the_mediators_up_to_a_limit() {
+        let hour = Duration::from_secs(3600);
+        let start = Instant::now();
+        let mut patience = Patience::new(start + hour);
+        patience.after(&tsp(), limited(Some(4))).await.unwrap();
+        // The hint is an instant on the real clock, a little of which has passed.
+        assert!((3_900..=4_010).contains(&start.elapsed().as_millis()));
+
+        // Too long, or past the step's own time: given back at once, typed.
+        for (share, asked) in [(hour, 60), (Duration::from_secs(5), 8)] {
+            let start = Instant::now();
+            let mut patience = Patience::new(start + share);
+            let e = patience.after(&tsp(), limited(Some(asked))).await;
+            assert!(e.unwrap_err().is_rate_limited());
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+
+        // Nothing else is waited for, nor the VTA's own limiter over REST.
+        let mut patience = Patience::new(Instant::now() + hour);
+        let lost = VtaError::TspTransport("lost".into());
+        assert!(patience.after(&tsp(), lost).await.is_err());
+        assert!(patience.after(&Step::Rest, limited(Some(1))).await.is_err());
+    }
+
+    #[test]
+    fn time_used_up_by_refusals_names_them() {
+        let mut patience = Patience::new(Instant::now());
+        let timed_out = || VtaError::TspTransport("timed out".into());
+        assert!(!patience.out_of_time(timed_out()).is_rate_limited());
+        patience.refused = Some(limited(None));
+        assert!(patience.out_of_time(timed_out()).is_rate_limited());
     }
 
     #[tokio::test(start_paused = true)]

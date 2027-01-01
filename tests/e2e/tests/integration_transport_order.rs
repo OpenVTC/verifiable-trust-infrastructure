@@ -117,8 +117,7 @@ struct Setup {
 
 /// Make `call`, and again while the test mediator refuses it for coming too fast:
 /// its limit is per IP address, which every party here shares, and the test
-/// builder cannot set it. Waits as long as the refusal says. Any other error is
-/// the answer.
+/// builder cannot set it. Any other error is the answer.
 ///
 /// Safe for a call that must not run twice: the limiter refuses a message before
 /// the mediator takes it, so the VTA never saw the one it refused.
@@ -131,16 +130,11 @@ async fn unhurried<T, E: std::fmt::Display>(
             Err(e) => e.to_string(),
             Ok(_) => return result,
         };
-        let limited = "rate-limited by mediator (HTTP 429";
-        let Some((_, rest)) = refusal.split_once(limited) else {
+        // `VtaError::RateLimited`, alone or within another error's text.
+        if !refusal.contains("rate limited by the mediator") {
             return result;
-        };
-        let secs = rest
-            .strip_prefix(", retry after ")
-            .and_then(|r| r.split_once('s'))
-            .and_then(|(secs, _)| secs.parse().ok())
-            .unwrap_or(1);
-        tokio::time::sleep(Duration::from_secs(secs)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     call().await
 }
@@ -632,6 +626,11 @@ struct Front {
     /// Drop every connection, then accept new ones and never answer: a mediator
     /// that went away behind a load balancer.
     gone: Arc<AtomicBool>,
+    /// Answer this many more HTTP requests with a 429 that asks for one second,
+    /// as the mediator's rate limiter does.
+    refuse: Arc<AtomicUsize>,
+    /// Requests refused so far.
+    refused: Arc<AtomicUsize>,
 }
 
 impl Front {
@@ -645,6 +644,8 @@ impl Front {
         let _ = first.join().await;
         let mediator = TestMediator::builder()
             .replica_of(identity)
+            // As `MockVta`'s: without it a TSP invite is refused.
+            .local_direct_delivery(true, false)
             .spawn()
             .await
             .unwrap();
@@ -653,6 +654,8 @@ impl Front {
             websockets: Arc::default(),
             mute_after_upgrade: Arc::default(),
             gone: Arc::default(),
+            refuse: Arc::default(),
+            refused: Arc::default(),
         };
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let behind = mediator.bound_addr();
@@ -662,8 +665,17 @@ impl Front {
             front.mute_after_upgrade.clone(),
         );
         let gone = front.gone.clone();
+        let (refuse, refused) = (front.refuse.clone(), front.refused.clone());
         tokio::spawn(async move {
             while let Ok((mut client, _)) = listener.accept().await {
+                // Only this loop counts down.
+                let left = refuse.load(SeqCst);
+                if left > 0 {
+                    refuse.store(left - 1, SeqCst);
+                    refused.fetch_add(1, SeqCst);
+                    tokio::spawn(too_many_requests(client));
+                    continue;
+                }
                 let (open, websockets, mute) = (open.clone(), websockets.clone(), mute.clone());
                 let gone = gone.clone();
                 tokio::spawn(async move {
@@ -698,6 +710,42 @@ impl Front {
             assert_eq!(self.open(), 0, "{what}: a session reconnected");
         }
     }
+}
+
+/// Refuse the one request on this connection as the mediator's limiter does.
+async fn too_many_requests(mut client: tokio::net::TcpStream) {
+    let mut request = Vec::new();
+    let mut part = [0; 4096];
+    let body_starts = loop {
+        match client.read(&mut part).await {
+            Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+            _ => return,
+        }
+        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+    };
+    // Read the whole body first: closing with data unread resets the connection
+    // and may take the answer with it.
+    let head = String::from_utf8_lossy(&request[..body_starts]).to_lowercase();
+    let length: usize = head
+        .split("content-length:")
+        .nth(1)
+        .and_then(|rest| rest.lines().next()?.trim().parse().ok())
+        .unwrap_or(0);
+    while request.len() < body_starts + length {
+        match client.read(&mut part).await {
+            Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+            _ => return,
+        }
+    }
+    let _ = client
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nx-rate-limit-source: mediator\r\n\
+              retry-after: 1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+    let _ = client.shutdown().await;
 }
 
 /// Copy both ways until either side closes. Whether it became a websocket.
@@ -844,6 +892,56 @@ async fn a_silent_tsp_mediator_leaves_time_for_didcomm() {
     assert!(started.elapsed() < Duration::from_secs(25));
     held.abort();
     s.mock.shutdown().await;
+}
+
+/// A mediator that refuses the first requests as coming too fast works: the
+/// service waits and gets its session there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rate_limited_mediator_is_waited_for() {
+    common::init_tracing();
+    for (seed, transport) in [(0x90, "tsp"), (0x92, "didcomm")] {
+        let (front, mediator) = Front::spawn().await;
+        // More than the messaging SDK's own login retries take up.
+        front.refuse.store(5, SeqCst);
+        let mut config = nobody_behind(&mediator, seed, transport).await;
+        config.auth.timeout = Some(Duration::from_secs(60));
+        // The only transport, so no answer from the VTA is needed.
+        let client = authenticate(&config).await.expect(transport);
+        assert_eq!(front.refused.load(SeqCst), 5, "{transport}: all were met");
+        client.shutdown().await;
+        mediator.shutdown();
+    }
+}
+
+/// Refusals without end cost a start its time and no more, and the error says
+/// that it was a rate limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_rate_limits_ends_the_start_in_time() {
+    common::init_tracing();
+    for (seed, transport) in [(0x94, "tsp"), (0x96, "didcomm")] {
+        let (front, mediator) = Front::spawn().await;
+        front.refuse.store(usize::MAX, SeqCst);
+        let mut config = nobody_behind(&mediator, seed, transport).await;
+        let time = Duration::from_secs(12);
+        config.auth.timeout = Some(time);
+        let started = Instant::now();
+        let e = startup(&config, &NoCache).await.map(|_| ()).unwrap_err();
+        // Closing takes a moment; a flood adds nothing to it.
+        assert!(
+            started.elapsed() < time + Duration::from_secs(6),
+            "{transport}"
+        );
+        assert!(
+            matches!(&e, VtaIntegrationError::Vta(e) if e.is_rate_limited()),
+            "{transport}: {e:?}"
+        );
+        let refused = front.refused.load(SeqCst);
+        assert!(
+            (2..=30).contains(&refused),
+            "{transport}: {refused} requests"
+        );
+        mediator.shutdown();
+    }
 }
 
 /// The mediator goes away after accepting the session. Closing a DIDComm
