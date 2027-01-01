@@ -376,3 +376,47 @@ async fn a_role_change_during_a_reissue_stands() {
     assert_eq!(role(&after), role(&moved));
     assert_ne!(role(&after), role(&before));
 }
+
+/// Between `vtc keys refresh` and `vtc members reissue`, an administrator reads that the
+/// second is missing, until it was run or nobody needs it any more.
+#[tokio::test]
+async fn a_reissue_that_is_due_is_shown_until_it_is_run() {
+    async fn due(vtc: &TestVtc) -> Value {
+        let admin = crate::common::signed::admin(vtc).await;
+        let task = "https://trusttasks.org/spec/vtc/registry/diagnostics/0.1";
+        let (_, doc) = crate::common::signed::call(vtc, &admin, task, json!({})).await;
+        let ours = &doc["payload"]["ext"]["org.openvtc"];
+        assert!(ours.is_object(), "{doc}");
+        ours["memberReissueDue"].clone()
+    }
+    // As `vtc keys refresh` notes it, for the key of `seed`.
+    async fn note(vtc: &TestVtc, seed: u8) {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+        let did = affinidi_crypto::did_key::ed25519_pub_to_did_key(&key.to_bytes());
+        let key = did.strip_prefix("did:key:").unwrap();
+        let ks = &vtc.state.community_ks;
+        ks.insert("member-reissue-due", &vec![key]).await.unwrap();
+    }
+
+    let vtc = community().await;
+    let (old, new) = keys();
+    member(&vtc, &old, "did:key:zBefore", 30 * DAY, false).await;
+    assert_eq!(due(&vtc).await, Value::Null);
+    // A refresh that stopped before the key was in place.
+    note(&vtc, 0xCC).await;
+    assert_eq!(due(&vtc).await, Value::Null);
+
+    note(&vtc, 0xBB).await;
+    reissue::check_due(&vtc.state).await.unwrap();
+    assert_eq!(due(&vtc).await, true);
+    start(&vtc).await;
+    assert_eq!(due(&vtc).await, Value::Null);
+
+    // Every member has renewed since: the next start forgets it.
+    let vtc = community().await;
+    member(&vtc, &new, "did:key:zRenewed", 30 * DAY, false).await;
+    note(&vtc, 0xBB).await;
+    assert_eq!(due(&vtc).await, true);
+    reissue::check_due(&vtc.state).await.unwrap();
+    assert_eq!(due(&vtc).await, Value::Null);
+}

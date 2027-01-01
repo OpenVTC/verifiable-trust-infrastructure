@@ -4173,6 +4173,10 @@
               }
             ]
           },
+          "memberReissueDue": {
+            "type": "boolean",
+            "description": "`vtc keys refresh` took over a key that ended the members' credentials, and `vtc\nmembers reissue` was not run since. Absent otherwise."
+          },
           "registryDrift": {
             "oneOf": [
               {

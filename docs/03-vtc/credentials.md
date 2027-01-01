@@ -400,6 +400,10 @@ key, the new one has the old one's id, and credentials that the old key signed
 no longer verify. At level 2 the VTA signs them with a key that a refresh does
 not touch, so nothing is needed there.
 
+The VTA has ended those credentials already when it rotated the key. For a
+`did:webvh`, `vtc keys refresh` therefore says what is affected and changes nothing
+until it is run with `--acknowledge-credential-break`.
+
 ```sh
 # With the VTC stopped, after `vtc keys request` and `vtc keys refresh`:
 vtc members reissue          # shows how many members it would take
@@ -420,6 +424,10 @@ slot they have, at most 100 members a minute. Some are different:
 Every member has to acknowledge the new credential, as after a renewal.
 Endorsements, invitations, badges and the authority of groups and rooms are not
 part of this: issue again those that the old key signed.
+
+Until the command was run after a refresh that needs it, `vtc status` (with the VTC
+stopped), the log at each start, *Service health* on the console's dashboard and the
+diagnostics (`ext.org.openvtc.memberReissueDue`) say that it is missing.
 
 A run that is interrupted goes on when the VTC starts, and issues nothing twice.
 Who is missing, and why, is under *Service health* on the console's dashboard and

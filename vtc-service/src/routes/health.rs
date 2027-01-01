@@ -329,6 +329,11 @@ pub struct OpenVtcDiagnostics {
     /// after a key rotation, and who is missing. Absent if there was none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member_reissue: Option<crate::members::reissue::Progress>,
+    /// `vtc keys refresh` took over a key that ended the members' credentials, and `vtc
+    /// members reissue` was not run since. Absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[schema(required = false)]
+    pub member_reissue_due: bool,
 }
 
 /// Pending jobs scheduled for a later attempt after a failure.
@@ -545,6 +550,14 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
     // First: with a key others refuse, no transport carries anything.
     transport_findings.splice(0..0, stale_key_findings(state).await);
 
+    let member_reissue_due = match &state.credential_signer {
+        Some(signer) => {
+            let key = signer.ed25519_public_multibase();
+            crate::members::reissue::is_due(&state.community_ks, &key).await?
+        }
+        None => false,
+    };
+
     Ok(DiagnosticsResponse {
         registry_status,
         queue_depth,
@@ -575,6 +588,7 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
                 member_reissue: crate::members::reissue::current(&state.community_ks)
                     .await?
                     .map(|run| run.progress),
+                member_reissue_due,
             },
         },
     })

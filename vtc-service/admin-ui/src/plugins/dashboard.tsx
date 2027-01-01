@@ -52,7 +52,7 @@ import { useNameBook, type NameBook } from "@/lib/names";
 import { useCapabilities, useViewerDid } from "@/lib/viewer";
 import { SIGNING_STATUS_KEY } from "@/pages/SetupSigning";
 import { useVerifiedSummary } from "@/plugins/actions";
-import { reissueDetail, reissueValue } from "@/plugins/dashboard/reissue";
+import { REISSUE_DUE, reissueDetail, reissueValue } from "@/plugins/dashboard/reissue";
 import {
   fetchPendingWithVetting,
   fetchRevocations,
@@ -195,6 +195,7 @@ export function Dashboard() {
   const statusLists = diagnostics.data?.ext?.["org.openvtc"]?.statusLists ?? [];
   // The last run of `vtc members reissue`, after a key rotation.
   const reissue = diagnostics.data?.ext?.["org.openvtc"]?.memberReissue;
+  const reissueDue = diagnostics.data?.ext?.["org.openvtc"]?.memberReissueDue;
   const listsBehind = statusLists.filter((l) => !l.current).length;
   const linkValue: Record<string, string> = {
     unknown: "Not checked yet",
@@ -444,7 +445,15 @@ export function Dashboard() {
                 tone={listsBehind ? "warn" : "ok"}
               />
             )}
-            {reissue && (
+            {reissueDue && (
+              <HealthRow
+                label="Member credentials"
+                value="Not issued again"
+                detail={REISSUE_DUE}
+                tone="warn"
+              />
+            )}
+            {reissue && !reissueDue && (
               <HealthRow
                 label="New member credentials"
                 value={reissueValue(reissue)}

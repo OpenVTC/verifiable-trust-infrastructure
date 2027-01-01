@@ -4,6 +4,11 @@ import type { components } from "@/lib/wire";
 export type Reissue = components["schemas"]["MemberReissueProgress"];
 type Reason = components["schemas"]["MemberReissueReason"];
 
+/** While `vtc members reissue` was not run after a key rotation that needs it. */
+export const REISSUE_DUE =
+  "The VTC took over a rotated key, and others refuse the credentials its members hold. " +
+  "Stop the VTC, run `vtc members reissue --yes`, and start it again.";
+
 const WHY: Record<Reason, string> = {
   notIssued: "could not be issued; see the log",
   notReached: "not seen to arrive in 30 days",

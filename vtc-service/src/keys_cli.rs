@@ -14,6 +14,10 @@
 //! 3. `vtc keys refresh --bundle bundle.armor --digest <hex>` opens the bundle,
 //!    reads this VTC's document afresh, checks each key against it, and
 //!    replaces the stored bundle, keeping its derivation root.
+//! 4. Where the VTC signs credentials with its own key, those it signed before no
+//!    longer verify. For a `did:webvh`, step 3 says so and changes nothing until it is
+//!    given `--acknowledge-credential-break`. `vtc members reissue` is next; until it
+//!    was run, `vtc status`, the log and the console say that it is missing.
 //!
 //! Offline: run on a **stopped** daemon, which loads the bundle at boot.
 //!
@@ -35,6 +39,7 @@ use crate::error::AppError;
 use crate::keys::seed_store::{
     SecretStore, create_secret_store, secret_is_in_config, variable_supplies_keys,
 };
+use crate::members::reissue;
 use crate::setup::VtcKeyBundle;
 use crate::setup::refresh::{Refresh, Take, publishes, signs_credentials, successor_bundle};
 use crate::setup::retiring;
@@ -43,6 +48,18 @@ use crate::store::keyspaces;
 use crate::store::offline::open_offline;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
+
+/// What a key that is replaced at key assurance level 1 takes with it. The VTA has done
+/// that already: whether the VTC takes the new key over makes no difference to it.
+const CREDENTIAL_BREAK: &str = "\
+WARNING: the VTA has replaced the key this VTC signs credentials with. Every credential \
+signed before no longer verifies: the members' membership and role credentials, and the \
+endorsements, invitations, badges and group and room credentials this VTC issued. Taking \
+over the new key does not bring them back.";
+const NEXT_STEPS: &str = "\
+Next, before you start the VTC, run `vtc members reissue --yes`. Once the VTC runs, it \
+gives every member a new membership and role credential. It does not cover endorsements, \
+invitations, badges and group and room credentials: issue those again yourself.";
 
 /// The file holding a pending request's private seed and nonce.
 fn request_key_path(config: &AppConfig) -> PathBuf {
@@ -105,14 +122,23 @@ pub async fn run_request(config_path: Option<PathBuf>, out: Option<PathBuf>) -> 
     Ok(())
 }
 
+/// What the operator chose for a refresh.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RefreshOptions {
+    /// Take the key listed last where several are in use.
+    pub take_newest: bool,
+    /// Go on though credentials signed before no longer verify.
+    pub credential_break: bool,
+}
+
 /// `vtc keys refresh --bundle <file> --digest <hex>`.
 pub async fn run_refresh(
     config_path: Option<PathBuf>,
     bundle_path: PathBuf,
     digest: String,
-    take_newest: bool,
+    options: RefreshOptions,
 ) -> CliResult {
-    let mut config = AppConfig::load(config_path)?;
+    let config = AppConfig::load(config_path)?;
     check_keys_last(&config.secrets, SecretVar::KeyBundle.value().as_deref())?;
     let did = config
         .vtc_did
@@ -120,7 +146,36 @@ pub async fn run_refresh(
         .ok_or("this VTC has no DID yet; run `vtc setup` first")?;
     let key_path = request_key_path(&config);
     let secrets = open_secrets(&key_path, &bundle_path, &digest)?;
+    let document = own_document(&config, &did).await?;
+    take_over(config, &did, &secrets, &document, options).await
+}
 
+/// What no longer works once the VTA replaced a level 1 key, and what comes next.
+fn say_what_ends(current: &VtcKeyBundle, next: &VtcKeyBundle) {
+    println!("{CREDENTIAL_BREAK}");
+    if next.x25519_key_id == current.x25519_key_id
+        && next.x25519_public_multibase != current.x25519_public_multibase
+    {
+        println!(
+            "Messages sent to the old key and not read before the new one is taken over cannot \
+             be read any more."
+        );
+    }
+    println!();
+    println!("{NEXT_STEPS}");
+}
+
+/// Replace the stored bundle by one of the keys in `secrets`, each checked against
+/// `document`, this VTC's own.
+async fn take_over(
+    mut config: AppConfig,
+    did: &str,
+    secrets: &vta_sdk::did_secrets::DidSecretsBundle,
+    document: &serde_json::Value,
+    options: RefreshOptions,
+) -> CliResult {
+    let take_newest = options.take_newest;
+    let key_path = request_key_path(&config);
     let secret_store = create_secret_store(&config)
         .map_err(|e| format!("failed to construct the secret store: {e}"))?;
     let stored = secret_store
@@ -137,18 +192,17 @@ pub async fn run_refresh(
         .into());
     }
 
-    let document = own_document(&config, &did).await?;
     let take = if take_newest {
         Take::Newest
     } else {
         Take::Held
     };
-    let next = match successor_bundle(&current, &secrets, &document, take)? {
+    let next = match successor_bundle(&current, secrets, document, take)? {
         Refresh::Current => {
             let _ = std::fs::remove_file(&key_path);
             println!(
                 "{did}: the stored keys are the ones its document publishes; nothing to do.",
-                did = shown(&did)
+                did = shown(did)
             );
             println!(
                 "If the VTA has just begun a rotation, it hands over the new keys once it has \
@@ -163,20 +217,38 @@ pub async fn run_refresh(
         Refresh::Successor(next) => next,
     };
 
+    let breaks_credentials = signs_credentials(document)
+        && next.ed25519_public_multibase != current.ed25519_public_multibase;
+    if breaks_credentials && did.starts_with("did:webvh:") && !options.credential_break {
+        say_what_ends(&current, &next);
+        return Err(
+            "nothing was changed, and the request still works. To take over the new key, run \
+             this again with --acknowledge-credential-break"
+                .into(),
+        );
+    }
+
     // Also refuses while the daemon runs: it would go on with the old keys, and
     // may write its configuration, which can hold them, over the new ones.
     let store =
         AtRestStore::offline(open_offline(&config.store)?, &config, secret_store.as_ref()).await?;
     let keeps_old = next.x25519_key_id != current.x25519_key_id
         && publishes(
-            &document,
-            &did,
+            document,
+            did,
             &current.x25519_key_id,
             &current.x25519_public_multibase,
         );
     if keeps_old {
         // Before the bundle is replaced, so the key is never in neither place.
         retiring::keep(&store.keyspace(keyspaces::COMMUNITY)?, &current).await?;
+    }
+    if breaks_credentials {
+        // Also before, so that a stop after the replacement leaves a trace of the next step.
+        let community = store.keyspace(keyspaces::COMMUNITY)?;
+        reissue::note_due(&community, &next.ed25519_public_multibase).await?;
+    }
+    if keeps_old || breaks_credentials {
         store.persist().await?;
     }
     drop(store);
@@ -185,7 +257,7 @@ pub async fn run_refresh(
     // The request is spent: its key opened exactly this bundle.
     let _ = std::fs::remove_file(&key_path);
 
-    println!("Took over the keys of {did}:", did = shown(&did));
+    println!("Took over the keys of {did}:", did = shown(did));
     println!(
         "  signing        {} (was {})",
         shown(&next.ed25519_key_id),
@@ -199,25 +271,12 @@ pub async fn run_refresh(
         );
     }
     println!("The at-rest storage, install-token and audit keys are unchanged.");
-    if signs_credentials(&document)
-        && next.ed25519_public_multibase != current.ed25519_public_multibase
-    {
+    if breaks_credentials {
         println!();
-        println!(
-            "WARNING: credentials signed before this rotation no longer verify. This VTC signed \
-             them with the key that is gone: every member's membership and role credential, and \
-             the endorsements and invitations it issued."
-        );
-        if next.x25519_key_id == current.x25519_key_id {
-            println!("Messages sent to the old key and not read yet cannot be read any more.");
-        }
-        println!(
-            "After this, and before you start the VTC, run `vtc members reissue`: it gives every \
-             member new membership and role credentials. The rest you issue again yourself."
-        );
-        println!();
+        say_what_ends(&current, &next);
+    } else {
+        println!("Start the VTC to load them.");
     }
-    println!("Start the VTC to load them.");
     if take_newest {
         println!(
             "As soon as it runs, retire the old keys at the VTA: `pnm did-mgmt role-keys retire`. \
@@ -707,5 +766,158 @@ mod tests {
             let held = read_back(&path).await.unwrap().unwrap();
             assert!(held == if taken { new.clone() } else { old.clone() });
         }
+    }
+
+    // ── A key whose id stays (did:webvh at level 1) ─────────────────────
+
+    const WEBVH: &str = "did:webvh:QmX:vtc.example";
+
+    /// A stopped VTC on `did` that holds the keys of `old`; the document that publishes
+    /// those of `new`, and these as the VTA hands them over.
+    async fn rotated(
+        dir: &Path,
+        did: &str,
+    ) -> (AppConfig, VtcKeyBundle, DidSecretsBundle, serde_json::Value) {
+        let bundle =
+            |seed: u8| crate::setup::bundle::bundle_from_raw(did, &[seed; 32], &[seed + 1; 32]);
+        let (old, new) = (bundle(1), bundle(5));
+        let (mut config, _) = holding_old_keys(dir, "plaintext").await;
+        config.vtc_did = Some(did.to_string());
+        create_secret_store(&config)
+            .unwrap()
+            .set(&old.to_secret_store_bytes().unwrap())
+            .await
+            .unwrap();
+        let method = |id: &str, key: &str| {
+            serde_json::json!({
+                "id": id, "type": "Multikey", "controller": did, "publicKeyMultibase": key,
+            })
+        };
+        let document = serde_json::json!({
+            "id": did,
+            "verificationMethod": [
+                method(&new.ed25519_key_id, &new.ed25519_public_multibase),
+                method(&new.x25519_key_id, &new.x25519_public_multibase),
+            ],
+            "authentication": [new.ed25519_key_id],
+            "assertionMethod": [new.ed25519_key_id],
+            "keyAgreement": [new.x25519_key_id],
+        });
+        let entry = |id: &str, key_type, private: &str| vta_sdk::did_secrets::SecretEntry {
+            key_id: id.to_string(),
+            key_type,
+            private_key_multibase: private.to_string(),
+        };
+        use vta_sdk::keys::KeyType;
+        let secrets = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                entry(
+                    &new.ed25519_key_id,
+                    KeyType::Ed25519,
+                    &new.ed25519_private_multibase,
+                ),
+                entry(
+                    &new.x25519_key_id,
+                    KeyType::X25519,
+                    &new.x25519_private_multibase,
+                ),
+            ],
+        };
+        (config, new, secrets, document)
+    }
+
+    async fn held(config: &AppConfig) -> VtcKeyBundle {
+        let stored = create_secret_store(config).unwrap().get().await.unwrap();
+        VtcKeyBundle::from_secret_store_bytes(&stored.unwrap()).unwrap()
+    }
+
+    async fn reissue_is_due(config: &AppConfig) -> bool {
+        let store = open_offline(&config.store).unwrap();
+        let store = AtRestStore::offline_from_config(store, config)
+            .await
+            .unwrap();
+        let community = store.keyspace(keyspaces::COMMUNITY).unwrap();
+        let key = held(config).await.ed25519_public_multibase;
+        reissue::is_due(&community, &key).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_key_that_ends_credentials_is_taken_over_only_when_that_is_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, new, secrets, document) = rotated(dir.path(), WEBVH).await;
+        let request = request_key_path(&config);
+        std::fs::create_dir_all(request.parent().unwrap()).unwrap();
+        std::fs::write(&request, [0; 48]).unwrap();
+        let old = held(&config).await;
+
+        let options = RefreshOptions::default();
+        let err = take_over(config.clone(), WEBVH, &secrets, &document, options)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("--acknowledge-credential-break"),
+            "{err}"
+        );
+        let public = |b: &VtcKeyBundle| b.ed25519_public_multibase.clone();
+        assert_eq!(public(&held(&config).await), public(&old));
+        assert!(request.exists(), "the request still works");
+        assert!(!reissue_is_due(&config).await);
+
+        let options = RefreshOptions {
+            credential_break: true,
+            ..options
+        };
+        take_over(config.clone(), WEBVH, &secrets, &document, options)
+            .await
+            .unwrap();
+        assert_eq!(public(&held(&config).await), public(&new));
+        assert!(!request.exists());
+        // Until `vtc members reissue` is run, it is missing.
+        assert!(reissue_is_due(&config).await);
+    }
+
+    /// A refresh that stops before the new key is in place leaves nothing to do.
+    #[tokio::test]
+    async fn a_reissue_is_due_only_once_the_new_key_is_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, new, ..) = rotated(dir.path(), WEBVH).await;
+        {
+            let store = open_offline(&config.store).unwrap();
+            let store = AtRestStore::offline_from_config(store, &config)
+                .await
+                .unwrap();
+            let community = store.keyspace(keyspaces::COMMUNITY).unwrap();
+            reissue::note_due(&community, &new.ed25519_public_multibase)
+                .await
+                .unwrap();
+            store.persist().await.unwrap();
+        }
+        assert!(!reissue_is_due(&config).await);
+
+        // Nor does it hide what an earlier refresh left to do.
+        let store = open_offline(&config.store).unwrap();
+        let store = AtRestStore::offline_from_config(store, &config)
+            .await
+            .unwrap();
+        let community = store.keyspace(keyspaces::COMMUNITY).unwrap();
+        for key in ["taken over before", "not in place yet"] {
+            reissue::note_due(&community, key).await.unwrap();
+        }
+        assert!(
+            reissue::is_due(&community, "taken over before")
+                .await
+                .unwrap()
+        );
+    }
+
+    /// At level 2 the VTA signs the credentials, and they stay valid.
+    #[test]
+    fn only_level_1_ends_credentials() {
+        assert!(signs_credentials(&serde_json::json!({ "id": WEBVH })));
+        let by_role = serde_json::json!({
+            "id": WEBVH, "keyRoles": { "operational": [format!("{WEBVH}#key-0")] },
+        });
+        assert!(!signs_credentials(&by_role));
     }
 }

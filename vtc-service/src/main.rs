@@ -267,7 +267,7 @@ enum KeysCommands {
     /// of the keys the VTA rotated out. Run it with the VTC stopped.
     ///
     /// At key assurance level 1, credentials that this VTC signed before the
-    /// rotation no longer verify.
+    /// rotation no longer verify: run `vtc members reissue` afterwards.
     Refresh {
         /// The armored bundle file.
         #[arg(long)]
@@ -283,6 +283,11 @@ enum KeysCommands {
         /// have leaked: that publishes the claim.
         #[arg(long)]
         take_newest: bool,
+        /// At key assurance level 1: take over the new key although every
+        /// credential this VTC signed before no longer verifies. Without this
+        /// the command says what is affected and changes nothing.
+        #[arg(long)]
+        acknowledge_credential_break: bool,
     },
 }
 
@@ -809,7 +814,14 @@ async fn main() {
                     bundle,
                     digest,
                     take_newest,
-                } => keys_cli::run_refresh(cli.config, bundle, digest, take_newest).await,
+                    acknowledge_credential_break,
+                } => {
+                    let options = keys_cli::RefreshOptions {
+                        take_newest,
+                        credential_break: acknowledge_credential_break,
+                    };
+                    keys_cli::run_refresh(cli.config, bundle, digest, options).await
+                }
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");

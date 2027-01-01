@@ -556,7 +556,8 @@ the new convention; subsequent updates use the fast path.
   the new keys have the ids of the old ones, so credentials that the VTC signed
   before no longer verify: see
   [After a key rotation at level 1](../03-vtc/credentials.md#after-a-key-rotation-at-level-1).
-  Rotate the DID of a level 1 VTC only when you have to.
+  `vtc keys refresh` asks for `--acknowledge-credential-break` there. Rotate the DID of
+  a level 1 VTC only when you have to.
 - **Concurrent updates** are detected via optimistic concurrency on
   `WebvhDidRecord.log_entry_count`. Within one VTA process, updates to the
   same DID are serialized from log-head read through persistence and publish,

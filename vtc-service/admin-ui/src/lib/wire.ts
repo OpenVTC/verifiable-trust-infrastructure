@@ -2299,6 +2299,11 @@ export interface components {
              */
             failedJobs: components["schemas"]["FailedSyncJob"][];
             memberReissue?: components["schemas"]["MemberReissueProgress"] | null;
+            /**
+             * @description `vtc keys refresh` took over a key that ended the members' credentials, and `vtc
+             *     members reissue` was not run since. Absent otherwise.
+             */
+            memberReissueDue?: boolean;
             registryDrift?: components["schemas"]["DriftSnapshot"] | null;
             /**
              * @description Publication of the signed status lists (decision D7): each list is

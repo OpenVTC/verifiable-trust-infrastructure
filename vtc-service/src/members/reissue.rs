@@ -12,6 +12,7 @@
 //! |---|---|
 //! | `member-reissue` | the [`Run`], with the count and the names of who is missing |
 //! | `member-reissue:<run>:<did>` | the member's [`Row`] |
+//! | `member-reissue-due` | the keys that refreshes took over, until a run is recorded ([`note_due`]) |
 //!
 //! [`begin`] writes a row for everyone who was a member then. Whoever joins or
 //! renews later gets credentials under the present key anyway.
@@ -51,6 +52,13 @@ use crate::server::AppState;
 use crate::status_list;
 
 const RUN_KEY: &str = "member-reissue";
+const DUE_KEY: &str = "member-reissue-due";
+
+/// What an administrator reads while a run is due.
+pub(crate) const DUE: &str = "this VTC took over a rotated key, and its members still hold \
+     membership and role credentials that the old key signed: others refuse them. Stop the VTC \
+     and run `vtc members reissue --yes`, then start it again. Endorsements, invitations and \
+     badges are not part of that: issue them again yourself";
 
 /// How long the credentials wait for a member who is offline.
 const DELIVER_BY: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -214,6 +222,50 @@ pub async fn current(ks: &KeyspaceHandle) -> Result<Option<Run>, AppError> {
     ks.get(RUN_KEY).await
 }
 
+/// Note that members need new credentials once `signing_key` (multibase) is the key this
+/// VTC signs with. Written before that key is stored, so that a stop in between loses
+/// nothing: until the key is in place the note says nothing ([`is_due`]). Keys noted
+/// before stay, since one of them is still held if this refresh stops.
+pub(crate) async fn note_due(ks: &KeyspaceHandle, signing_key: &str) -> Result<(), AppError> {
+    let mut noted: Vec<String> = ks.get(DUE_KEY).await?.unwrap_or_default();
+    if !noted.iter().any(|key| key == signing_key) {
+        noted.push(signing_key.to_string());
+    }
+    ks.insert(DUE_KEY, &noted).await
+}
+
+/// Whether a refresh took over `signing_key`, the one this VTC signs with, and no run was
+/// recorded since.
+pub(crate) async fn is_due(ks: &KeyspaceHandle, signing_key: &str) -> Result<bool, AppError> {
+    let noted: Option<Vec<String>> = ks.get(DUE_KEY).await?;
+    Ok(noted.is_some_and(|keys| keys.iter().any(|key| key == signing_key)))
+}
+
+pub(crate) async fn not_due(ks: &KeyspaceHandle) -> Result<(), AppError> {
+    ks.remove(DUE_KEY).await
+}
+
+/// Say in the log that a run is due, or forget it when every member has renewed since.
+///
+/// # Errors
+/// A store failure.
+pub async fn check_due(state: &AppState) -> Result<(), AppError> {
+    let Some(signer) = &state.credential_signer else {
+        return Ok(());
+    };
+    if !is_due(&state.community_ks, &signer.ed25519_public_multibase()).await? {
+        return Ok(());
+    }
+    let members = plan(&state.members_ks, &state.community_ks, signer)
+        .await?
+        .to_issue();
+    if members == 0 {
+        return not_due(&state.community_ks).await;
+    }
+    warn!(members, "{DUE}");
+    Ok(())
+}
+
 /// Every member of `run` and where they stand.
 ///
 /// # Errors
@@ -318,6 +370,7 @@ pub async fn begin(
         progress: progress(&plan.rows, now, now),
     };
     community.insert(RUN_KEY, &run).await?;
+    not_due(community).await?;
     if let Some(before) = before {
         for (did, _) in rows(community, before.id).await? {
             community.remove(row_key(before.id, &did)).await?;
@@ -353,6 +406,9 @@ fn progress(rows: &[(String, Row)], started_at: SystemTime, now: SystemTime) -> 
 /// none is open.
 pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) {
     tokio::spawn(async move {
+        if let Err(e) = check_due(&state).await {
+            warn!(error = %e, "could not tell whether members need new credentials");
+        }
         let mut wait = FIRST_PASS;
         loop {
             tokio::select! {

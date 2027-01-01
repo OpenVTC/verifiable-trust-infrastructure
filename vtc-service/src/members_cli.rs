@@ -63,6 +63,8 @@ pub async fn run_reissue(config_path: Option<PathBuf>, yes: bool) -> CliResult {
             "Every member holds a credential signed with the key that this VTC has now. Nothing \
              was started."
         );
+        reissue::not_due(&community).await?;
+        store.persist().await?;
         return Ok(());
     }
     if !yes {

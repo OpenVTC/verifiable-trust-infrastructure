@@ -454,6 +454,15 @@ impl LocalSigner {
             .collect()
     }
 
+    /// The public half of the Ed25519 key this VTC signs with, as its key bundle writes it.
+    pub(crate) fn ed25519_public_multibase(&self) -> String {
+        let key = self.primary().get_public_bytes();
+        <[u8; 32]>::try_from(key).map_or_else(
+            |_| String::new(),
+            |key| crate::setup::bundle::encode_public_multibase(&key, [0xed, 0x01]),
+        )
+    }
+
     /// The public key this VTC authenticates with (see
     /// [`Self::authentication_ed25519_key`]).
     pub fn authentication_public_bytes(&self) -> &[u8] {

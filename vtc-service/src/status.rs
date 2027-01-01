@@ -340,6 +340,8 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         }
     }
 
+    print_reissue_due(&config, &store).await;
+
     // 8. Gather stats from store
     let acl_ks = store.keyspace(keyspaces::ACL)?;
     let sessions_ks = store.keyspace(keyspaces::SESSIONS)?;
@@ -610,6 +612,34 @@ fn print_findings(findings: &[crate::transport_capability::Finding]) {
 /// What is wrong between the keys this VTC holds and its document, which was
 /// just resolved. Says nothing when the key store cannot be read, or when all
 /// is well.
+/// The step that is missing after a refresh of the keys at key assurance level 1.
+async fn print_reissue_due(config: &AppConfig, store: &crate::store::at_rest::AtRestStore) {
+    use crate::members::reissue;
+    let Ok(secrets) = create_secret_store(config) else {
+        return;
+    };
+    let Ok(Some(stored)) = secrets.get().await else {
+        return;
+    };
+    let (Ok(bundle), Ok(community)) = (
+        crate::setup::VtcKeyBundle::from_secret_store_bytes(&stored),
+        store.keyspace(keyspaces::COMMUNITY),
+    ) else {
+        return;
+    };
+    match reissue::is_due(&community, &bundle.ed25519_public_multibase).await {
+        Ok(false) => {}
+        Ok(true) => {
+            eprintln!();
+            eprintln!("  {RED}✗{RESET} {}", reissue::DUE);
+        }
+        Err(e) => eprintln!(
+            "  {YELLOW}!{RESET} could not tell whether members need new credentials: {}",
+            shown(&e.to_string())
+        ),
+    }
+}
+
 async fn print_stale_keys(config: &AppConfig, document: &serde_json::Value) {
     let Ok(store) = create_secret_store(config) else {
         return;
