@@ -11,7 +11,9 @@
 //! - `moved-at:<did>`: when the entry under `<did>` last moved, newest first.
 //!   Written by the move, taken along by the next one, and removed with the
 //!   entry. No row, or one with older times only, limits nothing.
-//! - `moved-to:<old did>`: where the entry that was under `<old did>` went.
+//! - `moved-to:<old did>`: where the entry that was under `<old did>` went, and
+//!   whether its holder rotated it there ([`rotated_to`]) or another entry
+//!   replaced it ([`record_replacement`]).
 
 use serde::{Deserialize, Serialize};
 use vta_sdk::protocols::auth::epoch_to_rfc3339;
@@ -50,6 +52,11 @@ fn moved_to_key(did: &str) -> String {
 struct MovedTo {
     to: String,
     at: u64,
+    /// Whether the entry's own holder moved it to a new key (VTI-CLT-025),
+    /// rather than another entry replacing it. A row from before this was
+    /// recorded does not say, and reads as not.
+    #[serde(default)]
+    rotation: bool,
 }
 
 /// The moves of an entry, newest first, and the row they were read from.
@@ -103,13 +110,15 @@ pub(super) async fn require_may_move(
     require_interval(did, &moves_of(acl, did).await?, now)
 }
 
-/// Add the rows of a move from `old_did` to `new_did` at `now` to `batch`.
+/// Add the rows of a move from `old_did` to `new_did` at `now` to `batch`:
+/// a `rotation`, or a replacement.
 fn record(
     batch: &mut Batch,
     old_did: &str,
     new_did: &str,
     moves: &Moves,
     now: u64,
+    rotation: bool,
 ) -> Result<(), AppError> {
     match &moves.row {
         Some(raw) => batch.require_unchanged(moved_at_key(old_did), raw.clone()),
@@ -126,6 +135,7 @@ fn record(
         &MovedTo {
             to: new_did.to_string(),
             at: now,
+            rotation,
         },
     )?;
     Ok(())
@@ -135,7 +145,7 @@ fn record(
 /// where the two are written one after the other: a move like any other. One
 /// entry is replaced by one other: a second replacement is refused. Asked
 /// before anything of the old entry is carried over, and before it is removed.
-pub(super) async fn record_replacement(
+pub(crate) async fn record_replacement(
     acl: &KeyspaceHandle,
     old_did: &str,
     new_did: &str,
@@ -163,7 +173,7 @@ pub(super) async fn record_replacement(
         Some(raw) => batch.require_unchanged(moved_to_key(old_did), raw),
         None => batch.require_absent(moved_to_key(old_did)),
     };
-    record(&mut batch, old_did, new_did, &moves, now)?;
+    record(&mut batch, old_did, new_did, &moves, now, false)?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Err(refused());
     }
@@ -204,7 +214,7 @@ pub(super) async fn move_entry(
             Some(raw) => batch.require_unchanged(moved_to_key(old_did), raw.clone()),
             None => batch.require_absent(moved_to_key(old_did)),
         };
-        record(batch, old_did, &successor.did, &moves, now)
+        record(batch, old_did, &successor.did, &moves, now, true)
     })
     .await
 }
@@ -222,15 +232,40 @@ pub(super) async fn moved_away(
     }
 }
 
+/// The DID that `did`'s entry has now, where its holder moved it there by
+/// rotation alone (VTI-CLT-025): a change of name, so what named the entry by
+/// `did` may follow it. `None` wherever [`moved_away`] is, and where any step
+/// of the way was a replacement: another entry, granted in the first one's
+/// place, is not the first one renamed.
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+pub(crate) async fn rotated_to(
+    acl: &KeyspaceHandle,
+    did: &str,
+) -> Result<Option<String>, AppError> {
+    if get_acl_entry(acl, did).await?.is_some() {
+        return Ok(None);
+    }
+    Ok(follow(acl, did, true).await?.map(|entry| entry.did))
+}
+
 /// The entry that the `moved-to` rows starting at `did` lead to, whether or not
 /// `did` has one.
 async fn at_the_end_of(acl: &KeyspaceHandle, did: &str) -> Result<Option<AclEntry>, AppError> {
+    follow(acl, did, false).await
+}
+
+/// [`at_the_end_of`], or with `rotations_only`, only along rotations.
+async fn follow(
+    acl: &KeyspaceHandle,
+    did: &str,
+    rotations_only: bool,
+) -> Result<Option<AclEntry>, AppError> {
     let mut at = did.to_string();
     for _ in 0..MAX_LINKS {
         let Some(link) = acl.get::<MovedTo>(moved_to_key(&at)).await? else {
             break;
         };
-        if link.to == did {
+        if link.to == did || (rotations_only && !link.rotation) {
             break;
         }
         if let Some(entry) = get_acl_entry(acl, &link.to).await? {
@@ -752,7 +787,11 @@ mod tests {
 
         // However long ago it left, and until it is removed.
         for (left, to) in [(1, 2), (2, 3)] {
-            let link = MovedTo { to: did(to), at: 1 };
+            let link = MovedTo {
+                to: did(to),
+                at: 1,
+                rotation: true,
+            };
             f.acl.insert(moved_to_key(&did(left)), &link).await.unwrap();
         }
         assert!(f.grant(&operator, 2).await.is_err());
@@ -810,6 +849,54 @@ mod tests {
         assert_eq!(f.times(3).await, None);
         delete_acl_entry(&f.acl, &did(1)).await.unwrap();
         assert_eq!(f.revoke_entry(1).await, now_is(1, 2));
+    }
+
+    /// VTI-CLT-025: a rotation, or several, leads to the DID the entry has
+    /// now, for as long as it is that entry.
+    #[tokio::test]
+    async fn vti_clt_025_a_rotated_entry_is_followed_to_its_did() {
+        let f = Fixture::new().await;
+        assert_eq!(rotated_to(&f.acl, &did(1)).await.unwrap(), None);
+        f.swap(1, 2).await.unwrap();
+        assert_eq!(rotated_to(&f.acl, &did(1)).await.unwrap(), Some(did(2)));
+        f.swap(2, 3).await.unwrap();
+        assert_eq!(rotated_to(&f.acl, &did(1)).await.unwrap(), Some(did(3)));
+        assert_eq!(rotated_to(&f.acl, &did(3)).await.unwrap(), None);
+
+        // The DID removed and granted afresh is another entry.
+        delete_acl_entry(&f.acl, &did(3)).await.unwrap();
+        assert_eq!(rotated_to(&f.acl, &did(1)).await.unwrap(), None);
+        let again = AclEntry::new(did(3), Role::Admin, OPERATOR).with_created_at(now_epoch() + 60);
+        store_acl_entry(&f.acl, &again).await.unwrap();
+        assert_eq!(rotated_to(&f.acl, &did(1)).await.unwrap(), None);
+    }
+
+    /// VTI-ACL-052 item 1: a replacement is a departure, not a rotation, and
+    /// neither is a row that does not say, from before rotations were marked.
+    #[tokio::test]
+    async fn vti_acl_052_a_replaced_entry_is_not_followed() {
+        let f = Fixture::new().await;
+        record_replacement(&f.acl, &did(1), &did(2), now_epoch())
+            .await
+            .unwrap();
+        let mut entry = f.entry(1).await.unwrap();
+        entry.did = did(2);
+        store_acl_entry(&f.acl, &entry).await.unwrap();
+        delete_acl_entry(&f.acl, &did(1)).await.unwrap();
+        assert!(moved_away(&f.acl, &did(1)).await.unwrap().is_some());
+        assert_eq!(rotated_to(&f.acl, &did(1)).await.unwrap(), None);
+        // Nor past it, by a rotation of the replacement.
+        f.swap(2, 3).await.unwrap();
+        assert_eq!(rotated_to(&f.acl, &did(1)).await.unwrap(), None);
+        assert_eq!(rotated_to(&f.acl, &did(2)).await.unwrap(), Some(did(3)));
+
+        let unmarked = json!({ "to": did(3), "at": now_epoch() });
+        f.acl
+            .insert(moved_to_key(&did(2)), &unmarked)
+            .await
+            .unwrap();
+        assert!(moved_away(&f.acl, &did(2)).await.unwrap().is_some());
+        assert_eq!(rotated_to(&f.acl, &did(2)).await.unwrap(), None);
     }
 
     #[tokio::test]

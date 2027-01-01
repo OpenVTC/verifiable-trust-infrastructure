@@ -481,6 +481,43 @@ remover, so it cannot return if the DID is made an admin again; `get` leaves
 it in place. A record from before #1505 (one stored DID) is read as a one-key
 list (`ManagementClientRecordWire`).
 
+**A listed key that rotates** is followed, not dropped. `acl/swap-key` moves an
+entry to a new key at its holder's own request: a change of name, not of
+authority (VTI-CLT-025, VTI-ACL-074), so the new DID takes the old one's place
+on the stored list, as the primary where it was the primary. Keyring does this
+the first time it connects: the owner code it shows is a temporary `did:key`,
+which it swaps for a key it keeps, and a list naming the owner code used to
+name nobody from then on. Nothing is conferred that the old key could not do at
+once by itself (`add` the new key, `remove` its own), and nothing it was under
+is shed:
+
+- Only a rotation counts, read from the ACL's own record of the move
+  (`acl_move::rotated_to`, whose row is written in the move's batch): a new
+  entry that replaces the old (`record_replacement`, a departure under
+  VTI-ACL-052 item 1), a DID removed and granted again, and a move recorded
+  before rotations were marked are not followed.
+- The new DID must be a candidate, never marked compromised and with no mark
+  pending. Otherwise the old key is dropped, as above.
+- The old key's period closes with `removedBy` itself and the new one opens at
+  that instant with `addedBy` the old (VTI-HCP-024); the person's anchor, and so
+  their `subject.id`, stays.
+- A removal pending against the old key is pending against the new one, with
+  the same `effectiveAt`, and told to every key again as `requested`. One that
+  marks it compromised applies to both keys; with no room to carry it
+  (`maxPendingRemovals`) the rotation is not followed. Removals the old key
+  asked for are the new one's.
+- Under `config` nothing changes (VTI-HCP-023): a configured DID that rotates
+  is a warning in the log, and the stored list follows once the configuration
+  is gone.
+
+The ACL and the list are separate keyspaces, with no transaction over both. The
+swap handler has the list follow at once (`operations::hcp::after_rotation`),
+and every path that writes the list does it first
+(`operations::hcp::ListWrite::candidates`: a grant request, governance, `set`,
+the minute's sweep and its pass at boot), so a process that ends between the two
+loses nothing and no writer drops a key for having moved. That also covers the
+rotation the VTA makes for a claim (`rotate_claim_onto`), at the next pass.
+
 **The key history** (`ManagementClientRecord::history`, never deleted, not
 even when the list empties) holds one period per time a key was on the list:
 `from`, `until` (open while listed), `addedBy`, `removedBy` (null when it left
@@ -550,7 +587,8 @@ Management Client's own reads still return it.
 
   A change is recorded by compare-and-set after a `management_client.set`
   audit row (`set`, `replaced`, `added`, `removed`, `primary`, `compromised`,
-  `removalRequested`, `removalCancelled`) that must land (VTI-AUD-003).
+  `removalRequested`, `removalCancelled`, and `rotated` for a key's rotation,
+  with the old key as its actor) that must land (VTI-AUD-003).
   **Due removals** are applied by `operations::hcp::sweep_holds` (every
   minute) through `management_client::apply_due`: one compare-and-set per
   pass, bounded retries, an audit row per removal (`removalApplied` with the
@@ -743,6 +781,8 @@ purposes = [
 # `pnm hcp management-client set|add|remove|primary`,
 # else the one unrestricted admin ACL entry; with none, a request is refused
 # and governance answers `permissionDenied`.
+# Name the key Keyring keeps, not the owner code it first shows: a configured
+# DID does not follow a key swap, a listed one does.
 management_client = "did:key:z6Mk..."
 # How long removing another Management Client key waits, during which any
 # listed key may cancel it (trust-tasks-tf #1506). 3600..604800; default 86400.
