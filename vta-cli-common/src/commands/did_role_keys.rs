@@ -116,7 +116,7 @@ pub async fn cmd_role_key_add(
         let sent = client.add_role_key(&request);
         match await_apply(&request.did, APPLY_ANSWER_WAIT, sent).await? {
             Ok(answer) => {
-                published(client, &request.did, &answer);
+                published(client, &request.did, &answer).await;
                 println!(
                     "  A service that holds this DID's keys needs the new one before you retire \
                      the old one. For a VTC: `vtc keys request`, then `vtc keys refresh \
@@ -176,7 +176,7 @@ pub async fn cmd_role_key_retire(
         let sent = client.retire_role_key(&request);
         match await_apply(&request.did, APPLY_ANSWER_WAIT, sent).await? {
             Ok(answer) => {
-                published(client, &request.did, &answer);
+                published(client, &request.did, &answer).await;
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
@@ -223,7 +223,7 @@ pub async fn cmd_role_key_revoke(
         let sent = client.revoke_role_key(&request);
         match await_apply(&request.did, APPLY_ANSWER_WAIT, sent).await? {
             Ok(answer) => {
-                published(client, &request.did, &answer);
+                published(client, &request.did, &answer).await;
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
@@ -258,8 +258,8 @@ fn preview_id(answer: &Value) -> Option<String> {
     answer["preview"]["previewId"].as_str().map(str::to_string)
 }
 
-fn published(client: &VtaClient, did: &str, answer: &Value) {
-    let applied = Applied::new(client, did, answer);
+async fn published(client: &VtaClient, did: &str, answer: &Value) {
+    let applied = Applied::new(client, did, answer).await;
     println!("{}", applied.line());
     applied.print_hint();
 }

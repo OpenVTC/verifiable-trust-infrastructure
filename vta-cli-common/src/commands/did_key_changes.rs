@@ -76,7 +76,7 @@ pub async fn cmd_key_rotate(
                         request.did
                     );
                 } else {
-                    let applied = Applied::new(client, &request.did, &answer);
+                    let applied = Applied::new(client, &request.did, &answer).await;
                     println!("{}", applied.line());
                     applied.print_hint();
                 }

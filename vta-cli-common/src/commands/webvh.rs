@@ -16,7 +16,7 @@ use crate::render::{
 };
 use crate::render::{eprint_own, own_text};
 
-use super::did_applied::Applied;
+use super::did_applied::{Applied, print_log_hint};
 
 pub async fn cmd_webvh_server_add(
     client: &VtaClient,
@@ -424,11 +424,7 @@ pub async fn cmd_webvh_did_edit(
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
     // The VTA serves its own DID's log; any other self-hosted DID it manages —
     // a community's, say — is served somewhere this VTA cannot write to.
-    if client.vta_did() == Some(result.did.as_str()) {
-        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
-    } else {
-        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
-    }
+    print_log_hint(client, result.serverless, &result.did).await;
     Ok(())
 }
 
@@ -527,11 +523,7 @@ pub async fn cmd_webvh_did_scid_alias(
         result.update_keys_count
     );
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
-    if client.vta_did() == Some(result.did.as_str()) {
-        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
-    } else {
-        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
-    }
+    print_log_hint(client, result.serverless, &result.did).await;
     Ok(())
 }
 
@@ -612,11 +604,7 @@ pub async fn cmd_webvh_did_xwing_key_remove(
         result.update_keys_count
     );
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
-    if client.vta_did() == Some(result.did.as_str()) {
-        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
-    } else {
-        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
-    }
+    print_log_hint(client, result.serverless, &result.did).await;
     Ok(())
 }
 
@@ -948,7 +936,7 @@ pub async fn cmd_did_posture(
             Ok(applied) => {
                 let now = applied.posture.to_string();
                 let answer = serde_json::to_value(&applied)?;
-                let applied = Applied::new(client, did, &answer);
+                let applied = Applied::new(client, did, &answer).await;
                 if now == posture {
                     println!("{}", applied.declares(&now));
                 } else {
@@ -1047,7 +1035,7 @@ pub async fn cmd_did_upgrade(
                 let level = applied["assuranceLevel"]
                     .as_u64()
                     .map_or_else(|| to_level.to_string(), |l| l.to_string());
-                let applied = Applied::new(client, did, &applied);
+                let applied = Applied::new(client, did, &applied).await;
                 println!(
                     "{}",
                     applied.declares(&format!("at key assurance level {level}"))
@@ -1296,17 +1284,15 @@ pub async fn cmd_webvh_did_ml_kem_key(
         result.update_keys_count
     );
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
-    if client.vta_did() == Some(result.did.as_str()) {
-        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
-    } else {
-        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
-        if result.ml_kem_1024_key_agreement == Some(true) {
-            eprintln!(
-                "  A mediator operating this DID loads the key from the VTA at its next secrets \
-                 refresh (at most an hour) or restart; resolver caches may serve the previous \
-                 document for a while."
-            );
-        }
+    print_log_hint(client, result.serverless, &result.did).await;
+    if result.ml_kem_1024_key_agreement == Some(true)
+        && client.vta_did() != Some(result.did.as_str())
+    {
+        eprintln!(
+            "  A mediator operating this DID loads the key from the VTA at its next secrets \
+             refresh (at most an hour) or restart; resolver caches may serve the previous \
+             document for a while."
+        );
     }
     Ok(())
 }

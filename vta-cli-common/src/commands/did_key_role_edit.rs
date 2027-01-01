@@ -143,7 +143,7 @@ pub(super) async fn edit(
     loop {
         match await_apply(did, APPLY_ANSWER_WAIT, client.update_did(&request)).await? {
             Ok(applied) => {
-                let applied = Applied::new(client, did, &applied);
+                let applied = Applied::new(client, did, &applied).await;
                 println!("{}", applied.line());
                 applied.print_hint();
                 return Ok(());
