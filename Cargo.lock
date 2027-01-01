@@ -1450,15 +1450,15 @@ dependencies = [
 
 [[package]]
 name = "aws-nitro-enclaves-nsm-api"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "986ca4c3a91a67cadc5ae92b3dfe9de373c2b432bb2288eed90203343e9f47c4"
+checksum = "a59f793959c84cfbaf1c332bb97527a10e12adc9e4fe4e7732c2329abad1a9d3"
 dependencies = [
+ "ciborium",
  "libc",
  "log",
  "serde",
  "serde_bytes",
- "serde_cbor",
 ]
 
 [[package]]
@@ -12088,7 +12088,7 @@ dependencies = [
  "apple-native-keyring-store",
  "arbitrary",
  "async-trait",
- "aws-nitro-enclaves-nsm-api 0.5.2",
+ "aws-nitro-enclaves-nsm-api 0.6.0",
  "azure_identity",
  "azure_security_keyvault_secrets",
  "base64 0.23.1",

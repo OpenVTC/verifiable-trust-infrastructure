@@ -174,15 +174,12 @@ ignore = [
   """ },
 
   { id = "RUSTSEC-2021-0127", reason = """
-  serde_cbor 0.11.x is unmaintained. Used only by
-  aws-nitro-enclaves-nsm-api for parsing Nitro attestation
-  documents (COSE_Sign1 envelope). The attestation parser is
-  read-only against quotes signed by the AWS Nitro PKI; the
-  attack surface is "AWS infrastructure produces a malicious
-  CBOR quote", which is well outside our threat model.
+  serde_cbor 0.11.x is unmaintained. Tests only: `nitro_attest` 0.2.0, a
+  dev-dependency of vta-sdk for the attestation tests, takes it directly and
+  through aws-nitro-enclaves-nsm-api 0.4. The code that reads quotes from
+  outside is on nsm-api 0.6, which parses with ciborium.
 
-  Drop when aws-nitro-enclaves-nsm-api migrates to ciborium (or
-  a maintained CBOR library).
+  0.2.0 is nitro_attest's latest release. Drop when it leaves serde_cbor.
   """ },
 
 
