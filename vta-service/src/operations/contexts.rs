@@ -1700,11 +1700,8 @@ pub async fn delete_context_reporting(
     #[cfg(not(feature = "webvh"))]
     let audit = None::<vta_audit::SharedAuditSink>;
     let audit = audit.unwrap_or_else(|| vta_audit::shared_keyspace_sink(ks.audit.clone()));
-    let detail = format!(
-        "contexts={} dids={}",
-        to_delete.join(","),
-        contents.dids.join(",")
-    );
+    let names = vta_audit::details_naming(&[("contexts", &to_delete), ("dids", &contents.dids)]);
+    let counts = format!("contexts={} dids={}", to_delete.len(), contents.dids.len());
     let removal = vta_audit::Removal {
         sink: &audit,
         action: CONTEXT_DELETED_ACTION,
@@ -1712,9 +1709,9 @@ pub async fn delete_context_reporting(
         resource: id,
         channel,
         context_id: Some(id),
-        detail: Some(&detail),
+        detail: Some(&counts),
     };
-    removal.requested().await?;
+    removal.requested_naming(&names).await?;
     let whole = async {
         // ---- Host copies, before anything local --------------------------------
         //
@@ -1871,7 +1868,22 @@ pub async fn delete_context_reporting(
         })
     };
     let result = crate::auth::standing::to_its_end(judged, whole).await;
-    removal.ended(result.is_ok()).await;
+    // Deleted here, but still published at a host: the row that says how it ended
+    // says so.
+    let left = match &result {
+        Ok(deletion) => deletion.body.daemon_cleanup_errors.len(),
+        Err(_) => 0,
+    };
+    let ended = match left {
+        0 => counts.clone(),
+        left => format!("{counts} hostCopiesNotRemoved={left}"),
+    };
+    vta_audit::Removal {
+        detail: Some(&ended),
+        ..removal
+    }
+    .ended(result.is_ok())
+    .await;
     result
 }
 

@@ -25,15 +25,22 @@ pub(in crate::trust_tasks) async fn outcomes(
     state: &crate::server::AppState,
     action: &str,
 ) -> Vec<String> {
-    let rows = state.audit_ks.prefix_iter_raw("log:").await.unwrap();
-    let mut outcomes: Vec<_> = rows
-        .iter()
-        .filter_map(|(_, raw)| crate::operations::audit::read_row(raw))
-        .filter(|row| row.action == action)
-        .map(|row| row.outcome)
-        .collect();
+    let rows = rows(state, action).await;
+    let mut outcomes: Vec<_> = rows.into_iter().map(|row| row.outcome).collect();
     outcomes.sort();
     outcomes
+}
+
+/// The rows the trail has for `action`.
+async fn rows(
+    state: &crate::server::AppState,
+    action: &str,
+) -> Vec<vta_sdk::protocols::audit_management::list::AuditLogEntry> {
+    let rows = state.audit_ks.prefix_iter_raw("log:").await.unwrap();
+    rows.iter()
+        .filter_map(|(_, raw)| crate::operations::audit::read_row(raw))
+        .filter(|row| row.action == action)
+        .collect()
 }
 
 #[tokio::test]
@@ -89,4 +96,45 @@ async fn an_unrecorded_context_deletion_removes_nothing() {
     assert!(held().await.unwrap().is_none(), "{}", text(&out));
     let rows = outcomes(&state, crate::operations::contexts::CONTEXT_DELETED_ACTION).await;
     assert_eq!(rows, ["requested", "success"]);
+}
+
+/// One row holds 4,096 characters. A deletion that takes more says so in several,
+/// all written before anything goes, so every context and DID in it is named.
+#[tokio::test]
+async fn a_context_deletion_names_all_that_goes() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let auth = super_admin_claims();
+    let top = crate::contexts::create_context(&state.contexts_ks, "going", "Going")
+        .await
+        .unwrap();
+    let mut going = vec![top.id.clone()];
+    for n in 0..120 {
+        let mut below = top.clone();
+        below.id = format!("going/{n:0>50}");
+        below.parent = Some(top.id.clone());
+        crate::contexts::store_context(&state.contexts_ks, &below)
+            .await
+            .unwrap();
+        going.push(below.id);
+    }
+    let payload = json!({ "id": "going", "force": true });
+    let out =
+        super::contexts::handle_delete(&state, &auth, doc(uris::TASK_CONTEXTS_DELETE_1_2, payload))
+            .await;
+    assert!(out.status.is_success(), "{}", text(&out));
+
+    let rows = rows(&state, crate::operations::contexts::CONTEXT_DELETED_ACTION).await;
+    let requested: Vec<_> = rows.iter().filter(|r| r.outcome == "requested").collect();
+    assert!(requested.len() > 1, "{rows:?}");
+    let named = requested
+        .iter()
+        .filter_map(|r| r.detail.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for id in &going {
+        assert!(named.contains(id.as_str()), "{id} is not named");
+    }
+    let ended: Vec<_> = rows.iter().filter(|r| r.outcome == "success").collect();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].detail.as_deref(), Some("contexts=121 dids=0"));
 }

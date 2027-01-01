@@ -3033,7 +3033,7 @@ pub async fn delete_did_webvh_with(
     })?;
 
     // On record before anything goes. Within a context deletion the context's own
-    // row, written before the first step, names this DID, and refusing here would
+    // rows, written before the first step, name this DID, and refusing here would
     // leave that deletion half done.
     let removal = vta_audit::Removal {
         sink: deps.audit,
@@ -3052,7 +3052,17 @@ pub async fn delete_did_webvh_with(
         deps, cascade, auth, &record, did, vta_did, channel, options,
     ))
     .await;
-    removal.ended(result.is_ok()).await;
+    // Deleted here, but still published at its host: the row says so.
+    let left = match &result {
+        Ok(deleted) => deleted.daemon_cleanup_error.is_some(),
+        Err(_) => false,
+    };
+    vta_audit::Removal {
+        detail: left.then_some("hostCopiesNotRemoved=1"),
+        ..removal
+    }
+    .ended(result.is_ok())
+    .await;
     result
 }
 
