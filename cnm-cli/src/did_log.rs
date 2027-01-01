@@ -77,25 +77,23 @@ fn community_api(did: &str, document: &serde_json::Value) -> Option<String> {
     if scid.is_empty() || host.is_empty() {
         return None;
     }
-    let base = format!(
-        "https://{}/v1",
-        host.replace("%3A", ":").replace("%3a", ":")
-    );
-    Some(loopback_http(&base, document).unwrap_or(base))
+    let host = host.replace("%3A", ":").replace("%3a", ":");
+    Some(loopback_http(&host, document).unwrap_or_else(|| format!("https://{host}/v1")))
 }
 
-/// The API base `document` advertises, if it is `http` on the loopback host and port of
-/// `https_base`.
-fn loopback_http(https_base: &str, document: &serde_json::Value) -> Option<String> {
+/// The API base `document` advertises, if it is `http` on `host`, the loopback host and
+/// port that the DID names.
+fn loopback_http(host: &str, document: &serde_json::Value) -> Option<String> {
     let advertised = vtc_client::api_base_from_did_document(document)?;
     let (ours, theirs) = (
-        url::Url::parse(https_base).ok()?,
+        // Read as `http` too, so that the port the DID names is compared as it is.
+        url::Url::parse(&format!("http://{host}/")).ok()?,
         url::Url::parse(&advertised).ok()?,
     );
     let same = theirs.scheme() == "http"
         && is_loopback_host(&theirs.host()?)
         && theirs.host() == ours.host()
-        && theirs.port_or_known_default() == ours.port().or(Some(80))
+        && theirs.port() == ours.port()
         && theirs.username().is_empty()
         && theirs.password().is_none();
     same.then_some(advertised)
@@ -209,6 +207,9 @@ mod tests {
             (LOCAL, "https://localhost:8100/v1"),
             (LOCAL, "http://localhost:9999/v1"),
             (LOCAL, "http://vtc.example.com/v1"),
+            ("did:webvh:Qm:localhost%3A443", "http://localhost/v1"),
+            ("did:webvh:Qm:localhost%3A443", "http://localhost:80/v1"),
+            ("did:webvh:Qm:localhost", "http://localhost:443/v1"),
             (LOCAL, "http://user:pass@localhost:8100/v1"),
             ("did:webvh:Qm:vtc.example.com", "http://vtc.example.com/v1"),
             ("did:webvh:Qm:vtc.example.com", "http://localhost/v1"),
