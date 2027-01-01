@@ -826,6 +826,27 @@ async fn an_archived_room_is_repaired_once_it_is_unarchived() {
     }
 }
 
+/// Unarchiving one room repairs that one, not another; a room not held here is no failure.
+#[tokio::test]
+async fn one_room_is_repaired_when_it_is_unarchived() {
+    let (d, rooms, records) = open().await;
+    let files = files(&d, rooms.clone());
+    let (id, other) = ("did:web:example.com:shared", "did:web:example.com:other");
+    for id in [id, other] {
+        sharing_a_version(&rooms, &records, id).await;
+    }
+    set_frozen(&rooms, id, Some(5)).await.unwrap();
+    let archived = repair_shared_versions_in(&rooms, &records, &files, id).await;
+    assert_eq!(archived, SharedVersionRepair::default());
+    set_frozen(&rooms, id, None).await.unwrap();
+    let out = repair_shared_versions_in(&rooms, &records, &files, id).await;
+    assert_eq!(out.moved.len(), 2);
+    assert!(out.moved.iter().all(|m| m.room_id == id));
+    assert_eq!(listed(&records, id, Some(2)).await.len(), 2);
+    let unknown = repair_shared_versions_in(&rooms, &records, &files, "did:web:none").await;
+    assert_eq!(unknown, SharedVersionRepair::default());
+}
+
 /// One room that cannot be read does not keep the others from being repaired.
 #[tokio::test]
 async fn a_room_that_cannot_be_read_does_not_stop_the_repair() {

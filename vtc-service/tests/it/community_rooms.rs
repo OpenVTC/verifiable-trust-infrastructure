@@ -4277,6 +4277,47 @@ async fn a_room_archived_read_only_keeps_reads_and_refuses_writes() {
     assert!(audit.contains("\"archived\"") && audit.contains("\"unarchived\""));
 }
 
+/// Records that share a version stay while their room is archived, and have one each once it
+/// is unarchived, without a restart: who asks only for what is new learns of both.
+#[tokio::test]
+async fn unarchiving_a_room_gives_its_records_a_version_each() {
+    use vti_rooms::storage;
+    let mut fix = fixture().await;
+    fix.vta.0.lock().unwrap().issue_from_now = true;
+    let room = create_room(&mut fix, "open").await;
+    let alice = member(&fix).await;
+    let p = admit_open(&mut fix, &room, &alice).await;
+    put_record(&fix, &alice, &room, "minutes", &p).await;
+    put_record(&fix, &alice, &room, "agenda", &p).await;
+    // As a host that stopped between a record's write and the room's counter left it.
+    let records = fix.vtc.state.room_records_ks.clone();
+    let mut second = storage::get_record(&records, &room, "agenda")
+        .await
+        .unwrap();
+    second.version = 1;
+    let row = storage::record_storage_key(&room, "agenda");
+    records.insert(row, &second).await.unwrap();
+    storage::reindex_room(&records, &room).await.unwrap();
+
+    let archive = json!({ "roomId": room, "access": "readOnly", "reason": "kept" });
+    admin_call(&mut fix, ARCHIVE, archive).await;
+    let versions = async || {
+        let mut out = Vec::new();
+        for key in ["agenda", "minutes"] {
+            let record = storage::get_record(&records, &room, key).await.unwrap();
+            out.push(record.version);
+        }
+        out
+    };
+    assert_eq!(versions().await, [1, 1]);
+    let unarchive = json!({ "roomId": room, "reason": "reopened" });
+    let (_, un) = admin_call(&mut fix, UNARCHIVE, unarchive).await;
+    assert_eq!(un["payload"]["room"]["status"]["state"], "active", "{un}");
+    let after = versions().await;
+    assert!(after.iter().all(|v| *v > 1), "{after:?}");
+    assert_ne!(after[0], after[1]);
+}
+
 /// No access: the room is reset — every credential withdrawn at the host, the community's
 /// own re-issued after it — its members suspended; unarchived, each is restored with fresh
 /// credentials they collect as a renewal, which the host honours.
