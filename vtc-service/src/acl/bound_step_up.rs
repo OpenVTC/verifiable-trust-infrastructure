@@ -1758,6 +1758,45 @@ mod tests {
         })
     }
 
+    /// Where the bound falls for the DIDs in use, with a request for a passkey: a
+    /// classical `did:peer` keeps the hints, one with post-quantum keys does not
+    /// fit even without them.
+    #[test]
+    fn the_subjects_did_decides_what_fits() {
+        let details = |subject: &str| {
+            let request = approve_request_payload(
+                subject,
+                &"c".repeat(43),
+                &"b".repeat(51),
+                &"r".repeat(180),
+                Some(&options()),
+                &[],
+            )
+            .unwrap();
+            refusal_details(&ApproveRequest {
+                request,
+                handoff: Some(StepUpHandoff {
+                    handle: "A".repeat(22),
+                    expires_at: 1_800_000_000,
+                }),
+            })
+        };
+        let mediator = format!("did:webvh:{}:mediator.example.com", "Q".repeat(46));
+        let classical = vta_sdk::did_peer::mint_tsp_peer(&mediator).unwrap().did;
+        let fits = details(&classical);
+        assert!(details_within_bound(&fits), "{classical}");
+        assert!(fits["expects"][0].get("hint").is_some(), "{classical}");
+
+        for length in [1_000, 3_000] {
+            let fits = details(&format!("did:peer:2.{}", "a".repeat(length - 11)));
+            assert!(details_within_bound(&fits), "{length}");
+            assert!(fits["expects"][0].get("hint").is_none(), "{length}");
+        }
+
+        let post_quantum = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap().did;
+        assert!(!details_within_bound(&details(&post_quantum)));
+    }
+
     #[test]
     fn the_inline_request_conforms_and_carries_no_session() {
         let req = approve_request_payload(
