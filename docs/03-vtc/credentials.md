@@ -426,7 +426,12 @@ Who is missing, and why, is under *Service health* on the console's dashboard an
 in the diagnostics' `ext.org.openvtc.memberReissue` (at most 50 are named). With
 the VTC stopped, `vtc members reissue --status` lists them all. A member who is
 missing can renew by themselves. Running the command again sends to those whom it
-did not reach.
+did not reach, and tries again for those for whom issuing failed for 30 days
+(*not issued*; the log says why).
+
+If the key is rotated again while a run is open, run `vtc members reissue --yes`
+again as well. Until then the run counts members as done whose credentials the
+key in between signed.
 
 ## Statements and the predicate accept list
 

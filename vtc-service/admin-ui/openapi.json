@@ -4042,6 +4042,7 @@
         "type": "string",
         "description": "Why a member is missing.",
         "enum": [
+          "notIssued",
           "notReached",
           "revoked",
           "personhoodExpired"

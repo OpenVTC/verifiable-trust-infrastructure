@@ -271,3 +271,57 @@ async fn nobody_is_issued_to_twice() {
     let run = reissue::current(&s.community_ks).await.unwrap().unwrap();
     assert!(run.progress.finished_at.is_some());
 }
+
+/// An old credential may have no id. It is replaced like any other, not sent again
+/// and counted as done.
+#[tokio::test]
+async fn a_credential_without_an_id_is_replaced() {
+    let vtc = community().await;
+    let (old, new) = keys();
+    let did = "did:key:zNoId";
+    let mut m = member(&vtc, &old, did, DAY, false).await;
+    m.current_vmc.as_mut().unwrap()["id"].take();
+    m.current_vmc_id = None;
+    store_member(&vtc.state.members_ks, &m).await.unwrap();
+
+    start(&vtc).await;
+    assert_eq!(row(&vtc, did).await.replaces, None);
+    let now = SystemTime::now();
+    reissue::sweep(&vtc.state, now).await.unwrap();
+    let after = held(&vtc, did).await;
+    assert!(after.current_vmc_id.is_some());
+    assert!(verifies(&new, &after.current_vmc));
+
+    reissue::sweep(&vtc.state, now + DAY).await.unwrap();
+    assert_eq!(held(&vtc, did).await.current_vmc_id, after.current_vmc_id);
+}
+
+/// Who could not be issued to is not reported as somebody who was.
+#[tokio::test]
+async fn a_member_never_issued_to_is_reported_as_such() {
+    let vtc = community().await;
+    let did = "did:key:zPlain";
+    let before = member(&vtc, &keys().0, did, DAY, false).await;
+    start(&vtc).await;
+    // Without its status list the VTC can issue nothing.
+    let lists = &vtc.state.status_lists_ks;
+    for (key, _) in lists.prefix_iter_raw(Vec::new()).await.unwrap() {
+        lists.remove(key).await.unwrap();
+    }
+    let now = SystemTime::now();
+    reissue::sweep(&vtc.state, now).await.unwrap();
+    assert_eq!(row(&vtc, did).await.state, State::Waiting);
+    reissue::sweep(&vtc.state, now + DAY * 31).await.unwrap();
+    assert_eq!(
+        row(&vtc, did).await.state,
+        State::Missing(Reason::NotIssued)
+    );
+    assert_eq!(held(&vtc, did).await.current_vmc_id, before.current_vmc_id);
+
+    // Running the command again takes them again.
+    let s = &vtc.state;
+    let plan = reissue::plan(&s.members_ks, &s.community_ks, &keys().1)
+        .await
+        .unwrap();
+    assert_eq!(plan.to_issue(), 1);
+}

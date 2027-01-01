@@ -5,9 +5,10 @@ export type Reissue = components["schemas"]["MemberReissueProgress"];
 type Reason = components["schemas"]["MemberReissueReason"];
 
 const WHY: Record<Reason, string> = {
+  notIssued: "could not be issued; see the log",
   notReached: "not seen to arrive in 30 days",
   revoked: "revoked, not issued again",
-  personhoodExpired: "expired with a personhood mark; the member must renew",
+  personhoodExpired: "personhood mark with no time left; the member must renew",
 };
 
 /** The dashboard row's value. */

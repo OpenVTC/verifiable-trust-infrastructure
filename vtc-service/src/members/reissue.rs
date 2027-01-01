@@ -112,12 +112,15 @@ pub struct Missing {
 #[serde(rename_all = "camelCase")]
 #[schema(as = MemberReissueReason)]
 pub enum Reason {
+    /// The credentials could not be issued for 30 days; the log says why.
+    NotIssued,
     /// Issued, but nothing showed within 30 days that it arrived.
     NotReached,
     /// The member's credential was revoked. It is not issued again.
     Revoked,
-    /// The credential carries a personhood mark and has expired: the member
-    /// renews it, and the community's policy decides about the mark.
+    /// The credential carries a personhood mark and has expired, or has no end
+    /// date to keep: the member renews it, and the community's policy decides
+    /// about the mark.
     PersonhoodExpired,
 }
 
@@ -126,10 +129,12 @@ impl Reason {
     #[must_use]
     pub fn text(self) -> &'static str {
         match self {
+            Self::NotIssued => "not issued: every try for 30 days failed; see the VTC's log",
             Self::NotReached => "issued, but not seen to arrive within 30 days",
             Self::Revoked => "the credential was revoked; not issued again",
             Self::PersonhoodExpired => {
-                "the credential states personhood and has expired; the member must renew it"
+                "the credential states personhood and has expired or has no end date; the member \
+                 must renew it"
             }
         }
     }
@@ -158,8 +163,8 @@ pub enum State {
 pub struct Row {
     #[serde(flatten)]
     pub state: State,
-    /// The id of the membership credential the run replaces. `None` where the
-    /// member already held the new one and it is only sent again.
+    /// The id of the membership credential the run replaces. `None` where that one
+    /// has no id, or the member already held the new one and it is only sent again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
     /// The push of the membership credential, then of the role credential.
@@ -396,7 +401,11 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(), AppError> {
                         "new membership credentials were not issued or not sent; trying again"
                     );
                     if clock::since(now, run.progress.started_at) > DELIVER_BY {
-                        row.state = State::Missing(Reason::NotReached);
+                        row.state = State::Missing(if row.state == State::Waiting {
+                            Reason::NotIssued
+                        } else {
+                            Reason::NotReached
+                        });
                     }
                 }
             }
@@ -440,8 +449,8 @@ async fn issue_and_send(
         return Ok(());
     };
     // Still what they held when the run began: nothing was issued since, by this
-    // run or by a renewal.
-    if row.replaces.is_some() && member.current_vmc_id == row.replaces {
+    // run or by a renewal. An old credential may have no id, and then none is named.
+    if row.state == State::Waiting && member.current_vmc_id == row.replaces {
         match prepare(state, &member, now).await? {
             Prepared::Missing(reason) => {
                 row.state = State::Missing(reason);
@@ -545,18 +554,32 @@ async fn issue(
     .await?;
     let role_vac = build_role_vac(
         &issuer,
-        RoleVacParams::new(did, role).with_id(vac_id.clone()),
+        RoleVacParams::new(did, role.clone()).with_id(vac_id.clone()),
     )
     .await?;
     let json = |vc: &affinidi_vc::VerifiableCredential| -> Result<JsonValue, AppError> {
         serde_json::to_value(vc).map_err(|e| AppError::Internal(format!("credential: {e}")))
     };
     let (vmc, role_vac) = (json(&vmc)?, json(&role_vac)?);
+    // The role may have moved while these were signed: then they are not recorded.
+    let now_at = crate::acl::get_acl_entry(&state.acl_ks, did).await?;
+    if now_at.is_none_or(|acl| acl.role != role) {
+        return Err(AppError::Conflict(
+            "the member's role changed meanwhile".into(),
+        ));
+    }
     // A renewal or a personhood change that came between has its own credential
     // under the present key: that one stands.
     let held = member.current_vmc_id.clone();
+    let mut moved = false;
     let recorded = super::storage::edit_member(&state.members_ks, did, |m| {
         if m.current_vmc_id != held || m.is_removed() {
+            return false;
+        }
+        // A role change replaces the role credential alone, and that one stands too.
+        moved = m.current_role_vac_id != member.current_role_vac_id
+            || m.status_list_index != member.status_list_index;
+        if moved {
             return false;
         }
         m.status_list_index = Some(slot);
@@ -565,6 +588,11 @@ async fn issue(
     })
     .await?
     .ok_or_else(|| AppError::Conflict("the member left meanwhile".into()))?;
+    if moved {
+        return Err(AppError::Conflict(
+            "the member's credentials changed meanwhile".into(),
+        ));
+    }
     if recorded.current_vmc_id.as_deref() == Some(vmc_id.as_str()) {
         audit_writer
             .write(

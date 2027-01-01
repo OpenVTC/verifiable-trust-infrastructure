@@ -2201,7 +2201,7 @@ export interface components {
          * @description Why a member is missing.
          * @enum {string}
          */
-        MemberReissueReason: "notReached" | "revoked" | "personhoodExpired";
+        MemberReissueReason: "notIssued" | "notReached" | "revoked" | "personhoodExpired";
         /**
          * @description Wire shape returned by both endpoints. Joins `members:<did>`
          *     + `acl:<did>` so a caller doesn't need a second request.
