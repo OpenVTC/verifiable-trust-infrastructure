@@ -35,15 +35,8 @@ pub(super) fn register(routes: Routes) -> Routes {
 /// distinction. The generated parse still runs, and runs first, because it is
 /// what validates the document against its published schema.
 ///
-/// The nullable members (`logoUrl`, `publicUrl`, `contactEmail`) are a
-/// *different* case and the double read does not rescue them: the published
-/// task says an explicit `null` clears them, and
-/// `CommunityProfileUpdate`'s `Option<Option<String>>` has no double-option
-/// deserializer, so serde folds `null` onto the outer `None` and the operation
-/// reads it as "unchanged". That is the store's behaviour, identical on the
-/// bearer route, and it is pinned by
-/// `an_explicit_null_does_not_yet_clear_a_nullable_member` rather than left
-/// for a client to find.
+/// The same type keeps an explicit `null`, which clears `logoUrl`, `publicUrl`
+/// and `contactEmail`, apart from a member left out, which changes nothing.
 pub(super) async fn handle_community_profile_update(
     state: &AppState,
     ctx: &JoinAuthCtx,

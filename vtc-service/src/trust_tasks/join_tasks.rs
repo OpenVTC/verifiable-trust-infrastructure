@@ -1243,53 +1243,39 @@ mod join_decide_profile_tests {
         );
     }
 
-    /// An explicit `null` **does not** clear a nullable member, on either
-    /// door — a divergence from the published task, recorded here rather than
-    /// left for a client to discover.
-    ///
-    /// `vtc/community/profile/update/0.1` says the nullable members "may be
-    /// explicitly set to `null` to clear them". They cannot be:
-    /// `CommunityProfileUpdate` types them `Option<Option<String>>` but
-    /// declares no double-option deserializer, and serde maps an explicit
-    /// `null` onto the *outer* `None` — which this operation reads as "leave
-    /// unchanged". That is the store's behaviour rather than the transport's,
-    /// so it predates this binding and holds identically on the bearer route.
-    /// What #1641 phase 2 is answerable for is that the two doors agree, and
-    /// they do; fixing it is a change to `CommunityProfileUpdate` that moves
-    /// both doors at once and belongs in its own.
+    /// An explicit `null` clears a nullable member, as
+    /// `vtc/community/profile/update/0.1` says; one left out keeps its value.
     #[tokio::test]
-    async fn an_explicit_null_does_not_yet_clear_a_nullable_member() {
+    async fn an_explicit_null_clears_a_nullable_member() {
         let fix = fixture().await;
-        let set = signed(
-            &fix.admin,
-            COMMUNITY_PROFILE_UPDATE_TYPE,
-            json!({ "logoUrl": "https://example.com/logo.png" }),
-        )
-        .await;
-        assert!(dispatch(&fix.vtc, &set).await.status.is_success());
-
-        let clear = signed(
-            &fix.admin,
-            COMMUNITY_PROFILE_UPDATE_TYPE,
-            json!({ "logoUrl": null }),
-        )
-        .await;
-        let out = dispatch(&fix.vtc, &clear).await;
-        assert!(
-            out.status.is_success(),
-            "{}",
-            String::from_utf8_lossy(&out.body)
-        );
-        assert_eq!(
-            load_profile(&fix.vtc.state.community_ks)
+        let values = json!({
+            "logoUrl": "https://example.com/logo.png",
+            "publicUrl": "https://example.com",
+            "contactEmail": "ops@example.com",
+        });
+        for cleared in ["logoUrl", "publicUrl", "contactEmail"] {
+            let mut expected = values.clone();
+            expected[cleared] = Value::Null;
+            for payload in [values.clone(), json!({ cleared: null })] {
+                let doc = signed(&fix.admin, COMMUNITY_PROFILE_UPDATE_TYPE, payload.clone()).await;
+                let out = dispatch(&fix.vtc, &doc).await;
+                assert!(
+                    out.status.is_success(),
+                    "{payload}: {}",
+                    String::from_utf8_lossy(&out.body)
+                );
+            }
+            let stored = load_profile(&fix.vtc.state.community_ks)
                 .await
                 .expect("read profile")
-                .expect("row")
-                .logo_url
-                .as_deref(),
-            Some("https://example.com/logo.png"),
-            "the logo survives a `null` the specification says should clear it"
-        );
+                .expect("row");
+            let stored = json!({
+                "logoUrl": stored.logo_url,
+                "publicUrl": stored.public_url,
+                "contactEmail": stored.contact_email,
+            });
+            assert_eq!(stored, expected);
+        }
     }
 
     // ─── VTI-OPS-025 / -026: the accepted-id record, on a verb that issues ─
