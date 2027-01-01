@@ -158,7 +158,7 @@ impl NodeKeyIds {
     /// As [`Self::from_document`], except [`NodeKeyError::NoMessagingKey`] and
     /// [`NodeKeyError::NoAttestationKey`].
     pub fn for_sending(did: &str, document: &Value) -> Result<Self, NodeKeyError> {
-        let authentication = Self::operational_from_document(did, document)?;
+        let authentication = Self::operational_in_use(did, document)?;
         let attestation = Self::attestation_from_document(did, document)?;
         let signing = match Self::signing_from_document(did, document) {
             Ok(signing) => signing,
@@ -219,10 +219,10 @@ impl NodeKeyIds {
     /// first; a level-1 document's first `authentication` entry that is not
     /// an `authenticator` key, else its signing key.
     ///
-    /// A key the document marks as revoked or expired is passed over for the
-    /// next one listed, as a verifier refuses it. Where every listed key has
-    /// ended, the first is named as before: the peer's refusal then names that
-    /// key, where another key, or none, would hide the cause.
+    /// The first one listed, also where the document marks it as revoked or
+    /// expired: a node that holds one key and reads only its name here must not
+    /// take the name of another. A node that looks its key up by the name takes
+    /// it from [`Self::for_sending`].
     ///
     /// # Errors
     /// [`NodeKeyError::NoOperationalKey`] for a key-role identity without a
@@ -230,25 +230,35 @@ impl NodeKeyIds {
     /// document with no key at all; [`NodeKeyError::Malformed`].
     pub fn operational_from_document(did: &str, document: &Value) -> Result<String, NodeKeyError> {
         let authenticator = role_keys(did, document, "authenticator");
-        let ended = ended_keys(did, document);
         if separates(did, document)? {
             let attestation = role_keys(did, document, "attestation");
-            let operational = role_keys(did, document, "operational");
-            return operational
-                .iter()
-                .find(|id| !ended.contains(id))
-                .or(operational.first())
-                .cloned()
+            return role_keys(did, document, "operational")
+                .into_iter()
+                .next()
                 .filter(|id| !attestation.contains(id) && !authenticator.contains(id))
                 .ok_or_else(|| NodeKeyError::NoOperationalKey(did.to_string()));
         }
-        let skip = [authenticator.as_slice(), ended.as_slice()].concat();
-        match first(did, document, "authentication", &skip)
-            .or_else(|| first(did, document, "authentication", &authenticator))
-        {
+        match first(did, document, "authentication", &authenticator) {
             Some(id) => Ok(id),
             None => Self::signing_from_document(did, document),
         }
+    }
+
+    /// [`Self::operational_from_document`], passing over a key the document
+    /// marks as revoked or expired for the next one of its type that
+    /// [`Self::authentication_keys`] gives: a verifier refuses what an ended key
+    /// signs. Where there is none the ended key is named, so the peer's refusal
+    /// names it too, where no key at all would hide the cause.
+    fn operational_in_use(did: &str, document: &Value) -> Result<String, NodeKeyError> {
+        let named = Self::operational_from_document(did, document)?;
+        if !ended_keys(did, document).contains(&named) {
+            return Ok(named);
+        }
+        let of_type = key_type(did, document, &named);
+        Ok(Self::authentication_keys(did, document)?
+            .into_iter()
+            .find(|id| key_type(did, document, id) == of_type)
+            .unwrap_or(named))
     }
 
     /// Every key `document` lets its subject authenticate with, in document
@@ -479,6 +489,19 @@ fn ended_keys(did: &str, document: &Value) -> Vec<String> {
         .filter_map(entry_id)
         .map(|id| absolute(did, &id))
         .collect()
+}
+
+/// The type of the key `document` publishes as `id`, where its
+/// `publicKeyMultibase` says it.
+fn key_type(did: &str, document: &Value, id: &str) -> Option<crate::keys::KeyType> {
+    ["verificationMethod", "authentication"]
+        .iter()
+        .filter_map(|list| document.get(list)?.as_array())
+        .flatten()
+        .find(|m| m.is_object() && entry_id(m).is_some_and(|i| absolute(did, &i) == id))?
+        .get("publicKeyMultibase")?
+        .as_str()
+        .and_then(crate::keys::KeyType::from_public_multibase)
 }
 
 /// A relationship entry's id: a reference, or an embedded method's `id`.
@@ -884,55 +907,62 @@ mod tests {
         }
     }
 
-    /// A key marked as revoked or expired is passed over for the next one
-    /// listed, at either level; one that expires later is not. With nothing
-    /// else listed, the first is still named.
+    /// What a node signs with passes over a key marked as revoked or expired for
+    /// the next one of its type, at either level; one that expires later stays.
+    /// With nothing else listed, the ended one is still named.
     #[test]
     fn an_ended_operational_key_is_passed_over() {
         let did = "did:webvh:QmScid:host.example";
+        let method = |id: &str, key: &str| json!({ "id": id, "type": "Multikey", "publicKeyMultibase": key });
+        let multibase = |t: crate::keys::KeyType, len: usize| {
+            let bytes = [t.multicodec_public(), &vec![7; len]].concat();
+            multibase::encode(multibase::Base::Base58Btc, bytes)
+        };
+        let ed = multibase(crate::keys::KeyType::Ed25519, 32);
+        let pq = multibase(crate::keys::KeyType::MlDsa65, 1952);
         for (member, at, ended) in [
             ("revoked", "2026-01-01T00:00:00Z", true),
             ("expires", "2026-01-01T00:00:00Z", true),
             ("expires", "9999-01-01T00:00:00Z", false),
         ] {
             for level in [1, 2] {
-                let mut old = json!({ "id": "#old", "type": "Multikey" });
-                old[member] = json!(at);
-                let mut doc = json!({
-                    "id": did,
-                    "verificationMethod": [old, { "id": "#new", "type": "Multikey" }],
-                    "authentication": ["#old", "#new"],
-                    "assertionMethod": ["#old"],
-                });
-                if level == 2 {
-                    doc["keyRoles"] =
-                        json!({ "attestation": ["#a"], "operational": ["#old", "#new"] });
-                }
                 let case = format!("{member} {at}, level {level}");
+                let mut old = method("#old", &ed);
+                old[member] = json!(at);
+                let document = |listed: Value| {
+                    let mut doc = json!({
+                        "id": did,
+                        "verificationMethod": [old, method("#pq", &pq), method("#new", &ed)],
+                        "authentication": listed,
+                        "assertionMethod": ["#old"],
+                    });
+                    if level == 2 {
+                        doc["keyRoles"] = json!({ "attestation": ["#a"], "operational": listed });
+                    }
+                    doc
+                };
+                let signs_with = |doc: &Value| {
+                    NodeKeyIds::operational_in_use(did, doc).map(|id| id.replace(did, ""))
+                };
+                let doc = document(json!(["#old", "#pq", "#new"]));
                 let want = if ended { "#new" } else { "#old" };
+                assert_eq!(signs_with(&doc), Ok(want.to_string()), "{case}");
+                // A node that only names the key it holds never takes another's.
                 assert_eq!(
                     NodeKeyIds::operational_from_document(did, &doc),
-                    Ok(format!("{did}{want}")),
+                    Ok(format!("{did}#old")),
                     "{case}"
                 );
                 let passed_over = NodeKeyIds::ended_authentication_keys(did, &doc).unwrap();
                 assert_eq!(passed_over == [format!("{did}#old")], ended, "{case}");
 
-                doc["authentication"] = json!(["#old"]);
-                if level == 2 {
-                    doc["keyRoles"]["operational"] = json!(["#old"]);
-                }
-                assert_eq!(
-                    NodeKeyIds::operational_from_document(did, &doc),
-                    Ok(format!("{did}#old")),
-                    "{case}, nothing else listed"
-                );
+                let doc = document(json!(["#old", "#pq"]));
+                assert_eq!(signs_with(&doc), Ok("#old".to_string()), "{case}");
             }
         }
     }
 
-    /// The next key listed is held to the same rule as the first: one that is
-    /// also an `attestation` key signs nothing operational.
+    /// The next key is never one that is also an `attestation` key.
     #[test]
     fn passing_over_an_ended_key_never_reaches_a_key_of_another_role() {
         let did = "did:webvh:QmScid:host.example";
@@ -943,8 +973,8 @@ mod tests {
             "keyRoles": { "attestation": ["#a"], "operational": ["#old", "#a"] },
         });
         assert_eq!(
-            NodeKeyIds::operational_from_document(did, &doc),
-            Err(NodeKeyError::NoOperationalKey(did.to_string()))
+            NodeKeyIds::operational_in_use(did, &doc),
+            Ok(format!("{did}#old"))
         );
     }
 

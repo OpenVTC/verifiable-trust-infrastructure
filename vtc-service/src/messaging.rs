@@ -2022,6 +2022,42 @@ mod tests {
     use serde_json::json;
     use std::time::SystemTime;
 
+    // ── vtc_key_ids ─────────────────────────────────────────────────
+
+    /// The VTC holds one key to sign with and reads here what it is called: a
+    /// document that marks it as revoked and lists another gives it no other
+    /// name, under which peers would only see a wrong signature.
+    #[tokio::test]
+    async fn a_revoked_key_is_never_named_as_the_one_listed_next() {
+        let did = "did:webvh:QmScid:vtc.example";
+        let method = |fragment: &str, seed: u8| {
+            let public = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+            json!({
+                "id": format!("{did}#{fragment}"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(public.as_bytes()),
+            })
+        };
+        let mut held = method("key-0", 1);
+        held["revoked"] = json!("2026-01-01T00:00:00Z");
+        let document = json!({
+            "id": did,
+            "verificationMethod": [held, method("key-2", 2)],
+            "authentication": [format!("{did}#key-0"), format!("{did}#key-2")],
+        });
+        let mut resolver = DIDCacheClient::new(
+            affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+        )
+        .await
+        .unwrap();
+        resolver
+            .add_did_document(did, serde_json::from_value(document).unwrap())
+            .await;
+        let ids = vtc_key_ids(Some(&resolver), did, None).await.unwrap();
+        assert_eq!(ids.authentication, format!("{did}#key-0"));
+    }
+
     // ── run_inbound_loop ────────────────────────────────────────────
 
     fn placed(known: impl Fn(&str) -> bool + Send + Sync + 'static) -> Arc<PlacedInbox> {
