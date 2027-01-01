@@ -1950,6 +1950,81 @@ pub async fn destroy_unpublished(
     }
 }
 
+/// Give `staged`, whose key the version `version` of its identity's log
+/// published, the row an activation would have written: its record was lost
+/// (`key_roles_held::settle_listed`). Its times count from `now`. The key it
+/// replaces retires from the switch where it is `replaced_in_force`; otherwise
+/// the new one is in use at once.
+pub async fn settle_staged(
+    keys_ks: &KeyspaceHandle,
+    staged: &KeySchedule,
+    version: &str,
+    started_at: Option<i64>,
+    switch: &vta_key_roles::rotate::Switch,
+    replaced_in_force: bool,
+    now: i64,
+) -> Result<(), AppError> {
+    let changed = || {
+        AppError::Conflict(format!(
+            "the schedule of {} changed while it was being settled",
+            staged.key_id
+        ))
+    };
+    let row = schedule_key(&staged.key_id);
+    let raw = keys_ks.get_raw(row.clone()).await?.ok_or_else(changed)?;
+    if serde_json::from_slice::<KeySchedule>(&raw).ok().as_ref() != Some(staged) {
+        return Err(changed());
+    }
+    let (horizon, switch_at, overlap_until) = if replaced_in_force {
+        let switch_at = switch.effective_activation(now);
+        (
+            now.saturating_add(switch.horizon_secs),
+            switch_at,
+            switch.moved_overlap_until(switch_at),
+        )
+    } else {
+        (now, now, now)
+    };
+    let successor = KeySchedule {
+        started_in_version_id: version.to_string(),
+        cache_horizon_at: horizon,
+        switch_at,
+        overlap_until,
+        ..staged.clone()
+    };
+    let mut rows = vec![successor.clone()];
+    let mut batch = Batch::new();
+    batch.require_unchanged(row.clone(), raw);
+    batch.insert(row, &successor)?;
+    if replaced_in_force {
+        let row = schedule_key(&staged.counterpart);
+        match keys_ks.get_raw(row.clone()).await? {
+            Some(raw) => batch.require_unchanged(row.clone(), raw),
+            None => batch.require_absent(row.clone()),
+        };
+        let predecessor = KeySchedule {
+            key_id: staged.counterpart.clone(),
+            side: ScheduleSide::Predecessor,
+            counterpart: staged.key_id.clone(),
+            ..successor
+        };
+        batch.insert(row, &predecessor)?;
+        rows.push(predecessor);
+    }
+    let record_row = rotation_record_key(&staged.did, &staged.rotation_id);
+    if keys_ks.get_raw(record_row.clone()).await?.is_none()
+        && let Some(record) = KeyRotationRecord::from_rows(&rows, started_at)
+    {
+        batch.require_absent(record_row.clone());
+        batch.insert(record_row, &record)?;
+    }
+    if keys_ks.apply_batch(batch).await?.is_applied() {
+        Ok(())
+    } else {
+        Err(changed())
+    }
+}
+
 /// Write, in `batch`, both sides of a planned rotation's switch (CONVENTIONS
 /// §10.2): the successor `successor_id` is staged until the switch, and the
 /// predecessor it replaces is retiring from it. The switch is fixed now, at

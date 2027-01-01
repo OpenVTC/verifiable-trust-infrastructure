@@ -110,7 +110,8 @@ pub struct Recovery {
     pub version_id: String,
     pub found: Vec<Found>,
     pub left: Vec<Left>,
-    /// Role keys still in force that an earlier entry had and the last has not.
+    /// Role keys still in force that an earlier entry had and the last has not, or
+    /// has as revoked.
     pub gone: Vec<String>,
     scid: String,
     pre_rotation: bool,
@@ -484,10 +485,12 @@ fn role_in(document: &Value, id: &str) -> Option<IdentityKeyRole> {
 }
 
 /// The role keys of `head`'s DID still in force that an earlier entry published
-/// and its document has no more: the lost records said that they were retired.
+/// and its document has no more, or keeps as revoked: the lost records said that
+/// they were retired or revoked.
 async fn gone(keys_ks: &KeyspaceHandle, head: &IdentityHead) -> Result<Vec<String>, AppError> {
     let did = &head.record.did;
     let now: BTreeSet<String> = methods(&head.document)
+        .filter(|m| m["revoked"].is_null())
         .filter_map(|m| absolute(did, m))
         .collect();
     let mut once = BTreeSet::new();

@@ -556,6 +556,77 @@ async fn a_pass_goes_on_from_wherever_the_last_one_died() {
     assert_eq!(s.change(&cid).await["publishedInVersionId"], json!(version));
 }
 
+/// A power failure takes back every record of a publication, and the log is put
+/// back from the host: the published key is settled, never destroyed, whether
+/// the key it replaces is still published or gone, and whoever asks first.
+#[tokio::test]
+async fn a_publication_whose_records_were_lost_goes_on() {
+    for (old_is_gone, ended_first) in [(false, false), (true, false), (false, true)] {
+        let s = Service::new().await;
+        let (change, _) = s.rotate("messaging").await;
+        let cid = change["changeId"].as_str().unwrap().to_string();
+        let rotation = change["rotationId"].as_str().unwrap().to_string();
+        let (new, old) = (id(&change, "successors"), id(&change, "predecessors"));
+        let changes = format!("{}{}", held_change::CHANGES_PREFIX, s.held.did);
+        let state = s.state();
+        let stored = async |ks: &vti_common::store::KeyspaceHandle| -> Rows {
+            let rows = ks.prefix_iter_raw("").await.unwrap();
+            rows.into_iter()
+                .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                .collect()
+        };
+        let (keys, plans) = (stored(&state.keys_ks).await, s.plan_rows().await);
+        let change_row = state.webvh_ks.get_raw(changes.clone()).await.unwrap();
+
+        s.holder_answers(&cid, "loaded").await;
+        step!(s, Step::Published { .. });
+        let version = s.head().await.version_id;
+        if old_is_gone {
+            s.pass_time(&rotation, DAY + 60).await;
+            step!(s, Step::Asked(_));
+            s.pass_time(&rotation, DAY + 60).await;
+            s.holder_answers(&cid, "switched").await;
+            s.pass().await;
+            assert!(!s.lists(&old).await);
+        }
+
+        // Everything but the log is as it was when the key was delivered.
+        for (ks, before) in [(&state.keys_ks, &keys), (&state.dids_plans_ks, &plans)] {
+            for (k, _) in stored(ks).await {
+                ks.remove(k).await.unwrap();
+            }
+            for (k, v) in before {
+                ks.insert_raw(k.clone(), v.clone()).await.unwrap();
+            }
+        }
+        let row = change_row.unwrap().to_vec();
+        state.webvh_ks.insert_raw(changes, row).await.unwrap();
+        assert!(s.schedule(&new).await.unwrap().is_unpublished());
+
+        if ended_first {
+            let end = json!({ "did": s.held.did, "changeId": cid });
+            let b = s.ask(&s.admin, ABORT, end).await;
+            assert_eq!(code(&b), "vta/dids/changes/abort:alreadyPublished", "{b}");
+        }
+        step!(s, Step::Published { .. });
+        let row = s.schedule(&new).await.unwrap();
+        assert_eq!(row.started_in_version_id, version);
+        let now = crate::clock::now_secs();
+        assert_eq!(row.switch_at <= now, old_is_gone, "{row:?}");
+        assert_eq!(s.schedule(&old).await.is_some(), !old_is_gone);
+        let c = s.change(&cid).await;
+        assert_eq!(c["state"], "waitingForTime", "{c}");
+        assert_eq!(c["publishedInVersionId"], json!(version));
+        let active = vta_sdk::keys::KeyStatus::Active;
+        assert_eq!(key(&s.held.h, &new).await.status, active);
+        if !old_is_gone {
+            s.pass_time(&rotation, DAY + 60).await;
+            step!(s, Step::Asked(Phase::Switch));
+            s.holder_answers(&cid, "switched").await;
+        }
+    }
+}
+
 /// VTI-KEY-229, at the moment it matters: a service that took the keys after
 /// the change was started is asked before anything is published, and one whose
 /// entry is gone is waited for no longer. An initiator who lost their access

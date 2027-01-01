@@ -635,7 +635,8 @@ shows what it found before it writes anything:
 
 - The key that signs the DID's next entry, and the keys of its document, get their
   records again, with their role at level 2. The record a key replaces is kept, revoked.
-- At level 2, a key that the document no longer has is revoked.
+- At level 2, a key that the document no longer has, or has as revoked, is revoked. An old
+  messaging key then decrypts nothing more, also a message sent to it shortly before.
 - The counter is moved past the keys found, so that no new key is made where one of
   them was. A new key may have been made there already, if the VTA ran in between. The
   command then names it: replace both.
@@ -643,6 +644,10 @@ shows what it found before it writes anything:
   was imported, or generated without the seed. The command names each.
 
 The audit row is `did.keys-recovered`.
+
+A new key that was delivered to the service holding the role, and whose publication was
+lost here, still has its record. The VTA sees at its next start that the restored log lists
+the key, and goes on with the rotation from there.
 
 ### Which stored logs a start uses
 

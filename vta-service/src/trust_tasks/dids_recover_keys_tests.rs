@@ -261,6 +261,61 @@ async fn a_role_key_the_document_no_longer_has_is_revoked() {
     assert!(key_out_of_force(&h.state.keys_ks, id).await.is_some());
 }
 
+/// So is one that a lost revocation for compromise left in the document, marked
+/// as revoked.
+#[tokio::test]
+async fn a_role_key_the_document_has_as_revoked_is_revoked() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_two(&sa).await;
+    let add = json!({ "did": did, "role": "operational", "keyType": "ed25519" });
+    let b = h.add(&sa, add).await;
+    let id = b["keys"][0]["verificationMethod"].as_str().unwrap();
+    let before = rows(&h).await;
+    let revoke = "https://trusttasks.org/spec/vta/dids/keys/revoke/1.2";
+    let call = |payload: Value| async {
+        body(
+            &crate::trust_tasks::dids_keys_revoke::handle_keys_revoke(
+                &h.state,
+                &sa.auth,
+                doc_with(&sa.auth.did, revoke, payload),
+            )
+            .await,
+        )
+    };
+    let mut payload = json!({
+        "did": did, "role": "operational", "verificationMethod": id,
+        "compromisedSince": "2026-01-01T00:00:00Z",
+    });
+    let b = call(payload.clone()).await;
+    payload["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = call(payload.clone()).await;
+    h.approve(&sa, &held).await;
+    let b = call(payload).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    let document = h.document(&did).await;
+    let method = methods_of(&document, &did, id);
+    assert!(method["revoked"].is_string(), "{document}");
+
+    lose(&h, &before).await;
+    assert!(key_out_of_force(&h.state.keys_ks, id).await.is_none());
+    let found = looked(&h, &did).await;
+    assert_eq!(found.gone, [id.to_string()]);
+    assert!(!purposes(&found).contains(&&Use::Method(id.to_string())));
+    recover(&h.state.keys_ks, &found).await.unwrap();
+    assert!(key_out_of_force(&h.state.keys_ks, id).await.is_some());
+    assert!(looked(&h, &did).await.gone.is_empty());
+}
+
+fn methods_of(document: &Value, did: &str, id: &str) -> Value {
+    let methods = document["verificationMethod"].as_array().unwrap();
+    let is_it = |m: &&Value| {
+        let named = m["id"].as_str().unwrap();
+        format!("{did}{}", named.strip_prefix(did).unwrap_or(named)) == id
+    };
+    methods.iter().find(is_it).cloned().unwrap_or_default()
+}
+
 /// What is not brought back: a key beyond the paths tried, one out of force, and
 /// one of the document whose path was used again.
 #[tokio::test]
