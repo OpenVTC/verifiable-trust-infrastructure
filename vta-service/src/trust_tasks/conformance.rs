@@ -9086,6 +9086,33 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 json!({ "did": DID, "outcome": "waitingForHolder", "change": waiting.clone() })
             ),
         ));
+        let mut unanswered = change("unanswered", json!([]));
+        unanswered["kind"] = json!("revocation");
+        unanswered["endedAt"] = json!("2027-04-10T09:00:00Z");
+        t.push((
+            uris::TASK_VTA_DIDS_CHANGES_LIST_0_3,
+            checked!(
+                specs::vta::dids::changes::list::v0_3::Payload,
+                specs::vta::dids::changes::list::v0_3::Response,
+                json!({ "contextId": "registry", "includeEnded": true }),
+                json!({ "changes": [waiting.clone(), aborted.clone(), unanswered] })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_CHANGES_ADVANCE_0_3,
+            checked!(
+                specs::vta::dids::changes::advance::v0_3::Payload,
+                specs::vta::dids::changes::advance::v0_3::Response,
+                json!({
+                    "did": DID,
+                    "changeId": CHANGE,
+                    "holder": "did:key:z6MkRegistryCredential",
+                    "gate": "loaded",
+                    "reason": "loaded by hand",
+                }),
+                json!({ "change": advanced.clone() })
+            ),
+        ));
         t.push((
             uris::TASK_VTA_DIDS_CHANGES_LIST_0_1,
             checked!(

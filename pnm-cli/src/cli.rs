@@ -4682,7 +4682,7 @@ pub(crate) enum DidMgmtKeyChangeCommands {
         all: bool,
     },
     /// Say, for a service that cannot answer, that it did what a change waits
-    /// for (`vta/dids/changes/advance/0.1`).
+    /// for (`vta/dids/changes/advance/0.3`).
     ///
     /// The VTA has no proof of it: if it is not so, the service stops working
     /// when the change goes on. It never makes the change faster, always needs
