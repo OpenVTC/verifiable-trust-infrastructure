@@ -752,14 +752,12 @@ fn refuse_stranded_service(
         .map(|k| k.key_type)
         .chain(successors.iter().copied())
         .collect();
-    let Some((service, needs)) = vta_key_roles::posture::stranded_transport(&head.document, &left)
+    let in_use: Vec<KeyType> = active.iter().map(|k| k.key_type).collect();
+    let Some((service, needs)) =
+        vta_key_roles::posture::newly_stranded_transport(&head.document, &in_use, &left)
     else {
         return Ok(());
     };
-    let in_use: Vec<KeyType> = active.iter().map(|k| k.key_type).collect();
-    if vta_key_roles::posture::stranded_transport(&head.document, &in_use).is_some() {
-        return Ok(());
-    }
     // No version of the task declares the code: the conflict starts with it.
     Err(AppError::Conflict(format!(
         "{CAPABILITY_STRANDED}: the rotation would leave the service {service} without a key: \

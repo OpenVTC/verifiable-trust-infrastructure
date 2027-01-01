@@ -472,6 +472,24 @@ pub fn stranded_transport(
     document: &Value,
     messaging: &[KeyType],
 ) -> Option<(String, &'static str)> {
+    stranded_transports(document, messaging).into_iter().next()
+}
+
+/// The first transport a change from the `before` algorithms in use to `after`
+/// strands: what [`stranded_transport`] finds with `after`, and not one
+/// `before` leaves without a key already.
+pub fn newly_stranded_transport(
+    document: &Value,
+    before: &[KeyType],
+    after: &[KeyType],
+) -> Option<(String, &'static str)> {
+    let already = stranded_transports(document, before);
+    stranded_transports(document, after)
+        .into_iter()
+        .find(|s| !already.contains(s))
+}
+
+fn stranded_transports(document: &Value, messaging: &[KeyType]) -> Vec<(String, &'static str)> {
     let post_quantum = |t: KeyType| {
         matches!(
             t,
@@ -487,7 +505,7 @@ pub fn stranded_transport(
     services(document)
         .into_iter()
         .enumerate()
-        .find_map(|(i, service)| {
+        .filter_map(|(i, service)| {
             let accepts = accept_lists(service);
             let plain =
                 accepts.is_empty() || accepts.iter().any(|l| l.iter().any(|a| a == DIDCOMM_V2));
@@ -505,6 +523,7 @@ pub fn stranded_transport(
                 needs,
             ))
         })
+        .collect()
 }
 
 /// The algorithm of every key `document` lists in `keyAgreement` and does not

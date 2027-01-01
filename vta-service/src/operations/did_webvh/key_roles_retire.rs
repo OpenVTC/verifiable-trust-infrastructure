@@ -715,15 +715,13 @@ async fn refuse_stranded_service(
             staying.push(other.key_type);
         }
     }
+    let mut before = staying.clone();
+    before.push(key.key_type);
     let Some((service, needs)) =
-        vta_key_roles::posture::stranded_transport(&head.document, &staying)
+        vta_key_roles::posture::newly_stranded_transport(&head.document, &before, &staying)
     else {
         return Ok(());
     };
-    staying.push(key.key_type);
-    if vta_key_roles::posture::stranded_transport(&head.document, &staying).is_some() {
-        return Ok(());
-    }
     // No version of the task declares the code: the conflict starts with it.
     Err(conflict(format!(
         "{CAPABILITY_STRANDED}: retiring {} would leave the service {service} without a key: it \

@@ -9,7 +9,7 @@ use vta_key_roles::key_use::KeyUse;
 use super::*;
 use crate::error::AppError;
 use crate::operations::key_custody::key_out_of_force;
-use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 const RETIRE: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.2";
 const RETIRE_1_1: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.1";
@@ -2193,6 +2193,106 @@ async fn aborting_a_rotation_of_the_last_key_a_service_needs_is_not_refused() {
     assert_eq!(b["payload"]["outcome"], "preview", "{b}");
 }
 
+/// `did` with a DIDComm and a TSP service added to its document, and the
+/// overlap of `rotation`, begun before, ended.
+async fn with_transports_past_overlap(h: &H, sa: &Caller, did: &str, rotation: &Value) {
+    let mut document = h.head(did).await.document;
+    let mut services = document["service"].as_array().cloned().unwrap_or_default();
+    let mut didcomm = didcomm_service();
+    didcomm["id"] = json!(format!("{did}#didcomm"));
+    services.push(didcomm);
+    services.push(json!({
+        "id": format!("{did}#tsp"), "type": "TSPTransport",
+        "serviceEndpoint": "https://m.example",
+    }));
+    document["service"] = json!(services);
+    h.through(
+        sa,
+        json!({ "did": did, "document": document }),
+        |p| async move {
+            let doc = doc_with(
+                &sa.auth.did,
+                vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2,
+                p,
+            );
+            body(&crate::trust_tasks::dids_update::handle_update(&h.state, &sa.auth, doc).await)
+        },
+    )
+    .await;
+    let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
+    h.advance(
+        rotation["rotationId"].as_str().unwrap(),
+        overlap_until - affinidi_time::unix_seconds(crate::clock::now()) + 1,
+    )
+    .await;
+}
+
+/// Judged for each service: DIDComm has no key in use already, and a change
+/// that takes the last one from TSP is refused all the same, naming TSP.
+#[tokio::test]
+async fn a_service_that_lacks_a_key_does_not_hide_one_that_loses_its_last() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    let (h_ref, sa_ref) = (&h, &sa);
+    h.through(
+        &sa,
+        json!({
+            "did": did, "toLevel": 2, "previousKeys": "retire", "layout": [
+                { "role": "operational", "algorithms": ["ed25519"] },
+                { "role": "messaging", "algorithms": ["x25519", "mlkem768x25519"] },
+            ],
+        }),
+        |p| async move {
+            let doc = doc_with(
+                &sa_ref.auth.did,
+                vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5,
+                p,
+            );
+            body(
+                &crate::trust_tasks::dids_upgrade::handle_upgrade(&h_ref.state, &sa_ref.auth, doc)
+                    .await,
+            )
+        },
+    )
+    .await;
+    let document = h.head(&did).await.document;
+    let of_type = |t: KeyType| {
+        vta_key_roles::rotate::role_keys(&document, IdentityKeyRole::Messaging)
+            .unwrap()
+            .into_iter()
+            .find(|k| k.key_type == t)
+            .unwrap()
+            .verification_method
+    };
+    let (x25519, hybrid) = (of_type(KeyType::X25519), of_type(KeyType::Mlkem768x25519));
+    let (_, rotation) = rotated_to_ml_kem(&h, &sa, &did, &x25519).await;
+    with_transports_past_overlap(&h, &sa, &did, &rotation).await;
+
+    let retired = call_retire(
+        &h,
+        &sa,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+        json!({ "did": did, "verificationMethod": hybrid, "dryRun": true }),
+    )
+    .await;
+    let rotated = h
+        .call(
+            &sa,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6,
+            json!({
+                "did": did, "role": "messaging", "replace": [hybrid],
+                "keyType": "mlkem1024", "dryRun": true,
+            }),
+        )
+        .await;
+    for b in [retired, rotated] {
+        let text = b.to_string();
+        assert!(text.contains("vta/dids:capabilityStranded"), "{b}");
+        assert!(text.contains(&format!("the service {did}#tsp")), "{b}");
+    }
+}
+
 /// A service added after the rotation's preview: the automatic retirement is
 /// refused and the key stays listed, used for nothing. Changes that are not
 /// the cause go on, and an added X25519 key lets the next pass retire it.
@@ -2205,34 +2305,7 @@ async fn a_service_added_during_a_rotation_keeps_its_last_key_listed() {
     let (did, old) = with_service(&h, &sa, site).await;
     let (ml_kem, rotation) = rotated_to_ml_kem(&h, &sa, &did, &old).await;
 
-    let mut document = h.head(&did).await.document;
-    let mut service = didcomm_service();
-    service["id"] = json!(format!("{did}#didcomm"));
-    document["service"].as_array_mut().unwrap().push(service);
-    let (h_ref, sa_ref) = (&h, &sa);
-    h.through(
-        &sa,
-        json!({ "did": did, "document": document }),
-        |p| async move {
-            let doc = doc_with(
-                &sa_ref.auth.did,
-                vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2,
-                p,
-            );
-            body(
-                &crate::trust_tasks::dids_update::handle_update(&h_ref.state, &sa_ref.auth, doc)
-                    .await,
-            )
-        },
-    )
-    .await;
-    let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
-    h.advance(
-        rotation["rotationId"].as_str().unwrap(),
-        overlap_until - affinidi_time::unix_seconds(crate::clock::now()) + 1,
-    )
-    .await;
-
+    with_transports_past_overlap(&h, &sa, &did, &rotation).await;
     let done = auto_retire_pass(&h).await;
     let AutoRetired::Refused { reason, .. } = &done[0].1 else {
         panic!("{done:?}");
