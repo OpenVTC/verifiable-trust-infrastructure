@@ -341,7 +341,15 @@ VTA stopped, in this order:
 
 1. On the mediator, make the key request: `mediator-setup`, phase 1, with
    `vta_mode = "sealed-export"`.
-2. Stop the VTA, then the mediator.
+2. Stop the VTA, then the mediator. Offline commands need an unsealed VTA: run `vta
+   unseal` first if it is sealed.
+
+   If a hosting server has the mediator's DID, it checks this VTA's signature, so it
+   must be able to fetch the VTA's own DID document while the VTA is stopped. A VTA
+   that serves that document itself needs a stand-in: write its log with `vta
+   did-mgmt dids get-log <vta-did> --out did.jsonl` and serve the file at the same
+   address with another web server until step 5. Without it the raise is refused, and
+   nothing is changed.
 3. On the VTA:
 
    ```sh
@@ -357,9 +365,9 @@ VTA stopped, in this order:
 4. Deliver the keys: `vta contexts reprovision --id <context> --recipient
    <request.json> --out <bundle>`, then install the bundle on the mediator
    (`mediator-setup`, phase 2). On a mediator that is already set up, phase 2 needs
-   `--force-reprovision`. That also replaces the key that signs its session tokens, so
-   its clients sign in again.
-5. Start the mediator, then the VTA.
+   `--force-reprovision`. Do not install a bundle from before the raise again: it holds
+   the old keys.
+5. Take the stand-in from step 2 away, start the mediator, then the VTA.
 
 Senders that hold the old document fail until their copy expires. The raise is
 audited as `did.keys.holder_break` (`pending` before it is signed, then `success` or

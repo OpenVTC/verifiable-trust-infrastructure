@@ -2535,7 +2535,10 @@ mod offline_raise {
         drop(host);
 
         let why = apply(&h, &raise).await.unwrap_err();
-        assert!(why.contains("cannot be reached"), "{why}");
+        assert!(why.contains("did not answer"), "{why}");
+        // What the operator can do about it: the host cannot check a
+        // signature by a DID whose document the stopped VTA serves.
+        assert!(why.contains("did-mgmt dids get-log"), "{why}");
         let why = preview(&h, &did).await.unwrap_err();
         assert!(why.contains("Nothing was changed"), "{why}");
         assert_eq!(h.state.keys_ks.prefix_keys("").await.unwrap().len(), keys);
@@ -2745,7 +2748,7 @@ mod offline_raise {
         let keys = h.state.keys_ks.prefix_keys("").await.unwrap().len();
 
         let why = preview(&h, &did).await.unwrap_err();
-        assert!(why.contains("Nothing was changed"), "{why}");
+        assert_eq!(why.matches("Nothing was changed").count(), 1, "{why}");
         assert!(why.to_lowercase().contains("witness"), "{why}");
         assert_eq!(h.state.keys_ks.prefix_keys("").await.unwrap().len(), keys);
     }

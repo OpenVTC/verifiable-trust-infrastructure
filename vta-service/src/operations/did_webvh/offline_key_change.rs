@@ -261,8 +261,9 @@ async fn ready(deps: &AppendDeps<'_>, head: &IdentityHead) -> Result<(), AppErro
     let did = &head.record.did;
     let state = super::update::state_from_jsonl_pub(&head.log)
         .map_err(|e| AppError::Internal(format!("read the log of {did}: {e}")))?;
+    // Its text says that nothing was changed.
     super::update::refuse_witnessed_log(did, &state)
-        .map_err(|e| AppError::Conflict(format!("{e}. Nothing was changed")))?;
+        .map_err(|e| AppError::Conflict(e.to_string()))?;
     if head.record.server_id == "serverless" {
         return Ok(());
     }
@@ -273,8 +274,15 @@ async fn ready(deps: &AppendDeps<'_>, head: &IdentityHead) -> Result<(), AppErro
             head.version_id
         ),
         Ok(None) => "its hosting server does not say which version it has".into(),
+        // A VTA's DID document is often served by the VTA itself, which is
+        // stopped now: the host then refuses, unable to check the signature.
         Err(e) => format!(
-            "its hosting server cannot be reached ({e}); this command reaches one over HTTPS only"
+            "its hosting server did not answer, or refused ({e}). This command reaches one over \
+             HTTPS only, and the server must be able to fetch this VTA's own DID document while \
+             the VTA is stopped. If the VTA serves that document itself, serve its `did.jsonl` \
+             at the same address with another web server until the change is made (`vta did-mgmt \
+             dids get-log {}`)",
+            deps.config.vta_did.as_deref().unwrap_or("<this VTA's DID>")
         ),
     };
     Err(AppError::Conflict(format!(
