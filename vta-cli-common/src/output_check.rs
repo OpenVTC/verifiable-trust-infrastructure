@@ -231,15 +231,20 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
-    let in_src = dir.components().any(|part| part.as_os_str() == "src");
+/// Every program source under `dir`, which is inside the workspace at `root`.
+fn sources(root: &Path, dir: &Path, found: &mut Vec<PathBuf>) {
+    // Judged below `root`: the checkout itself may lie under a directory named `src`.
+    let below = dir
+        .strip_prefix(root)
+        .expect("a directory of the workspace");
+    let in_src = below.components().any(|part| part.as_os_str() == "src");
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let skipped = ["target", "tests", "examples", "benches", "node_modules"];
         if path.is_dir() {
             if in_src || !(name.starts_with('.') || skipped.contains(&name.as_str())) {
-                sources(&path, found);
+                sources(root, &path, found);
             }
         } else if name.ends_with(".rs") && name != "output_check.rs" {
             found.push(path);
@@ -371,7 +376,7 @@ fn programs(files: Vec<PathBuf>) -> Vec<(String, String)> {
 fn printing() -> Vec<(String, String)> {
     let mut files = Vec::new();
     for name in PRINTING {
-        sources(&root().join(name).join("src"), &mut files);
+        sources(&root(), &root().join(name).join("src"), &mut files);
     }
     let all = programs(files);
     assert!(all.len() > 100, "{}", all.len());
@@ -614,7 +619,7 @@ fn logs(text: &str) -> (usize, usize) {
 #[test]
 fn every_log_goes_through_the_writer() {
     let mut files = Vec::new();
-    sources(&root(), &mut files);
+    sources(&root(), &root(), &mut files);
     let mut seen = 0;
     for (name, text) in programs(files) {
         let (wrong, all) = logs(&text);
@@ -674,6 +679,28 @@ fn the_check_sees_a_way_around() {
     ] {
         assert!(logs(text).0 > 0, "{text}");
     }
+}
+
+#[test]
+fn a_checkout_under_a_src_directory_leaves_test_directories_out() {
+    let temp = std::env::temp_dir().join(format!("output-check-{}", std::process::id()));
+    let root = temp.join("src").join("checkout");
+    let files = [
+        "crate/src/lib.rs",
+        "crate/src/tests/kept.rs",
+        "crate/tests/it.rs",
+    ];
+    for file in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+    let mut found = Vec::new();
+    sources(&root, &root, &mut found);
+    found.sort();
+    std::fs::remove_dir_all(&temp).unwrap();
+    // A `tests` module inside `src` is program source; the crate's own `tests/` is not.
+    assert_eq!(found, [root.join(files[0]), root.join(files[1])]);
 }
 
 #[test]
