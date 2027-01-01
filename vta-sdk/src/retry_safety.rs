@@ -362,8 +362,6 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         trust_tasks::TASK_DID_MANAGEMENT_DID_CHANGE_OWNER_0_1,
         RetrySafe,
     ),
-    // Rollback is a *relative* step — applying it twice rewinds twice.
-    (trust_tasks::TASK_DID_MANAGEMENT_DID_ROLLBACK_0_1, Keyed),
     (
         trust_tasks::TASK_DID_MANAGEMENT_DID_PROBLEM_REPORT_0_1,
         RetrySafe,

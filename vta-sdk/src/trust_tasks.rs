@@ -3013,13 +3013,6 @@ pub const TASK_DID_MANAGEMENT_DID_CHECK_NAME_0_1: &str =
 pub const TASK_DID_MANAGEMENT_DID_CHANGE_OWNER_0_1: &str =
     "https://trusttasks.org/spec/did-management/did/change-owner/0.1";
 
-/// `spec/did-management/did/rollback/0.1` — append a new log entry that
-/// reverts the document to a prior state. The chain stays append-only;
-/// the new entry just re-asserts an earlier verification-method /
-/// service-endpoint set.
-pub const TASK_DID_MANAGEMENT_DID_ROLLBACK_0_1: &str =
-    "https://trusttasks.org/spec/did-management/did/rollback/0.1";
-
 /// `spec/did-management/did/problem-report/0.1` — async error envelope
 /// the hosting service emits when a deferred operation (a published log
 /// entry that fails witness verification, a registry sync that
@@ -6136,7 +6129,6 @@ pub const ALL_URIS: &[&str] = &[
     TASK_DID_MANAGEMENT_DID_INFO_0_1,
     TASK_DID_MANAGEMENT_DID_CHECK_NAME_0_1,
     TASK_DID_MANAGEMENT_DID_CHANGE_OWNER_0_1,
-    TASK_DID_MANAGEMENT_DID_ROLLBACK_0_1,
     TASK_DID_MANAGEMENT_DID_PROBLEM_REPORT_0_1,
     TASK_DID_MANAGEMENT_DOMAIN_CREATE_0_1,
     TASK_DID_MANAGEMENT_DOMAIN_UPDATE_0_1,

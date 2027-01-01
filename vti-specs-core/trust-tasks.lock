@@ -861,12 +861,6 @@ type_uri = "https://trusttasks.org/spec/did-management/did/register/0.1"
 digest = "sha256:032a79608d45df4e243b55ddf58ffc393d17eeab84972ee4a0dcf3b612b44d53"
 
 [[task]]
-slug = "did-management/did/rollback"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/did-management/did/rollback/0.1"
-digest = "sha256:80c189677631708acdaa1d60edaec796102142b609d45b41e127602c11081947"
-
-[[task]]
 slug = "did-management/did/set-state"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/did-management/did/set-state/0.1"
