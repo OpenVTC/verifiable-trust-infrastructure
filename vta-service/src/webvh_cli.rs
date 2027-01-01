@@ -703,6 +703,141 @@ pub async fn run_restore_log(
         "If the DID is published at a hosting server and `vta did-mgmt dids list` shows it as \
          serverless, register it again with `vta did-mgmt dids register`."
     );
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
+    let stores = operations::did_webvh::key_recovery::Stores {
+        webvh_ks: &webvh_ks,
+        keys_ks: &keys_ks,
+        contexts_ks: &contexts_ks,
+        plans_ks: &plans_ks,
+    };
+    // The log is restored: what cannot be counted is for the next command.
+    if let Ok(missing @ 1..) =
+        operations::did_webvh::key_recovery::count_missing(stores, &did).await
+    {
+        tell_err!(
+            "{missing} of the keys it names have no record here. If this VTA made them, `vta \
+             did-mgmt dids recover-keys {}` finds them again.",
+            shown(&did)
+        );
+    }
+    Ok(())
+}
+
+/// `vta did-mgmt dids recover-keys`.
+pub async fn run_recover_keys(
+    config_path: Option<PathBuf>,
+    did: String,
+    look_ahead: u32,
+    no_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use operations::did_webvh::key_recovery::{self, Stores, Use};
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
+    let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
+        Arc::from(create_seed_store(&config)?);
+    let engine = crate::keys::engine::KeyEngine::new(seed_store);
+    let stores = Stores {
+        webvh_ks: &webvh_ks,
+        keys_ks: &keys_ks,
+        contexts_ks: &contexts_ks,
+        plans_ks: &plans_ks,
+    };
+    eprintln!("Looking for the keys the DID's stored log names. This can take some minutes.");
+    let recovery = key_recovery::look(stores, &engine, &did, look_ahead).await?;
+    let what = |purpose: &Use| match purpose {
+        Use::NextEntry => "the key that signs the DID's next entry".to_string(),
+        Use::Method(id) => shown(id),
+    };
+    tell_err!(
+        "\n{} at version {}, in context {}:",
+        shown(&recovery.did),
+        shown(&recovery.version_id),
+        shown(&recovery.context_id)
+    );
+    for key in &recovery.found {
+        tell_err!(
+            "  Found: {} ({}) at {}",
+            what(&key.purpose),
+            key.key_type,
+            shown(&key.derivation_path)
+        );
+        if let Some(other) = &key.shared_with {
+            tell_err!(
+                "    The same secret is kept as {}: it was made there after the path counter \
+                 went back. Replace both keys soon.",
+                shown(other)
+            );
+        }
+    }
+    for key in &recovery.left {
+        tell_err!(
+            "  Not recovered: {}: {}",
+            what(&key.purpose),
+            shown(&key.why)
+        );
+    }
+    for id in &recovery.gone {
+        tell_err!(
+            "  No longer in the document, will be revoked: {}",
+            shown(id)
+        );
+    }
+    if recovery.found.is_empty() && recovery.gone.is_empty() {
+        if recovery.left.is_empty() {
+            eprintln!(
+                "  Every key has its record. Nothing to do, unless the DID's host publishes a \
+                 newer version: then put that log back first (`vta did-mgmt dids restore-log`)."
+            );
+            return Ok(());
+        }
+        return Err("no key was found. Nothing was changed".into());
+    }
+    eprintln!(
+        "\nThe stored log must be the one the DID's host publishes now (`vta did-mgmt dids \
+         restore-log`)."
+    );
+    if !no_confirm
+        && !dialoguer::Confirm::new()
+            .with_prompt("Write these records?")
+            .default(false)
+            .interact()?
+    {
+        return Err("not confirmed. Nothing was changed".into());
+    }
+    let named = |purposes: Vec<&Use>| {
+        purposes
+            .into_iter()
+            .map(|p| match p {
+                Use::NextEntry => "nextEntry",
+                Use::Method(id) => id.as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    cs.audit_break_glass_with_detail(
+        key_recovery::KEYS_RECOVERED_ACTION,
+        &recovery.did,
+        &format!(
+            "versionId={} recovered={} left={} revoked={}",
+            recovery.version_id,
+            named(recovery.found.iter().map(|k| &k.purpose).collect()),
+            named(recovery.left.iter().map(|k| &k.purpose).collect()),
+            recovery.gone.join(",")
+        ),
+    )
+    .await?;
+    key_recovery::recover(&keys_ks, &recovery).await?;
+    cs.persist().await?;
+    tell_err!(
+        "\n{} key(s) recovered, {} not, {} revoked.",
+        recovery.found.len(),
+        recovery.left.len(),
+        recovery.gone.len()
+    );
     Ok(())
 }
 

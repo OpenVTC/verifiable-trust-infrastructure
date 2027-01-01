@@ -225,7 +225,8 @@ pub(in crate::operations::did_webvh) async fn load_active_update_key(
 
     Err(UpdateDidWebvhError::Library(format!(
         "no active update key for DID with SCID {scid} found in keys keyspace, and none of \
-         its committed keys could be re-derived from the seed"
+         its committed keys could be re-derived from the seed. `vta did-mgmt dids recover-keys` \
+         looks further, with the VTA stopped"
     )))
 }
 

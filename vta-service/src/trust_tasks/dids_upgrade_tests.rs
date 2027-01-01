@@ -4275,3 +4275,6 @@ mod own_identity {
         );
     }
 }
+
+#[path = "dids_recover_keys_tests.rs"]
+mod recover_keys;

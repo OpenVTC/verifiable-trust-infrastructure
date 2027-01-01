@@ -10,6 +10,7 @@ pub(crate) mod concurrency;
 pub(crate) mod document;
 pub mod holder_guard;
 pub(crate) mod host;
+pub mod key_recovery;
 pub mod key_role_append;
 pub mod key_role_reconcile;
 pub mod key_roles;

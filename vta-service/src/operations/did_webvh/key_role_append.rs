@@ -346,7 +346,8 @@ pub async fn committed_update_key(
     }
     Err(AppError::Conflict(format!(
         "this VTA holds no record of the update key {did} committed at {}; an earlier change \
-         to it may have been interrupted — resend that change to finish it",
+         to it may have been interrupted — resend that change to finish it. If the change is \
+         lost too, stop the VTA and run `vta did-mgmt dids recover-keys {did}`",
         head.version_id
     )))
 }
