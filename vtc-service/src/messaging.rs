@@ -2194,22 +2194,20 @@ mod tests {
         crate::test_support::seed_acl(&vtc.state.acl_ks, member, crate::acl::VtcRole::Member).await;
         let host = PendingHost::start().await;
 
-        let mut frames: Vec<Inbound> = (0..DOCUMENTS)
-            .map(|i| {
-                didcomm_frame(
-                    &format!("did:key:zUnknown{i}"),
-                    vti_common::capability_client::TRUST_TASK_ENVELOPE_TYPE,
-                    document_signed_by(&host.did(i)),
-                )
-            })
-            .collect();
-        frames.push(didcomm_frame(member, TRUST_PING_TYPE, json!({})));
+        let (frames_tx, mut frames) = tokio::sync::mpsc::unbounded_channel::<Inbound>();
+        for i in 0..DOCUMENTS {
+            let document = didcomm_frame(
+                &format!("did:key:zUnknown{i}"),
+                vti_common::capability_client::TRUST_TASK_ENVELOPE_TYPE,
+                document_signed_by(&host.did(i)),
+            );
+            frames_tx.send(document).unwrap();
+        }
 
         let state = vtc.state.clone();
         let (answered_tx, mut answered) = tokio::sync::mpsc::unbounded_channel();
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let stream = futures_util::stream::iter(frames).chain(futures_util::stream::pending());
-        let started = std::time::Instant::now();
+        let stream = futures_util::stream::poll_fn(move |cx| frames.poll_recv(cx));
         let loop_task = tokio::spawn(async move {
             let asked = state.clone();
             let known: Known = Arc::new(move |sender| {
@@ -2231,6 +2229,20 @@ mod tests {
             .await;
         });
 
+        // The member writes once a document is being looked up. Sent together
+        // with the documents, its message can be answered before that.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while host.taken() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the documents reached a look-up");
+        let started = std::time::Instant::now();
+        frames_tx
+            .send(didcomm_frame(member, TRUST_PING_TYPE, json!({})))
+            .unwrap();
+
         // Longer than any of this takes, far shorter than one look-up's 20 s.
         let answer = tokio::time::timeout(Duration::from_secs(60), answered.recv()).await;
         println!(
@@ -2240,7 +2252,6 @@ mod tests {
         );
         let in_time = started.elapsed() < Duration::from_secs(8);
         loop_task.abort();
-        assert!(host.taken() > 0, "the documents reached a look-up");
         assert!(answer.is_ok() && in_time, "the member waited");
     }
 
