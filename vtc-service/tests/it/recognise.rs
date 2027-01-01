@@ -710,3 +710,56 @@ mapped_role := \"monitor\"
         RECOGNISE_ERR_CREDENTIAL_INVALID
     );
 }
+
+/// Administration is asked of the signer's live access-control entry, never of a session's
+/// role: a recognised session carries a mapped role and has no entry here. So no code of this
+/// service takes an extractor that reads the role from the token, and only the sign-in routes
+/// take a session at all.
+#[test]
+fn no_administrative_route_takes_a_session() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("src is readable") {
+            let path = entry.expect("an entry of src").path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+
+    let mut sign_in_routes = 0;
+    let mut wrong = Vec::new();
+    for path in files {
+        let name = path.strip_prefix(&src).unwrap().display().to_string();
+        let text = std::fs::read_to_string(&path).expect("a source file is readable");
+        for (n, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            let words: Vec<&str> = code
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .collect();
+            let by_role = ["AdminAuth", "StepUpAuth"]
+                .iter()
+                .any(|w| words.contains(w));
+            // An axum handler takes the session by value; a helper borrows it.
+            let session = words.contains(&"AuthClaims")
+                && code.trim_start().starts_with("auth:")
+                && !code.contains('&');
+            if session && name == "routes/auth.rs" {
+                sign_in_routes += 1;
+            } else if by_role || session {
+                wrong.push(format!("{name}:{}: {}", n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "ask the signer's live entry instead of a session:\n{}",
+        wrong.join("\n")
+    );
+    // The two passkey routes and sign-out: the search above still finds what it looks for.
+    assert_eq!(sign_in_routes, 3);
+}

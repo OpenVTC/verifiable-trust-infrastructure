@@ -609,7 +609,7 @@ mod members_admin_tests {
         let out = dispatch(&fix.vtc, &doc).await;
         assert!(
             out.status.is_success(),
-            "a context-scoped admin passes AdminAuth and must pass here: {}",
+            "a context-scoped admin passed the bearer route and must pass here: {}",
             String::from_utf8_lossy(&out.body)
         );
     }
