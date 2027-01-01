@@ -4281,6 +4281,8 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VTA_PCS_VETTER_RECOVER_0_1 => pcs::handle_vetter_recover
         [ Mutating Metadata false ],
     // The voter role (`vta/pcs/voter/*`, `vta/pcs/vote`, trust-tasks-tf #834).
+    vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_7 => pcs::handle_voter_register
+        [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_6 => pcs::handle_voter_register
         [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_5 => pcs::handle_voter_register
@@ -4316,6 +4318,8 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_ACCEPT_0_1 => pcs::handle_voter_accept
         [ Mutating None true ],
+    vta_sdk::trust_tasks::TASK_VTA_PCS_VOTE_0_7 => pcs::handle_vote
+        [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTE_0_6 => pcs::handle_vote
         [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTE_0_4 => pcs::handle_vote

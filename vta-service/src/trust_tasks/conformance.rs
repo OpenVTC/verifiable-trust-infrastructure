@@ -3814,6 +3814,27 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
             ),
         ),
+        (
+            uris::TASK_VTA_PCS_VOTER_REGISTER_0_7,
+            checked!(
+                specs::vta::pcs::voter::register::v0_7::Payload,
+                specs::vta::pcs::voter::register::v0_7::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(),
+                    "manifest": small_group(credential_roll(voting_manifest())), "manifestDigest": VOTING_DIGEST, "smallGroupConfirmed": true, "member": MEMBER_DID, "membershipCredential": "vmc-eng" }),
+                json!({ "electionId": "agm-2027", "manifestDigest": VOTING_DIGEST,
+                    "request": { "label": "voter/agm-2027", "id": PCS_B58, "request": { "encoding": PCS_B58, "t0": PCS_B58, "proof": PCS_B58 } },
+                    "ticketDocument": {
+                        "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f73",
+                        "type": "https://trusttasks.org/spec/vtc/elections/tickets/issue/0.3",
+                        "issuer": MEMBER_DID, "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                        "payload": { "electionId": "agm-2027", "manifestDigest": VOTING_DIGEST,
+                            "request": { "label": "voter/agm-2027", "id": PCS_B58, "request": { "encoding": PCS_B58, "t0": PCS_B58, "proof": PCS_B58 } },
+                            "presentation": membership_presentation("urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f73") },
+                        "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
         // The member's events engine (`vta/pcs/member/*`, VTI-EVT-212 – 215, 230).
         (
             uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
@@ -4100,6 +4121,24 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::pcs::vote::v0_6::Payload,
                 specs::vta::pcs::vote::v0_6::Response,
                 json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(), "manifest": projected(credential_roll(voting_manifest())), "ballot": voting_ballot() }),
+                json!({ "tag": PCS_B58, "castDocument": {
+                    "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f70",
+                    "type": "https://trusttasks.org/spec/voting/ballot/cast/0.2#request",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222",
+                    "recipient": VOTING_BOX, "issuedAt": TS, "expiresAt": "2026-11-07T18:00:00Z",
+                    "payload": { "community": PCS_COMMUNITY, "electionId": "agm-2027",
+                        "cast": { "ballot": voting_ballot(), "tag": PCS_B58, "attestation": PCS_B58 } },
+                    "proof": { "type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022",
+                        "verificationMethod": "did:key:z6MkpVoteCastKey2222222222222222222222222222222#z6MkpVoteCastKey2222222222222222222222222222222",
+                        "proofPurpose": "assertionMethod", "created": TS, "proofValue": PCS_B58 } } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_VOTE_0_7,
+            checked!(
+                specs::vta::pcs::vote::v0_7::Payload,
+                specs::vta::pcs::vote::v0_7::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "parameters": voting_params(), "manifest": credential_roll(voting_manifest()), "ballot": voting_ballot() }),
                 json!({ "tag": PCS_B58, "castDocument": {
                     "id": "urn:uuid:3f6b9d2e-81c4-4a7f-9e05-6d1c2b8a4f70",
                     "type": "https://trusttasks.org/spec/voting/ballot/cast/0.2#request",

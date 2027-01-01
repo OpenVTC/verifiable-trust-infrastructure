@@ -724,7 +724,7 @@ fn settle(
     match registration {
         Registration::Earlier if small_group => Err(malformed(
             "a small group vote needs the member's confirmation (VTI-VOT-067): register for it \
-             with vta/pcs/voter/register/0.6",
+             with vta/pcs/voter/register/0.6 or later",
         )),
         Registration::Earlier => Ok((
             RuleSet::Earlier,

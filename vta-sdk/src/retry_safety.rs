@@ -719,6 +719,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_5, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_6, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_7, RetrySafe),
     // Signs a read as the member and keeps nothing: a repeat is another signed read.
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_2, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_3, RetrySafe),
@@ -756,6 +757,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_VOTE_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTE_0_4, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTE_0_6, RetrySafe),
+    (trust_tasks::TASK_VTA_PCS_VOTE_0_7, RetrySafe),
     // Keeping a receipt already kept stores nothing new.
     (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPT_0_1, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_RECEIPT_0_2, RetrySafe),

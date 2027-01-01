@@ -597,6 +597,7 @@ impl VtaClient {
     /// registered under (`manifestDigest`). A small group vote is refused `smallGroupNotConfirmed`
     /// unless `smallGroupConfirmed` is true: set it only once the member has read the warning and
     /// confirmed it for this election, never by default (VTI-VOT-067).
+    #[allow(deprecated)] // superseded by 0.7, which only a newer VTA serves
     pub async fn pcs_voter_register_0_6(
         &self,
         req: &pcs::voter::register::v0_6::Payload,
@@ -622,8 +623,37 @@ impl VtaClient {
         .await
     }
 
+    /// `vta/pcs/voter/register/0.7` — [`Self::pcs_voter_register_0_6`] with the whole manifest only:
+    /// one with a digest in place of a text is refused (VTI-VOT-014). A VTA that does not serve it
+    /// may be asked at 0.6, whose rules are the same, and at no earlier version.
+    pub async fn pcs_voter_register_0_7(
+        &self,
+        req: &pcs::voter::register::v0_7::Payload,
+    ) -> Result<pcs::voter::register::v0_7::Response, VtaError> {
+        self.pcs_call(
+            trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_7,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`Self::pcs_voter_register_0_7`], with the payload and the answer as JSON.
+    pub async fn pcs_voter_register_0_7_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(
+            trust_tasks::TASK_VTA_PCS_VOTER_REGISTER_0_7,
+            req,
+            PCS_TT_TIMEOUT,
+        )
+        .await
+    }
+
     /// `vta/pcs/vote/0.6` — [`Self::pcs_vote`] building `voting/ballot/cast/0.2`, whose receipt
     /// carries the board entry (`entry`) [`Self::pcs_voter_receipt_0_2_json`] checks it by.
+    #[allow(deprecated)] // superseded by 0.7, which only a newer VTA serves
     pub async fn pcs_vote_0_6(
         &self,
         req: &pcs::vote::v0_6::Payload,
@@ -638,6 +668,26 @@ impl VtaClient {
         req: serde_json::Value,
     ) -> Result<serde_json::Value, VtaError> {
         self.pcs_call_json(trust_tasks::TASK_VTA_PCS_VOTE_0_6, req, PCS_PROOF_TIMEOUT)
+            .await
+    }
+
+    /// `vta/pcs/vote/0.7` — [`Self::pcs_vote_0_6`] with the whole manifest only, as
+    /// [`Self::pcs_voter_register_0_7`]. Show the member each question by its text and each option
+    /// by its label from that manifest first; where it has none, say so (VTI-VOT-014).
+    pub async fn pcs_vote_0_7(
+        &self,
+        req: &pcs::vote::v0_7::Payload,
+    ) -> Result<pcs::vote::v0_7::Response, VtaError> {
+        self.pcs_call(trust_tasks::TASK_VTA_PCS_VOTE_0_7, req, PCS_PROOF_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::pcs_vote_0_7`], with the payload and the answer as JSON.
+    pub async fn pcs_vote_0_7_json(
+        &self,
+        req: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        self.pcs_call_json(trust_tasks::TASK_VTA_PCS_VOTE_0_7, req, PCS_PROOF_TIMEOUT)
             .await
     }
 
