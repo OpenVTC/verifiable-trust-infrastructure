@@ -4697,9 +4697,10 @@ pub(crate) enum DidMgmtKeyChangeCommands {
         /// The service's credential, from `list`.
         #[arg(long)]
         holder: String,
-        /// What it did: `loaded` the new key, `switched` to it, or `retired`
-        /// (destroyed) the old one.
-        #[arg(value_parser = ["loaded", "switched", "retired"])]
+        /// What it did: `loaded` the new key, `switched` to it, `retired`
+        /// (destroyed) the old one, or `removed`: it no longer uses a key that
+        /// was removed without waiting for it.
+        #[arg(value_parser = ["loaded", "switched", "retired", "removed"])]
         gate: String,
         /// How you know. Recorded in the audit trail.
         #[arg(long)]

@@ -7,7 +7,8 @@
 //!
 //! - `list [<did>]`: every DID held outside this VTA or owned by another
 //!   party — its owner, each holder with what it last proved it loaded, the
-//!   evidence that names nobody, and each revocation a holder has not answered.
+//!   evidence that names nobody, and each revocation and each removal
+//!   made without waiting that a holder has not answered.
 //! - `clear <did> [--credential <did>] --reason <text>`: forget holders that
 //!   are gone.
 //! - `confirm <did> --change <id> --holder <did> --gate <gate> --reason <text>`:
@@ -133,24 +134,33 @@ fn describe(r: &HolderRecord) -> OwnText {
     out
 }
 
-/// The revocations of `r`'s keys whose holders have not all answered, and
-/// those they are still to be told of.
+/// The revocations of `r`'s keys, and the removals that did not wait, whose
+/// holders have not all answered, and those they are still to be told of.
 fn describe_revocations(did: &str, changes: &[HeldChange], owed: &[OwedRevocation]) -> OwnText {
     let mut out = OwnText::default();
     for c in changes
         .iter()
-        .filter(|c| c.is_revocation() && c.state.is_open())
+        .filter(|c| c.only_tells() && c.state.is_open())
     {
-        let keys: Vec<&str> = c.remove.iter().map(|k| k.key_id.as_str()).collect();
+        let keys: Vec<&str> = c
+            .remove
+            .iter()
+            .map(|k| k.key_id.as_str())
+            .chain(c.replaced.iter().map(|k| k.key_id.as_str()))
+            .collect();
+        let what = if c.is_removal() { "removed" } else { "revoked" };
         out.add(&own_text!(
-            "\n  revoked:    {} (change {}, since {})",
+            "\n  {what}:    {} (change {}, since {})",
             shown(&keys.join(", ")),
             shown(&c.change_id),
             when(u64::try_from(c.started_at).unwrap_or_default())
         ));
         for h in &c.holders {
-            let said = if h.has_met(Gate::Revoked) {
-                "said that it destroyed it"
+            let said = if h.has_met(c.phase.gate()) {
+                match c.is_removal() {
+                    true => "said that it no longer uses it",
+                    false => "said that it destroyed it",
+                }
             } else if h.left_at.is_some() {
                 "left without an answer"
             } else if h.notices.iter().all(|n| n.last_at == 0) {
@@ -188,7 +198,7 @@ pub async fn run_list(config_path: Option<PathBuf>, did: Option<String>) -> CliR
     let owed = role_keys::owed_revocations(&keys).await?;
     for (row, why) in &owed.unread {
         eprintln!(
-            "A revocation whose holders are still to be told cannot be read ({}): {}",
+            "A key change whose holders are still to be told cannot be read ({}): {}",
             row.escape_debug(),
             why.escape_debug()
         );

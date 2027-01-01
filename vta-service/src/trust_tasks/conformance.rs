@@ -12839,6 +12839,27 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_CONTEXTS_SECRETS_ADOPTED_0_3,
+            (
+                json!({
+                    "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+                    "did": "did:webvh:QmExample:example.com:rooms:host-1",
+                    "phase": "removed",
+                    "bundleDigest": "0".repeat(64),
+                }),
+                parses::<ctx::secrets::adopted::v0_3::Payload>,
+                validates::<ctx::secrets::adopted::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "changeId": "urn:uuid:5f0e7d21-6c3b-4a9e-9d10-2b3c4d5e6f70",
+                    "phase": "removed",
+                    "recordedAt": "2027-01-10T09:00:21Z",
+                }),
+                parses::<ctx::secrets::adopted::v0_3::Response>,
+            ),
+        ),
+        (
             uris::TASK_CONTEXTS_PREVIEW_DELETE_2_0,
             (
                 json!({ "id": "personal" }),

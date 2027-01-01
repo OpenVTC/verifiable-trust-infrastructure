@@ -63,7 +63,7 @@ pub const KEEP_ENDED_SECS: i64 = 31 * 86_400;
 /// How long a holder is given to answer before an administrator should ask
 /// why (`adoptBefore`). Passing it changes nothing.
 const ADOPT_WITHIN_SECS: i64 = 86_400;
-/// The same for a revocation, which the holder acts on at once.
+/// The same for a revocation or a removal, which the holder acts on at once.
 const REVOKE_WITHIN_SECS: i64 = 3_600;
 /// The least time between two queued notices of one phase to one holder. The
 /// push engine repeats a notice it has queued by itself; this paces a notice
@@ -75,9 +75,9 @@ pub const NOTICE_GAP_SECS: i64 = 300;
 const KEEP_CHALLENGES: usize = 8;
 /// How many released bundles are kept per entry and DID.
 const KEEP_BUNDLES: usize = 8;
-/// How long a revocation waits for an answer. After it the change is ended,
-/// saying that nobody confirmed it: the keys are refused either way.
-pub const REVOCATION_WAITS_SECS: i64 = 90 * 86_400;
+/// How long a revocation or a removal waits for an answer. After it the change
+/// is ended, saying that nobody confirmed it: the keys are refused either way.
+pub const UNANSWERED_AFTER_SECS: i64 = 90 * 86_400;
 /// The most keys a change lists (`vta/contexts/secrets/changed`).
 const MAX_KEYS: usize = 64;
 /// How often a row is read again when another writer changed it.
@@ -96,6 +96,9 @@ pub enum Phase {
     Retire,
     /// Destroy keys revoked for compromise.
     Revoke,
+    /// Load what the bundle has now: keys were removed, or replaced under
+    /// their ids, without waiting for the holder (VTI-KEY-233).
+    Removed,
 }
 
 impl Phase {
@@ -105,6 +108,7 @@ impl Phase {
             Self::Switch => "switch",
             Self::Retire => "retire",
             Self::Revoke => "revoke",
+            Self::Removed => "removed",
         }
     }
 
@@ -115,6 +119,7 @@ impl Phase {
             Self::Switch => Gate::Switched,
             Self::Retire => Gate::Retired,
             Self::Revoke => Gate::Revoked,
+            Self::Removed => Gate::Removed,
         }
     }
 }
@@ -127,6 +132,8 @@ pub enum Gate {
     Switched,
     Retired,
     Revoked,
+    /// It stopped using the keys that were removed without waiting for it.
+    Removed,
 }
 
 impl Gate {
@@ -136,6 +143,7 @@ impl Gate {
             Self::Switched => "switched",
             Self::Retired => "retired",
             Self::Revoked => "revoked",
+            Self::Removed => "removed",
         }
     }
 }
@@ -183,6 +191,16 @@ pub struct AddedKey {
 #[serde(rename_all = "camelCase")]
 pub struct RemovedKey {
     pub key_id: String,
+    pub messaging: bool,
+}
+
+/// A key id that a removal gave another key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacedKey {
+    pub key_id: String,
+    /// The public key the id named before, as a Multikey.
+    pub former_public_key: String,
     pub messaging: bool,
 }
 
@@ -279,6 +297,9 @@ pub struct ChangeHolder {
     pub confirmations: Vec<Confirmation>,
     #[serde(default)]
     pub notices: Vec<Notice>,
+    /// Whether it is on record that it did not answer a removal in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    silent_on_record: bool,
 }
 
 impl ChangeHolder {
@@ -371,8 +392,12 @@ pub struct HeldChange {
     pub phase: Phase,
     pub state: State,
     pub add: Vec<AddedKey>,
-    /// The keys a planned change removes, or a revocation revoked.
+    /// The keys a planned change removes, or a revocation revoked, or a
+    /// removal took out of the document.
     pub remove: Vec<RemovedKey>,
+    /// A removal: the key ids that now name another key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<ReplacedKey>,
     pub holders: Vec<ChangeHolder>,
     /// Until when the removed keys decrypt, once the removal is published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,11 +405,11 @@ pub struct HeldChange {
     /// The earliest time of the next step, where it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_step_after: Option<i64>,
-    /// A revocation: the `bundleVersion` it raised. An older bundle proves
+    /// A revocation or a removal: the `bundleVersion` it raised. An older bundle proves
     /// nothing about what the holder still has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_floor: Option<u64>,
-    /// `None` for a revocation, which is published when it is opened.
+    /// `None` for a revocation or a removal, published when it is opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terms: Option<RotationTerms>,
     /// Whether an entry of it may have left the VTA. Never unset: whoever has
@@ -424,6 +449,9 @@ impl HeldChange {
         match phase {
             Phase::Deliver | Phase::Switch => self.added_for(h).next().is_some(),
             Phase::Retire | Phase::Revoke => self.removed_for(h).next().is_some(),
+            Phase::Removed => {
+                self.removed_for(h).next().is_some() || self.replaced_for(h).next().is_some()
+            }
         }
     }
 
@@ -455,6 +483,10 @@ impl HeldChange {
         [true, false].into_iter().filter(move |m| match phase {
             Phase::Deliver | Phase::Switch => self.add.iter().any(|k| k.messaging == *m),
             Phase::Retire | Phase::Revoke => self.remove.iter().any(|k| k.messaging == *m),
+            Phase::Removed => {
+                self.remove.iter().any(|k| k.messaging == *m)
+                    || self.replaced.iter().any(|k| k.messaging == *m)
+            }
         })
     }
 
@@ -497,7 +529,7 @@ impl HeldChange {
         }
         match self.phase {
             Phase::Deliver | Phase::Switch => self.state = State::WaitingForTime,
-            Phase::Retire | Phase::Revoke => {
+            Phase::Retire | Phase::Revoke | Phase::Removed => {
                 let gate = self.phase.gate();
                 let silent = |h: &&ChangeHolder| {
                     self.kinds(self.phase)
@@ -519,7 +551,7 @@ impl HeldChange {
     /// The holder `entry` as it is now, with the keys it is given now. `None`
     /// when it can be asked no longer.
     fn holder_now(&self, entry: &str, held: &Held) -> Option<ChangeHolder> {
-        let messaging_only = held.may_be_asked(entry, !self.is_revocation())?;
+        let messaging_only = held.may_be_asked(entry, !self.only_tells())?;
         let mut h = self.holders.iter().find(|h| h.entry == entry)?.clone();
         h.messaging_only = messaging_only;
         h.left_at = None;
@@ -539,6 +571,7 @@ impl HeldChange {
             .iter()
             .map(|k| k.messaging)
             .chain(self.remove.iter().map(|k| k.messaging))
+            .chain(self.replaced.iter().map(|k| k.messaging))
             .any(|m| !m);
         self.unread_entry = None;
         for i in 0..self.holders.len() {
@@ -579,13 +612,52 @@ impl HeldChange {
         lost
     }
 
-    /// A revocation that ended because a holder never answered ([`prune`]).
-    /// Stored as [`State::Aborted`], which a revocation reaches in no other way:
+    /// Keys removed, or replaced, without waiting for their holders, under an
+    /// administrator's acknowledgement.
+    pub fn is_removal(&self) -> bool {
+        self.phase == Phase::Removed
+    }
+
+    /// Whether it is published before it is opened, and only tells the holders:
+    /// nothing waits for their answer, and it ends after
+    /// [`UNANSWERED_AFTER_SECS`] without it.
+    pub fn only_tells(&self) -> bool {
+        self.is_revocation() || self.is_removal()
+    }
+
+    /// Whether a holder's answer is still recorded: while it is open, and for a
+    /// removal also beside an administrator's word that closed it, until nobody
+    /// would be asked any more (`adopted/0.3`, consumer item 5).
+    fn takes_answers(&self, now: i64) -> bool {
+        self.state.is_open()
+            || (self.is_removal() && self.state == State::Completed && !self.is_given_up(now))
+    }
+
+    /// Whether it only tells, and was opened too long ago to ask any more.
+    fn is_given_up(&self, now: i64) -> bool {
+        self.only_tells() && self.started_at < now.saturating_sub(UNANSWERED_AFTER_SECS)
+    }
+
+    /// A revocation or removal that ended because a holder never answered
+    /// ([`prune`]). Stored as [`State::Aborted`], which neither reaches in any
+    /// other way:
     /// so the records of earlier versions are read alike, and an older version
     /// reads this one's. It is never shown as aborted, which says that nothing
     /// was published (CONVENTIONS §22.8).
     pub fn is_unanswered(&self) -> bool {
-        self.is_revocation() && self.state == State::Aborted
+        self.only_tells() && self.state == State::Aborted
+    }
+
+    /// The holders that have not answered a removal in the time they were given,
+    /// and that is not on record yet.
+    pub fn silent(&self, now: i64) -> impl Iterator<Item = &str> {
+        let over = self.is_removal()
+            && self.state.is_open()
+            && now > self.started_at.saturating_add(REVOKE_WITHIN_SECS);
+        self.holders
+            .iter()
+            .filter(move |h| over && !h.silent_on_record && self.waits_for(h))
+            .map(|h| h.entry.as_str())
     }
 
     /// Decided on for publishing, and not known to be published: whether an
@@ -614,13 +686,43 @@ impl HeldChange {
     fn removed_for<'a>(&'a self, h: &'a ChangeHolder) -> impl Iterator<Item = &'a RemovedKey> {
         self.remove.iter().filter(|k| h.is_told_of(k.messaging))
     }
+
+    fn replaced_for<'a>(&'a self, h: &'a ChangeHolder) -> impl Iterator<Item = &'a ReplacedKey> {
+        self.replaced.iter().filter(|k| h.is_told_of(k.messaging))
+    }
 }
 
 /// Every change kept for one DID.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "StoredRow", into = "StoredRow")]
 struct Row {
+    changes: Vec<HeldChange>,
+}
+
+/// [`Row`] as it is stored: the removals apart, where a version that does not
+/// know [`Phase::Removed`] reads past them. Among the others they would leave it
+/// no change of the DID that it can read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredRow {
     #[serde(default)]
     changes: Vec<HeldChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removals: Vec<HeldChange>,
+}
+
+impl From<StoredRow> for Row {
+    fn from(stored: StoredRow) -> Self {
+        let mut changes = stored.changes;
+        changes.extend(stored.removals);
+        Self { changes }
+    }
+}
+
+impl From<Row> for StoredRow {
+    fn from(row: Row) -> Self {
+        let (removals, changes) = row.changes.into_iter().partition(HeldChange::is_removal);
+        Self { changes, removals }
+    }
 }
 
 fn changes_key(log_did: &str) -> String {
@@ -715,6 +817,19 @@ pub struct Stores<'a> {
     pub audit: Option<&'a vta_audit::SharedAuditSink>,
 }
 
+/// A removal, or a replacement under the same key id, that is published and did
+/// not wait for the holders.
+#[derive(Debug, Clone)]
+pub struct Removal {
+    /// The version that published it, by which it is opened once.
+    pub version_id: String,
+    pub replaced: Vec<ReplacedKey>,
+    /// The `bundleVersion` it raised.
+    pub bundle_version: u64,
+    /// Until when its removed keys decrypt, where a hold is recorded.
+    pub hold_until: Option<i64>,
+}
+
 /// A change to start.
 #[derive(Debug, Clone)]
 pub struct NewChange {
@@ -728,6 +843,9 @@ pub struct NewChange {
     pub started_by: String,
     /// The `bundleVersion` a revocation raised; `None` for a planned change.
     pub revoked_at_version: Option<u64>,
+    /// What a removal is about, beside `add` and `remove`; `None` for every
+    /// other change.
+    pub removal: Option<Removal>,
     /// The approved rotation a planned change carries out.
     pub terms: Option<RotationTerms>,
 }
@@ -744,7 +862,8 @@ pub struct NewChange {
 /// becomes of it here, it first takes them out of every other change
 /// ([`forget_revoked`]). A holder that left is dropped; one that cannot be
 /// reached is kept and waited for, so an operator sees it. With nobody to tell
-/// it is returned as completed, and says so.
+/// it is returned as completed, and says so. A removal ([`NewChange::removal`])
+/// is published too, and treated alike.
 pub async fn open(stores: Stores<'_>, new: NewChange) -> Result<HeldChange, AppError> {
     open_as(stores, new, None).await
 }
@@ -765,9 +884,23 @@ async fn open_as(
     revoked_in: Option<&str>,
 ) -> Result<HeldChange, AppError> {
     let refuse = |why: String| Err(AppError::Validation(why));
-    let revocation = new.revoked_at_version.is_some();
+    let removal = new.removal.clone();
+    // Published before it is opened: a revocation, or a removal.
+    let told = new.revoked_at_version.is_some() || removal.is_some();
     let change_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-    if revocation {
+    if let Some(r) = &removal
+        && let Some(opened) = opened_removal(
+            &changes(
+                stores.webvh_ks,
+                &holder_record::log_did(stores.webvh_ks, &new.did).await?,
+            )
+            .await?,
+            &r.version_id,
+        )
+    {
+        return Ok(opened.clone());
+    }
+    if new.revoked_at_version.is_some() {
         let ids: Vec<&str> = new.remove.iter().map(|k| k.key_id.as_str()).collect();
         forget_revoked(stores.webvh_ks, &new.did, &ids, &change_id).await?;
     }
@@ -782,13 +915,17 @@ async fn open_as(
         )));
     }
     holder_record::refuse_other_owner(stores.webvh_ks, &log_did).await?;
-    if new.holders.is_empty() && !revocation {
+    if new.holders.is_empty() && !told {
         return refuse("a change to held keys needs a holder to ask".into());
     }
     if new.add.len() > MAX_KEYS || new.remove.len() > MAX_KEYS {
         return refuse(format!("a change lists at most {MAX_KEYS} keys of a kind"));
     }
-    if (revocation && new.remove.is_empty()) || (!revocation && new.add.is_empty()) {
+    let replaced = removal.as_ref().map_or(&[][..], |r| &r.replaced);
+    if replaced.len() > MAX_KEYS {
+        return refuse(format!("a change lists at most {MAX_KEYS} keys of a kind"));
+    }
+    if (told && new.remove.is_empty() && replaced.is_empty()) || (!told && new.add.is_empty()) {
         return refuse("a change to held keys names no key it is about".into());
     }
     let ids: Vec<String> = new
@@ -796,6 +933,7 @@ async fn open_as(
         .iter()
         .map(|k| k.key_id.clone())
         .chain(new.remove.iter().map(|k| k.key_id.clone()))
+        .chain(replaced.iter().map(|k| k.key_id.clone()))
         .collect();
     for (i, id) in ids.iter().enumerate() {
         if id
@@ -811,7 +949,7 @@ async fn open_as(
     if let Some(k) = new
         .add
         .iter()
-        .find(|k| !revocation && possession::is_signing(&k.key_type).is_none())
+        .find(|k| !told && possession::is_signing(&k.key_type).is_none())
     {
         return refuse(format!(
             "possession of {} ({}) cannot be proved",
@@ -824,10 +962,10 @@ async fn open_as(
         .await?
         .of(stores, &log_did, std::iter::once(new.did.as_str()))
         .await?;
-    if !revocation {
+    if !told {
         held.whole()?;
     }
-    // A revocation is published already: whoever is known is told, and it stays
+    // A revocation or removal is published already: whoever is known is told, and it stays
     // open for whoever is not.
     let unread = held.unread.as_ref().map(|u| u.row.clone());
     for id in held.unread.iter().flat_map(|u| &u.missing) {
@@ -838,11 +976,12 @@ async fn open_as(
             cut_down_at: None,
             confirmations: Vec::new(),
             notices: Vec::new(),
+            silent_on_record: false,
         });
     }
     if let Some(row) = &unread {
         tracing::warn!(did = %new.did, change = %change_id, entry = %row,
-            "an access entry cannot be read and may belong to a holder of revoked keys");
+            "an access entry cannot be read and may belong to a holder of revoked or removed keys");
         if let Some(audit) = stores.audit
             && let Err(e) = vta_audit::record_with_detail(
                 audit,
@@ -865,9 +1004,9 @@ async fn open_as(
         }
         // Only a release capability is given a key before it is published.
         let (Some(messaging_only), Some(credential)) =
-            (held.may_be_asked(id, !revocation), held.credential(id))
+            (held.may_be_asked(id, !told), held.credential(id))
         else {
-            if revocation {
+            if told {
                 continue;
             }
             return refuse(format!(
@@ -876,7 +1015,7 @@ async fn open_as(
             ));
         };
         if let Err(why) = check_reach(stores, &names, credential).await {
-            if !revocation {
+            if !told {
                 return refuse(why);
             }
             tracing::warn!(
@@ -884,7 +1023,8 @@ async fn open_as(
                 change = %change_id,
                 entry = %id,
                 why,
-                "a holder of revoked keys cannot be told of it: have its operator destroy them"
+                "a holder of keys that were revoked or removed cannot be told of it: have its \
+                 operator fetch the keys again"
             );
         }
         let holder = ChangeHolder {
@@ -894,19 +1034,21 @@ async fn open_as(
             cut_down_at: None,
             confirmations: Vec::new(),
             notices: Vec::new(),
+            silent_on_record: false,
         };
-        let told = new
+        let concerned = new
             .add
             .iter()
-            .filter(|_| !revocation)
+            .filter(|_| !told)
             .map(|k| k.messaging)
             .chain(new.remove.iter().map(|k| k.messaging))
+            .chain(replaced.iter().map(|k| k.messaging))
             .any(|m| holder.is_told_of(m));
-        if told {
+        if concerned {
             holders.push(holder);
         }
     }
-    if holders.is_empty() && !revocation {
+    if holders.is_empty() && !told {
         return refuse("no holder holds a key of this change".into());
     }
 
@@ -915,22 +1057,26 @@ async fn open_as(
         change_id,
         did: new.did,
         context_id: new.context_id,
-        phase: if revocation {
-            Phase::Revoke
-        } else {
-            Phase::Deliver
+        phase: match (&removal, told) {
+            (Some(_), _) => Phase::Removed,
+            (None, true) => Phase::Revoke,
+            (None, false) => Phase::Deliver,
         },
         state: State::WaitingForHolder,
         add: new.add,
         remove: new.remove,
+        replaced: replaced.to_vec(),
         holders,
-        hold_until: None,
+        hold_until: removal.as_ref().and_then(|r| r.hold_until),
         next_step_after: None,
-        bundle_floor: new.revoked_at_version,
+        bundle_floor: removal
+            .as_ref()
+            .map(|r| r.bundle_version)
+            .or(new.revoked_at_version),
         terms: new.terms,
-        let_out: revocation,
+        let_out: told,
         published_in: None,
-        removed_in: None,
+        removed_in: removal.as_ref().map(|r| r.version_id.clone()),
         unread_entry: unread,
         revoked_in: revoked_in.map(str::to_owned),
         started_by: new.started_by,
@@ -939,7 +1085,7 @@ async fn open_as(
         reason: None,
     };
     if change.holders.is_empty() {
-        let why = "no holder of record holds a key it revoked: nobody is told";
+        let why = "no holder of record holds a key it revoked or removed: nobody is told";
         change.end(State::Completed, Some(why.into()), now);
     }
     // Nobody may have anything to load, where only signing keys are added and
@@ -955,6 +1101,11 @@ async fn open_as(
         {
             return Ok(opened.clone());
         }
+        if let Some(r) = &removal
+            && let Some(opened) = opened_removal(&row.changes, &r.version_id)
+        {
+            return Ok(opened.clone());
+        }
         // The same approved rotation again, after a crash: the change it
         // started, open or ended, never a second one.
         if let Some(id) = rotation(&change)
@@ -965,7 +1116,7 @@ async fn open_as(
         {
             return Ok(started.clone());
         }
-        if !revocation {
+        if !told {
             if let Some(k) = change.add.iter().find(|k| is_revoked(row, &k.key_id)) {
                 return Err(AppError::Conflict(format!(
                     "{} was revoked: it is never published again",
@@ -988,7 +1139,10 @@ async fn open_as(
                     .iter()
                     .map(|k| k.key_id.as_str())
                     .chain(other.remove.iter().map(|k| k.key_id.as_str()));
+                // One that only tells has nothing left to wait for: it holds up no
+                // later change, however long its holder is silent.
                 if other.state.is_open()
+                    && !other.only_tells()
                     && theirs
                         .clone()
                         .any(|id| ids.iter().any(|new| same_key(new, id)))
@@ -1000,7 +1154,9 @@ async fn open_as(
                 }
             }
         }
-        if revocation {
+        if change.is_removal() {
+            forget_removed(row, &change, now);
+        } else if told {
             // Again, in the write that adds it: a planned change may have been
             // opened since.
             let ids: Vec<&str> = change.remove.iter().map(|k| k.key_id.as_str()).collect();
@@ -1010,6 +1166,30 @@ async fn open_as(
         Ok(change.clone())
     })
     .await
+}
+
+/// The removal published in `version_id`, if it was opened.
+fn opened_removal<'a>(changes: &'a [HeldChange], version_id: &str) -> Option<&'a HeldChange> {
+    changes
+        .iter()
+        .find(|c| c.is_removal() && c.removed_in.as_deref() == Some(version_id))
+}
+
+/// End every open planned change that adds a key `removal` took out: its keys
+/// are not the document's any more. One that would only have removed such a key
+/// goes on.
+fn forget_removed(row: &mut Row, removal: &HeldChange, now: i64) {
+    let gone = |id: &str| removal.remove.iter().any(|r| same_key(&r.key_id, id));
+    for open in row
+        .changes
+        .iter_mut()
+        .filter(|c| c.state.is_open() && !c.only_tells())
+    {
+        if open.add.iter().any(|k| gone(&k.key_id)) {
+            let why = format!("a key it adds was removed ({})", removal.change_id);
+            open.end(State::Superseded, Some(why), now);
+        }
+    }
 }
 
 /// Whether a revocation kept in `row` revoked `key_id`.
@@ -1045,6 +1225,14 @@ fn forget(row: &mut Row, key_ids: &[&str], by: &str, now: i64) {
     for open in row.changes.iter_mut().filter(|c| c.state.is_open()) {
         if open.is_revocation() {
             open.add.retain(|k| !revoked(&k.key_id));
+        } else if open.is_removal() {
+            // The revocation's notice is the one that tells of it.
+            open.add.retain(|k| !revoked(&k.key_id));
+            open.remove.retain(|k| !revoked(&k.key_id));
+            if open.remove.is_empty() && open.replaced.is_empty() {
+                let why = format!("the keys it removed were revoked ({by})");
+                open.end(State::Superseded, Some(why), now);
+            }
         } else if open.add.iter().any(|k| revoked(&k.key_id)) {
             let why = format!("a key it adds was revoked ({by})");
             open.end(State::Superseded, Some(why), now);
@@ -1170,6 +1358,7 @@ pub async fn sync_holders(
                 cut_down_at: None,
                 confirmations: Vec::new(),
                 notices: Vec::new(),
+                silent_on_record: false,
             };
             let told = change.added_for(&holder).next().is_some()
                 || change.removed_for(&holder).next().is_some();
@@ -1371,6 +1560,23 @@ pub async fn advance(
     .await
 }
 
+/// That `entry` did not answer the removal `change_id` in time is on record.
+pub async fn note_silent(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    change_id: &str,
+    entry: &str,
+) -> Result<(), AppError> {
+    edit(webvh_ks, log_did, |row| {
+        let change = find(row, change_id)?;
+        for h in change.holders.iter_mut().filter(|h| h.entry == entry) {
+            h.silent_on_record = true;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// End an open change that will not be finished.
 pub async fn end(
     webvh_ks: &KeyspaceHandle,
@@ -1397,8 +1603,8 @@ pub async fn end(
 
 /// Drop what is kept no longer: changes that ended more than
 /// [`KEEP_ENDED_SECS`] ago, everything of a DID this VTA no longer has, and
-/// the bundles recorded for an entry that is gone. A revocation nobody
-/// answered within [`REVOCATION_WAITS_SECS`] ends here, and is answered with
+/// the bundles recorded for an entry that is gone. A revocation or
+/// removal nobody answered within [`UNANSWERED_AFTER_SECS`] ends here, and is answered with
 /// its log DID, for the caller to audit ([`UNANSWERED_ACTION`]).
 pub async fn prune(
     webvh_ks: &KeyspaceHandle,
@@ -1407,12 +1613,12 @@ pub async fn prune(
     let mut given_up = Vec::new();
     let now = crate::clock::now_secs();
     let oldest = now - KEEP_ENDED_SECS;
-    let unanswered = |c: &HeldChange| {
-        c.is_revocation() && c.state.is_open() && c.started_at < now - REVOCATION_WAITS_SECS
-    };
+    let unanswered = |c: &HeldChange| c.state.is_open() && c.is_given_up(now);
     for (did, changes) in all(webvh_ks).await? {
         let gone = crate::webvh_store::get_did(webvh_ks, &did).await?.is_none();
-        let stale = |c: &HeldChange| gone || c.ended_at.is_some_and(|at| at < oldest);
+        let stale = |c: &HeldChange| {
+            gone || (c.ended_at.is_some_and(|at| at < oldest) && !c.takes_answers(now))
+        };
         if changes.iter().any(|c| stale(c) || unanswered(c)) {
             let ended = edit::<_, AppError, _>(webvh_ks, &did, |row| {
                 let mut ended = Vec::new();
@@ -1421,9 +1627,13 @@ pub async fn prune(
                     tracing::warn!(
                         did,
                         change = %c.change_id,
-                        "no holder confirmed that it destroyed revoked keys; no longer asked"
+                        "not every holder answered that it gave up keys that were revoked or \
+                         removed; no longer asked"
                     );
-                    let why = "not every holder confirmed that it destroyed the revoked keys";
+                    let why = match c.is_removal() {
+                        true => "not every holder confirmed that it stopped using the keys",
+                        false => "not every holder confirmed that it destroyed the revoked keys",
+                    };
                     c.end(State::Aborted, Some(why.into()), now);
                     ended.push(c.clone());
                 }
@@ -2037,12 +2247,16 @@ fn bundle_fits(
             change.bundle_floor.is_none_or(|v| bundle.version >= v)
                 && change.remove.iter().all(|k| state(&k.key_id).is_none())
         }
+        // The bundle decides, never the notice: a key it names may have come
+        // back since.
+        Gate::Removed => change.bundle_floor.is_none_or(|v| bundle.version >= v),
     }
 }
 
 // ── Notices ─────────────────────────────────────────────────────────────────
 
-/// A notice to send: the payload of `vta/contexts/secrets/changed/0.2`, and
+/// A notice to send: the payload of `vta/contexts/secrets/changed/0.2`, or of
+/// 0.3 for a removal, which 0.2 has no phase for, and
 /// where it goes.
 #[derive(Debug, Clone)]
 pub struct Outgoing {
@@ -2150,7 +2364,7 @@ pub async fn make_notice(
             (Vec::new(), Vec::new())
         };
         let adopt_before = now
-            + if phase == Phase::Revoke {
+            + if change.only_tells() {
                 REVOKE_WITHIN_SECS
             } else {
                 ADOPT_WITHIN_SECS
@@ -2286,6 +2500,29 @@ fn payload_of(change: &HeldChange, holder: &ChangeHolder, adopt_before: i64) -> 
                 p["add"] = added.into();
             }
         }
+        Phase::Removed => {
+            let replaced: Vec<serde_json::Value> = change
+                .replaced_for(holder)
+                .map(|k| {
+                    serde_json::json!({
+                        "keyId": k.key_id, "formerPublicKeyMultibase": k.former_public_key,
+                    })
+                })
+                .collect();
+            p["bundleVersion"] = change.bundle_floor.into();
+            if !added.is_empty() {
+                p["add"] = added.into();
+            }
+            if !replaced.is_empty() {
+                p["replaced"] = replaced.into();
+            }
+            if !removed.is_empty() {
+                p["remove"] = removed.into();
+                if let Some(until) = change.hold_until {
+                    p["holdUntil"] = rfc3339(until).into();
+                }
+            }
+        }
     }
     p
 }
@@ -2348,7 +2585,7 @@ pub enum Proof {
     Value(Vec<u8>),
 }
 
-/// An answer (`vta/contexts/secrets/adopted/0.2`).
+/// An answer (`vta/contexts/secrets/adopted/0.2` or `0.3`).
 #[derive(Debug, Clone)]
 pub struct Answer {
     pub change_id: String,
@@ -2517,10 +2754,11 @@ pub async fn answer(
         .get(bundles_key(&log_did, &entry))
         .await?
         .unwrap_or_default();
+    let now = crate::clock::now_secs();
     let judge = |changes: &[HeldChange]| {
         let change = changes
             .iter()
-            .find(|c| c.change_id == a.change_id && c.did == a.did && c.state.is_open())
+            .find(|c| c.change_id == a.change_id && c.did == a.did && c.takes_answers(now))
             .cloned()
             .ok_or(Refusal::UnknownChange)?;
         if change.holders.iter().all(|h| h.entry != entry) {
@@ -2563,7 +2801,6 @@ pub async fn answer(
     };
     audited("pending").await?;
 
-    let now = crate::clock::now_secs();
     if a.gate == Gate::Loaded {
         confirm_keys(stores, &names, &entry, a, now).await?;
     }
@@ -2609,7 +2846,8 @@ pub async fn answer(
     recorded
 }
 
-/// The audit action of a revocation that ended without every holder's answer.
+/// The audit action of a revocation or removal that ended without every
+/// holder's answer.
 pub const UNANSWERED_ACTION: &str = "did.held_change.unanswered";
 /// The audit action of a holder that left while a change waited for it.
 pub const LEFT_ACTION: &str = "did.held_change.holder_left";

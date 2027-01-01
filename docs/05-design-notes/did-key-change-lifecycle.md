@@ -546,10 +546,13 @@ is in a backup. An ended change is kept 31 days.
   replacement. It does not hold up a hand-over to another owner.
 - **Where to see it.** `pnm did-mgmt key-changes list`, and offline
   `vta holders list`. One that ended after 90 days is `unanswered` in
-  `changes/list/0.3`; 0.1 has no word for it and leaves it out.
+  `changes/list/0.3`. 0.1 has no word for that, nor for a `removal`, and leaves
+  both out.
 - **Not covered.** A key taken out by a planned removal that was forced with
   `acknowledgeHolderBreak`: `revoke` says a key was compromised, and `retire`
   may only follow an answered `switch`. Its holder finds out at its next fetch.
+  The phase `removed` of `changed/0.3` is for it. The VTA can keep, send and
+  show such a change, and nothing opens one yet.
 - **A holder that has only `context-messaging-release`** is told of messaging
   keys alone, and a phase that gives it nothing to do does not wait for it.
 

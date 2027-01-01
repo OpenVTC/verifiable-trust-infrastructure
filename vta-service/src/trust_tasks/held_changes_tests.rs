@@ -100,6 +100,7 @@ impl Held {
             holders: vec![self.entry().await],
             started_by: "did:key:zAdmin".into(),
             revoked_at_version: None,
+            removal: None,
             terms: None,
         }
     }
@@ -725,6 +726,7 @@ async fn a_revocation_supersedes_a_change_and_closes_on_a_newer_bundle() {
         add: Vec::new(),
         remove: vec![held.removed("key-9", true)],
         revoked_at_version: Some(floor),
+        removal: None,
         ..held.rotation().await
     };
     let r = held_change::open(stores(&held.h), revoked).await.unwrap();
@@ -770,6 +772,7 @@ async fn a_revoked_key_is_never_named_to_be_kept() {
         add: Vec::new(),
         remove: vec![held.removed("key-1", true)],
         revoked_at_version: Some(1),
+        removal: None,
         ..held.rotation().await
     };
     held_change::open(stores(&held.h), revoked).await.unwrap();
@@ -1016,6 +1019,7 @@ impl Held {
             add: Vec::new(),
             remove: vec![self.removed(fragment, messaging)],
             revoked_at_version: Some(version),
+            removal: None,
             ..self.rotation().await
         }
     }
@@ -1313,7 +1317,7 @@ async fn an_unanswered_revocation_ends_and_a_deleted_did_leaves_no_rows() {
 
     let key = format!("{}{}", held_change::CHANGES_PREFIX, held.did);
     let mut row: Value = webvh.get(key.clone()).await.unwrap().unwrap();
-    let old = crate::clock::now_secs() - held_change::REVOCATION_WAITS_SECS - 1;
+    let old = crate::clock::now_secs() - held_change::UNANSWERED_AFTER_SECS - 1;
     row["changes"][0]["startedAt"] = json!(old);
     webvh.insert(key, &row).await.unwrap();
     held_change::prune(webvh, acl).await.unwrap();

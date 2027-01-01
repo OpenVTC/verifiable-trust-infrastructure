@@ -1,6 +1,7 @@
 //! The notices of a change to keys a service holds, and the service's answers
-//! (`vta/contexts/secrets/changed/0.2`, `vta/contexts/secrets/adopted/0.2`;
-//! VTI-KEY-228, VTI-KEY-229). What a change is, and what an answer must prove,
+//! (`vta/contexts/secrets/changed` and `vta/contexts/secrets/adopted`, 0.2 and,
+//! for keys removed without waiting for the service, 0.3; VTI-KEY-228,
+//! VTI-KEY-229, VTI-KEY-233). What a change is, and what an answer must prove,
 //! is `operations::dids::held_change`; this module sends and receives.
 //!
 //! **Sending.** The push engine is the one retry owner
@@ -19,7 +20,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask};
-use vti_specs::vta::contexts::secrets::{adopted::v0_2 as adopted, changed::v0_2 as changed};
+use vti_specs::vta::contexts::secrets::{
+    adopted::{v0_2 as adopted, v0_3 as adopted_v0_3},
+    changed::{v0_2 as changed, v0_3 as changed_v0_3},
+};
 
 use super::helpers::{
     TrustTaskOutcome, app_error_to_reject, reject_declared_as_declared, reject_with,
@@ -52,21 +56,27 @@ async fn mediator_did(state: &AppState) -> Option<String> {
 
 // ── Answers ─────────────────────────────────────────────────────────────────
 
-/// `vta/contexts/secrets/adopted/0.2`: a holder of record says it has done
+/// `vta/contexts/secrets/adopted/0.2` and `0.3`: a holder of record says it has done
 /// what a notice asked, and proves it holds the new keys.
 ///
 /// The dispatch spine has verified the document's proof, that its `issuer` is
 /// the sender, its `issuedAt` and that it was not seen before. A repeat under
 /// a new `id` is answered as the first was.
+#[allow(deprecated)] // 0.4 adds what a holder declines, which is not served yet.
 pub(super) async fn handle_adopted(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: adopted::Payload = match super::helpers::parse_payload(&doc) {
-        Ok(r) => r,
-        Err(resp) => return resp,
+    let at_0_3 =
+        doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_ADOPTED_0_3;
+    let parsed = match at_0_3 {
+        true => super::helpers::parse_payload::<adopted_v0_3::Payload>(&doc).map(drop),
+        false => super::helpers::parse_payload::<adopted::Payload>(&doc).map(drop),
     };
+    if let Err(resp) = parsed {
+        return resp;
+    }
     // As for the bundle this answers: a holder with an ML-DSA key signs with it.
     if let Err(why) = super::external::require_post_quantum_signer(state, &doc, &auth.did).await {
         return reject_with(&doc, RejectReason::PermissionDenied { reason: why });
@@ -75,7 +85,7 @@ pub(super) async fn handle_adopted(
     if let Err(e) = crate::auth::standing::recheck(auth).await {
         return super::helpers::app_error_to_reject(&doc, e);
     }
-    let Some(answer) = read_answer(&req) else {
+    let Some(answer) = read_answer(&doc.payload) else {
         return refuse(&doc, &Refusal::ProofFailed);
     };
     let mediator = mediator_did(state).await;
@@ -107,15 +117,20 @@ pub(super) async fn handle_adopted(
             if let Some(at) = recorded.next_notice_after {
                 payload["nextNoticeAfter"] = held_change::rfc3339(at).into();
             }
-            match serde_json::from_value::<adopted::Response>(payload) {
-                Ok(r) => success_response(&doc, r),
-                Err(e) => reject_with(
+            let answered = match at_0_3 {
+                true => serde_json::from_value::<adopted_v0_3::Response>(payload)
+                    .map(|r| success_response(&doc, r)),
+                false => serde_json::from_value::<adopted::Response>(payload)
+                    .map(|r| success_response(&doc, r)),
+            };
+            answered.unwrap_or_else(|e| {
+                reject_with(
                     &doc,
                     RejectReason::InternalError {
                         reason: format!("the response does not match its schema: {e}"),
                     },
-                ),
-            }
+                )
+            })
         }
         Err(Refusal::Failed(e)) => app_error_to_reject(&doc, e),
         Err(refusal) => {
@@ -127,9 +142,8 @@ pub(super) async fn handle_adopted(
 
 /// `None` for a proof no key could have made: a member of neither form, or a
 /// value that is not base64url.
-fn read_answer(req: &adopted::Payload) -> Option<Answer> {
+fn read_answer(v: &Value) -> Option<Answer> {
     use base64::Engine as _;
-    let v = serde_json::to_value(req).ok()?;
     let text = |v: &Value, m: &str| v.get(m).and_then(Value::as_str).map(str::to_owned);
     let mut proofs = Vec::new();
     for p in v
@@ -150,10 +164,10 @@ fn read_answer(req: &adopted::Payload) -> Option<Answer> {
         proofs.push((text(p, "keyId")?, proof));
     }
     Some(Answer {
-        change_id: text(&v, "changeId")?,
-        did: text(&v, "did")?,
+        change_id: text(v, "changeId")?,
+        did: text(v, "did")?,
         gate: serde_json::from_value::<Gate>(v.get("phase")?.clone()).ok()?,
-        bundle_digest: text(&v, "bundleDigest")?,
+        bundle_digest: text(v, "bundleDigest")?,
         proofs,
     })
 }
@@ -291,17 +305,24 @@ pub(super) async fn send_due_soon(state: &AppState) {
     }
 }
 
-/// Audit the revocations [`held_change::prune`] stopped asking about.
+/// Audit the revocations and removals [`held_change::prune`] stopped asking
+/// about.
 pub(crate) async fn record_unanswered(state: &AppState, ended: &[(String, HeldChange)]) {
     let actor = state.config.read().await.vta_did.clone();
     for (did, c) in ended {
         let silent: Vec<&str> = c
             .holders
             .iter()
-            .filter(|h| h.left_at.is_none() && !h.has_met(Gate::Revoked))
+            .filter(|h| h.left_at.is_none() && !h.has_met(c.phase.gate()))
             .map(|h| h.entry.as_str())
             .collect();
-        let keys: Vec<&str> = c.remove.iter().map(|k| k.key_id.as_str()).collect();
+        let replaced = c.replaced.iter().map(|k| k.key_id.as_str());
+        let keys: Vec<&str> = c
+            .remove
+            .iter()
+            .map(|k| k.key_id.as_str())
+            .chain(replaced)
+            .collect();
         if let Err(e) = vta_audit::record_with_detail(
             &state.audit_sink,
             held_change::UNANSWERED_ACTION,
@@ -311,15 +332,62 @@ pub(crate) async fn record_unanswered(state: &AppState, ended: &[(String, HeldCh
             None,
             Some(&c.context_id),
             Some(&format!(
-                "change={}; revoked={}; unanswered={}",
+                "change={}; {}={}; unanswered={}",
                 c.change_id,
+                if c.is_removal() { "removed" } else { "revoked" },
                 keys.join(","),
                 silent.join(",")
             )),
         )
         .await
         {
-            tracing::warn!(error = %e, "an unanswered revocation was not audited");
+            tracing::warn!(error = %e, "an unanswered key change was not audited");
+        }
+    }
+}
+
+/// Put on record, once for each, the holders that have not answered a removal in
+/// the time they were given: as far as this VTA can tell, they do not know of it
+/// (`changed/0.3`, *Removal without the holder's switch*). A service that knows
+/// 0.2 alone is one, and there is nothing to do about it here, so no alert.
+pub(crate) async fn record_silent(state: &AppState) {
+    let all = match held_change::all(&state.webvh_ks).await {
+        Ok(all) => all,
+        Err(e) => {
+            tracing::warn!(error = %e, "key changes not read; who is not told is not on record");
+            return;
+        }
+    };
+    let now = crate::clock::now_secs();
+    let actor = state.config.read().await.vta_did.clone();
+    let mut silent = Vec::new();
+    for (did, changes) in &all {
+        for c in changes {
+            silent.extend(c.silent(now).map(|entry| (did, c, entry)));
+        }
+    }
+    for (did, c, entry) in silent {
+        let audited = vta_audit::record_with_detail(
+            &state.audit_sink,
+            crate::operations::did_webvh::revocation_notices::TOLD_OF_REMOVAL_ACTION,
+            actor.as_deref().unwrap_or("vta"),
+            Some(did),
+            "failure",
+            None,
+            Some(&c.context_id),
+            Some(&format!(
+                "change={}; notTold={entry}: no answer in time; it loads the right keys at \
+                     its next fetch, and its operator can restart it for that",
+                c.change_id
+            )),
+        )
+        .await;
+        let noted = match audited {
+            Ok(()) => held_change::note_silent(&state.webvh_ks, did, &c.change_id, entry).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = noted {
+            tracing::warn!(error = %e, "a holder that did not answer was not put on record");
         }
     }
 }
@@ -436,6 +504,21 @@ async fn send(
     sent.map(Some)
 }
 
+fn is_removed(payload: &Value) -> bool {
+    payload["phase"] == "removed"
+}
+
+/// A removal's notice is 0.3's, which 0.2 has no phase for. Every other one is
+/// the same in both, and goes in 0.2, which the services of today read. A
+/// service that knows 0.2 alone ignores a removal's: nothing waits for it, and
+/// it gets the right keys at its next fetch.
+fn notice_type(payload: &Value) -> &'static str {
+    match is_removed(payload) {
+        true => vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_CHANGED_0_3,
+        false => vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_CHANGED_0_2,
+    }
+}
+
 async fn queue(
     state: &AppState,
     notice: &Outgoing,
@@ -445,7 +528,7 @@ async fn queue(
     check(state, notice, mediator_did).await?;
     let mut doc = serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_CHANGED_0_2,
+        "type": notice_type(&notice.payload),
         "issuer": vta_did,
         "recipient": notice.recipient,
         "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
@@ -468,14 +551,20 @@ async fn queue(
 /// What must hold of a notice about to be sent: it is one the specification
 /// allows, and neither it nor its way to the holder depends on the DID whose
 /// keys it is about.
+#[allow(deprecated)] // 0.4 adds what a holder declines, which is not served yet.
 async fn check(
     state: &AppState,
     notice: &Outgoing,
     mediator_did: Option<&str>,
 ) -> Result<(), String> {
-    let payload: changed::Payload = serde_json::from_value(notice.payload.clone())
-        .map_err(|e| format!("the notice does not match its schema: {e}"))?;
-    let did = payload.did.to_string();
+    let did = if is_removed(&notice.payload) {
+        serde_json::from_value::<changed_v0_3::Payload>(notice.payload.clone())
+            .map(|p| p.did.to_string())
+    } else {
+        serde_json::from_value::<changed::Payload>(notice.payload.clone())
+            .map(|p| p.did.to_string())
+    }
+    .map_err(|e| format!("the notice does not match its schema: {e}"))?;
     if mediator_did.is_some_and(|m| holder_guard::same_identity(&did, m)) {
         return Err(format!(
             "a notice about {did}'s keys cannot be sent with those keys"
@@ -487,7 +576,11 @@ async fn check(
 /// `did`, `threadId` and `recipient` of a pushed notice; `None` for any other
 /// document.
 fn notice_of(document: &Value) -> Option<(&str, &str, &str)> {
-    if document.get("type")?.as_str()? != vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_CHANGED_0_2 {
+    let types = [
+        vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_CHANGED_0_2,
+        vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_CHANGED_0_3,
+    ];
+    if !types.contains(&document.get("type")?.as_str()?) {
         return None;
     }
     Some((

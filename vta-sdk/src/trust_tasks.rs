@@ -477,6 +477,13 @@ pub const TASK_CONTEXTS_SECRETS_2_0: &str = "https://trusttasks.org/spec/vta/con
 pub const TASK_CONTEXTS_SECRETS_CHANGED_0_2: &str =
     "https://trusttasks.org/spec/vta/contexts/secrets/changed/0.2";
 
+/// `spec/vta/contexts/secrets/changed/0.3` — the same notice, with the phase
+/// `removed`: keys the holder has were removed, or replaced under their ids,
+/// without waiting for it (VTI-KEY-233). The VTA sends that phase alone at 0.3.
+/// Payload: `vti_specs::vta::contexts::secrets::changed::v0_3`.
+pub const TASK_CONTEXTS_SECRETS_CHANGED_0_3: &str =
+    "https://trusttasks.org/spec/vta/contexts/secrets/changed/0.3";
+
 /// `spec/vta/contexts/secrets/adopted/0.2` — the holder's answer to
 /// [`TASK_CONTEXTS_SECRETS_CHANGED_0_2`]: it loaded, switched to, retired or
 /// destroyed the keys, with a proof of possession of each new one.
@@ -486,6 +493,13 @@ pub const TASK_CONTEXTS_SECRETS_CHANGED_0_2: &str =
 /// `vti_specs::vta::contexts::secrets::adopted::v0_2`.
 pub const TASK_CONTEXTS_SECRETS_ADOPTED_0_2: &str =
     "https://trusttasks.org/spec/vta/contexts/secrets/adopted/0.2";
+
+/// `spec/vta/contexts/secrets/adopted/0.3` —
+/// [`TASK_CONTEXTS_SECRETS_ADOPTED_0_2`] with the phase `removed`, the answer to
+/// [`TASK_CONTEXTS_SECRETS_CHANGED_0_3`]. Payload and response:
+/// `vti_specs::vta::contexts::secrets::adopted::v0_3`.
+pub const TASK_CONTEXTS_SECRETS_ADOPTED_0_3: &str =
+    "https://trusttasks.org/spec/vta/contexts/secrets/adopted/0.3";
 
 /// `spec/vta/contexts/update/1.0` — update name/did/description.
 /// Payload: [`crate::protocols::context_management::update::UpdateContextBody`].
@@ -6047,6 +6061,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_CONTEXTS_SECRETS_1_0,
     TASK_CONTEXTS_SECRETS_2_0,
     TASK_CONTEXTS_SECRETS_ADOPTED_0_2,
+    TASK_CONTEXTS_SECRETS_ADOPTED_0_3,
     TASK_CONTEXTS_PREVIEW_DELETE_2_0,
     TASK_CONTEXTS_DELETE_1_2,
     // Method-neutral DIDs (spec/vta/dids/*)

@@ -541,7 +541,7 @@ async fn an_owed_notice_is_retried_and_does_not_stay_for_ever() {
         "once, naming the record: {on_record:?}"
     );
 
-    let late = crate::clock::now_secs() - held_change::REVOCATION_WAITS_SECS - 1;
+    let late = crate::clock::now_secs() - held_change::UNANSWERED_AFTER_SECS - 1;
     s.change_owed(|o| o["at"] = json!(late)).await;
     assert!(s.told().await.is_empty());
     assert_eq!(s.owed().await.len(), 1, "one fault does not end it");
@@ -570,7 +570,7 @@ async fn an_unanswered_revocation_is_audited_when_it_ends() {
     let webvh = &s.state().webvh_ks;
     let key = format!("{}{}", held_change::CHANGES_PREFIX, s.held.did);
     let mut row: Value = webvh.get(key.clone()).await.unwrap().unwrap();
-    let old = crate::clock::now_secs() - held_change::REVOCATION_WAITS_SECS - 1;
+    let old = crate::clock::now_secs() - held_change::UNANSWERED_AFTER_SECS - 1;
     row["changes"][0]["startedAt"] = json!(old);
     webvh.insert(key, &row).await.unwrap();
     for _ in 0..2 {
@@ -1215,3 +1215,6 @@ async fn an_owed_row_that_cannot_be_read_is_on_record_once() {
     );
     assert_eq!(s.owed_rows().await.len(), 1);
 }
+
+#[path = "held_removal_tests.rs"]
+mod held_removal_tests;

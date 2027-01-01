@@ -879,12 +879,12 @@ pub async fn set_owner(
         )));
     }
     // Its holders have been told of a change that only this VTA can finish. A
-    // revocation is published already, and may never be answered.
+    // revocation or a removal is published already, and may never be answered.
     if owner.other().is_some()
         && let Some(open) = super::held_change::changes(stores.webvh_ks, &log_did)
             .await?
             .into_iter()
-            .find(|c| c.state.is_open() && !c.is_revocation())
+            .find(|c| c.state.is_open() && !c.only_tells())
     {
         return Err(AppError::Conflict(format!(
             "the key change {0} of {did} is still open: let it finish, or end it before it is \

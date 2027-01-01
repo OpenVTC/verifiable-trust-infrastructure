@@ -1657,7 +1657,7 @@ enum HoldersCommands {
         holder: String,
         /// What it did: `loaded`, `switched`, `retired`, or `revoked`, that it
         /// destroyed the revoked keys.
-        #[arg(long, value_parser = ["loaded", "switched", "retired", "revoked"])]
+        #[arg(long, value_parser = ["loaded", "switched", "retired", "revoked", "removed"])]
         gate: String,
         /// Why, for the audit row.
         #[arg(long)]
@@ -2414,7 +2414,8 @@ async fn main() {
                         "loaded" => Gate::Loaded,
                         "switched" => Gate::Switched,
                         "retired" => Gate::Retired,
-                        // The parser accepts these four alone.
+                        "removed" => Gate::Removed,
+                        // The parser accepts these five alone.
                         _ => Gate::Revoked,
                     };
                     holders_cli::run_confirm(cli.config, did, change, holder, gate, reason).await

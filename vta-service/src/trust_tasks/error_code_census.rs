@@ -53,6 +53,7 @@ use super::conformance::resolved_uris;
 ///
 /// Typed paths, not strings: a code the specification stops declaring is a
 /// compile error here, not a stale row.
+#[allow(deprecated)] // versions still served beside a newer one
 fn unwitnessed() -> Vec<DeclaredErrorCode> {
     use vti_specs as s;
     vec![
@@ -310,6 +311,9 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::backup::put_chunk::v1_0::error_codes::DIGEST_MISMATCH,
         s::vta::backup::put_chunk::v1_0::error_codes::NOT_FOUND,
         s::vta::backup::put_chunk::v1_0::error_codes::TERMINAL_STATE,
+        // Said of a raise a holder follows, and this VTA opens no change for one:
+        // it refuses to raise an identity a service holds (VTI-KEY-230).
+        s::vta::contexts::secrets::adopted::v0_3::error_codes::NOT_READY,
         s::vta::contexts::create::v1_0::error_codes::PARENT_NOT_FOUND,
         s::vta::contexts::preview_delete::v2_0::error_codes::NOT_FOUND,
         s::vta::contexts::update::v1_0::error_codes::NOT_FOUND,

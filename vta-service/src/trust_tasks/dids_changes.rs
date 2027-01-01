@@ -11,10 +11,11 @@
 //! - **abort** ends a change nothing of which can have been published, and
 //!   destroys its new keys.
 //!
-//! A revocation that ended after 90 days because a holder never answered is
-//! `unanswered` at 0.3. 0.1 has no name for it: it is left out of the list there,
-//! and unknown to `advance`, never shown as `aborted`, which says that nothing
-//! was published (§22.8).
+//! Keys removed without waiting for their holder are a `removal` at 0.3, and a
+//! revocation or removal that ended after 90 days because a holder never answered
+//! is `unanswered`. 0.1 has no name for either: they are left out of the list
+//! there, and unknown to `advance`, never shown as `aborted`, which says that
+//! nothing was published (§22.8).
 //!
 //! Both need the rights a change to a DID's keys does
 //! (`operations::key_authority`), as the rotation that started it did.
@@ -112,8 +113,13 @@ impl Refused {
     }
 }
 
-/// Whether `doc` asks at 0.3, which has a name for an unanswered change.
-fn names_unanswered(doc: &TrustTask<Value>) -> bool {
+/// Whether 0.1 has no name for `change`, or for how it ended.
+fn is_new_at_0_3(change: &HeldChange) -> bool {
+    change.is_unanswered() || change.is_removal()
+}
+
+/// Whether `doc` asks at 0.3, which has a name for every change.
+fn names_all(doc: &TrustTask<Value>) -> bool {
     let uri = doc.type_uri.to_string();
     [
         vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_3,
@@ -154,14 +160,14 @@ pub(super) async fn handle_list(
     if let Err(r) = parse_payload::<spec::list::v0_3::Payload>(&doc) {
         return r;
     }
-    let unanswered = names_unanswered(&doc);
+    let all = names_all(&doc);
     let config = state.config.read().await.clone();
     let Some(resolver) = state.did_resolver.as_ref() else {
         return no_resolver(&doc);
     };
     let deps = AppendDeps::from_app_state(state, &config, resolver);
-    match list(&deps, auth, &doc.payload, unanswered).await {
-        Ok(page) if unanswered => answer::<spec::list::v0_3::Response>(&doc, page),
+    match list(&deps, auth, &doc.payload, all).await {
+        Ok(page) if all => answer::<spec::list::v0_3::Response>(&doc, page),
         Ok(page) => answer::<spec::list::v0_1::Response>(&doc, page),
         Err(e) => app_error_to_reject(&doc, e),
     }
@@ -175,7 +181,7 @@ async fn list(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
     raw: &Value,
-    unanswered: bool,
+    all: bool,
 ) -> Result<Value, AppError> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let wanted = s("changeId");
@@ -194,7 +200,7 @@ async fn list(
                 && s("contextId").is_none_or(|id| id == c.context_id)
                 && wanted.is_none_or(|id| id == c.change_id)
                 && (ended || c.state.is_open())
-                && (unanswered || !c.is_unanswered())
+                && (all || !is_new_at_0_3(c))
         }));
     }
     found.sort_by(|a, b| (b.started_at, &b.change_id).cmp(&(a.started_at, &a.change_id)));
@@ -340,7 +346,7 @@ pub(super) async fn handle_advance(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let at_0_3 = names_unanswered(&doc);
+    let at_0_3 = names_all(&doc);
     let parsed = match at_0_3 {
         true => parse_payload::<spec::advance::v0_3::Payload>(&doc).map(drop),
         false => parse_payload::<spec::advance::v0_1::Payload>(&doc).map(drop),
@@ -400,19 +406,15 @@ async fn advance(
     let raw = &doc.payload;
     let s = |k: &str| raw[k].as_str().unwrap_or_default();
     let Found { log_did, change } = find(state, deps, auth, raw).await?;
-    if change.is_unanswered() && !names_unanswered(doc) {
+    if is_new_at_0_3(&change) && !names_all(doc) {
         return Err(code(
             UNKNOWN_CHANGE,
             format!(
-                "the key change {} ended because not every holder answered, which this version cannot say; \
+                "the key change {} is one this version cannot describe; \
                  vta/dids/changes/advance/0.3 and vta/dids/changes/list/0.3 can",
                 change.change_id
             ),
         ));
-    }
-    // The gate of a removal, which no change of this VTA waits at.
-    if raw["gate"] == "removed" {
-        return Err(step_refused(StepRefusal::NotWaiting, &change.change_id));
     }
     let gate: Gate = serde_json::from_value(raw["gate"].clone())
         .map_err(|e| AppError::Validation(e.to_string()))?;
@@ -445,6 +447,7 @@ async fn advance(
                 "uses the new keys. The old ones are then removed when their overlap ends"
             }
             Gate::Retired | Gate::Revoked => "has destroyed the old keys, which ends the change",
+            Gate::Removed => "stopped using the removed keys, which ends the change",
         };
         format!(
             "Confirm for {} that it {done}. Key change of {}. It has not proved this: if it is \
