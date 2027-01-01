@@ -2372,3 +2372,30 @@ mod holder_break_rows {
         assert!(kept.unwrap().is_empty(), "its outcome is recorded");
     }
 }
+
+/// A key added to a held identity waits for a present person like any other: until
+/// one has approved it nothing is broken, however often it is sent, so no row
+/// says so.
+#[tokio::test]
+async fn an_acknowledged_addition_nobody_approved_is_no_break() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, at) = h.create(&sa).await;
+    provisioned(&h, &did).await;
+    let mut add = acknowledged(json!({
+        "did": did, "role": "operational", "keyType": "ed25519",
+    }));
+    let send = async |payload: Value| {
+        let doc = doc_with(&sa.auth.did, ADD, payload);
+        body(&crate::trust_tasks::dids_keys_add::handle_keys_add(&h.state, &sa.auth, doc).await)
+    };
+    let b = send(add.clone()).await;
+    let id = b.pointer("/payload/expects/0/hint/preview/previewId");
+    add["previewId"] = id.unwrap_or_else(|| panic!("{b}")).clone();
+    for _ in 0..2 {
+        let b = send(add.clone()).await;
+        assert!(b["payload"]["expects"].is_array(), "it waits: {b}");
+        assert_eq!(h.head(&did).await.version_id, at);
+        assert_eq!(holder_breaks(&h).await, NONE, "{b}");
+    }
+}
