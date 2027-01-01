@@ -1949,6 +1949,9 @@ async fn boot(
     // renewed at the community's VTA before they lapse (`vtc/groups/create`
     // item 5). Always spawned: it does nothing while `[groups]` is off.
     crate::groups::renewal::spawn(state.clone(), shutdown_rx.clone());
+    // New membership credentials after a key rotation ended the old ones: works off the
+    // run `vtc members reissue` recorded. Always spawned: idle while none is open.
+    crate::members::reissue::spawn(state.clone(), shutdown_rx.clone());
     // What each group's room bindings provide its members: offers, withdrawals and
     // renewals (`vtc/groups/bindings/*`). Always spawned: idle while no binding exists.
     crate::groups::bindings::spawn(state.clone(), shutdown_rx.clone());

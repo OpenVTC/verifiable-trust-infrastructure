@@ -608,3 +608,69 @@ async fn a_push_inside_its_freshness_window_is_sent_unchanged() {
         .expect("the push settled");
     assert_eq!(received.lock().await.clone(), vec![doc]);
 }
+
+/// `vtc members reissue` sends a member both new credentials, and counts the
+/// member as done once both have arrived.
+#[tokio::test]
+async fn reissued_credentials_arrive_and_the_run_ends() {
+    use affinidi_status_list::StatusPurpose;
+    use vtc_service::members::{Member, get_member, reissue, store_member};
+    use vtc_service::status_list;
+
+    init_tracing();
+    vta_sdk::http::set_allow_private_endpoints(true);
+    let mock = MockVtcTransport::start().await;
+    let (base, received) = trust_task_server().await;
+    let did = mint_peer(vec![service("TrustTaskHTTPS", &base)]);
+
+    let state = &mock.vtc.state;
+    status_list::ensure_initial(
+        &state.status_lists_ks,
+        StatusPurpose::Revocation,
+        "https://vtc.example.com/v1/status-lists/revocation".into(),
+    )
+    .await
+    .unwrap();
+    crate::common::signed::seed_role(&mock.vtc, &did, vtc_service::acl::VtcRole::Member, &[]).await;
+    let mut member = Member::fresh(&did);
+    // What the key before the rotation signed: nothing that verifies now.
+    member.record_issued_credentials(json!({ "id": "urn:old" }), json!({ "id": "urn:old-role" }));
+    store_member(&state.members_ks, &member).await.unwrap();
+
+    let signer = state.credential_signer.clone().expect("a signer");
+    let plan = reissue::plan(&state.members_ks, &state.community_ks, &signer)
+        .await
+        .unwrap();
+    assert_eq!(plan.to_issue(), 1);
+    reissue::begin(&state.community_ks, &plan, SystemTime::now())
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let progress = loop {
+        reissue::sweep(state, SystemTime::now()).await.unwrap();
+        member_push::sweep(state).await.unwrap();
+        let run = reissue::current(&state.community_ks)
+            .await
+            .unwrap()
+            .unwrap();
+        if run.progress.finished_at.is_some() {
+            break run.progress;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{run:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!((progress.done, progress.missing), (1, 0));
+
+    let held = get_member(&state.members_ks, &did).await.unwrap().unwrap();
+    let sent: Vec<Value> = received
+        .lock()
+        .await
+        .iter()
+        .map(|doc| doc["payload"]["credential_response"]["credential"].clone())
+        .collect();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for credential in [held.current_vmc, held.current_role_vac] {
+        assert!(sent.contains(&credential.unwrap()), "{sent:?}");
+    }
+}

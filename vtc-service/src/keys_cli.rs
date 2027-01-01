@@ -211,6 +211,10 @@ pub async fn run_refresh(
         if next.x25519_key_id == current.x25519_key_id {
             println!("Messages sent to the old key and not read yet cannot be read any more.");
         }
+        println!(
+            "After this, and before you start the VTC, run `vtc members reissue`: it gives every \
+             member new membership and role credentials. The rest you issue again yourself."
+        );
         println!();
     }
     println!("Start the VTC to load them.");
@@ -398,7 +402,7 @@ fn open_secrets(
 
 /// This VTC's document as it is now, through a resolver with nothing cached, or
 /// from the log that this VTC serves itself.
-async fn own_document(
+pub(crate) async fn own_document(
     config: &AppConfig,
     did: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {

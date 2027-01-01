@@ -130,29 +130,7 @@ pub(crate) async fn renew_inner(
                 )
             })?;
 
-    // Slot: renewal reuses the same slot the member was
-    // allocated at join time. A member without a slot somehow
-    // (mid-Phase-1 row that pre-dates M2.12) gets a fresh
-    // allocation — this keeps renewal idempotent for
-    // grandfathered rows without forcing the operator to
-    // reseed.
-    let slot = match member.status_list_index {
-        Some(s) => s,
-        // Locked RMW (P0.1) — and `with_locked` re-reads the row inside
-        // the lock, so the allocation can't be lost to (or built on a
-        // stale copy clobbered by) a concurrent writer.
-        None => {
-            status_list::with_locked(&state.status_lists_ks, StatusPurpose::Revocation, |row| {
-                status_list::allocate(row).ok_or_else(|| {
-                    AppError::Internal(format!(
-                        "revocation status list exhausted (capacity = {})",
-                        row.capacity
-                    ))
-                })
-            })
-            .await?
-        }
-    };
+    let slot = revocation_slot(state, &member).await?;
 
     let status_ref =
         CredentialStatusRef::revocation(status_list_state.list_credential_id.clone(), slot);
@@ -286,6 +264,30 @@ pub(crate) async fn renew_inner(
         personhood,
         personhood_changed,
     })
+}
+
+/// `member`'s slot in the revocation list: new credentials reuse the one allocated
+/// when they joined. A row from before members had one gets a fresh allocation,
+/// which the caller records.
+pub(crate) async fn revocation_slot(
+    state: &AppState,
+    member: &crate::members::Member,
+) -> Result<u32, AppError> {
+    if let Some(slot) = member.status_list_index {
+        return Ok(slot);
+    }
+    // Locked RMW (P0.1) — and `with_locked` re-reads the row inside
+    // the lock, so the allocation can't be lost to (or built on a
+    // stale copy clobbered by) a concurrent writer.
+    status_list::with_locked(&state.status_lists_ks, StatusPurpose::Revocation, |row| {
+        status_list::allocate(row).ok_or_else(|| {
+            AppError::Internal(format!(
+                "revocation status list exhausted (capacity = {})",
+                row.capacity
+            ))
+        })
+    })
+    .await
 }
 
 /// Run the active `personhood.rego` against the renewal-time

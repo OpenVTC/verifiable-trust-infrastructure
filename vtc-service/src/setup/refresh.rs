@@ -448,6 +448,17 @@ pub(crate) fn signs_credentials(document: &Value) -> bool {
     vta_sdk::key_assurance::separates_keys_by_role(document) == Ok(false)
 }
 
+/// Whether `document` publishes the signing key of `bundle` under the id the bundle
+/// gives it, for signing credentials.
+pub(crate) fn signs_with(bundle: &VtcKeyBundle, document: &Value) -> bool {
+    let did = bundle.integration_did.as_str();
+    multibase::decode(&bundle.ed25519_public_multibase).is_ok_and(|(_, key)| {
+        key.len() == 34
+            && published_key(document, did, &bundle.ed25519_key_id).as_deref() == Some(&key[2..])
+            && lists_key(document, did, "assertionMethod", &key[2..])
+    })
+}
+
 fn is_level_two(did: &str, document: &Value) -> bool {
     !did.starts_with("did:webs:")
         && vta_sdk::key_assurance::separates_keys_by_role(document) == Ok(true)

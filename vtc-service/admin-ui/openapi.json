@@ -3972,6 +3972,81 @@
           }
         }
       },
+      "MemberReissueMissing": {
+        "type": "object",
+        "description": "A member without credentials under the present key.",
+        "required": [
+          "did",
+          "reason"
+        ],
+        "properties": {
+          "did": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/MemberReissueReason"
+          }
+        }
+      },
+      "MemberReissueProgress": {
+        "type": "object",
+        "description": "How far a run is: what the diagnostics and the console show.",
+        "required": [
+          "startedAt",
+          "done",
+          "open",
+          "missing",
+          "missingMembers"
+        ],
+        "properties": {
+          "done": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Members who hold credentials under the present key.",
+            "minimum": 0
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When nothing was left to do. Members may still be missing."
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Members who did not get them, and will not from this run.",
+            "minimum": 0
+          },
+          "missingMembers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemberReissueMissing"
+            },
+            "description": "Who is missing and why, at most 50 of them."
+          },
+          "open": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Members whose credentials are still to be issued, or on their way.",
+            "minimum": 0
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "MemberReissueReason": {
+        "type": "string",
+        "description": "Why a member is missing.",
+        "enum": [
+          "notReached",
+          "revoked",
+          "personhoodExpired"
+        ]
+      },
       "MemberResponse": {
         "type": "object",
         "description": "Wire shape returned by both endpoints. Joins `members:<did>`\n+ `acl:<did>` so a caller doesn't need a second request.",
@@ -4085,6 +4160,17 @@
               "$ref": "#/components/schemas/FailedSyncJob"
             },
             "description": "The `Failed` sync jobs behind [`DiagnosticsResponse::failed_count`],\nin full.\n\nThe count alone was not an operator surface. A `Failed` row is\nterminal — the syncer skips it on every tick, boot recovery only\nrescues `InFlight`, and no drift reconciler re-derives it — so the\nnumber names a condition that will never resolve on its own, and\nthe doc comment on `failed_count` asks for \"operator triage\" that\nnothing on the wire made possible. The detail lived only in the\nservice log and in a `RegistrySyncFailed` audit envelope whose DIDs\nare HMAC-hashed, so even the audit trail could not say *which\nmember* had stopped publishing.\n\nCapped at [`MAX_REPORTED_FAILED_JOBS`]; `failed_count` remains the\nauthoritative total. Newest failure first, so a truncated list is\nthe part an operator wants."
+          },
+          "memberReissue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemberReissueProgress",
+                "description": "The last run of `vtc members reissue`: who has new membership credentials\nafter a key rotation, and who is missing. Absent if there was none."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "registryDrift": {
             "oneOf": [

@@ -325,6 +325,10 @@ pub struct OpenVtcDiagnostics {
     /// VTA that does not answer means nothing can be signed and the status
     /// lists fall behind.
     pub vta_link: crate::vta_link::health::VtaLinkReport,
+    /// The last run of `vtc members reissue`: who has new membership credentials
+    /// after a key rotation, and who is missing. Absent if there was none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_reissue: Option<crate::members::reissue::Progress>,
 }
 
 /// Pending jobs scheduled for a later attempt after a failure.
@@ -568,6 +572,9 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
                 backing_off,
                 status_lists: state.status_list_publication.report(),
                 vta_link: state.vta_link_health.report(),
+                member_reissue: crate::members::reissue::current(&state.community_ks)
+                    .await?
+                    .map(|run| run.progress),
             },
         },
     })

@@ -199,6 +199,11 @@ enum Commands {
         #[command(subcommand)]
         command: KeysCommands,
     },
+    /// The community's members (offline — run on a **stopped** daemon).
+    Members {
+        #[command(subcommand)]
+        command: MembersCommands,
+    },
     /// The admin console's files (offline).
     ///
     /// To customise the console's look and feel, export it to a directory,
@@ -278,6 +283,25 @@ enum KeysCommands {
         /// have leaked: that publishes the claim.
         #[arg(long)]
         take_newest: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MembersCommands {
+    /// Give every member new membership and role credentials, after a key
+    /// rotation at key assurance level 1 ended the old ones.
+    ///
+    /// Run it after `vtc keys refresh`. Without --yes it only shows how many
+    /// members it would take. The VTC issues and sends the credentials once it
+    /// runs again, and waits up to 30 days for members who are offline. Run it
+    /// again to send to those whom it did not reach.
+    Reissue {
+        /// Start.
+        #[arg(long)]
+        yes: bool,
+        /// Show the last run, and every member who is not done.
+        #[arg(long, conflicts_with = "yes")]
+        status: bool,
     },
 }
 
@@ -786,6 +810,21 @@ async fn main() {
                     digest,
                     take_newest,
                 } => keys_cli::run_refresh(cli.config, bundle, digest, take_newest).await,
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Members { command }) => {
+            use vtc_service::members_cli;
+            let result = match command {
+                MembersCommands::Reissue { status: true, .. } => {
+                    members_cli::run_status(cli.config).await
+                }
+                MembersCommands::Reissue { yes, .. } => {
+                    members_cli::run_reissue(cli.config, yes).await
+                }
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");

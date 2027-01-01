@@ -170,6 +170,42 @@ pub(crate) async fn push_document(
     payload: JsonValue,
     thread: Thread<'_>,
 ) -> Result<String, AppError> {
+    let deliver_by = crate::server::EXCHANGE_DELIVER_BY;
+    push_within(state, holder_did, type_uri, payload, thread, deliver_by)
+        .await
+        .map(|(id, _)| id)
+}
+
+/// Push an issued credential to `holder_did`, waiting up to `deliver_by` for it to
+/// arrive. Returns the push, for [`crate::member_push::outcome`].
+pub(crate) async fn deliver_within(
+    state: &AppState,
+    holder_did: &str,
+    credential: JsonValue,
+    deliver_by: std::time::Duration,
+) -> Result<String, AppError> {
+    let body = issue_message_body(credential)?;
+    push_within(
+        state,
+        holder_did,
+        CREDENTIAL_ISSUE_TYPE,
+        body,
+        Thread::New,
+        deliver_by,
+    )
+    .await
+    .map(|(_, push)| push)
+}
+
+/// The document's `id` and the push's.
+async fn push_within(
+    state: &AppState,
+    holder_did: &str,
+    type_uri: &str,
+    payload: JsonValue,
+    thread: Thread<'_>,
+    deliver_by: std::time::Duration,
+) -> Result<(String, String), AppError> {
     let vtc_did = state
         .config
         .read()
@@ -200,14 +236,9 @@ pub(crate) async fn push_document(
         .map_err(|e| AppError::Internal(format!("serialise {type_uri} document: {e}")))?;
     signer.sign_operational_doc(&mut doc_value).await?;
 
-    crate::member_push::push_trust_task(
-        state,
-        holder_did,
-        doc_value,
-        crate::server::EXCHANGE_DELIVER_BY,
-    )
-    .await?;
-    Ok(id)
+    let push =
+        crate::member_push::push_trust_task(state, holder_did, doc_value, deliver_by).await?;
+    Ok((id, push))
 }
 
 #[cfg(test)]

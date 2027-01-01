@@ -287,6 +287,10 @@ When adding a flow, add it here and a line to the root index.
 - **The same for a level 1 `did:webvh`**, with the ids of the old keys
   (`#key-0`, `#key-1`): what the old key signed no longer verifies, and the
   replaced messaging key cannot be kept, since its id names the new one.
+  `vtc members reissue` (`members_cli.rs`, `members/reissue.rs`) then gives every
+  member new credentials: the command records a run offline, the daemon's sweeper
+  works it off. **What breaks it:** issuing without comparing `Row::replaces` (a
+  resumed run would issue twice), or flipping or replacing a revoked slot.
 - **The same at level 2** (`did:webvh`, `setup/refresh.rs`): the *document*
   says which kind a VTC is, never the bundle, whose shape is the same for both
   levels. Keys are matched by role against what the document lists, the key held

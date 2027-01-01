@@ -393,6 +393,41 @@ join policy can refuse. Unknown never defaults to valid (VTI-CRD-012).
 The VTA's credential vault reads both mechanisms the same way before it
 presents a held credential.
 
+## After a key rotation at level 1
+
+At level 1 the VTC signs credentials with its own key. If its VTA rotates that
+key, the new one has the old one's id, and credentials that the old key signed
+no longer verify. At level 2 the VTA signs them with a key that a refresh does
+not touch, so nothing is needed there.
+
+```sh
+# With the VTC stopped, after `vtc keys request` and `vtc keys refresh`:
+vtc members reissue          # shows how many members it would take
+vtc members reissue --yes    # records the run; start the VTC to work it off
+```
+
+Every member gets a new membership and a new role credential, on the revocation
+slot they have, at most 100 members a minute. Some are different:
+
+| Member | What happens |
+|---|---|
+| Joined or renewed since the rotation | Nothing: they hold a valid one |
+| Offline | The credentials wait up to 30 days; then the member is *not reached* |
+| The credential has expired | They get new ones: they are still a member |
+| The credential was revoked | Nothing; the member is listed as *revoked* |
+| Carries a personhood mark | The new credential ends when the old one did, as the personhood policy is not asked. If that date has passed, the member must renew |
+
+Every member has to acknowledge the new credential, as after a renewal.
+Endorsements, invitations, badges and the authority of groups and rooms are not
+part of this: issue again those that the old key signed.
+
+A run that is interrupted goes on when the VTC starts, and issues nothing twice.
+Who is missing, and why, is under *Service health* on the console's dashboard and
+in the diagnostics' `ext.org.openvtc.memberReissue` (at most 50 are named). With
+the VTC stopped, `vtc members reissue --status` lists them all. A member who is
+missing can renew by themselves. Running the command again sends to those whom it
+did not reach.
+
 ## Statements and the predicate accept list
 
 A DTG statement's meaning is its `credentialSubject.predicate`, an absolute
