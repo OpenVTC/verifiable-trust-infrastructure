@@ -415,7 +415,7 @@ pub async fn preview_import(
         String::from("Preview only — no changes applied. Set confirm=true to import.");
     if !payload.internal_keys_not_carried.is_empty() {
         message.push_str(&format!(
-            " {} internal key(s) are not in the backup and cannot be restored: {}.",
+            " {} internal key(s) are not in the backup; only the VTA that made it still has them: {}.",
             payload.internal_keys_not_carried.len(),
             payload.internal_keys_not_carried.join(", ")
         ));
@@ -684,7 +684,7 @@ fn restore_message(payload: &BackupPayload, target: BackupEnvironment) -> String
     );
     if !payload.internal_keys_not_carried.is_empty() {
         message.push_str(&format!(
-            " {} internal key(s) were not in the backup and are lost: {}.",
+            " {} internal key(s) were not in the backup and are lost, unless this VTA made it: {}.",
             payload.internal_keys_not_carried.len(),
             payload.internal_keys_not_carried.join(", ")
         ));

@@ -1314,9 +1314,25 @@ async fn a_restore_is_applied_only_by_the_deployment_it_was_staged_for() {
 /// restoring anywhere else cannot, and says which keys were lost.
 #[tokio::test]
 async fn internal_keys_survive_only_a_restore_onto_their_own_vta() {
+    internal_keys_after_a_restore(false).await;
+}
+
+/// The same when the store hides its rows' names, as a hardened VTA's does.
+#[tokio::test]
+async fn hidden_internal_keys_survive_only_a_restore_onto_their_own_vta() {
+    internal_keys_after_a_restore(true).await;
+}
+
+async fn internal_keys_after_a_restore(hidden: bool) {
     use vta_sdk::keys::{KeyOrigin, KeyType};
 
     let source = open_test_store().await;
+    if hidden {
+        let key = storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED).unwrap();
+        vta_support::store_format::migrate(&source.store, key)
+            .await
+            .unwrap();
+    }
     let source_target = target_for(&source, BackupEnvironment::Hardened, &SOURCE_SEED);
     let mut record = crate::ops::tests::mk_key_record("ik1", "");
     record.origin = KeyOrigin::Internal;

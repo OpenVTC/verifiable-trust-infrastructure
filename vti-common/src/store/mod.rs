@@ -667,6 +667,18 @@ impl KeyspaceHandle {
         }
     }
 
+    /// The name the row `key` has on disk, which is what a scan of
+    /// [`Store::unsealed_keyspace`] yields: `key` itself unless this handle
+    /// hides names.
+    pub fn disk_name(&self, key: impl Into<Vec<u8>>) -> Result<Vec<u8>, AppError> {
+        let key = checked_key(key)?;
+        match self {
+            KeyspaceHandle::Local(h) => h.codec.disk_key(&key),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(_) => Ok(key),
+        }
+    }
+
     pub fn is_encrypted(&self) -> bool {
         match self {
             KeyspaceHandle::Local(h) => h.is_encrypted(),
@@ -3314,6 +3326,8 @@ mod tests {
                 ks.prefix_keys("acl:").await.unwrap(),
                 vec![format!("acl:{DID}").into_bytes()]
             );
+            let on_disk = disk_rows(&store).await.remove(0).0;
+            assert_eq!(ks.disk_name(format!("acl:{DID}")).unwrap(), on_disk);
 
             // On disk: neither the DID nor the value in clear.
             let bare = store.keyspace("acl").unwrap();
