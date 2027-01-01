@@ -2656,6 +2656,8 @@ pub async fn create_did_webvh(
         // from the reservation, so this is a redundant override —
         // sending it explicitly catches a misconfigured caller before
         // the log lands on the wrong domain.
+        // The new DID's keys, on the disk before the host has its log.
+        webvh_ks.persist().await?;
         transport
             .publish_did(mnemonic, &log_content, params.domain.as_deref())
             .await?;

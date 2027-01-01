@@ -662,6 +662,60 @@ async fn signatures(h: &H) -> usize {
     h.audit_text().await.matches("historyEntry did=").count()
 }
 
+/// A signed entry and the keys it names are on the disk before the host gets
+/// it: after a power failure the host may have the entry, and this VTA must
+/// still hold it and the records of its keys.
+#[tokio::test]
+async fn an_entry_and_its_keys_are_on_the_disk_before_they_are_sent() {
+    let h = H::hosted().await;
+    let (did, _) = h.create().await;
+    let image = h._dir.path().with_extension("left");
+    vti_common::store::test_fixture::keep_synced(h._dir.path(), &image).unwrap();
+    let apply = h.approved(h.change(&did, 1).await).await;
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+
+    h.host().fail_next_publishes(1);
+    h.call(apply).await;
+    let live = h.plans().get(&preview_id).await.unwrap().unwrap();
+    assert!(live.holds_signed_entry());
+
+    let left = crate::store::Store::open(&vti_common::config::StoreConfig {
+        data_dir: image.clone(),
+    })
+    .unwrap();
+    let keys = left.keyspace(crate::keyspaces::KEYS).unwrap();
+    let all = h.state.keys_ks.prefix_keys("").await.unwrap();
+    let kept = keys.prefix_keys("").await.unwrap();
+    for key in all {
+        assert!(kept.contains(&key), "{}", String::from_utf8_lossy(&key));
+    }
+    let plans = left.keyspace(crate::keyspaces::DIDS_PLANS).unwrap();
+    let plan = PlanStore::new(&plans).get(&preview_id).await.unwrap();
+    let plan = plan.expect("the plan is left");
+    assert_eq!(plan.prepared, live.prepared, "the signed entry is left");
+    drop((plans, keys, left));
+    std::fs::remove_dir_all(image).unwrap();
+}
+
+/// If the disk does not take the entry, the host does not get it, and the
+/// caller is told.
+#[tokio::test]
+async fn an_entry_the_disk_does_not_take_is_not_sent() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let slot = h.head(&did).await.record.mnemonic;
+    let apply = h.approved(h.change(&did, 1).await).await;
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+
+    vti_common::store::test_fixture::fail_syncs(h._dir.path());
+    let b = h.call(apply).await;
+    assert!(b["payload"]["outcome"].is_null(), "{b}");
+    let plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+    assert!(plan.holds_signed_entry(), "it stopped at the send");
+    assert_eq!(h.host().served_version(&slot).as_deref(), Some(&*at));
+    assert_eq!(h.head(&did).await.version_id, at);
+}
+
 /// An apply whose publish was not confirmed keeps its plan claimed, holding
 /// the entry it signed: never released, never swept, blocking every other
 /// change — whose refusal names no other administrator — until the same

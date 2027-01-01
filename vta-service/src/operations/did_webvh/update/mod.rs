@@ -4207,6 +4207,96 @@ mod pre_rotation_e2e_tests {
         assert_eq!(held, recorded, "the successor is the live key");
     }
 
+    /// A new entry of a level-1 log, and the keys it names, are on the disk
+    /// before the host gets it, so a power failure cannot leave the host with
+    /// an entry this VTA does not know.
+    #[tokio::test]
+    async fn a_new_entry_is_on_the_disk_before_it_is_sent() {
+        let ctx_id = "ctx-durable-entry";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, _) = host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let image = ts.data_dir.with_extension("left");
+        vti_common::store::test_fixture::keep_synced(&ts.data_dir, &image).unwrap();
+
+        host.fail_next_publishes(3);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the publish was refused");
+
+        let left = crate::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: image.clone(),
+        })
+        .unwrap();
+        let webvh = left.keyspace(crate::keyspaces::WEBVH).unwrap();
+        let live = crate::webvh_store::get_did_log(&ts.webvh_ks, &did)
+            .await
+            .unwrap();
+        assert_eq!(live.as_ref().unwrap().trim().lines().count(), 2);
+        assert_eq!(
+            crate::webvh_store::get_did_log(&webvh, &did).await.unwrap(),
+            live
+        );
+        let keys = left.keyspace(crate::keyspaces::KEYS).unwrap();
+        let kept = keys.prefix_keys("").await.unwrap();
+        for key in ts.keys_ks.prefix_keys("").await.unwrap() {
+            assert!(kept.contains(&key), "{}", String::from_utf8_lossy(&key));
+        }
+        drop((webvh, keys, left));
+        std::fs::remove_dir_all(image).unwrap();
+    }
+
+    /// If the disk does not take a level-1 entry, the host does not get it, and
+    /// the caller is told.
+    #[tokio::test]
+    async fn an_entry_the_disk_does_not_take_is_not_sent() {
+        let ctx_id = "ctx-disk-fails";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let (did, _) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, _, slot) = host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let server = crate::webvh_store::get_server(
+            &ts.webvh_ks,
+            &crate::webvh_store::get_did(&ts.webvh_ks, &did)
+                .await
+                .unwrap()
+                .unwrap()
+                .server_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let served = host.served_version(&slot);
+        vti_common::store::test_fixture::fail_syncs(&ts.data_dir);
+
+        let log = r#"{"versionId":"2-never"}"#;
+        let why = crate::operations::did_webvh::host::publish_log_to_server(
+            &deps, &did, &server, &slot, log, None,
+        )
+        .await
+        .unwrap_err();
+        assert!(why.to_string().contains("does not sync"), "{why}");
+        assert_eq!(host.served_version(&slot), served);
+    }
+
     /// #3284 re-review, M1: an own rotation whose publish is refused keeps
     /// the keys the served document lists — live and active — and its
     /// successors staged; the recovery command the alert names (any update

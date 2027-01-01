@@ -225,7 +225,11 @@ fn artifacts(keri_cesr: &[u8]) -> Artifacts {
     }
 }
 
+/// Publish `record`'s key event stream. A staged rotation is forced to the disk
+/// first: after a power failure the host may have its event. A plain update
+/// ([`update_did_webs`]) is not stored yet at this point, so nothing holds it.
 async fn publish<H: WebsHost>(
+    webs_ks: &KeyspaceHandle,
     host: &H,
     record: &WebsDidRecord,
     keri_cesr: &[u8],
@@ -233,6 +237,7 @@ async fn publish<H: WebsHost>(
     let text = std::str::from_utf8(keri_cesr).map_err(|_| {
         AppError::Internal("the key event stream is not text; it cannot be published".into())
     })?;
+    webs_ks.persist().await?;
     let published = host
         .publish(&record.mnemonic, text, record.domain.as_deref())
         .await
@@ -442,7 +447,7 @@ async fn complete_staged<H: WebsHost>(
     // failed, so its keys stay refused and the write is refused with it.
     let record = match record.staged_roles.as_ref() {
         Some(staged) => {
-            publish(host, &record, &staged.keri_cesr).await?;
+            publish(deps.webs_ks, host, &record, &staged.keri_cesr).await?;
             commit_staged_roles(deps.keys_ks, deps.webs_ks, record).await?
         }
         None => record,
@@ -450,7 +455,7 @@ async fn complete_staged<H: WebsHost>(
     let Some(staged) = record.staged.as_ref() else {
         return Ok((record, None));
     };
-    publish(host, &record, &staged.keri_cesr).await?;
+    publish(deps.webs_ks, host, &record, &staged.keri_cesr).await?;
     commit_staged(deps.keys_ks, deps.webs_ks, record).await
 }
 
@@ -855,7 +860,7 @@ pub async fn update_did_webs<H: WebsHost>(
 
     // ── Publish, then commit (R2.1) ────────────────────────────────────
     crate::auth::standing::recheck(auth).await?;
-    publish(host, &record, &stream).await?;
+    publish(deps.webs_ks, host, &record, &stream).await?;
     if let Some((key, seed_id, cesr, x)) = new_ka {
         let id = format!("{}#{cesr}", record.did);
         keys::save_key_record(
@@ -1172,7 +1177,7 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         return Err(e.into());
     }
 
-    match publish(host, &record, &artifacts.keri_cesr).await {
+    match publish(deps.webs_ks, host, &record, &artifacts.keri_cesr).await {
         Ok(()) => {}
         // The host refused the event. A refusal alone does not prove it never
         // took it: a publish that landed and lost its reply, answered again

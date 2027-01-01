@@ -1586,10 +1586,14 @@ impl LocalStore {
     }
 
     pub async fn persist(&self) -> Result<(), AppError> {
+        #[cfg(any(test, feature = "test-support"))]
+        test_fixture::syncing(&self.data_dir)?;
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || db.persist(PersistMode::SyncAll))
             .await
             .map_err(|e| AppError::Internal(format!("blocking task panicked: {e}")))??;
+        #[cfg(any(test, feature = "test-support"))]
+        test_fixture::synced(&self.data_dir)?;
         Ok(())
     }
 }
@@ -1752,8 +1756,13 @@ impl LocalKeyspaceHandle {
     /// Fsync the owning database's journal — see
     /// [`KeyspaceHandle::persist`].
     pub async fn persist(&self) -> Result<(), AppError> {
+        #[cfg(any(test, feature = "test-support"))]
+        test_fixture::syncing(&self.data_dir)?;
         let db = self.db.clone();
-        blocking_with_timeout(move || Ok(db.persist(PersistMode::SyncAll)?)).await
+        blocking_with_timeout(move || Ok(db.persist(PersistMode::SyncAll)?)).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        test_fixture::synced(&self.data_dir)?;
+        Ok(())
     }
 
     pub async fn insert<V: Serialize>(

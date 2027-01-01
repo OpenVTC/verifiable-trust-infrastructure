@@ -1125,6 +1125,8 @@ pub async fn publish_own_identity<H: WebsHost>(
     let keri_cesr = String::from_utf8(record.keri_cesr.clone()).map_err(|_| {
         AppError::Internal("the key event stream is not text; it cannot be published".into())
     })?;
+    // A first boot publishes what it has just recorded.
+    webs_ks.persist().await?;
     let published = host
         .publish(&record.mnemonic, &keri_cesr, record.domain.as_deref())
         .await
