@@ -714,7 +714,8 @@ mapped_role := \"monitor\"
 /// Administration is asked of the signer's live access-control entry, never of a session's
 /// role: a recognised session carries a mapped role and has no entry here. So no code of this
 /// service takes an extractor that reads the role from the token, and only the sign-in routes
-/// take a session at all.
+/// take an administrative session (`AuthClaims`). The member portal takes a member's session,
+/// by a type of its own.
 #[test]
 fn no_administrative_route_takes_a_session() {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -744,10 +745,12 @@ fn no_administrative_route_takes_a_session() {
             let by_role = ["AdminAuth", "StepUpAuth"]
                 .iter()
                 .any(|w| words.contains(w));
-            // An axum handler takes the session by value; a helper borrows it.
-            let session = words.contains(&"AuthClaims")
-                && code.trim_start().starts_with("auth:")
-                && !code.contains('&');
+            // An axum handler takes the session by value, under any name; a helper borrows it.
+            let session = code.split_once("AuthClaims").is_some_and(|(before, _)| {
+                before.rsplit_once(": ").is_some_and(|(_, ty)| {
+                    ty.chars().all(|c| c.is_alphanumeric() || "_:<".contains(c))
+                })
+            });
             if session && name == "routes/auth.rs" {
                 sign_in_routes += 1;
             } else if by_role || session {
