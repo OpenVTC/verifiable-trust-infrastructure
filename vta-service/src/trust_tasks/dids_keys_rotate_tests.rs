@@ -1576,6 +1576,7 @@ async fn replace_naming_one_key_leaves_the_roles_other_key_in_use() {
         )
         .await;
     assert_eq!(applied["rotation"]["state"], "staged", "{applied}");
+    assert_eq!(applied["rotation"]["predecessors"], json!([old[1]]));
     let now = role_ids(&h.head(&did).await.document, "attestation");
     assert_eq!(now.len(), 3, "one successor: {now:?}");
     assert_eq!(now[..2], old[..], "both old keys are published still");
