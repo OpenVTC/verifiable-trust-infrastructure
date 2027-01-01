@@ -1525,10 +1525,10 @@ jobs:
   # `cancelled`, which reads as though a human cancelled the run. #1575 spent
   # three attempts getting one verdict out of it. Budget the tail, not the mean.
   #
-  # It is now seven parallel `Feature combos (<group>)` jobs of ~6-16 minutes
-  # each, grouped so the steps of a group share their dependency builds. Every
-  # step, command and comment is the same as in the single job; only which job
-  # it runs in changed. (One exception: the VTA's four mediator-backed test
+  # It is now nine parallel `Feature combos (<group>)` jobs, grouped so the
+  # steps of a group share their dependency builds. Every step, command and
+  # comment is the same as in the single job; only which job it runs in
+  # changed. (One exception: the VTA's four mediator-backed test
   # steps are one nextest invocation since 2026-12-13, because their four
   # feature sets compiled the VTA four times; see `features-mediator-vta`.)
   # The shared preamble (system packages, toolchain, restoring a build cache)
@@ -1647,7 +1647,7 @@ jobs:
     # Each step builds the crate under its own feature set, so the job runs
     # 42 to 44 min warm on main (December 2026; the setup wizard alone took 35
     # on a PR). At 45 the limit cancelled green runs (#3370, #3374), so it
-    # sits at 75, as `Feature combos (vta-sdk, vta-tee)` does for the same reason.
+    # sits at 75.
     name: Feature combos (vta-service tests)
     needs: [clippy, affects]
     if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_vta_service_tests != 'false' }}
@@ -1692,17 +1692,22 @@ jobs:
       - name: vta-service TEE first-boot identity (did:webvh, did:webs)
         run: cargo test -p vta-service --no-default-features --features tee,rest,didcomm,webs --no-fail-fast --lib tee_
 
-  features-sdk-tee:
-    # vta-sdk's feature combinations and vta-tee's fleet path. ~10.5 min
-    # (attest-verify 1.7, client + sealed-transfer 1.9, vetting 2.6,
-    # all-features 1.5, tenant-overlay 2.7).
-    name: Feature combos (vta-sdk, vta-tee)
+  features-sdk-builds:
+    # vta-sdk's feature combinations that are only compiled. One job with the
+    # two below until 2026-12-31, when it took 46 to 69 minutes and was
+    # cancelled at its 75 on #3680.
+    #
+    # Nothing was slow but the compiling, and nearly every step compiles most of
+    # its tree again, under other features. The cut is where that costs nothing:
+    # a `cargo check` leaves no code a `cargo test` can link, so of the 595 units
+    # (`--unit-graph`) the vetting step builds, these steps had built none.
+    #
+    # 18-30 min, from the step times of the joint job on five runs that day.
+    name: Feature combos (vta-sdk builds)
     needs: [clippy, affects]
-    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_sdk_tee != 'false' }}
+    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_sdk_builds != 'false' }}
     runs-on: ubuntu-latest
-    # 31-37 min when it passes; cancelled at 45 in 3 of 5 main runs on
-    # 2026-12-14/15 (and #3312), always in the last step.
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1741,14 +1746,22 @@ jobs:
             cargo check -p vta-sdk --no-default-features --features "specs-$family"
           done
 
-      # `vetting` is off by default and no workspace member's *tests* run with it
-      # on, so `cargo test --workspace` never compiles its unit tests — the
-      # all-features clippy step below lints them but runs nothing. Tested, not
-      # checked: what these guard (a card replayed to another vetter, a statement
-      # over a different card, one vetter counted twice) compiles perfectly.
-      # `client` rides along because `trust_task_proof`'s own unit tests need it.
-      - name: vta-sdk vetting
-        run: cargo test -p vta-sdk --features client,vetting --no-fail-fast --lib vetting
+  features-sdk-all:
+    # vta-sdk's tests with every feature, and vta-vault's with `bbs`. Of the
+    # joint job above; the one step that alone took 14-22 min there. It now also
+    # builds the crates it had from the vetting step, so at most ~31 is expected (an
+    # estimate, correct it from the first runs).
+    name: Feature combos (vta-sdk all-features)
+    needs: [clippy, affects]
+    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_sdk_all != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/feature-combos-setup
 
       # `-p vta-sdk`, not the workspace: `vtc-service`'s
       # `*_without_feature_is_config_error` tests assert the error you get when
@@ -1762,6 +1775,31 @@ jobs:
         run: |
           cargo test -p vta-sdk --all-features --no-fail-fast
           cargo test -p vta-vault --features bbs --no-fail-fast --lib
+
+  features-sdk-tee:
+    # Two narrow test builds of the joint job above. Together because the second
+    # finds half of its units (336 of 655) built by the first. ~15-27 min
+    # expected (an estimate, correct it from the first runs).
+    name: Feature combos (vta-sdk vetting, vta-tee)
+    needs: [clippy, affects]
+    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_sdk_tee != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/feature-combos-setup
+
+      # `vetting` is off by default and no workspace member's *tests* run with it
+      # on, so `cargo test --workspace` never compiles its unit tests — the
+      # all-features clippy step lints them but runs nothing. Tested, not
+      # checked: what these guard (a card replayed to another vetter, a statement
+      # over a different card, one vetter counted twice) compiles perfectly.
+      # `client` rides along because `trust_task_proof`'s own unit tests need it.
+      - name: vta-sdk vetting
+        run: cargo test -p vta-sdk --features client,vetting --no-fail-fast --lib vetting
 
       # The fleet (`BAKE_CONFIG=false`) tenant-overlay path. `tenant-overlay` is
       # not a default feature of `vta-tee` and nothing in the default workspace
@@ -2186,6 +2224,8 @@ jobs:
       oidc_page: ${{ steps.oidc_page.outputs.run }}
       features_vta_service_builds: ${{ steps.features_vta_service_builds.outputs.run }}
       features_vta_service_tests: ${{ steps.features_vta_service_tests.outputs.run }}
+      features_sdk_builds: ${{ steps.features_sdk_builds.outputs.run }}
+      features_sdk_all: ${{ steps.features_sdk_all.outputs.run }}
       features_sdk_tee: ${{ steps.features_sdk_tee.outputs.run }}
       features_rooms: ${{ steps.features_rooms.outputs.run }}
       features_mediator_vta: ${{ steps.features_mediator_vta.outputs.run }}
@@ -2236,7 +2276,7 @@ jobs:
       # if a `--workspace` step ever makes those flags an incomplete account of
       # what the job builds.
       #
-      # Now that it is seven `Feature combos (<group>)` jobs, each group gets
+      # Now that it is nine `Feature combos (<group>)` jobs, each group gets
       # its own answer from its own `-p` flags, so a group runs only when its own
       # packages' closure is touched. The argument is the group's JOB KEY. The
       # list is captured in an assignment first so a refusal from the pkgs
@@ -2256,6 +2296,14 @@ jobs:
       - id: features_vta_service_tests
         run: |
           pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-vta-service-tests)
+          bash scripts/ci-affects.sh "$pkgs"
+      - id: features_sdk_builds
+        run: |
+          pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-sdk-builds)
+          bash scripts/ci-affects.sh "$pkgs"
+      - id: features_sdk_all
+        run: |
+          pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-sdk-all)
           bash scripts/ci-affects.sh "$pkgs"
       - id: features_sdk_tee
         run: |
