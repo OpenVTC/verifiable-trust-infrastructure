@@ -1446,6 +1446,16 @@ pub async fn run_context_reprovision(
         engine: &state.key_engine,
     };
 
+    #[cfg(feature = "webvh")]
+    for key in crate::operations::export::listed_not_in_force(&deps, &id).await? {
+        eprintln!(
+            "WARNING: this bundle will NOT contain {key}. The DID's document lists that key, but \
+             the host has not confirmed the entry that adds it, so it is not in force. Start the \
+             VTA, publish the entry (docs/02-vta/did-webvh-update.md), and reprovision again.",
+            key = vti_common::terminal::shown(&key)
+        );
+    }
+
     // Earlier reprovisions' admin entries for this context: an admin acting
     // in exactly this context, labelled by a reprovision. Read through the
     // entry's act scope, never its context list's emptiness. The offline

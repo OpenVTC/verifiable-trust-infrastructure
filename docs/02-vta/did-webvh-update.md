@@ -265,8 +265,53 @@ picks the key up at its next secrets refresh (at most an hour) or restart;
 send hybrid traffic after that. Resolvers that cached the previous document
 keep packing classical DIDComm until their cache expires.
 
+**When a service holds the DID's keys, do it in two steps.** Listing the key
+changes nothing for senders; advertising the profile is what has them use it. The
+VTA asks for an acknowledgement before either (`vta/webvh:heldElsewhere`,
+VTI-KEY-228), and pnm prints the command again with `--acknowledge-holder-break`:
+
+```sh
+pnm did-mgmt dids ml-kem-key --did <did> --list --acknowledge-holder-break
+# the service has loaded the key: after its next refresh, a restart, or
+#   pnm contexts reprovision --id <context> <recipient flags>, installed there
+pnm did-mgmt dids ml-kem-key --did <did> --pq-hybrid --acknowledge-holder-break
+```
+
+**The mediator this VTA connects through** takes the first command as well. The
+second one is refused there (`vta/webvh:wouldStrandTransport`, VTI-KEY-231): once
+the mediator has the key, stop the VTA and advertise the profile offline.
+
+```sh
+# VTA stopped; update.json: { "pqHybridDidcomm": true }
+vta did-mgmt dids edit --did <mediator-did> --options-file update.json
+```
+
+- *It ended without an error:* start the VTA again.
+- *It says that the hosting server has not received the entry.* The offline command
+  reaches a host over HTTPS only. The entry is written and waits. Start the VTA and
+  make any update that changes no key, for example `pnm did-mgmt dids edit --did
+  <mediator-did> --ttl 3600 --no-confirm`: it publishes the waiting entry first. A
+  key such an entry adds is not in force before that; `vta contexts reprovision`
+  leaves it out and names it.
+- *The DID is not on a hosting server you registered:* put the new `did.jsonl` on
+  your web server yourself (`vta did-mgmt dids get-log`).
+- *The mediator's DID is a key-role identity* (level 2): add the ML-KEM-1024 key with
+  `vta/dids/keys/add` and the acknowledgement. The same offline command then
+  advertises the profile, or takes it back (`{ "pqHybridDidcomm": false }`), and
+  changes nothing else of such a DID. It says what senders cannot reach if the
+  mediator has not loaded the key, and goes on when you type the DID (or with
+  `--no-confirm`). If the hosting server cannot be reached, the signed entry waits
+  and the VTA publishes it by itself after its start.
+- *Still without a way on this mediator:* raising its DID to level 2 while the VTA
+  already connects through it, and retiring a key of it. Raise the DID before the
+  VTA uses it as its mediator.
+
+A key change of any other kind to that mediator, a removed or replaced key or one
+taken out of a relationship, is offline in the same way, with the keys delivered
+again (`vta contexts reprovision`) before both are started.
+
 CLI: `pnm did-mgmt dids ml-kem-key --did <did> [--list|--remove]
-[--pq-hybrid|--no-pq-hybrid] [--yes]` (also `pnm webvh ml-kem-key-did`). `--pq-hybrid` without
+[--pq-hybrid|--no-pq-hybrid] [--acknowledge-holder-break] [--yes]` (also `pnm webvh ml-kem-key-did`). `--pq-hybrid` without
 `--remove` also lists the key, as `--list` does, so the profile always has one the VTA
 holds; a refusal prints the command that fixes it.
 `VtaClient::update_did_webvh_by_did` sends 1.4 when
@@ -328,18 +373,21 @@ to ten minutes). A refusal is printed with its code. SDK:
 goes, so that it can always sign and read:
 
 ```sh
-pnm did-mgmt role-keys add --did <did> operational --key-type ed25519   # or: messaging --key-type x25519
+# Or: messaging --key-type x25519
+pnm did-mgmt role-keys add --did <did> operational --key-type ed25519 --acknowledge-holder-break
 # On the VTC host: `vtc keys request`, then `vtc keys refresh --take-newest`.
 pnm did-mgmt role-keys retire --did <did> operational --key <old key id> --acknowledge-holder-break
 ```
 
 `add` publishes the new key last in its role, so most senders go on using the
-old one. After each change, give the new log to whoever serves it. `retire` takes
-the old key out of the role and the document. The VTA cannot see which key the
-service uses, so without `--acknowledge-holder-break` it refuses a DID whose keys
-are held elsewhere (`vta/dids:heldElsewhere`), and `pnm` says what to do first.
-With the flag, `pnm` asks whether the service already uses the new key and sends
-your answer as the reason. In a script, give it with the flag:
+old one. The service cannot take the key before it is published, so the VTA asks
+for the acknowledgement here too. Let the service take it right after. After each
+change, give the new log to whoever serves it. `retire` takes the old key out of
+the role and the document. The VTA cannot see which key the service uses, so
+without `--acknowledge-holder-break` it refuses a DID whose keys are held
+elsewhere (`vta/dids:heldElsewhere`), and `pnm` says what to do first. With the
+flag, `pnm` asks whether the service already uses the new key and sends your
+answer as the reason. In a script, give it with the flag:
 `--acknowledge-holder-break=switched` or `=not-switched`.
 
 Retire the old `operational` key as soon as the service runs with the new one.

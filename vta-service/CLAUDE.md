@@ -1127,10 +1127,11 @@ When adding a flow, add it here and a line to the root index.
 - **What**: the interim guard on every break-before-make key change of a DID
   whose keys a holder outside this VTA uses (`did_webvh::holder_guard`;
   design note `did-key-change-lifecycle.md`, *Interim guard*): a raise
-  (`vta/dids/upgrade`), lowering a posture, `vta/dids/keys/retire` (by
+  (`vta/dids/upgrade`), lowering a posture, `vta/dids/keys/add` (it
+  publishes a key the holder does not have), `vta/dids/keys/retire` (by
   request), `vta/dids/keys/revoke`, `vta/webvh/dids/rotate-keys/1.0` and a
-  `vta/webvh/dids/update` that drops or replaces a key. Run at the preview and
-  again at the apply; never for the VTA's own identity, never for an
+  `vta/webvh/dids/update` that adds, drops or replaces a key. Run at the preview
+  and again at the apply; never for the VTA's own identity, never for an
   `attestation` or `update` key (never exported), never for an apply resuming
   its own signed entry.
 - **Held** = the `provisioned:` marker (collection), the

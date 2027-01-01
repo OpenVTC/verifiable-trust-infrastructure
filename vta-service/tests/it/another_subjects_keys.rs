@@ -115,11 +115,13 @@ pub(super) async fn with_callers_key(w: &World, did: &str) -> (Value, String) {
     (doc, vm)
 }
 
+/// Acknowledges that a holder of exported keys lacks a key `doc` adds (VTI-KEY-233,
+/// `trust_tasks::dids_held_key_guard_tests`): asked here is who may change the document.
 pub(super) async fn update_document(w: &World, did: &str, doc: &Value) -> (StatusCode, Value) {
     as_caller(
         w,
         t::TASK_WEBVH_DIDS_UPDATE_1_5,
-        json!({ "did": did, "document": doc }),
+        json!({ "did": did, "document": doc, "acknowledgeHolderBreak": true }),
     )
     .await
 }

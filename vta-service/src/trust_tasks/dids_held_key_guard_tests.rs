@@ -3,7 +3,7 @@
 //! break-before-make change it covers: `vta/dids/upgrade`,
 //! `vta/dids/keys/retire`, `vta/dids/keys/revoke`, `vta/webvh/dids/update`
 //! and `vta/webvh/dids/rotate-keys` (`vta/dids/posture/set` is held in
-//! `dids_posture_tests`). For each: the refusal on a held DID, the override
+//! `dids_posture_tests`, `vta/dids/keys/add` in `dids_keys_add_tests`). For each: the refusal on a held DID, the override
 //! accepted where one is allowed, and the override refused on the mediator's
 //! DID and for the last key. A child of the rotation tests, whose harness it
 //! shares.
@@ -23,6 +23,7 @@ const UPGRADE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5;
 const RETIRE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5;
 const REVOKE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5;
 const ROTATE_KEYS_1_1: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1;
+const WEBVH_UPDATE_1_4: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4;
 const WEBVH_UPDATE_1_5: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5;
 
 fn typed(mut payload: Value) -> Value {
@@ -109,7 +110,7 @@ async fn call_as(h: &H, caller: &Caller, type_uri: &str, payload: Value) -> Valu
         ROTATE_KEYS | ROTATE_KEYS_1_1 => {
             crate::trust_tasks::webvh::handle_dids_rotate_keys(&h.state, &caller.auth, doc).await
         }
-        WEBVH_UPDATE | WEBVH_UPDATE_1_5 => {
+        WEBVH_UPDATE | WEBVH_UPDATE_1_4 | WEBVH_UPDATE_1_5 => {
             crate::trust_tasks::webvh::handle_dids_update(&h.state, &caller.auth, doc).await
         }
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0 => {
@@ -299,7 +300,15 @@ async fn vti_key_230_the_last_key_of_a_role_is_not_revoked_online_on_a_held_did(
     refused_with(&b, holder_guard::LAST_KEY_OF_ROLE);
     assert!(!message(&b).contains("org.openvtc.holder-break"), "{b}");
 
-    let second = added_operational(&h, &sa, &did).await;
+    let second = h
+        .add(
+            &sa,
+            acknowledged(json!({ "did": did, "role": "operational", "keyType": "ed25519" })),
+        )
+        .await["keys"][0]["verificationMethod"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let b = call_as(&h, &sa, REVOKE, dry(last.clone())).await;
     assert_eq!(b["payload"]["outcome"], "preview", "another key stays: {b}");
     let b = call_as(
@@ -632,6 +641,262 @@ async fn section_22_webvh_changes_of_a_held_did_are_refused_with_the_declared_co
     let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(update)).await;
     assert_eq!(super::code(&b), "vta/webvh:wouldStrandTransport", "{b}");
     declared(&b, "vta/webvh:wouldStrandTransport");
+}
+
+/// VTI-KEY-228, VTI-KEY-233: `vta/webvh/dids/update` does not list a key the
+/// holder of a DID does not have, an ML-KEM-1024 key the VTA mints or one in the caller's
+/// document, unless that is acknowledged.
+#[tokio::test]
+async fn vti_key_233_an_update_that_adds_a_key_to_a_held_did_needs_the_acknowledgement() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let list = |did: &str| json!({ "did": did, "mlKem1024KeyAgreement": true });
+
+    let free = h.level_one().await;
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, list(&free)).await;
+    assert!(b["payload"]["code"].is_null(), "not held: {b}");
+
+    let did = h.level_one().await;
+    provisioned(&h, &did).await;
+    let before = h.head(&did).await;
+    let mut document = before.document.clone();
+    let new = json!({
+        "id": format!("{did}#key-9"), "type": "Multikey", "controller": did,
+        "publicKeyMultibase": "z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp",
+    });
+    document["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(new);
+    let supplied = json!({ "did": did, "document": document });
+    for (payload, names) in [(list(&did), "ML-KEM-1024"), (supplied.clone(), "#key-9")] {
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, payload.clone()).await;
+        declared(&b, "vta/webvh:heldElsewhere");
+        assert!(message(&b).contains("the update publishes"), "{b}");
+        assert!(message(&b).contains(names), "{b}");
+        // 1.4 declares no code and takes the interim form alone.
+        for payload in [payload.clone(), typed(payload)] {
+            let b = call_as(&h, &sa, WEBVH_UPDATE_1_4, payload).await;
+            assert!(!b["payload"]["code"].is_null(), "{b}");
+        }
+    }
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_4, list(&did)).await;
+    refused_with(&b, holder_guard::Family::Webvh.held_elsewhere());
+    assert_eq!(h.head(&did).await.version_id, before.version_id);
+    assert_eq!(holder_breaks(&h).await, 0);
+
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_4, acknowledged(supplied)).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(list(&did))).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+    let (listed, ..) =
+        crate::operations::did_webvh::ml_kem_1024_report(&h.head(&did).await.document, &did);
+    assert!(listed);
+    assert_eq!(holder_breaks(&h).await, 2);
+    // Listed already: nothing is added, so nothing is asked.
+    let profile = json!({ "did": did, "mlKem1024KeyAgreement": true });
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, profile).await;
+    assert!(
+        message(&b).contains("noChange") || super::code(&b).ends_with("noChange"),
+        "{b}"
+    );
+
+    // On the connected mediator too: nobody uses the key until the profile is
+    // advertised, and VTI-KEY-231 is about keys taken away.
+    let mediator = h.level_one().await;
+    transport(&h, &mediator).await;
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, list(&mediator)).await;
+    declared(&b, "vta/webvh:heldElsewhere");
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(list(&mediator))).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+}
+
+fn didcomm_service(did: &str) -> Value {
+    json!({
+        "id": format!("{did}#didcomm"), "type": "DIDCommMessaging",
+        "serviceEndpoint": [{ "uri": "https://m.example", "accept": ["didcomm/v2"] }],
+    })
+}
+
+/// VTI-KEY-228, VTI-KEY-231: advertising the hybrid profile is what has senders use a listed
+/// ML-KEM-1024 key, by the flag or in the caller's document. It needs the acknowledgement, and
+/// on the connected mediator it is offline.
+#[tokio::test]
+async fn vti_key_228_advertising_the_hybrid_profile_of_a_held_did_needs_the_acknowledgement() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    let mut document = h.head(&did).await.document;
+    document["service"] = json!([didcomm_service(&did)]);
+    let listed = json!({ "did": did, "document": document, "mlKem1024KeyAgreement": true });
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, listed).await;
+    assert!(b["payload"]["code"].is_null(), "not held yet: {b}");
+    provisioned(&h, &did).await;
+
+    let before = h.head(&did).await;
+    let mut hybrid = before.document.clone();
+    assert!(vta_sdk::did_templates::set_pq_hybrid_accept(
+        &mut hybrid,
+        true
+    ));
+    let by_flag = json!({ "did": did, "pqHybridDidcomm": true });
+    let by_document = json!({ "did": did, "document": hybrid });
+    for payload in [by_flag.clone(), by_document.clone()] {
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, payload).await;
+        declared(&b, "vta/webvh:heldElsewhere");
+        assert!(message(&b).contains("advertises the hybrid"), "{b}");
+    }
+    transport(&h, &did).await;
+    for payload in [by_flag.clone(), by_document] {
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(payload)).await;
+        declared(&b, "vta/webvh:wouldStrandTransport");
+        assert!(message(&b).contains("vta did-mgmt dids edit"), "{b}");
+    }
+    assert_eq!(h.head(&did).await.version_id, before.version_id);
+
+    h.state.config.write().await.messaging = None;
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(by_flag)).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+    assert!(holder_guard::advertises_pq_hybrid(
+        &h.head(&did).await.document
+    ));
+    // Taking the profile away has senders use no key the holder lacks.
+    let off = json!({ "did": did, "pqHybridDidcomm": false });
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, off).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+}
+
+/// VTI-KEY-231, VTI-KEY-233: a key taken out of its relationship is lost to its holder although
+/// its method stays, and one put back is a change as well.
+#[tokio::test]
+async fn vti_key_233_a_key_taken_out_of_its_relationship_needs_the_acknowledgement() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    provisioned(&h, &did).await;
+    let before = h.head(&did).await;
+    for relationship in ["authentication", "keyAgreement"] {
+        let mut document = before.document.clone();
+        assert!(
+            document[relationship]
+                .as_array()
+                .is_some_and(|l| !l.is_empty())
+        );
+        document[relationship] = json!([]);
+        let update = json!({ "did": did, "document": document });
+        h.state.config.write().await.messaging = None;
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, update.clone()).await;
+        declared(&b, "vta/webvh:heldElsewhere");
+        assert!(message(&b).contains(relationship), "{b}");
+        transport(&h, &did).await;
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(update)).await;
+        declared(&b, "vta/webvh:wouldStrandTransport");
+    }
+    assert_eq!(h.head(&did).await.version_id, before.version_id);
+}
+
+/// A key the VTA does not hold is the caller's own: the refusal says so, and the mediator can
+/// have its own new key listed.
+#[tokio::test]
+async fn a_key_of_the_callers_own_is_listed_with_the_acknowledgement() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    transport(&h, &did).await;
+    let mut document = h.head(&did).await.document;
+    document["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": format!("{did}#key-9"), "type": "Multikey", "controller": did,
+            "publicKeyMultibase": "z6MkiTBz1ymuepAQ4HEHYSF1H8quG5GLVVQR3djdX3mDooWp",
+        }));
+    let update = json!({ "did": did, "document": document });
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, update.clone()).await;
+    declared(&b, "vta/webvh:heldElsewhere");
+    assert!(message(&b).contains("does not hold"), "{b}");
+    assert!(!message(&b).contains("reprovision"), "{b}");
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(update)).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+}
+
+/// A log whose last entry cannot be read says nothing about the change, so it is refused.
+#[tokio::test]
+async fn an_unreadable_log_head_refuses_the_change() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    provisioned(&h, &did).await;
+    let log = vta_webvh::webvh_store::get_did_log(&h.state.webvh_ks, &did)
+        .await
+        .unwrap()
+        .unwrap();
+    vta_webvh::webvh_store::store_did_log(&h.state.webvh_ks, &did, &format!("{log}\nnot json\n"))
+        .await
+        .unwrap();
+    let list = json!({ "did": did, "mlKem1024KeyAgreement": true });
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(list)).await;
+    assert!(!b["payload"]["code"].is_null(), "{b}");
+    assert_eq!(holder_breaks(&h).await, 0);
+}
+
+/// A bundle holds keys in force alone; one the document lists while its entry waits for the host
+/// is named, so that it is not missed.
+#[tokio::test]
+async fn a_listed_key_that_is_not_in_force_is_named_for_a_reprovision() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    let mut context = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap();
+    context.did = Some(did.clone());
+    crate::contexts::store_context(&h.state.contexts_ks, &context)
+        .await
+        .unwrap();
+    let list = json!({ "did": did, "mlKem1024KeyAgreement": true });
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, list).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+    let deps = crate::operations::export::ExportDeps {
+        approvers: Some(&h.state.approvers),
+        keys_ks: &h.state.keys_ks,
+        contexts_ks: &h.state.contexts_ks,
+        imported_ks: &h.state.imported_ks,
+        audit: &h.state.audit_sink,
+        acl_ks: &h.state.acl_ks,
+        plans_ks: &h.state.dids_plans_ks,
+        webvh_ks: &h.state.webvh_ks,
+        webs_ks: &h.state.webs_ks,
+        engine: &h.state.key_engine,
+    };
+    let named = || crate::operations::export::listed_not_in_force(&deps, CONTEXT);
+    assert!(named().await.unwrap().is_empty(), "in force");
+
+    // As the entry leaves it until its host has confirmed it.
+    let id = crate::operations::did_webvh::ml_kem_1024_report(&h.head(&did).await.document, &did)
+        .1
+        .unwrap();
+    let mut record: crate::keys::KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&id))
+        .await
+        .unwrap()
+        .unwrap();
+    h.state
+        .keys_ks
+        .remove(crate::keys::store_key(&id))
+        .await
+        .unwrap();
+    record.key_id = format!("{id}@rotating-{}", uuid::Uuid::new_v4());
+    record.status = crate::keys::KeyStatus::Revoked;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&record.key_id), &record)
+        .await
+        .unwrap();
+    assert_eq!(named().await.unwrap(), [id]);
 }
 
 mod holder_records {
@@ -1695,5 +1960,216 @@ mod holder_records {
             .await
             .unwrap();
         assert_eq!(shown(r), [moved_to]);
+    }
+}
+
+/// A level-2 (key-role) identity as the mediator this VTA connects through: the
+/// hybrid profile, which `vta/dids/update` refuses there, is made offline
+/// (`vta did-mgmt dids edit`).
+#[cfg(feature = "cli-synthesis")]
+mod offline_profile {
+    use super::*;
+    use crate::operations::did_webvh::key_role_append::AppendDeps;
+    use crate::operations::did_webvh::key_role_reconcile::{Reconciled, reconcile_stalled};
+    use crate::operations::did_webvh::key_roles_update::OfflineProfile;
+    use crate::operations::dids::DidStores;
+
+    const ADD_1_4: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.4";
+    const UPDATE_1_2: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2;
+    const VOUCHED: &str = "did.webvh.pq_hybrid_vouched";
+
+    fn cli() -> AuthClaims {
+        AuthClaims::unsafe_local_cli_super_admin("webvh")
+    }
+
+    fn deps<'a>(h: &'a H, config: &'a crate::config::AppConfig) -> AppendDeps<'a> {
+        AppendDeps::from_app_state(&h.state, config, h.state.did_resolver.as_ref().unwrap())
+    }
+
+    async fn preview(h: &H, did: &str, on: bool) -> Result<OfflineProfile, String> {
+        let config = h.state.config.read().await.clone();
+        let stores = DidStores::from_state(&h.state);
+        OfflineProfile::preview(&deps(h, &config), stores, &cli(), did, on, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn apply(h: &H, change: &OfflineProfile) -> Result<Value, String> {
+        let config = h.state.config.read().await.clone();
+        let stores = DidStores::from_state(&h.state);
+        let done = change.apply(&deps(h, &config), stores, &cli()).await;
+        done.map_err(|e| e.to_string())
+    }
+
+    async fn update(h: &H, sa: &Caller, payload: Value) -> Value {
+        let doc = doc_with(&sa.auth.did, UPDATE_1_2, payload);
+        body(&crate::trust_tasks::dids_update::handle_update(&h.state, &sa.auth, doc).await)
+    }
+
+    async fn add_ml_kem(h: &H, sa: &Caller, did: &str) {
+        let add = json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" });
+        h.through(sa, acknowledged(add), |p| async move {
+            let doc = doc_with(&sa.auth.did, ADD_1_4, p);
+            body(&crate::trust_tasks::dids_keys_add::handle_keys_add(&h.state, &sa.auth, doc).await)
+        })
+        .await;
+    }
+
+    async fn advertises(h: &H, did: &str) -> bool {
+        holder_guard::advertises_pq_hybrid(&h.head(did).await.document)
+    }
+
+    /// Step by step from level 1: raised, made the mediator, the key listed online
+    /// with the acknowledgement, the profile refused online and advertised offline
+    /// — and taken back the same way.
+    #[tokio::test]
+    async fn vti_key_231_a_level_two_mediator_gets_the_profile_from_level_one_and_back() {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let did = h.level_one().await;
+        let mut document = h.head(&did).await.document;
+        document["service"] = json!([didcomm_service(&did)]);
+        let with_service = json!({ "did": did, "document": document });
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, with_service).await;
+        assert!(b["payload"]["code"].is_null(), "{b}");
+        h.raise(&sa, &did).await;
+        transport(&h, &did).await;
+
+        // Nothing to advertise it with yet, and then listed, which is allowed online.
+        let why = preview(&h, &did, true).await.unwrap_err();
+        assert!(why.contains("lists no ML-KEM-1024"), "{why}");
+        add_ml_kem(&h, &sa, &did).await;
+        assert!(!advertises(&h, &did).await);
+
+        // Online it is refused, whatever is acknowledged, naming the offline command.
+        let at = h.head(&did).await.version_id;
+        let mut hybrid = h.head(&did).await.document;
+        assert!(vta_sdk::did_templates::set_pq_hybrid_accept(
+            &mut hybrid,
+            true
+        ));
+        let online = json!({ "did": did, "document": hybrid });
+        let b = update(&h, &sa, acknowledged(online)).await;
+        assert!(message(&b).contains("vta did-mgmt dids edit"), "{b}");
+
+        // Offline: the preview changes nothing, and says what breaks for senders.
+        let change = preview(&h, &did, true).await.unwrap();
+        let said = change.consequence();
+        for part in [
+            did.as_str(),
+            "https://m.example",
+            "none of these",
+            "no proof",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert_eq!(h.head(&did).await.version_id, at);
+        assert!(!h.audit_text().await.contains(VOUCHED));
+
+        let done = apply(&h, &change).await.unwrap();
+        assert_eq!(done["newVersionId"], h.head(&did).await.version_id);
+        assert!(advertises(&h, &did).await);
+        let audit = h.audit_text().await;
+        assert_eq!(audit.matches(VOUCHED).count(), 1, "{audit}");
+        assert!(audit.contains("vta-cli-offline"), "{audit}");
+        // The plan is spent, and the profile is there already.
+        assert!(apply(&h, &change).await.is_err());
+        // The refusal is on record, and names the preview its vouched row points to.
+        let preview_id = change.preview["previewId"].as_str().unwrap();
+        let named = format!("previewId={preview_id} ");
+        let refused = h
+            .state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .filter(|row| row.contains("\"did.update\"") && row.contains(&named))
+            .filter(|row| row.contains("denied") || row.contains("failure"))
+            .count();
+        assert_eq!(refused, 1);
+        assert!(preview(&h, &did, true).await.is_err());
+
+        // Each attempt to advertise is on record, the refused one too; taking the
+        // profile back vouches for nothing.
+        let vouched = h.audit_text().await.matches(VOUCHED).count();
+        assert_eq!(vouched, 2);
+        let back = preview(&h, &did, false).await.unwrap();
+        assert!(back.consequence().contains("classically"));
+        apply(&h, &back).await.unwrap();
+        assert!(!advertises(&h, &did).await);
+        assert_eq!(h.audit_text().await.matches(VOUCHED).count(), vouched);
+        // Only the profile went: the key is still listed.
+        let document = h.head(&did).await.document;
+        assert_eq!(
+            vta_sdk::did_templates::ml_kem_key_agreement_ids(&document).len(),
+            1
+        );
+    }
+
+    /// Only the offline command's own principal may, and never for the VTA's own DID.
+    #[tokio::test]
+    async fn the_offline_profile_is_the_local_operators_alone() {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let (did, at) = h.create(&sa).await;
+        let config = h.state.config.read().await.clone();
+        let stores = DidStores::from_state(&h.state);
+        let by_admin =
+            OfflineProfile::preview(&deps(&h, &config), stores, &sa.auth, &did, true, None).await;
+        assert!(by_admin.is_err());
+        h.state.config.write().await.vta_did = Some(did.clone());
+        let why = preview(&h, &did, true).await.unwrap_err();
+        assert!(why.contains("own DID"), "{why}");
+        assert_eq!(h.head(&did).await.version_id, at);
+    }
+
+    /// The host could not be reached offline: the signed entry waits, and the VTA
+    /// publishes that very entry after its start.
+    #[tokio::test]
+    async fn the_vta_publishes_the_waiting_entry_after_its_start() {
+        let mut h = H::new().await;
+        let host = super::super::retire::hosted(&mut h).await;
+        let sa = Caller::super_admin();
+        let did = super::super::retire::create_hosted(&h, &sa).await;
+        let mut document = h.head(&did).await.document;
+        document["service"]
+            .as_array_mut()
+            .unwrap()
+            .push(didcomm_service(&did));
+        let with_service = json!({ "did": did, "document": document });
+        let sa_ref = &sa;
+        h.through(&sa, with_service, |p| update(&h, sa_ref, p))
+            .await;
+        transport(&h, &did).await;
+        add_ml_kem(&h, &sa, &did).await;
+        let before = h.head(&did).await;
+
+        let change = preview(&h, &did, true).await.unwrap();
+        host.fail_next_publishes(1);
+        apply(&h, &change).await.unwrap_err();
+        let config = h.state.config.read().await.clone();
+        assert!(change.waits(&deps(&h, &config), &cli()).await.unwrap());
+        let served = || host.served_version(&before.record.mnemonic);
+        assert_eq!(served().as_deref(), Some(before.version_id.as_str()));
+        assert!(!advertises(&h, &did).await);
+        let preview_id = change.preview["previewId"].as_str().unwrap().to_string();
+        let plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+        let entry = plan.prepared.expect("the signed entry")["versionId"].clone();
+
+        // What the VTA runs shortly after its start and then every minute, once the
+        // offline command's hold on the plan has lapsed.
+        let later = || affinidi_time::unix_seconds(crate::clock::now()) + 600;
+        let done = reconcile_stalled(&deps(&h, &config), &later).await.unwrap();
+        let version_id = entry.as_str().unwrap().to_string();
+        assert_eq!(
+            done,
+            vec![(preview_id, Reconciled::Completed { version_id })]
+        );
+        assert_eq!(served().as_deref(), entry.as_str());
+        assert_eq!(h.head(&did).await.version_id, entry);
+        assert!(advertises(&h, &did).await);
+        assert!(!change.waits(&deps(&h, &config), &cli()).await.unwrap());
     }
 }

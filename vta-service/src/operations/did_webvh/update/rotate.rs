@@ -911,7 +911,7 @@ fn refuse_own_keys_if_pending(did: &str, material: &RefusedMaterial) -> bool {
 /// of that SCID, under another domain, is not this VTA's identity, and its
 /// rotation is never deferred or swapped into this VTA's live keys. The maps
 /// keyed by identity (`own_identity::own_identity_key`) stay so keyed.
-pub(crate) async fn is_own_log(
+pub async fn is_own_log(
     webvh_ks: &KeyspaceHandle,
     own_did: &str,
     did: &str,
@@ -2225,7 +2225,7 @@ async fn own_staged(
 /// Whether a rotation of `vm_id` is staged with the key `public_key`: one
 /// committed (the local head publishes it) and waiting for its publish to be
 /// confirmed.
-pub(super) async fn held_rotation_of(
+pub(crate) async fn held_rotation_of(
     keys_ks: &KeyspaceHandle,
     vm_id: &str,
     public_key: &str,

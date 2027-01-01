@@ -571,6 +571,8 @@ async fn a_service_lives_on_sealed_keys() {
     document["capabilityInvocation"] = json!([extra_id]);
     let update = || UpdateDidWebvhBody {
         document: Some(document.clone()),
+        // The service holds this DID's keys, and the VTA cannot give it this one.
+        acknowledge_holder_break: Some(true),
         ..Default::default()
     };
     unhurried(async || client.update_did_webvh_by_did(&did, update()).await)

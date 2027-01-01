@@ -827,6 +827,33 @@ mod tests {
         }
     }
 
+    /// `dids ml-kem-key --acknowledge-holder-break`, off unless given.
+    #[test]
+    fn dids_ml_kem_key_takes_the_holder_break_acknowledgement() {
+        use crate::cli::{DidMgmtCommands, DidMgmtDidCommands};
+        for (extra, expected) in [(None, false), (Some("--acknowledge-holder-break"), true)] {
+            let mut argv: Vec<&str> =
+                "pnm did-mgmt dids ml-kem-key --did did:webvh:x:h.example --list"
+                    .split(' ')
+                    .collect();
+            argv.extend(extra);
+            let Commands::DidMgmt {
+                command:
+                    DidMgmtCommands::Dids {
+                        command:
+                            DidMgmtDidCommands::MlKemKey {
+                                acknowledge_holder_break,
+                                ..
+                            },
+                    },
+            } = parse(&argv).command
+            else {
+                panic!("not `did-mgmt dids ml-kem-key`");
+            };
+            assert_eq!(acknowledge_holder_break, expected, "{argv:?}");
+        }
+    }
+
     /// Every `pnm hcp` governance command parses, `--json` included, and
     /// the context-sources flags hold together.
     #[test]
