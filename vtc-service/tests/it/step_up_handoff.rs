@@ -289,7 +289,7 @@ async fn refused_with_handoff(vtc: &TestVtc, delegated: &Party) -> (String, Valu
     let details = &first["payload"]["details"];
     let handle = details["stepUpHandoff"]["handle"]
         .as_str()
-        .expect("a hand-off")
+        .unwrap_or_else(|| panic!("a hand-off: {first}"))
         .to_string();
     (handle, details["stepUpRequest"].clone())
 }
@@ -369,7 +369,7 @@ async fn vti_lnk_126_the_subjects_proof_must_be_made_for_authentication() {
 #[tokio::test]
 async fn vti_lnk_126_a_subject_that_signs_with_two_keys_reads_its_hand_off() {
     // An approver counts only while the subject's document resolves.
-    let vtc = TestVtc::builder()
+    let mut vtc = TestVtc::builder()
         .with_public_url(RP_ORIGIN)
         .with_audit(true)
         .with_signers(true)
@@ -377,7 +377,17 @@ async fn vti_lnk_126_a_subject_that_signs_with_two_keys_reads_its_hand_off() {
         .build()
         .await;
     let community = vtc_did(&vtc).await;
-    let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+    // The keys of a `did:peer`, under a `did:web` whose document the resolver holds.
+    let did = "did:web:administrator.example";
+    let cache = vtc.state.did_resolver.as_mut().unwrap();
+    let mut bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+    let peer = std::mem::replace(&mut bundle.did, did.to_string());
+    for secret in &mut bundle.secrets {
+        secret.key_id = secret.key_id.replace(&peer, did);
+    }
+    let document = serde_json::to_string(&cache.resolve(&peer).await.unwrap().doc).unwrap();
+    let document = serde_json::from_str(&document.replace(&peer, did)).unwrap();
+    cache.add_did_document(did, document).await;
     let key = vta_sdk::did_peer::pq_client_holder_key(&bundle).unwrap();
     seed_role(&vtc, &bundle.did, VtcRole::Admin, &[]).await;
     let (_approver, delegated) = delegate_for(&vtc, &bundle.did).await;
