@@ -9,7 +9,13 @@ use super::*;
 /// Register every task this family serves (#2579).
 pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, vti_specs::vtc::members::personhood::challenge::v0_1::Payload => handle_personhood_challenge);
-    on!(routes, vti_specs::vtc::members::personhood::assert::v0_2::Payload => handle_personhood_assert)
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
+    let routes = on!(routes, pa_v0_2::Payload => |state, ctx, doc| {
+        handle_personhood_assert(state, ctx, doc, AssertVersion::V0_2)
+    });
+    on!(routes, pa::Payload => |state, ctx, doc| {
+        handle_personhood_assert(state, ctx, doc, AssertVersion::V0_3)
+    })
 }
 
 // ─── personhood ──────────────────────────────────────────────────────────
@@ -87,10 +93,19 @@ pub(super) async fn handle_personhood_challenge(
     }
 }
 
-/// `vtc/members/personhood/assert/0.2` — present the evidence and, if the
+/// The served versions of `vtc/members/personhood/assert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AssertVersion {
+    V0_2,
+    /// Adds `relationshipProofs`: a witness credential about a relationship DID
+    /// counts where that DID signed for this assertion.
+    V0_3,
+}
+
+/// `vtc/members/personhood/assert/{0.2,0.3}` — present the evidence and, if the
 /// community's policy accepts it, take the personhood flag.
 ///
-/// The proven sender must be the subject. `assert/0.2` declares
+/// The proven sender must be the subject. Both versions declare
 /// `exposure.actsAsSubject: true` — "the asserting member is the subject …
 /// exercising their own authority over their own personhood state" — so on
 /// a transport that proves who sent the bytes, the party executing is the
@@ -105,29 +120,36 @@ pub(super) async fn handle_personhood_assert(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
+    version: AssertVersion,
 ) -> TrustTaskOutcome {
     let caller = match resolve_holder(state, ctx, &doc).await {
         Ok(did) => did,
         Err(reject) => return reject,
     };
-    let body: pa::Payload = match parse_payload(&doc) {
-        Ok(b) => b,
-        Err(reject) => return reject,
+    #[allow(deprecated)] // 0.2 is read under its own schema.
+    let (did, presentation) = match version {
+        AssertVersion::V0_2 => match parse_payload::<pa_v0_2::Payload>(&doc) {
+            Ok(b) => (b.did.to_string(), serde_json::to_value(&b.presentation)),
+            Err(reject) => return reject,
+        },
+        AssertVersion::V0_3 => match parse_payload::<pa::Payload>(&doc) {
+            Ok(b) => (b.did.to_string(), serde_json::to_value(&b.presentation)),
+            Err(reject) => return reject,
+        },
     };
 
-    if *body.did != caller {
+    if did != caller {
         return reject_with(
             &doc,
             RejectReason::PermissionDenied {
                 reason: format!(
-                    "personhood is asserted by its subject; {caller} cannot assert for {}",
-                    *body.did
+                    "personhood is asserted by its subject; {caller} cannot assert for {did}"
                 ),
             },
         );
     }
 
-    let presentation = match serde_json::to_value(&body.presentation) {
+    let presentation = match presentation {
         Ok(v) => v,
         Err(e) => {
             return reject_with(
@@ -142,20 +164,39 @@ pub(super) async fn handle_personhood_assert(
     // The outcome evidence of each witnessing session a VWC in the presentation
     // cites (VTI-CMP-023), in the payload's own `outcomeEvidence`, read as
     // received: each document's proof and task digest are taken over its members.
+    let malformed = |e: vti_common::error::AppError| {
+        reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: e.to_string(),
+            },
+        )
+    };
     let evidence = match crate::credentials::witness::outcome_evidence_from_payload(&doc.payload) {
         Ok(e) => e,
-        Err(e) => {
-            return reject_with(
-                &doc,
-                RejectReason::MalformedRequest {
-                    reason: e.to_string(),
-                },
-            );
+        Err(e) => return malformed(e),
+    };
+    // Read as received too: each entry's proof is taken over its members.
+    let relationship_proofs = match version {
+        AssertVersion::V0_2 => Vec::new(),
+        AssertVersion::V0_3 => {
+            match crate::credentials::relationship_proof::relationship_proofs_from_payload(
+                &doc.payload,
+            ) {
+                Ok(p) => p,
+                Err(e) => return malformed(e),
+            }
         }
     };
 
-    match crate::members::ops::personhood::assert_inner(state, &body.did, &presentation, &evidence)
-        .await
+    match crate::members::ops::personhood::assert_inner(
+        state,
+        &did,
+        &presentation,
+        &evidence,
+        &relationship_proofs,
+    )
+    .await
     {
         Ok(res) => success_response(&doc, res),
         Err(e) => task_error_to_reject(&doc, &e),

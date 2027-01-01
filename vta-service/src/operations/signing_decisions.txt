@@ -1221,6 +1221,7 @@ vtc/members/list/0.2
 vtc/members/make-membership/0.1
 vtc/members/personhood/assert/0.1
 vtc/members/personhood/assert/0.2
+vtc/members/personhood/assert/0.3 = it decides nothing by itself: the presentation and each relationship proof inside carry their own signature, made for one challenge of the community
 vtc/members/personhood/challenge/0.1
 vtc/members/personhood/revoke/0.1
 vtc/members/purge/0.1
