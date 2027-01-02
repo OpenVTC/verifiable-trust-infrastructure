@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use vta_sdk::didcomm_session::DIDCommSession;
 use vta_test_support::MockVta;
+use vti_common::inbound_places::{Admission, InboundPlaces, UNKNOWN};
 
 const ENVELOPE: &str = "https://trusttasks.org/binding/didcomm/0.1/envelope";
 const PING: &str = "https://didcomm.org/trust-ping/2.0/ping";
@@ -128,24 +129,35 @@ async fn documents_being_verified_leave_room_for_a_known_client() {
     );
 }
 
+/// Hold every place for senders the VTA does not know. One may still be taken
+/// by the mediator's answer to the VTA's connect, which is handled like any
+/// other message: wait until it is given back.
+async fn hold_all(places: &InboundPlaces) -> Vec<Admission> {
+    let started = Instant::now();
+    let mut held = Vec::new();
+    while held.len() < UNKNOWN.held.frames {
+        let other = format!("did:example:{}", held.len());
+        match places.admit_taken(Some(&other), false, false, 1) {
+            Some(admission) => held.push(admission),
+            None => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "no room for {other}: a place is not given back"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    held
+}
+
 /// A message there is no room for stays at the mediator, and is answered once
 /// there is room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_left_at_the_mediator_is_answered_later() {
-    use vti_common::inbound_places::{UNKNOWN, Verdict};
-
     let mock = MockVta::start_with_transports().await;
     let (_, _, sender) = session(&mock).await;
-    let places = mock.inbound_places();
-    let held: Vec<_> = (0..UNKNOWN.held.frames)
-        .map(|i| {
-            let other = format!("did:example:{i}");
-            match places.decide(&other, Some(&other), false, 1) {
-                Verdict::Admitted(admission) => admission,
-                _ => panic!("no room for {other}"),
-            }
-        })
-        .collect();
+    let held = hold_all(&mock.inbound_places()).await;
 
     let ping = json!({ "response_requested": true });
     let answer = sender.send_and_wait::<Value>(PING, ping, PONG, 60);
