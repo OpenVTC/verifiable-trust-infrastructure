@@ -45,8 +45,9 @@
 //!
 //! On success (atomic):
 //!
-//! 1. Verify both signatures.
-//! 2. Consume the rotation row.
+//! 1. Verify both signatures. A DID whose document cannot be fetched at the
+//!    moment is answered `indeterminate`, and the rotation row stays.
+//! 2. Consume the rotation row, before the outcome of 1 is told or acted on.
 //! 3. Move the ACL row: delete `acl:<old>`, write
 //!    `acl:<new>` with the same role + metadata.
 //! 4. Move the Member row.
@@ -79,6 +80,8 @@
 //! `#key-0` as the assertion-method canonical id (spec §10.5).
 
 use crate::clock;
+use affinidi_data_integrity::DataIntegrityError;
+use affinidi_did_resolver_cache_sdk::errors::DIDCacheError;
 use affinidi_status_list::StatusPurpose;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -160,14 +163,42 @@ async fn store_challenge(state: &AppState, challenge: &RotationChallenge) -> Res
     state.passkey_ks.insert(key, challenge).await
 }
 
+/// Read a challenge and leave it in place. Nothing may be done on the strength
+/// of this alone: only [`take_challenge`] says whose it is to use.
+async fn read_challenge(state: &AppState, id: Uuid) -> Result<Option<RotationChallenge>, AppError> {
+    state.passkey_ks.get(challenge_key(id)).await
+}
+
+/// Read and remove a challenge in one step: of any number of requests made with
+/// it at once, one gets it.
 async fn take_challenge(state: &AppState, id: Uuid) -> Result<Option<RotationChallenge>, AppError> {
-    let key = challenge_key(id);
-    let raw = state.passkey_ks.get_raw(key.clone()).await?;
-    let Some(bytes) = raw else { return Ok(None) };
-    let challenge: RotationChallenge = serde_json::from_slice(&bytes)
-        .map_err(|e| AppError::Internal(format!("RotationChallenge decode: {e}")))?;
-    state.passkey_ks.remove(key).await?;
-    Ok(Some(challenge))
+    let Some(bytes) = state.passkey_ks.take_raw(challenge_key(id)).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| AppError::Internal(format!("RotationChallenge decode: {e}")))
+}
+
+/// `challenge`, if there is one and it has not expired.
+fn live(
+    rotation_id: Uuid,
+    challenge: Option<RotationChallenge>,
+) -> Result<RotationChallenge, TaskError> {
+    let expired =
+        |why: String| TaskError::declared(ROTATE_ERR_ROTATION_EXPIRED, AppError::Validation(why));
+    let challenge = challenge.ok_or_else(|| {
+        expired(format!(
+            "rotation challenge {rotation_id} not found or already consumed"
+        ))
+    })?;
+    if SystemTime::now() > challenge.expires_at {
+        return Err(expired(format!(
+            "rotation challenge {rotation_id} expired at {}",
+            clock::display(challenge.expires_at)
+        )));
+    }
+    Ok(challenge)
 }
 
 // ---------------------------------------------------------------------------
@@ -312,33 +343,15 @@ pub(crate) async fn rotate_inner(
     //     that it is not refused after.
     let acting = state.elections.acting()?;
 
-    // 3. Consume the challenge row. Single-use: `take_challenge`
-    //    removes it before we run any further checks.
-    let challenge = take_challenge(state, rotation_id).await?.ok_or_else(|| {
-        TaskError::declared(
-            ROTATE_ERR_ROTATION_EXPIRED,
-            AppError::Validation(format!(
-                "rotation challenge {} not found or already consumed",
-                rotation_id
-            )),
-        )
-    })?;
+    // 3. The challenge must be there, be this member's and not have expired
+    //    before anything is looked up for it. It is only read here.
+    let challenge = live(rotation_id, read_challenge(state, rotation_id).await?)?;
     if challenge.did != old_did {
         return Err(AppError::Forbidden(format!(
             "rotation challenge was issued for {}, not {}",
             challenge.did, old_did
         ))
         .into());
-    }
-    if SystemTime::now() > challenge.expires_at {
-        return Err(TaskError::declared(
-            ROTATE_ERR_ROTATION_EXPIRED,
-            AppError::Validation(format!(
-                "rotation challenge {} expired at {}",
-                rotation_id,
-                clock::display(challenge.expires_at)
-            )),
-        ));
     }
 
     // 4. Reject same-DID rotations (no-op churn).
@@ -349,27 +362,45 @@ pub(crate) async fn rotate_inner(
         .into());
     }
 
-    // 5. Verify both signatures over the canonical payload.
+    // 5. Verify both signatures over the canonical payload, and then consume
+    //    the challenge row, whatever came of it. Only the request that gets the
+    //    row learns the outcome or goes on, so a challenge is good for one
+    //    answer. Only a DID that could not be looked up, which decides
+    //    nothing, leaves the row, with the expiry it has.
     let payload = canonical_signing_bytes(
         rotation_id,
         &old_did,
         &new_did,
         clock::unix_secs(challenge.expires_at),
     )?;
-    // Both DIDs are verified by the rules of their own method: the old DID is
-    // the member's current identity, which an earlier rotation may have moved
-    // off did:key (VTI-MEM-041).
-    //
+    let proven = verify_both(
+        state,
+        &payload,
+        (&old_did, &old_signature),
+        (&new_did, &new_signature),
+    )
+    .await?;
+    let refused = match proven {
+        Ok(()) => None,
+        Err(Unproven::Invalid(why)) => Some(why),
+        Err(Unproven::NotFetched(why)) => {
+            warn!(rotation_id = %rotation_id, "DID rotation: a DID could not be looked up: {why}");
+            return Err(TaskError::indeterminate(
+                "didDocument",
+                "a DID document this rotation needs could not be read now; nothing was changed, \
+                 and the rotation can be tried again until it expires",
+            ));
+        }
+    };
+    let challenge = live(rotation_id, take_challenge(state, rotation_id).await?)?;
     // Either signature failing is `rotate:signatureInvalid`: control of both
-    // keys was not proven. Status and message are unchanged.
-    let signature_invalid =
-        |e: String| TaskError::declared(ROTATE_ERR_SIGNATURE_INVALID, AppError::Validation(e));
-    verify_signature_of(state, &old_did, &payload, &old_signature)
-        .await?
-        .map_err(|e| signature_invalid(format!("oldSignature failed: {e}")))?;
-    verify_signature_of(state, &new_did, &payload, &new_signature)
-        .await?
-        .map_err(|e| signature_invalid(format!("newSignature failed: {e}")))?;
+    // keys was not proven.
+    if let Some(why) = refused {
+        return Err(TaskError::declared(
+            ROTATE_ERR_SIGNATURE_INVALID,
+            AppError::Validation(why),
+        ));
+    }
     // The member is recorded under the identity it presented: a did:scid's DID,
     // without the `src` its signature was resolved through (VTI-KEY-164,
     // VTI-VTC-004).
@@ -545,6 +576,64 @@ pub(crate) async fn rotate_inner(
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Why control of a DID was not proven.
+#[derive(Debug)]
+enum Unproven {
+    /// The signature does not verify, or the DID is not one that can.
+    Invalid(String),
+    /// The DID's document could not be fetched at the moment, so the signature
+    /// was not checked.
+    NotFetched(String),
+}
+
+impl Unproven {
+    /// What a failed look-up of `did` says.
+    fn by_lookup(did: &str, e: &DIDCacheError) -> Self {
+        let why = format!("cannot resolve {did}: {e}");
+        if crate::acl::ops::says_did_is_unusable(e) {
+            Self::Invalid(why)
+        } else {
+            Self::NotFetched(why)
+        }
+    }
+
+    /// Why no key could be had from a document that was looked up just before.
+    fn by_key(vm_id: &str, e: &DataIntegrityError) -> Self {
+        let why = format!("{vm_id}: {e}");
+        if vta_sdk::trust_task_proof::is_unretrievable(e) {
+            Self::NotFetched(why)
+        } else {
+            Self::Invalid(why)
+        }
+    }
+
+    /// The same, said of `field`.
+    fn of(self, field: &str) -> Self {
+        match self {
+            Self::Invalid(why) => Self::Invalid(format!("{field} failed: {why}")),
+            Self::NotFetched(why) => Self::NotFetched(format!("{field} not checked: {why}")),
+        }
+    }
+}
+
+/// Verify the signatures of the old and the new DID, each by the rules of its
+/// own method: the old DID is the member's current identity, which an earlier
+/// rotation may have moved off did:key (VTI-MEM-041). The new DID is looked up
+/// only once the old one's signature has verified.
+async fn verify_both(
+    state: &AppState,
+    payload: &[u8],
+    (old_did, old_signature): (&str, &str),
+    (new_did, new_signature): (&str, &str),
+) -> Result<Result<(), Unproven>, AppError> {
+    if let Err(e) = verify_signature_of(state, old_did, payload, old_signature).await? {
+        return Ok(Err(e.of("oldSignature")));
+    }
+    Ok(verify_signature_of(state, new_did, payload, new_signature)
+        .await?
+        .map_err(|e| e.of("newSignature")))
+}
+
 /// Verify `hex_sig` over `payload` as a signature of `did`, by the rules of
 /// its method. The outer error is the VTC's (an unsupported method, or no
 /// resolver configured); the inner one says why the signature did not verify.
@@ -553,7 +642,7 @@ async fn verify_signature_of(
     did: &str,
     payload: &[u8],
     hex_sig: &str,
-) -> Result<Result<(), String>, AppError> {
+) -> Result<Result<(), Unproven>, AppError> {
     let resolver = || {
         state.did_resolver.as_ref().ok_or_else(|| {
             AppError::Internal(format!(
@@ -562,7 +651,7 @@ async fn verify_signature_of(
         })
     };
     Ok(match method_of(did)? {
-        "did:key" => verify_did_key_signature(did, payload, hex_sig),
+        "did:key" => verify_did_key_signature(did, payload, hex_sig).map_err(Unproven::Invalid),
         // A did:scid:vh:1 is verified like the did:webvh log it resolves
         // through, by its own document (VTI-KEY-161).
         "did:webvh" | "did:scid" => {
@@ -650,8 +739,15 @@ async fn verify_did_webvh_signature(
     payload: &[u8],
     hex_sig: &str,
     resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
-) -> Result<(), String> {
+) -> Result<(), Unproven> {
     let target_vm_id = format!("{did}#key-0");
+    // Looked up first, for the reason when that fails. The key is then read from
+    // this document, or from a newer one if it does not have the key; not
+    // getting the newer one says nothing about the key.
+    resolver
+        .resolve(did)
+        .await
+        .map_err(|e| Unproven::by_lookup(did, &e))?;
     // A rotation signature proves control of the DID, so `#key-0` must be a
     // key the DID authorised for authentication, controlled by the DID itself
     // (VTI-KEY-022) — not merely a key its document lists.
@@ -662,12 +758,13 @@ async fn verify_did_webvh_signature(
             vti_common::auth::ProofPurpose::Authentication,
         )
         .await
-        .map_err(|e| format!("rotation key refused: {e}"))?;
+        .map_err(|e| Unproven::by_key(&target_vm_id, &e))?;
     // The key's own curve decides the algorithm: Ed25519, P-256 or secp256k1
     // (#1988).
     let key = vta_sdk::jws::JwsKey::from_resolved(&resolved)
-        .map_err(|e| format!("rotation key refused: {e}"))?;
+        .map_err(|e| Unproven::Invalid(format!("rotation key refused: {e}")))?;
     crate::holder_signature::verify_hex_signature(&key, &[], payload, hex_sig)
+        .map_err(Unproven::Invalid)
 }
 
 /// The most `authentication` keys a did:webs rotation signature is tried
@@ -689,17 +786,18 @@ async fn verify_did_webs_signature(
     payload: &[u8],
     hex_sig: &str,
     resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
-) -> Result<(), String> {
+) -> Result<(), Unproven> {
     use vti_common::auth::PurposeVmResolver as _;
 
     let doc = resolver
         .resolve(did)
         .await
-        .map_err(|e| format!("cannot resolve {did}: {e}"))?
+        .map_err(|e| Unproven::by_lookup(did, &e))?
         .doc;
     // An `authentication` entry is a reference (an absolute or relative DID
     // URL) or an embedded method carrying its `id`.
-    let doc = serde_json::to_value(&doc).map_err(|e| format!("unreadable document: {e}"))?;
+    let doc = serde_json::to_value(&doc)
+        .map_err(|e| Unproven::Invalid(format!("unreadable document: {e}")))?;
     let candidates: Vec<String> = doc["authentication"]
         .as_array()
         .map(Vec::as_slice)
@@ -712,17 +810,21 @@ async fn verify_did_webs_signature(
         })
         .collect();
     if candidates.is_empty() {
-        return Err(format!("{did} authorises no key for authentication"));
+        return Err(Unproven::Invalid(format!(
+            "{did} authorises no key for authentication"
+        )));
     }
     if candidates.len() > MAX_DID_WEBS_KEYS {
-        return Err(format!(
+        return Err(Unproven::Invalid(format!(
             "{did} lists {} authentication keys, over the {MAX_DID_WEBS_KEYS} a rotation checks",
             candidates.len()
-        ));
+        )));
     }
 
     let vm_resolver = vti_common::auth::TrustTaskVmResolver::new(resolver.clone());
     let mut last_error = String::new();
+    // A key that could not be read may be the one that made the signature.
+    let mut not_fetched = None;
     for vm_id in candidates {
         let resolved = match vm_resolver
             .resolve_vm_for_purpose(&vm_id, vti_common::auth::ProofPurpose::Authentication)
@@ -730,7 +832,10 @@ async fn verify_did_webs_signature(
         {
             Ok(resolved) => resolved,
             Err(e) => {
-                last_error = format!("{vm_id}: {e}");
+                match Unproven::by_key(&vm_id, &e) {
+                    Unproven::Invalid(why) => last_error = why,
+                    unchecked => not_fetched = Some(unchecked),
+                }
                 continue;
             }
         };
@@ -746,9 +851,11 @@ async fn verify_did_webs_signature(
             Err(e) => last_error = format!("{vm_id}: {e}"),
         }
     }
-    Err(format!(
-        "no authentication key of {did} made this signature (last: {last_error})"
-    ))
+    Err(not_fetched.unwrap_or_else(|| {
+        Unproven::Invalid(format!(
+            "no authentication key of {did} made this signature (last: {last_error})"
+        ))
+    }))
 }
 
 /// Re-mint VMC + role VAC against the new DID. Reuses the

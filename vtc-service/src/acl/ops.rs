@@ -2334,7 +2334,7 @@ fn link_proof_exp(jws: &str) -> Option<u64> {
 /// an unsupported method or does not verify, or its host says that there is no
 /// such document (404, 410). Anything else, a kind of error not known here
 /// included, is about reaching it.
-fn says_did_is_unusable(e: &DIDCacheError) -> bool {
+pub(crate) fn says_did_is_unusable(e: &DIDCacheError) -> bool {
     match e {
         DIDCacheError::NetworkFetch(fetch) => matches!(fetch.status, Some(404 | 410)),
         DIDCacheError::UnsupportedMethod(_) | DIDCacheError::ParsingError(_) => true,
