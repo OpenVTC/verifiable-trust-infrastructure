@@ -31,3 +31,32 @@ pub mod renew;
 pub mod request_vmc;
 pub mod rotate;
 pub mod update;
+
+/// Remove every rotation and personhood challenge whose life has ended: one
+/// that nobody came back for would stay, with the member's DID in it. A storage
+/// bound: each read already treats an expired row as absent.
+pub(crate) async fn sweep_expired_challenges(
+    passkey_ks: &vti_common::store::KeyspaceHandle,
+    now: std::time::SystemTime,
+) -> Result<usize, vti_common::error::AppError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Expiring {
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        expires_at: std::time::SystemTime,
+    }
+    let mut removed = 0;
+    for prefix in [rotate::ROTATION_PREFIX, personhood::CHALLENGE_PREFIX] {
+        for (key, value) in passkey_ks.prefix_iter_raw(prefix.to_vec()).await? {
+            let lapsed = serde_json::from_slice::<Expiring>(&value)
+                .map(|e| now > e.expires_at)
+                // A row this build cannot read authorizes nothing either.
+                .unwrap_or(true);
+            if lapsed {
+                passkey_ks.remove(key).await?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
