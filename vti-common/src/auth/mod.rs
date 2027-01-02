@@ -33,7 +33,7 @@ pub use vta_sdk::trust_task_proof::{
     verify_trust_task_proof_with, verify_trust_task_reply,
 };
 pub use vta_sdk::trust_task_proof::{
-    ProofPurpose, PurposeBound, PurposeVmResolver, is_approval_document_type,
+    ProofPurpose, PurposeBound, PurposeVmResolver, is_approval_document_type, is_unretrievable,
     purpose_for_document_type, required_proof_purpose,
 };
 

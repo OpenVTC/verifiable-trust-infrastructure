@@ -743,7 +743,12 @@ Five checks stand behind the invitation, and none is optional: it parses as a
 DTG credential and is an invitation; its proof verifies; the issuer is *this*
 room; the subject is *us* — a persona the caller may act as, refused in the same
 words whether it is unknown here or held in another context; it is in its window
-and unconsumed (keyed on the invitation, not on whoever delivers it).
+and unconsumed (keyed on the invitation, not on whoever delivers it). Failing one
+is `notInvited` — ask for a fresh invitation — except that `key-package` answers a
+subject the caller may not act as with `permissionDenied`, and a used invitation
+with `taskFailed`. A room DID that cannot be looked up is neither: it is
+`taskFailed` with `details.reason: upstream_unavailable`, and the same invitation
+may be presented again.
 
 ### Commits are not optional, and their absence is silent
 
@@ -2823,7 +2828,8 @@ happened. `reason` is yours alone: it is never kept, signed or published.
 | `rooms/keys/read:cannotOpen`, `beyondChain` | Written before the member joined, and the host keeps no epoch link that far back (§6). Nothing on the member's side recovers it |
 | `rooms/keys/open:unknownEpoch`, `beyondChain`, for a record just sealed at the current epoch | The member's VTA holds an epoch floor that is too high, taken from its client by an earlier version. Repair it offline with `vta room-floors repair` (§10.4) |
 | `an authority credential must name \`validUntil\`` | `rooms/owner/issue-authority` with no expiry. There is no default and no revocation — pick a window (§5.3) |
-| `no invitation presented for room …` | `key-package`/`welcome` without the VIC |
+| `rooms/keys/key-package:notInvited`, `rooms/keys/welcome:notInvited` | The VIC does not admit you to this room: another room's, not signed by the room, altered, expired or not valid yet — the message says which. Ask the owner for a fresh one |
+| `no invitation presented for room …` | `welcome` without the VIC (`notInvited`) |
 | `the invitation names …, which is not a persona you may act as here` | The VIC names a DID this VTA does not hold for you — another context's persona, a DID it holds nothing for (the two read alike), or your client's own `did:key`. Invite the persona, and call from its context |
 | `this VTA holds no … issued by room … to a persona you may act as` | The member's VMC/VAC are not in the vault, or they name a persona you cannot act as (§5.3) |
 | `you may act as N personas holding a … issued by room …` | You act in several contexts, each with a persona in this room. Act from the context of the one you mean |
