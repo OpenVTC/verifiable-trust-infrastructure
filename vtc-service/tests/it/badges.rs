@@ -1386,6 +1386,35 @@ async fn update_refuses_what_its_specification_declares() {
     assert_eq!(tt_error_code(&doc), RETIRE_ERR_BADGES_OFF, "{doc}");
 }
 
+/// `vtc/badges/update/0.1`: a value replaces the criteria, `null` clears them, and left out they
+/// stay.
+#[tokio::test]
+async fn null_clears_a_badges_criteria_and_leaving_them_out_does_not() {
+    let fix = fixture().await;
+    let created = fix.community_badge("Workshop host", false).await;
+    let badge_id = created["badge"]["badgeId"].as_str().unwrap();
+    for (change, criteria) in [
+        (json!({ "criteria": "Hosted two." }), Some("Hosted two.")),
+        (json!({ "listed": false }), Some("Hosted two.")),
+        (json!({ "criteria": null }), None),
+        (json!({ "listed": true }), None),
+        (json!({ "criteria": "Hosted one." }), Some("Hosted one.")),
+    ] {
+        let mut payload = change.clone();
+        payload["badgeId"] = json!(badge_id);
+        payload["reason"] = json!("x");
+        let (status, doc) = fix.as_admin("update", payload).await;
+        assert_eq!(status, StatusCode::OK, "{change}: {doc}");
+        let answered = doc["payload"]["badge"].get("criteria");
+        assert_eq!(answered.and_then(Value::as_str), criteria, "{change}");
+        let stored = vtc_service::badges::get_badge(&fix.vtc.state.badges_ks, badge_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.criteria.as_deref(), criteria, "{change}");
+    }
+}
+
 #[tokio::test]
 async fn promote_refuses_what_its_specification_declares_then_offers_every_holder() {
     let fix = fixture().await;

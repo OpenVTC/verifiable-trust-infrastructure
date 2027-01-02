@@ -621,6 +621,34 @@ async fn update_refuses_what_its_specification_declares() {
     assert_eq!(doc["payload"]["group"]["showMembers"], "admins");
 }
 
+/// `vtc/groups/update/0.1`: a value replaces the description, `null` clears it, and left out it
+/// stays.
+#[tokio::test]
+async fn null_clears_a_groups_description_and_leaving_it_out_does_not() {
+    let fix = fixture().await;
+    let group = fix.create("members", "groupMembers").await;
+    let id = group["groupId"].as_str().unwrap();
+    for (change, description) in [
+        (json!({ "description": "Who we are." }), Some("Who we are.")),
+        (json!({ "name": "Renamed" }), Some("Who we are.")),
+        (json!({ "description": null }), None),
+        (json!({ "name": "Renamed again" }), None),
+        (json!({ "description": "Us." }), Some("Us.")),
+    ] {
+        let mut payload = change.clone();
+        payload["groupId"] = json!(id);
+        let (status, doc) = fix.as_admin("update", payload).await;
+        assert_eq!(status, StatusCode::OK, "{change}: {doc}");
+        let answered = doc["payload"]["group"].get("description");
+        assert_eq!(answered.and_then(Value::as_str), description, "{change}");
+        let stored = vtc_service::groups::get(fix.vtc.state.directory.ks(), id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.description.as_deref(), description, "{change}");
+    }
+}
+
 #[tokio::test]
 async fn delete_refuses_what_its_specification_declares() {
     let fix = fixture().await;

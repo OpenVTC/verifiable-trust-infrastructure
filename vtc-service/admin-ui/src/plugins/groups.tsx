@@ -428,7 +428,7 @@ function GroupSettings({ group }: { group: Group }) {
       updateGroup({
         groupId: group.groupId,
         name: name.trim(),
-        ...(description.trim() ? { description: description.trim() } : {}),
+        ...(description.trim() !== (group.description ?? "") ? { description: description.trim() || null } : {}),
         // A dynamic group has a rule, never a join policy.
         ...(dynamic ? { rule: wireRule(rule) } : { joinPolicy }),
         visibility,
