@@ -422,9 +422,12 @@ For a VTA built with the `hcp` feature: the admin DID that the person's
 | `hcp management-client primary <did>` | Make a listed key the primary, the one grant requests are put to. Sent by a listed key |
 
 With several admins unrestricted in scope and none named, a 0.3 grant request
-is refused (`managementClientNotConfigured`) until one is set. If the VTA's
-configuration names one (`[hcp] management_client`), `set` changes nothing
-and says to remove that key.
+is refused (`managementClientNotConfigured`) until one is set, and no admin can
+revoke or govern grants, so run `hcp management-client set <did>` when adding a
+second one. `acl create` warns about this; the check needs TSP or DIDComm, so a
+session on REST gets no warning (run `hcp management-client get`). If the VTA's
+configuration names one (`[hcp] management_client`), `set` changes nothing and
+says to remove that key.
 
 Every `hcp` command takes `--json` (automatic when stdout is not a terminal):
 it prints the task's answer as the VTA gave it, e.g.

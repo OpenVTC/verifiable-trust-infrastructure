@@ -5,7 +5,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     widgets::{Block, Cell, Row, Table},
 };
-use vta_sdk::acl::{ApproveScope, ContextDirection};
+use vta_sdk::acl::{ActScope, ApproveScope, ContextDirection};
 use vta_sdk::client::{ChangeAclRoleRequest, SuspendedAclEntry};
 use vta_sdk::prelude::*;
 use vta_sdk::untrusted_text::sanitize_display;
@@ -15,7 +15,9 @@ use crate::display::{
     NAME_HEADER, NameBook, NameSource, book_from_acl, did_cell, full_display_pairs, name_cell,
     named_did_cell, resolve_agent_names_into,
 };
-use crate::render::{is_full_display, print_full_entry_owned, print_full_list_title, print_widget};
+use crate::render::{
+    RESET, YELLOW, is_full_display, print_full_entry_owned, print_full_list_title, print_widget,
+};
 
 /// Human-readable context list — **role-aware**, because an empty
 /// `allowed_contexts` means opposite things depending on the role.
@@ -667,6 +669,68 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// Whether `entry` is one that could leave the HCP Management Client undecided:
+/// an admin unrestricted in scope.
+fn is_unrestricted_admin(entry: &AclEntryResponse) -> bool {
+    entry.role == "admin" && *entry.act() == ActScope::All
+}
+
+/// The warning for an operator who has just written `entry`, given the VTA's
+/// answer to `hcp/management-client/get`: only an admin unrestricted in scope
+/// warns, and only when `readiness.reason` is `ambiguous` (several candidates,
+/// none chosen).
+fn management_client_warning(
+    entry: &AclEntryResponse,
+    answer: &serde_json::Value,
+) -> Option<&'static str> {
+    (is_unrestricted_admin(entry) && answer["readiness"]["reason"] == "ambiguous").then_some(
+        "this VTA has more than one unrestricted admin and no HCP Management Client is named, \
+         so new HCP grant requests are refused and no admin can revoke or govern grants until \
+         one is (VTI-HCP-021).\n  Run: pnm hcp management-client set <did>   (the unrestricted \
+         admin that should approve them)",
+    )
+}
+
+/// How long [`warn_if_management_client_unnamed`] waits for the VTA: it is
+/// advice after a command that has already succeeded.
+const MANAGEMENT_CLIENT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// After `acl create` wrote `entry`: if it is an admin unrestricted in scope,
+/// ask the VTA whether that leaves the HCP Management Client undecided, and say
+/// so on stderr. Only `acl create` asks: `acl/change-role/0.3` carries the act
+/// scope across (the VTA refuses a promotion that would widen it), and
+/// `acl update --contexts` cannot send an empty list.
+///
+/// The question is a Trust Task the VTA serves over TSP or DIDComm only, so a
+/// REST session is refused it and gets no warning. So is a VTA without HCP. No
+/// answer here fails the command.
+async fn warn_if_management_client_unnamed(client: &VtaClient, entry: &AclEntryResponse) {
+    if !is_unrestricted_admin(entry) {
+        return;
+    }
+    let asked = tokio::time::timeout(
+        MANAGEMENT_CLIENT_CHECK_TIMEOUT,
+        client.hcp_management_client_get(),
+    );
+    let answer = match asked.await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            eprintln!(
+                "{YELLOW}note:{RESET} could not check the HCP Management Client in time; check it with \
+                 the pnm command `hcp management-client get`"
+            );
+            return;
+        }
+    };
+    let Ok(answer) = serde_json::to_value(answer) else {
+        return;
+    };
+    if let Some(warning) = management_client_warning(entry, &answer) {
+        eprintln!("{YELLOW}warning:{RESET} {warning}");
+    }
+}
+
 /// What a grant came to, asked of the VTA after it: the entry can be suspended
 /// still (VTI-ACL-075), since a grant over a suspended entry changes it and
 /// leaves the suspension.
@@ -995,6 +1059,7 @@ pub async fn cmd_acl_create(
             crate::duration::format_remaining(secs),
         );
     }
+    warn_if_management_client_unnamed(client, &entry).await;
     granted.into_result()
 }
 
@@ -1307,6 +1372,48 @@ fn name_the_disposition_flags(e: vta_sdk::error::VtaError) -> Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an unrestricted admin with an undecided choice warns, and the
+    /// warning names the command.
+    #[test]
+    fn only_a_second_unrestricted_admin_warns_about_the_management_client() {
+        let entry = |role: &str, scopes: &[&str]| -> AclEntryResponse {
+            serde_json::from_value(serde_json::json!({
+                "subject": "did:key:z6MkAdmin",
+                "role": role,
+                "scopes": scopes,
+            }))
+            .expect("an ACL entry")
+        };
+        let answer = |reason: &str| serde_json::json!({ "readiness": { "reason": reason } });
+
+        let warning =
+            management_client_warning(&entry("admin", &[]), &answer("ambiguous")).expect("warns");
+        assert!(
+            warning.contains("pnm hcp management-client set <did>"),
+            "{warning}"
+        );
+        for other in [
+            entry("admin", &["general"]),
+            entry("reader", &[]),
+            entry("application", &["general"]),
+        ] {
+            assert_eq!(
+                management_client_warning(&other, &answer("ambiguous")),
+                None,
+                "{} {:?}",
+                other.role,
+                other.allowed_contexts
+            );
+        }
+        for reason in ["ready", "notSeen", "noCandidate", ""] {
+            assert_eq!(
+                management_client_warning(&entry("admin", &[]), &answer(reason)),
+                None,
+                "{reason}"
+            );
+        }
+    }
 
     // ── sign-attestation grants ────────────────────────────────────
 
