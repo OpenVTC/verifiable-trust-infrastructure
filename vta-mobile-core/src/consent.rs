@@ -8,8 +8,8 @@
 //!
 //! Two exports:
 //! - [`parse_task_consent_request`] **verifies** the request's own
-//!   `eddsa-jcs-2022` Data Integrity proof against the caller-supplied
-//!   enrolled-executor allowlist, then surfaces the display fields. Field
+//!   Data Integrity proof (or every proof of its proof set) against the
+//!   caller-supplied enrolled-executor allowlist, then surfaces the display fields. Field
 //!   extraction reads off a lenient `Value` rather than the strict generated
 //!   `request` type, because the VTA's wire payload carries fields beyond that
 //!   schema (`excludeRequester`, `statePin`), and the display path must not be

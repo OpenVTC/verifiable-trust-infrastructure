@@ -311,13 +311,10 @@ pub(crate) async fn assert_inner(
     //    config checks so malformed callers can't observe a
     //    500 (which would otherwise mask their own bad input).
     let challenge_str = presentation
-        .pointer("/proof/challenge")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            presentation_invalid(AppError::Validation(
-                "the presentation's proof names no challenge".into(),
-            ))
-        })?;
+        .get("proof")
+        .ok_or_else(|| AppError::Validation("presentation missing proof block".into()))
+        .and_then(proof_challenge)
+        .map_err(presentation_invalid)?;
 
     // 1a. The challenge must also appear **inside the signed body**.
     //
@@ -765,6 +762,29 @@ pub(crate) async fn revoke_inner(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The one challenge a presentation's `proof` states. A holder with two keys
+/// signs with both, so `proof` may be a proof set; every proof in it must then
+/// state the same challenge.
+fn proof_challenge(proof: &JsonValue) -> Result<&str, AppError> {
+    let proofs = match proof {
+        JsonValue::Array(set) => set.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let mut stated = proofs
+        .iter()
+        .map(|p| p.get("challenge").and_then(JsonValue::as_str));
+    let missing = || AppError::Validation("proof.challenge missing or not a string".into());
+    let first = stated.next().flatten().ok_or_else(missing)?;
+    for other in stated {
+        if other.ok_or_else(missing)? != first {
+            return Err(AppError::Validation(
+                "the presentation's proofs state different challenges".into(),
+            ));
+        }
+    }
+    Ok(first)
+}
 
 /// Verify the VP's data-integrity proof against the holder's
 /// resolved `#key-0`. Mirrors the recognition::verify pattern
@@ -1646,6 +1666,160 @@ mod accepted_predicate_tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
+#[cfg(test)]
+mod proof_set_tests {
+    //! A presentation by a member who signs with two keys.
+
+    use super::*;
+    use crate::members::{Member, store_member};
+    use crate::test_support::TestVtc;
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+    use affinidi_secrets_resolver::secrets::Secret;
+    use vta_sdk::keys::KeyType;
+
+    /// The default policy asks for a witness statement, which these
+    /// presentations do not carry. Its refusal therefore shows that the
+    /// challenge and every proof were accepted.
+    const POLICY_ASKED: &str = "personhood-policy-denied";
+
+    struct Holder {
+        did: String,
+        keys: [Secret; 2],
+    }
+
+    /// A member whose DID lists an Ed25519 and an ML-DSA-65 key under
+    /// `authentication`.
+    fn holder() -> Holder {
+        let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+        let entry = |kind: KeyType| bundle.secrets.iter().find(|e| e.key_type == kind).unwrap();
+        let classical = vta_sdk::did_key::secret_from_entry(entry(KeyType::Ed25519)).unwrap();
+        let pq = entry(KeyType::MlDsa65);
+        let (_, seed) = multibase::decode(&pq.private_key_multibase).unwrap();
+        let seed: [u8; 32] = seed.try_into().expect("a 32-byte seed");
+        Holder {
+            did: bundle.did.clone(),
+            keys: [
+                classical,
+                Secret::generate_ml_dsa_65(Some(&pq.key_id), Some(&seed)),
+            ],
+        }
+    }
+
+    /// `holder`'s presentation over `nonce`; each proof states the challenge
+    /// at its place in `challenges`.
+    async fn presentation(
+        holder: &Holder,
+        nonce: &str,
+        challenges: [&str; 2],
+        purpose: &str,
+    ) -> JsonValue {
+        let mut vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder.did,
+            "verifiableCredential": [],
+            "nonce": nonce,
+        });
+        let mut proofs = Vec::new();
+        for (key, challenge) in holder.keys.iter().zip(challenges) {
+            let options = SignOptions::new()
+                .with_proof_purpose(purpose)
+                .with_created(SystemTime::now())
+                .with_challenge(challenge);
+            let set = DataIntegrityProof::sign_multi(&vp, &[key], options)
+                .await
+                .unwrap();
+            proofs.extend(set);
+        }
+        vp["proof"] = serde_json::to_value(proofs).unwrap();
+        vp
+    }
+
+    async fn refusal(vtc: &TestVtc, did: &str, vp: &JsonValue) -> String {
+        match assert_inner(&vtc.state, did, vp, &[], &[]).await {
+            Ok(_) => panic!("the default policy asks for a witness statement"),
+            Err(TaskError::App(e) | TaskError::Declared { error: e, .. }) => e.to_string(),
+            Err(_) => panic!("personhood asks for no step-up"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_presentation_with_two_proofs_is_verified_whole() {
+        let vtc = TestVtc::builder()
+            .with_audit(true)
+            .with_signers(true)
+            .with_did_resolver(true)
+            .build()
+            .await;
+        crate::policy::default::install_defaults(
+            &vtc.state.policies_ks,
+            &vtc.state.active_policies_ks,
+        )
+        .await
+        .unwrap();
+        let holder = holder();
+        let did = holder.did.as_str();
+        store_member(&vtc.state.members_ks, &Member::fresh(did))
+            .await
+            .unwrap();
+        let challenge = || async {
+            let chal = PersonhoodChallenge {
+                id: Uuid::new_v4(),
+                member_did: did.to_string(),
+                expires_at: SystemTime::now() + clock::seconds(CHALLENGE_TTL_SECS),
+            };
+            store_challenge(&vtc.state, &chal).await.unwrap();
+            chal.id.to_string()
+        };
+        const AUTH: &str = "authentication";
+
+        let c = challenge().await;
+        let vp = presentation(&holder, &c, [&c, &c], AUTH).await;
+        let got = refusal(&vtc, did, &vp).await;
+        assert!(got.contains(POLICY_ASKED), "{got}");
+
+        for i in 0..2 {
+            // A proof of the same key over another presentation.
+            let c = challenge().await;
+            let other = Uuid::new_v4().to_string();
+            let mut broken = presentation(&holder, &c, [&c, &c], AUTH).await;
+            broken["proof"][i] =
+                presentation(&holder, &other, [&c, &c], AUTH).await["proof"][i].clone();
+            let got = refusal(&vtc, did, &broken).await;
+            assert!(got.contains("personhood-proof-invalid"), "{i}: {got}");
+
+            // A proof made for another purpose.
+            let c = challenge().await;
+            let mut purpose = presentation(&holder, &c, [&c, &c], AUTH).await;
+            purpose["proof"][i] =
+                presentation(&holder, &c, [&c, &c], "assertionMethod").await["proof"][i].clone();
+            let got = refusal(&vtc, did, &purpose).await;
+            assert!(got.contains("personhood-proof-invalid"), "{i}: {got}");
+
+            // A proof that states another challenge, and one that states none.
+            let c = challenge().await;
+            let mut challenges = [c.as_str(); 2];
+            challenges[i] = &other;
+            let differs = presentation(&holder, &c, challenges, AUTH).await;
+            let got = refusal(&vtc, did, &differs).await;
+            assert!(got.contains("different challenges"), "{i}: {got}");
+            let mut none = presentation(&holder, &c, [&c, &c], AUTH).await;
+            none["proof"][i]
+                .as_object_mut()
+                .unwrap()
+                .remove("challenge");
+            let got = refusal(&vtc, did, &none).await;
+            assert!(got.contains("proof.challenge missing"), "{i}: {got}");
+        }
+
+        let c = challenge().await;
+        let mut empty = presentation(&holder, &c, [&c, &c], AUTH).await;
+        empty["proof"] = json!([]);
+        let got = refusal(&vtc, did, &empty).await;
+        assert!(got.contains("proof.challenge missing"), "{got}");
     }
 }
 

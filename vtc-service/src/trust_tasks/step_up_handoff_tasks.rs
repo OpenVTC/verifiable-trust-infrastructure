@@ -91,11 +91,12 @@ fn not_found(doc: &TrustTask<Value>) -> TrustTaskOutcome {
 /// Whether the reading's proof is made for `authentication` (show 0.2
 /// consumer item 1). The spine has verified it against the issuer and bound
 /// the key to the relationship it names (VTI-KEY-022); this reads which. A
-/// proof set is not one proof made for `authentication`.
+/// subject with two keys signs with both, and then every proof of the set must
+/// be made for `authentication`.
 fn made_for_authentication(doc: &TrustTask<Value>) -> bool {
-    serde_json::to_value(&doc.proof)
-        .ok()
-        .is_some_and(|p| p.get("proofPurpose").and_then(Value::as_str) == Some("authentication"))
+    doc.proof.as_ref().is_some_and(|proofs| {
+        !proofs.is_empty() && proofs.iter().all(|p| p.proof_purpose == "authentication")
+    })
 }
 
 /// `auth/step-up/requests/show/0.1` and `0.2`.

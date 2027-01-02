@@ -50,11 +50,7 @@ impl PushReissuer for AppState {
             .credential_signer
             .as_ref()
             .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
-        let purpose = previous
-            .get("proof")
-            .and_then(|p| p.get("proofPurpose"))
-            .and_then(Value::as_str);
-        if purpose == Some("authentication") {
+        if signed_for_authentication(previous) {
             signer.sign_operational_doc(next).await
         } else {
             crate::credentials::Issuer::of(self)
@@ -63,6 +59,20 @@ impl PushReissuer for AppState {
                 .await
         }
     }
+}
+
+/// Whether every proof on `document`, one or a proof set, is made for
+/// `authentication`.
+fn signed_for_authentication(document: &Value) -> bool {
+    let proofs = match document.get("proof") {
+        Some(Value::Array(set)) => set.as_slice(),
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    !proofs.is_empty()
+        && proofs
+            .iter()
+            .all(|p| p.get("proofPurpose").and_then(Value::as_str) == Some("authentication"))
 }
 
 /// Push a **signed** Trust Task document to `recipient`. `Ok` means the first
@@ -88,4 +98,30 @@ pub async fn outcome(
 /// One pass over every push: settle, escalate, and expire.
 pub async fn sweep(state: &AppState) -> Result<(), AppError> {
     trust_task_push::sweep(&context(state)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signed_for_authentication;
+    use serde_json::{Value, json};
+
+    /// The purpose of the original's proofs is read from one proof and from a
+    /// proof set alike.
+    #[test]
+    fn the_purpose_of_a_push_is_read_from_every_proof() {
+        let with = |proof: Value| json!({ "proof": proof });
+        let auth = json!({ "proofPurpose": "authentication" });
+        let assertion = json!({ "proofPurpose": "assertionMethod" });
+        assert!(signed_for_authentication(&with(auth.clone())));
+        assert!(signed_for_authentication(&with(json!([auth, auth]))));
+        for other in [
+            with(assertion.clone()),
+            with(json!([assertion, assertion])),
+            with(json!([auth, assertion])),
+            with(json!([])),
+            json!({}),
+        ] {
+            assert!(!signed_for_authentication(&other), "{other}");
+        }
+    }
 }
