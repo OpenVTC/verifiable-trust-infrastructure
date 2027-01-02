@@ -968,7 +968,7 @@ pub async fn decrypt(
     let st: TrusteeState =
         load_secret_json(&state.pcs, &key, TRUSTEE_STATE_TYPE, rec.seed_id).await?;
     let text = Zeroizing::new(st.key_share.ok_or(PcsError::KeyNotHeld)?);
-    let (_, bytes) = multibase::decode(text.as_str()).map_err(internal)?;
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(text.as_str()).map_err(internal)?;
     let bytes: [u8; 32] = bytes.try_into().map_err(|_| internal("key share"))?;
     let tk = TrusteeKey::from_bytes(rec.index, bytes).map_err(internal)?;
     let ctx = election_ctx(&rec)?;

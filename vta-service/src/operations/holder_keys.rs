@@ -137,6 +137,24 @@ pub struct HolderKeys {
     pub signer: HolderSigner,
 }
 
+/// The id of the key that signs as the holder `subject_did`, a `did:key`.
+fn holder_key_id(subject_did: &str) -> Result<String, AppError> {
+    let multibase = subject_did.strip_prefix("did:key:").ok_or_else(|| {
+        AppError::Validation(format!("holder subject `{subject_did}` is not a did:key"))
+    })?;
+    // did:key VMs are `<did>#<multibase>` (the multibase IS the did suffix).
+    Ok(format!("{subject_did}#{multibase}"))
+}
+
+/// Whether this VTA has the key that signs as the holder `subject_did`.
+pub async fn holds_key_of(keys_ks: &KeyspaceHandle, subject_did: &str) -> Result<bool, AppError> {
+    let Ok(key_id) = holder_key_id(subject_did) else {
+        return Ok(false);
+    };
+    let key = keys_ks.get_raw(crate::keys::store_key(&key_id)).await?;
+    Ok(key.is_some())
+}
+
 /// Resolve the VTA-managed holder key for `subject_did`, **gated by the caller's
 /// ACL** for the key's context.
 ///
@@ -157,11 +175,7 @@ pub async fn resolve_holder_keys(
     auth: &AuthClaims,
     subject_did: &str,
 ) -> Result<HolderKeys, AppError> {
-    let multibase = subject_did.strip_prefix("did:key:").ok_or_else(|| {
-        AppError::Validation(format!("holder subject `{subject_did}` is not a did:key"))
-    })?;
-    // did:key VMs are `<did>#<multibase>` (the multibase IS the did suffix).
-    let key_id = format!("{subject_did}#{multibase}");
+    let key_id = holder_key_id(subject_did)?;
 
     let record: KeyRecord = keys_ks
         .get(crate::keys::store_key(&key_id))

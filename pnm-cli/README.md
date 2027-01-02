@@ -300,7 +300,7 @@ url = "http://localhost:8100"
 | `keys rename <key_id> <new_key_id>`                                        | Rename a key               |
 | `keys secrets [key_ids...] [--context ID]`                                 | Export secret key material |
 | `keys seeds`                                                               | List seed generations      |
-| `keys rotate-seed [--mnemonic-file FILE] [--yes]`                           | Rotate to a new seed       |
+| `keys rotate-seed`                                                          | Refused; says why          |
 
 The `keys import` command accepts `--private-key <multibase>` or `--private-key-file <path>` and supports key types `ed25519`, `x25519`, and `p256`. The private key is wrapped with ECDH-ES+AES-256-GCM before transmission over REST.
 

@@ -1054,7 +1054,7 @@ fn edited_profile(
     }
     if !obj.contains_key("name") {
         return Err(
-            "the room has no profile yet, so give it a name: --name \"<the room's name>\"".into(),
+            "there is no profile to take the name from, so give the room one: --name \"<the room's name>\"".into(),
         );
     }
     let mut apply = |key: &str, change: Change<serde_json::Value>| match change {
@@ -1154,6 +1154,14 @@ fn print_profile(room_id: &str, resp: &serde_json::Value) {
             _ => println!("  ! a newer profile record{at} was ignored ({reason})."),
         }
     }
+    if newer_in_doubt(resp) {
+        println!(
+            "  ! It may be the room's present profile{}: only a signature speaks against it, so \
+             it is not theirs, or its author, or who let them name the room, has changed keys \
+             since. If in doubt, set the profile again, whole (`pnm rooms profile set --replace`).",
+            names_author(resp)
+        );
+    }
 }
 
 /// `rooms profile show` — what the room calls itself.
@@ -1174,16 +1182,29 @@ pub async fn cmd_rooms_profile_show(
 }
 
 /// `rooms profile set` — set the room's profile, carrying over what the operator did not
-/// change from the profile it has now.
+/// change from the profile it has now — or, with `replace`, nothing of it, and whether or not
+/// it can be read: the way on when its author has a DID nobody can read any more. Says first
+/// what is being replaced.
 pub async fn cmd_rooms_profile_set(
     client: &VtaClient,
     room_id: &str,
     host_did: &str,
     edit: ProfileEdit,
     member: Option<&str>,
+    replace: bool,
 ) -> CmdResult {
-    let current = client.room_profile_read(room_id, host_did, member).await?;
-    let current = current.profile.map(serde_json::to_value).transpose()?;
+    let read = client.room_profile_read(room_id, host_did, member).await;
+    let read = match read {
+        Ok(read) => Ok(serde_json::to_value(read)?),
+        Err(e) => Err(e),
+    };
+    let current = if replace {
+        // On stderr, so that `--json` prints the answer alone.
+        eprintln!("{}", replacing_line(room_id, read));
+        None
+    } else {
+        profile_to_edit(read)?
+    };
     let profile = edited_profile(current.as_ref(), edit)?;
     let profile =
         serde_json::from_value(profile).map_err(|e| format!("that is not a room profile: {e}"))?;
@@ -1226,6 +1247,94 @@ pub async fn cmd_rooms_profile_clear(
     Ok(())
 }
 
+/// Whether a newer profile record than the one `read` gave was passed over that may be the
+/// room's all the same: only a signature speaks against it, and its author may have changed
+/// keys since. A VTA that does not say so in `ext` is taken at the reason it gave.
+fn newer_in_doubt(read: &serde_json::Value) -> bool {
+    read.pointer("/ext/org.openvtc.rooms/newerInDoubt") == Some(&serde_json::Value::Bool(true))
+        || read["rejected"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|r| r["reason"] == "signature"))
+}
+
+/// The author that newer record names, as words to follow "profile": what it says, which
+/// nothing has shown. Empty where the VTA does not give it.
+fn names_author(read: &serde_json::Value) -> String {
+    read.pointer("/ext/org.openvtc.rooms/newerNamesAuthor")
+        .and_then(serde_json::Value::as_str)
+        .map(|did| format!(" (it names {} as its author)", inert_line(did)))
+        .unwrap_or_default()
+}
+
+/// The profile a `set` without `--replace` takes what it was not given from. Refused where
+/// what was read may not be the room's present profile: signed again, it would be for good.
+#[doc(hidden)]
+pub fn profile_to_edit(
+    read: Result<serde_json::Value, vta_sdk::error::VtaError>,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+    const REPLACE: &str = "To set the profile all the same, run the command again with --replace \
+                           and give everything the profile should say: nothing is carried over.";
+    let read = match read {
+        Ok(read) => read,
+        Err(e @ vta_sdk::error::VtaError::NotKnownYet { .. }) => {
+            return Err(format!("{}\n\n{REPLACE}", inert_line(&e.to_string())).into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if newer_in_doubt(&read) {
+        return Err(format!(
+            "a newer profile of the room was ignored{}, because a signature on it does not hold \
+             by the keys now: it is not theirs, or they have changed keys since. What was read is \
+             the one before it, if any, so nothing is taken from it.\n\n{REPLACE}",
+            names_author(&read)
+        )
+        .into());
+    }
+    Ok(read.get("profile").cloned())
+}
+
+/// What `rooms profile set --replace` puts aside, from what reading it came to.
+#[doc(hidden)]
+pub fn replacing_line(
+    room_id: &str,
+    read: Result<serde_json::Value, vta_sdk::error::VtaError>,
+) -> String {
+    let read = match read {
+        Ok(read) => read,
+        Err(e) => {
+            return format!(
+                "Replacing room {room_id}'s present profile, which could not be read, so what it \
+                 says is not known: {}",
+                inert_line(&e.to_string())
+            );
+        }
+    };
+    let found = read["profile"]["name"].as_str().map(|name| {
+        format!(
+            "\"{}\" by {}",
+            inert_line(name),
+            inert_line(read["author"].as_str().unwrap_or("somebody"))
+        )
+    });
+    if newer_in_doubt(&read) {
+        return format!(
+            "Replacing room {room_id}'s present profile, which could not be checked{}: a \
+             signature on it does not hold by the keys now, so it is not theirs, or its author \
+             has changed keys since.{} Nothing is carried over.",
+            names_author(&read),
+            found
+                .map(|f| format!(" The one before it is {f}."))
+                .unwrap_or_default()
+        );
+    }
+    match found {
+        Some(f) => format!(
+            "Replacing room {room_id}'s present profile, {f}; nothing of it is carried over."
+        ),
+        None => format!("Room {room_id} has no profile to replace."),
+    }
+}
+
 /// A `rooms/keys/profile/write` refusal, with what to do about the two an operator meets.
 fn profile_refusal(e: vta_sdk::error::VtaError, room_id: &str) -> Box<dyn std::error::Error> {
     let text = e.to_string();
@@ -1249,6 +1358,65 @@ fn profile_refusal(e: vta_sdk::error::VtaError, room_id: &str) -> Box<dyn std::e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--replace` says what goes: the profile by name and author, or that it could not be read
+    /// or checked — and then never the one before it as the present one.
+    #[test]
+    fn replacing_says_what_is_replaced() {
+        let line = |read| replacing_line("did:key:zRoom", read);
+        let found = serde_json::json!({
+            "status": "found", "author": "did:key:zAnn", "profile": { "name": "Board" },
+        });
+        let known = line(Ok(found.clone()));
+        assert!(
+            known.contains("present profile, \"Board\" by did:key:zAnn"),
+            "{known}"
+        );
+        let unread = line(Err(vta_sdk::error::VtaError::NotKnownYet {
+            message: "did:web:gone.example could not be read".into(),
+        }));
+        assert!(
+            unread.contains("could not be read") && unread.contains("gone.example"),
+            "{unread}"
+        );
+        for status in ["found", "absent"] {
+            let mut read = found.clone();
+            read["status"] = status.into();
+            read["rejected"] = serde_json::json!([{ "version": 4, "reason": "signature" }]);
+            let older = line(Ok(read));
+            assert!(older.contains("could not be checked"), "{older}");
+            assert!(older.contains("The one before it is \"Board\""), "{older}");
+        }
+        let none = line(Ok(serde_json::json!({ "status": "absent" })));
+        assert!(none.contains("no profile to replace"), "{none}");
+    }
+
+    /// A profile that may not be the room's present one is never taken from.
+    #[test]
+    fn nothing_is_taken_from_a_profile_a_newer_one_puts_in_doubt() {
+        let found = serde_json::json!({ "status": "found", "profile": { "name": "Board" } });
+        let taken = profile_to_edit(Ok(found.clone())).unwrap();
+        assert_eq!(taken, Some(serde_json::json!({ "name": "Board" })));
+
+        let mut said = found.clone();
+        said["ext"] = serde_json::json!({ "org.openvtc.rooms": {
+            "newerInDoubt": true, "newerNamesAuthor": "did:web:carol.example",
+        } });
+        let named = "names did:web:carol.example as its author";
+        let refused = profile_to_edit(Ok(said.clone())).unwrap_err().to_string();
+        assert!(refused.contains(named), "{refused}");
+        let line = replacing_line("did:key:zRoom", Ok(said.clone()));
+        assert!(line.contains(named), "{line}");
+        let mut older_vta = found.clone();
+        older_vta["rejected"] = serde_json::json!([{ "version": 4, "reason": "signature" }]);
+        for read in [said, older_vta] {
+            let refused = profile_to_edit(Ok(read)).unwrap_err().to_string();
+            assert!(refused.contains("--replace"), "{refused}");
+        }
+        let mut verdict = found;
+        verdict["rejected"] = serde_json::json!([{ "version": 4, "reason": "noAuthority" }]);
+        assert!(profile_to_edit(Ok(verdict)).unwrap().is_some());
+    }
 
     /// `rooms profile set` replaces the whole profile, so what is not given is carried over
     /// and `--no-*` drops it.

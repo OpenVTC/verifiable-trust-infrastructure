@@ -776,8 +776,8 @@ pub async fn update_did_webs<H: WebsHost>(
             record.label.clone().unwrap_or_else(|| record.did.clone())
         );
         let (key, seed_id) = fresh_key(deps, &ctx.base_path, &label).await?;
-        let (_, ed) =
-            multibase::decode(&key.public_key).map_err(|e| AppError::Internal(format!("{e}")))?;
+        let (_, ed) = vta_sdk::bounded_multibase::decode(&key.public_key)
+            .map_err(|e| AppError::Internal(format!("{e}")))?;
         let ed: [u8; 32] = ed
             .strip_prefix(&[0xed, 0x01][..])
             .and_then(|raw| raw.try_into().ok())

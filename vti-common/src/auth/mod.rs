@@ -6,6 +6,8 @@ pub mod extractor;
 pub mod handlers;
 pub mod issuer_binding;
 pub mod jwt;
+#[cfg(test)]
+mod reply_key_limit_tests;
 pub mod session;
 pub mod siop;
 pub mod step_up;

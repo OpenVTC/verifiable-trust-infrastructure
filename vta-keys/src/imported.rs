@@ -69,9 +69,12 @@ pub async fn get_salt(keys_ks: &KeyspaceHandle) -> Result<Option<Vec<u8>>, AppEr
     keys_ks.get_raw(KEK_SALT_KEY).await
 }
 
-/// Opens and seals secrets under one seed's KEK, derived once.
+/// Seals secrets under one seed's KEK, derived once, and opens those sealed
+/// under it or, for the active seed, under a retired generation's.
 pub(crate) struct Opener {
     cipher: Aes256Gcm,
+    /// The KEKs of the retired generations, the newest first.
+    retired: Vec<Aes256Gcm>,
 }
 
 impl Opener {
@@ -80,16 +83,39 @@ impl Opener {
         Self::with_salt(seed, &salt)
     }
 
+    /// [`Self::new`], which also opens what a seed rotation left under a
+    /// retired generation: the offline one did not seal the secrets again, and
+    /// an interrupted one may not have come to all of them. Only a generation
+    /// whose archive opens under `seed` counts, so none does where `seed` is
+    /// not the active one.
+    pub(crate) async fn across_generations(
+        keys_ks: &KeyspaceHandle,
+        seed: &[u8],
+    ) -> Result<Self, AppError> {
+        let salt = get_or_create_salt(keys_ks).await?;
+        let mut opener = Self::with_salt(seed, &salt)?;
+        for retired in crate::seeds::retired_seeds(keys_ks, seed, &salt).await? {
+            opener
+                .retired
+                .push(Self::with_salt(&retired, &salt)?.cipher);
+        }
+        Ok(opener)
+    }
+
     fn with_salt(seed: &[u8], salt: &[u8]) -> Result<Self, AppError> {
         let mut kek = derive_kek(seed, salt);
         let cipher = Aes256Gcm::new_from_slice(&kek)
             .map_err(|e| AppError::Internal(format!("aes key: {e}")));
         kek.zeroize();
-        Ok(Self { cipher: cipher? })
+        Ok(Self {
+            cipher: cipher?,
+            retired: Vec::new(),
+        })
     }
 
-    /// The secret in `blob`, `None` where it is not one sealed under this KEK
-    /// for a key of that name and type.
+    /// The secret in `blob`, `None` where it is not one sealed under a KEK of
+    /// this opener for a key of that name and type: the cipher authenticates
+    /// both with the secret.
     pub(crate) fn open(
         &self,
         key_id: &str,
@@ -100,15 +126,17 @@ impl Opener {
         let (nonce, sealed) = blob
             .split_at_checked(NONCE_LEN)
             .filter(|(_, sealed)| !sealed.is_empty())?;
-        self.cipher
-            .decrypt(
-                &Nonce::try_from(nonce).ok()?,
-                aes_gcm::aead::Payload {
+        let nonce = Nonce::try_from(nonce).ok()?;
+        let aad = build_aad(key_id, key_type);
+        std::iter::once(&self.cipher)
+            .chain(&self.retired)
+            .find_map(|cipher| {
+                let sealed = aes_gcm::aead::Payload {
                     msg: sealed,
-                    aad: &build_aad(key_id, key_type),
-                },
-            )
-            .ok()
+                    aad: &aad,
+                };
+                cipher.decrypt(&nonce, sealed).ok()
+            })
             .map(Zeroizing::new)
     }
 
@@ -194,13 +222,19 @@ pub async fn load_secret(
         .get_raw(format!("{SECRET_PREFIX}{key_id}"))
         .await?
         .ok_or_else(|| AppError::NotFound(format!("imported secret not found: {key_id}")))?;
-    Opener::new(keys_ks, seed)
+    let mut opened = Opener::new(keys_ks, seed)
         .await?
-        .open(key_id, key_type, &blob)
+        .open(key_id, key_type, &blob);
+    if opened.is_none() {
+        opened = Opener::across_generations(keys_ks, seed)
+            .await?
+            .open(key_id, key_type, &blob);
+    }
+    opened
         .map(|mut secret| std::mem::take(&mut *secret))
         .ok_or_else(|| {
             AppError::Internal(
-                "imported secret decryption failed (AAD mismatch or corruption)".into(),
+                "imported secret decryption failed: no seed generation of this VTA opens it".into(),
             )
         })
 }

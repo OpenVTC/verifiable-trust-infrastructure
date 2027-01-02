@@ -513,6 +513,11 @@ async fn add(
     super::holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri)
         .await
         .map_err(AppError::from)?;
+    if let Some(why) =
+        super::key_roles_held::refuse_party(deps, &log_did, request.role, &auth.did).await?
+    {
+        return Err(KeyRoleAddError::Denied(why));
+    }
     if let Some(why) = super::key_roles_held::busy(deps, &log_did, request.role).await? {
         return Err(in_progress(why));
     }

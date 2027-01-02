@@ -146,13 +146,7 @@ pub(crate) async fn run(
                 .await
         }
         KeyCommands::Seeds => keys::cmd_seeds_list(client).await,
-        KeyCommands::RotateSeed {
-            mnemonic_file,
-            mnemonic,
-            yes,
-        } => {
-            let mnemonic = keys::read_mnemonic(mnemonic_file.as_deref(), mnemonic)?;
-            keys::cmd_seeds_rotate(client, mnemonic, yes).await
-        }
+        // Refused, so no mnemonic is read for it.
+        KeyCommands::RotateSeed { .. } => keys::cmd_seeds_rotate(client, None, false).await,
     }
 }

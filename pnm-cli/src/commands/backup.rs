@@ -229,6 +229,10 @@ async fn cmd_backup_import_descriptor(
     println!("  Contexts:    {}", preview.context_count);
     println!("  Audit logs:  {}", preview.audit_count);
 
+    if let Some(note) = preview_note(preview.message.as_deref()) {
+        println!("\n{RED}{}{RESET}", shown(note));
+    }
+
     if preview_only {
         println!("\n{DIM}Preview only — no changes applied.{RESET}");
         // Best-effort: abort the bundle so it doesn't tie up the
@@ -310,6 +314,13 @@ async fn cmd_backup_import_descriptor(
     Ok(())
 }
 
+/// What the VTA says of a previewed backup beyond that it is a preview, to be
+/// read before anything is confirmed: internal keys it lacks, damaged rows.
+fn preview_note(message: Option<&str>) -> Option<&str> {
+    let (_, note) = message?.split_once("Set confirm=true to import.")?;
+    Some(note.trim()).filter(|note| !note.is_empty())
+}
+
 fn print_restart_notice() {
     println!("  The VTA is restarting to apply the restore.");
     println!(
@@ -327,6 +338,18 @@ mod tests {
         assert!(flow_label(SurfaceTransport::Rest).contains("stream"));
         assert!(flow_label(SurfaceTransport::Didcomm).contains("chunked over DIDComm"));
         assert!(flow_label(SurfaceTransport::Tsp).contains("chunked over TSP"));
+    }
+
+    #[test]
+    fn a_preview_says_what_is_wrong_with_the_backup() {
+        let preview = "Preview only — no changes applied. Set confirm=true to import.";
+        assert_eq!(preview_note(Some(preview)), None);
+        assert_eq!(preview_note(None), None);
+        let damaged = format!("{preview} Warning: these rows are damaged");
+        assert_eq!(
+            preview_note(Some(&damaged)),
+            Some("Warning: these rows are damaged")
+        );
     }
 
     #[test]

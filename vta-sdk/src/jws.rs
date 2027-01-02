@@ -210,7 +210,7 @@ impl JwsKey {
         let mb = id
             .strip_prefix("did:key:")
             .ok_or_else(|| JwsError::Key(format!("{id} is not a did:key")))?;
-        let (base, bytes) = multibase::decode(mb)
+        let (base, bytes) = crate::bounded_multibase::decode(mb)
             .map_err(|e| JwsError::Key(format!("{id} is not valid multibase: {e}")))?;
         // did:key writes an ML-DSA key in base64url (w3c-ccg/did-key-spec#78).
         // The base58btc form is still read for ML-DSA: it is how this VTA

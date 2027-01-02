@@ -191,7 +191,6 @@ graph LR
    │ → KeyRecord with origin=imported        │
    │                                          │
    │ On revoke: overwrite blob → delete       │
-   │ On seed rotation: re-encrypt all         │
    │ On backup: plaintext inside encrypted    │
    │   envelope (Argon2id + AES-256-GCM)      │
    └─────────────────────────────────────────┘

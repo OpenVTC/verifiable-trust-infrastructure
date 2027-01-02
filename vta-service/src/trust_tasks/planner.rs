@@ -284,6 +284,17 @@ mod tests {
         assert!(err.contains("key derivation moved"), "{err}");
     }
 
+    /// An approval from before a restore names another base, though the count
+    /// is the same: every branch counts from 0.
+    #[test]
+    fn an_approval_for_another_key_branch_is_refused() {
+        let mut current = plan("3-Qm", 0);
+        let pin = current.guards.webvh_path_counter.as_mut().unwrap();
+        pin.base_path = format!("m/1'/2'/{}'", vti_common::store::branch::FIRST);
+        let err = check_unchanged(Some(&self::pin("3-Qm")), &guards(0), &current).unwrap_err();
+        assert!(err.contains("key derivation moved"), "{err}");
+    }
+
     /// A task with no planner pins nothing and re-checks nothing — but it must
     /// not silently accept a pin it never issued.
     #[test]

@@ -1099,6 +1099,88 @@ async fn vti_ctx_037_a_path_under_a_deleted_childs_base_is_refused() {
     .await;
 }
 
+/// VTI-CTX-037 below the branches restores drew: a child created in either
+/// branch and since deleted keeps its base, whether or not a counter still
+/// says so. This context's own key below a branch goes on to the next check.
+#[tokio::test]
+async fn vti_ctx_037_a_deleted_childs_path_below_a_restores_branch_is_refused() {
+    use vti_common::store::branch::{CONTEXT_BRANCH_ROW, FIRST};
+    let h = H::new().await;
+    let did = level1(&h, 1).await;
+    let holder = holder_of(&h, &did).await;
+    let own = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap()
+        .base_path;
+    let counter = format!("ctx_counter:{CONTEXT}");
+    let mut children = Vec::new();
+    for b in [FIRST + 1, FIRST + 2] {
+        h.state
+            .contexts_ks
+            .insert_raw(CONTEXT_BRANCH_ROW, b.to_le_bytes().to_vec())
+            .await
+            .unwrap();
+        // Allocated as a create does; with no record it reads as deleted.
+        let (_, base) =
+            crate::contexts::allocate_context_index(&h.state.contexts_ks, &own, &counter)
+                .await
+                .unwrap();
+        assert_eq!(base, format!("{own}/{b}'/0'"));
+        children.push(base);
+    }
+    h.state
+        .contexts_ks
+        .remove(format!("{counter}~{}", FIRST + 1))
+        .await
+        .unwrap();
+    for base in children {
+        for path in [format!("{base}/0'"), format!("{base}/{}'/0'", FIRST + 9)] {
+            edit_key(&h, &vm(&did, "key-1"), |k| k.derivation_path = path).await;
+            assert_refused(
+                &h,
+                &holder,
+                fetch(&h, &holder).await,
+                "path-under-child-base",
+            )
+            .await;
+        }
+    }
+    // A plain child counter that came back unreadable is written anew above
+    // every index, so that a deleted child's key stays a child's.
+    h.state
+        .contexts_ks
+        .insert_raw(counter.clone(), vec![1])
+        .await
+        .unwrap();
+    vta_support::key_counters::raise(
+        &h.state.keys_ks,
+        &h.state.contexts_ks,
+        &Default::default(),
+        &[],
+    )
+    .await
+    .unwrap();
+    edit_key(&h, &vm(&did, "key-1"), |k| {
+        k.derivation_path = format!("{own}/3'/1'")
+    })
+    .await;
+    assert_refused(
+        &h,
+        &holder,
+        fetch(&h, &holder).await,
+        "path-under-child-base",
+    )
+    .await;
+    // Its own path, so the refusal is of the material, which is another key's.
+    edit_key(&h, &vm(&did, "key-1"), |k| {
+        k.derivation_path = format!("{own}/{}'/0'", FIRST + 2)
+    })
+    .await;
+    let (_, rows) = fetch(&h, &holder).await;
+    assert_eq!(rows.condition().await, "material-does-not-match-record");
+}
+
 /// VTI-CTX-033 item 2: the material derived from a record's path must be the
 /// public key the record holds. A record whose path is the context's own but
 /// names other material releases nothing.

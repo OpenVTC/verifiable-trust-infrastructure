@@ -2,6 +2,63 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.29.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.29.0...vti-specs-vta-v0.29.1) — 2027-01-02
+
+
+### Added
+
+- **vta**: Serve vta/pcs/vote 0.7 and vta/pcs/voter/register 0.7 ([#3691](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3691))
+
+* feat(vta-service): read an election at vta/pcs/voter/read/0.9, and keep what the member was shown
+
+  - `voter/read/0.9` signs `vtc/elections/show/0.9`, the first version that can
+    say a vote is a small group vote and not secret (VTI-VOT-067). Every earlier
+    version is served as before.
+  - `voter/register/0.6`, `vote/0.6` and `vote-encrypted/0.6` refuse a manifest
+    with a digest in place of a text: it has the digest of the whole one, and
+    only the whole one says what the member votes on (VTI-VOT-014).
+  - Registering keeps the crowd floor the member was shown, where the client says
+    it, and refuses another later. `voter/receipts/list` answers the digest and
+    the floor the ticket was taken for (VTI-VOT-011, VTI-VOT-066).
+
+- **vta**: Serve vta/pcs/vote-encrypted 0.7 ([#3677](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3677))
+- **vta-service**: Read an election at vta/pcs/voter/read/0.9, and keep what the member was shown ([#3659](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3659))
+
+* feat(vta-service): read an election at vta/pcs/voter/read/0.9, and keep what the member was shown
+
+  - `voter/read/0.9` signs `vtc/elections/show/0.9`, the first version that can
+    say a vote is a small group vote and not secret (VTI-VOT-067). Every earlier
+    version is served as before.
+  - `voter/register/0.6`, `vote/0.6` and `vote-encrypted/0.6` refuse a manifest
+    with a digest in place of a text: it has the digest of the whole one, and
+    only the whole one says what the member votes on (VTI-VOT-014).
+  - Registering keeps the crowd floor the member was shown, where the client says
+    it, and refuses another later. `voter/receipts/list` answers the digest and
+    the floor the ticket was taken for (VTI-VOT-011, VTI-VOT-066).
+
+- **vta-service**: Serve vta/dids/attest/0.2 ([#3647](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3647))
+
+* feat(vta-service): serve vta/dids/attest/0.2
+
+  Version 0.2 of the task takes DIDs longer than 4,096 characters. The VTA
+  serves it beside 0.1 and checks each request against the limits of the version
+  it names. The SDK's client still sends 0.1.
+
+
+
+### Fixed
+
+- **vta**: Answer parametersInvalid for a sealed vote's bad voting parameters ([#3640](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3640))
+
+vta/pcs/vote-encrypted 0.6 now declares the code, as vta/pcs/vote does. Such a
+  vote was refused with the framework's taskFailed, which does not tell a client
+  what to correct. Versions 0.3 to 0.5 declare no such code and answer as before.
+
+  The pinned bundles of the task take the registry's current text, which also
+  marks 0.6 as superseded by 0.7.
+
+
+
 ## [0.29.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.28.3...vti-specs-vta-v0.29.0) — 2026-12-31
 
 

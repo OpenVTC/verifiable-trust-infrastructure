@@ -211,6 +211,21 @@ const REACHES: &[(&str, &str, &str)] = &[
         "the store's seal record and integrity anchor live in the ACL keyspace (`seal`, `store_format`)",
     ),
     (
+        "vta-support",
+        "keys",
+        "restore check: whether a counter or a kept `ties` row can be read, so that the person who restores is told; it only reads",
+    ),
+    (
+        "vta-support",
+        "webs",
+        "restore check: whether a counter or a kept `ties` row can be read, so that the person who restores is told; it only reads",
+    ),
+    (
+        "vta-support",
+        "webvh",
+        "restore check: whether a counter or a kept `ties` row can be read, so that the person who restores is told; it only reads",
+    ),
+    (
         "vta-tee",
         "bootstrap",
         "the KMS-protected boot keyspace holds the TEE integrity manifest and anchor MAC (TEE, set aside under D10)",

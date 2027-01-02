@@ -1179,8 +1179,8 @@ enum KeyCommands {
     },
     /// List seed generations
     Seeds,
-    /// Rotate to a new seed generation. Asks first on a terminal, and
-    /// without one needs `--yes`.
+    /// Refused: after a seed rotation the VTA cannot open its store when it
+    /// starts again.
     RotateSeed {
         /// Read the BIP-39 mnemonic for the new seed from this file, or `-`
         /// for stdin (asked without echo on a terminal). Random if omitted.
@@ -2290,14 +2290,8 @@ async fn main() {
                 keys::cmd_key_secrets(&client, key_ids, context).await
             }
             KeyCommands::Seeds => keys::cmd_seeds_list(&client).await,
-            KeyCommands::RotateSeed {
-                mnemonic_file,
-                mnemonic,
-                yes,
-            } => match keys::read_mnemonic(mnemonic_file.as_deref(), mnemonic) {
-                Ok(mnemonic) => keys::cmd_seeds_rotate(&client, mnemonic, yes).await,
-                Err(e) => Err(e),
-            },
+            // Refused, so no mnemonic is read for it.
+            KeyCommands::RotateSeed { .. } => keys::cmd_seeds_rotate(&client, None, false).await,
         },
     };
 

@@ -162,6 +162,18 @@ async fn remove_on(
         model.rules.len(),
         task_type = shown(&task_type)
     );
+    let still: Vec<&str> = model
+        .rules
+        .iter()
+        .filter(|r| vta_sdk::approvals::versions::is_same_task(&r.task_type, &task_type))
+        .map(|r| r.task_type.as_str())
+        .collect();
+    if !still.is_empty() {
+        println!(
+            "The task is still held by the rule(s) for {}: a rule holds every version of its task.",
+            shown(&still.join(", "))
+        );
+    }
     Ok(())
 }
 

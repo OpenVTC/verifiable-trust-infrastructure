@@ -526,17 +526,21 @@ pub(crate) async fn verify_vp_token_from(
     crate::join::refuse_excess_credentials(entries.iter().copied())
         .map_err(AppError::Validation)?;
 
+    let deadline = tokio::time::Instant::now() + VERIFY_TIME;
     let mut presentations = Vec::with_capacity(entries.len());
     let mut holder: Option<String> = None;
     for entry in entries {
-        let verified = verify_entry_from(
-            entry,
-            expected_aud,
-            expected_nonce,
-            did_resolver,
-            anchors,
-            now,
-            document_signer,
+        let verified = in_time(
+            deadline,
+            verify_entry_from(
+                entry,
+                expected_aud,
+                expected_nonce,
+                did_resolver,
+                anchors,
+                now,
+                document_signer,
+            ),
         )
         .await?;
         for v in verified {
@@ -564,6 +568,24 @@ pub(crate) async fn verify_vp_token_from(
     })
 }
 
+/// The longest checking one answer may take. The same time an HTTPS request
+/// has.
+pub(crate) const VERIFY_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `check`, refused at `deadline`. Checking only reads, so it can be dropped.
+pub(crate) async fn in_time<T>(
+    deadline: tokio::time::Instant,
+    check: impl Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    tokio::time::timeout_at(deadline, check)
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::Validation(
+                "the presentation could not be checked in time".into(),
+            ))
+        })
+}
+
 /// Verify **one** presentation — a single entry of a DCQL `vp_token`, never the
 /// map itself — against `expected_aud` + `expected_nonce`.
 ///
@@ -581,14 +603,17 @@ pub async fn verify_presentation_entry(
     anchors: &X509TrustAnchors,
     now: SystemTime,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
-    verify_entry_from(
-        entry,
-        expected_aud,
-        expected_nonce,
-        did_resolver,
-        anchors,
-        now,
-        None,
+    in_time(
+        tokio::time::Instant::now() + VERIFY_TIME,
+        verify_entry_from(
+            entry,
+            expected_aud,
+            expected_nonce,
+            did_resolver,
+            anchors,
+            now,
+            None,
+        ),
     )
     .await
 }
@@ -770,6 +795,12 @@ pub(super) async fn verify_di_vp_with(
             )));
         }
     }
+
+    // One holder, and no more credentials than a submitted presentation may
+    // carry: both before anything one of them names is resolved.
+    crate::credentials::proof_set::one_signer(&proofs)
+        .map_err(|e| AppError::Validation(format!("DI VP holder proof did not verify: {e}")))?;
+    crate::join::refuse_excess_credentials([vp]).map_err(AppError::Validation)?;
 
     let mut vp_unsigned = vp.clone();
     if let Some(obj) = vp_unsigned.as_object_mut() {
@@ -966,7 +997,7 @@ fn bbs_inspect_derived_proof(vc: &Value) -> Result<(Vec<u8>, bool), AppError> {
         .and_then(|p| p.get("proofValue"))
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::Validation("bbs-2023 presentation has no `proofValue`".into()))?;
-    let (_base, bytes) = multibase::decode(pv).map_err(|e| {
+    let (_base, bytes) = vta_sdk::bounded_multibase::decode(pv).map_err(|e| {
         AppError::Validation(format!("bbs-2023 `proofValue` is not multibase: {e}"))
     })?;
     // 0xd95d03 = basic derived, 0xd95d09 = pseudonym derived. Reject base proofs

@@ -105,7 +105,7 @@ pub async fn open(
     });
     session::insert(&state.oid4vp_sessions_ks, &session).await?;
     info!(
-        session = %session.id,
+        session = %crate::oid4vp::session::log_name(&session.id),
         event = %ev.event_id,
         door = %opener_did,
         identity = %session.identity_id,
@@ -188,7 +188,7 @@ async fn verify_ticket(
     now: SystemTime,
 ) -> Result<Presented, TicketRefusal> {
     let invalid = |detail: &dyn std::fmt::Display| {
-        warn!(session = %session.id, %detail, "door: ticket refused as invalid");
+        warn!(session = %crate::oid4vp::session::log_name(&session.id), %detail, "door: ticket refused as invalid");
         TicketRefusal::TicketInvalid
     };
     // One presentation, answering the ticket query.
@@ -312,7 +312,7 @@ pub async fn answer(
         Err(reason) => {
             // A wallet that declined, or a response that cannot be read, presented no valid
             // ticket; a session is answered once (consumer rule 7).
-            info!(session = %session.id, ?reason, "door: no ticket presented");
+            info!(session = %crate::oid4vp::session::log_name(&session.id), ?reason, "door: no ticket presented");
             return Ok(DoorOutcome::Refused(TicketRefusal::TicketInvalid));
         }
     };
@@ -321,7 +321,7 @@ pub async fn answer(
         Err(r) => return Ok(DoorOutcome::Refused(r)),
     };
     let refuse = |r: TicketRefusal| {
-        info!(session = %session.id, event = %door.event_id, refusal = r.as_str(), "door: ticket refused");
+        info!(session = %crate::oid4vp::session::log_name(&session.id), event = %door.event_id, refusal = r.as_str(), "door: ticket refused");
         Ok(DoorOutcome::Refused(r))
     };
     // Still step 1: a ticket naming no slot in the community's shared list, or a list that is
@@ -398,7 +398,7 @@ pub async fn answer(
     if checked_in_now {
         admitted_follow_up(state, session, &ev, &reg, now).await;
     }
-    info!(session = %session.id, event = %ev.event_id, registration = %reg.registration_id, "door: ticket admitted");
+    info!(session = %crate::oid4vp::session::log_name(&session.id), event = %ev.event_id, registration = %reg.registration_id, "door: ticket admitted");
     Ok(DoorOutcome::Admitted(check_in))
 }
 

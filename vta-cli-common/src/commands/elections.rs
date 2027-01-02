@@ -1073,20 +1073,58 @@ pub async fn cmd_vote_confirming(
     if !rules.is_earlier() {
         return keep_receipt_0_5(client, keep, &receipt, &ballot_box, &manifest).await;
     }
-    let kept = client.pcs_voter_receipt_json(keep).await?;
+    // The ballot box has answered whatever the VTA says of the receipt. Only a receipt the VTA stored
+    // without being able to check it is told as a vote that went well.
+    let (kept, problem) = match client.pcs_voter_receipt_json(keep).await {
+        Ok(kept) => (kept, None),
+        Err(e) if of_unproven(&e, "stored") == Some(true) => {
+            (Value::Null, Some(("receiptNotChecked", said(&e))))
+        }
+        Err(e @ VtaError::Rejected { .. }) => (Value::Null, Some(("receiptRefused", said(&e)))),
+        Err(e) => (Value::Null, Some(("receiptNotKept", said(&e)))),
+    };
+    let failed = problem.as_ref().and_then(|(what, why)| match *what {
+        "receiptRefused" => Some(format!(
+            "The ballot box answered, but its receipt was refused: {why}. Your vote may or may not \
+             have been counted. Do not vote again before you have asked the community."
+        )),
+        "receiptNotKept" => Some(format!(
+            "The ballot box answered. Your VTA could not be asked to keep the receipt: {why}. Do \
+             not vote again because of this."
+        )),
+        _ => None,
+    });
     if is_json_output() {
-        return Ok(print_json(&json!({ "receipt": receipt, "kept": kept }))?);
+        let mut answer = json!({ "receipt": receipt, "kept": kept });
+        if let Some((what, why)) = problem {
+            answer[what] = json!(why);
+        }
+        print_json(&answer)?;
+        return failed.map_or(Ok(()), |e| Err(e.into()));
+    }
+    if let Some(e) = failed {
+        tell!(
+            "{YELLOW}Your VTA has not kept this receipt. Save it, and show it to nobody but the \
+             community: it says which entry on the board is yours.{RESET}"
+        );
+        tell!("{}", serde_json::to_string(&plain_json(&receipt))?);
+        return Err(e.into());
     }
     let receipt = plain_json(&receipt);
-    tell!(
-        "{GREEN}voted{RESET} in {election_id}: {} (board entry {})",
-        receipt["payload"]["outcome"].as_str().unwrap_or("counted"),
-        receipt["payload"]["leafIndex"]
-    );
+    let outcome = receipt["payload"]["outcome"].as_str().unwrap_or("counted");
+    let leaf = &receipt["payload"]["leafIndex"];
+    match problem {
+        None => tell!("{GREEN}voted{RESET} in {election_id}: {outcome} (board entry {leaf})"),
+        // Until the VTA has checked the receipt, this is no more than an answer without proof.
+        Some((_, why)) => tell!(
+            "{YELLOW}your vote in {election_id} was sent.{RESET} The ballot box answered: {outcome} \
+             (board entry {leaf}). Your VTA has not checked its receipt: {why}"
+        ),
+    }
     Ok(())
 }
 
-/// Wait a random time before the ballot box is asked anything about this voter's cast.
+/// Wait a random time, unless `no_delay`, and say so.
 async fn pause(no_delay: bool, before: &str) {
     if no_delay {
         return;
@@ -1123,7 +1161,7 @@ fn unsaved(revote: &Value) -> String {
 
 /// Step 5 for an election of the newer rules: the VTA keeps the receipt with the board entry it
 /// is checked by (`vta/pcs/voter/receipt/0.2`), and the voter is told when the board will show
-/// it. The receipt's token and the cast's tag are not printed.
+/// it. The receipt itself is printed only where the VTA has not kept it.
 async fn keep_receipt_0_5(
     client: &VtaClient,
     mut keep: Value,
@@ -1131,82 +1169,203 @@ async fn keep_receipt_0_5(
     ballot_box: &str,
     manifest: &Value,
 ) -> CliResult {
-    let p = &receipt["payload"];
-    let election_id = manifest["electionId"].as_str().unwrap_or_default();
-    let outcome = p["outcome"]
-        .as_str()
-        .filter(|o| ["counted", "replaced", "alreadyCounted"].contains(o))
-        .unwrap_or("answered");
-    if let Some(entry) = p.get("entry") {
+    if let Some(entry) = receipt["payload"].get("entry") {
         keep["entry"] = entry.clone();
     }
     let kept = client.pcs_voter_receipt_0_2_json(keep).await;
-    let fault = v0_5::receipt_fault(
-        receipt,
-        ballot_box,
-        election_id,
-        manifest["secrecy"] == "open",
-    );
-    let refused = kept.as_ref().err().map(ToString::to_string);
-    let unreliable = fault.map(str::to_string).or_else(|| {
-        refused
-            .clone()
-            .filter(|text| text.contains("receiptInvalid"))
-    });
-    let verify = format!("{} elections verify", crate::render::bin_name());
-    if let Some(why) = unreliable {
-        return Err(format!(
-            "the ballot box answered your cast ({outcome}), but its receipt cannot be relied on: \
-             {why}.\n\nYou cannot check this vote later with `{verify}`. Do not take it that your \
-             vote is counted: tell the community."
-        )
-        .into());
-    }
-    if let Some(why) = refused {
-        return Err(format!(
-            "the ballot box answered that your vote is {outcome}, but your VTA did not keep its \
-             receipt ({why}).\n\nYour vote has been cast. Without the receipt you cannot check \
-             it later with `{verify}`."
-        )
-        .into());
-    }
+    let told = Told::of(receipt, ballot_box, manifest, kept);
     if is_json_output() {
-        return Ok(print_json(&json!({
-            "electionId": election_id, "voted": true, "outcome": outcome,
-            "leafIndex": p["leafIndex"], "kept": kept?,
-        }))?);
+        print_json(&told.json)?;
+    } else {
+        for line in &told.lines {
+            tell!("{line}");
+        }
     }
-    tell!(
-        "{GREEN}voted{RESET} in {election_id}: {outcome} (board entry {})",
-        p["leafIndex"]
-    );
-    if outcome == "alreadyCounted" {
-        tell!(
-            "{YELLOW}the ballot box says that it already holds this same ballot of yours. If you \
-             changed an answer, your change is not counted: check it once voting has closed{RESET}"
-        );
-    }
-    tell!(
-        "{DIM}the ballot box publishes its board at most once an hour until voting closes. Check \
-         your vote with `{} elections verify {election_id}` after the next full hour, and again \
-         once voting has closed{RESET}",
-        crate::render::bin_name()
-    );
-    Ok(())
+    told.failed.map_or(Ok(()), |e| Err(e.into()))
 }
 
-/// The head to check receipts against, and where it came from: the newest head the community
-/// kept, once voting has closed. From `vtc/elections/show`, only once the election is closed or
-/// tallied and the community kept a head dated at or after the close, or its manifest allows an
-/// early close, which that last head may be of; from a tombstone, the newest it keeps — a board is
-/// deleted only after its elections have ended (VTI-BRD-007).
-fn closing_checkpoint(shown: &Value, from_tombstone: bool) -> Result<Value, String> {
+/// What a voter is told once the ballot box has answered a cast under the newer rules.
+pub(super) struct Told {
+    pub(super) json: Value,
+    pub(super) lines: Vec<String>,
+    /// The command fails, for this reason.
+    pub(super) failed: Option<String>,
+}
+
+impl Told {
+    /// `kept` is what the VTA said of `receipt`. Only a receipt the VTA has checked is told as a
+    /// vote the ballot box took; one it stored unchecked is an answer without proof.
+    pub(super) fn of(
+        receipt: &Value,
+        ballot_box: &str,
+        manifest: &Value,
+        kept: Result<Value, VtaError>,
+    ) -> Self {
+        let p = &receipt["payload"];
+        let election_id = manifest["electionId"].as_str().unwrap_or_default();
+        let outcome = p["outcome"]
+            .as_str()
+            .filter(|o| ["counted", "replaced", "alreadyCounted"].contains(o))
+            .unwrap_or("answered");
+        let leaf = &p["leafIndex"];
+        let verify = format!("{} elections verify", crate::render::bin_name());
+        let open = manifest["secrecy"] == "open";
+        let fault = v0_5::receipt_fault(receipt, ballot_box, election_id, open);
+
+        let (kept, problem) = match kept {
+            Ok(kept) => (kept, None),
+            Err(e) if of_unproven(&e, "stored") == Some(true) => {
+                (Value::Null, Some(("receiptNotChecked", said(&e))))
+            }
+            Err(e @ VtaError::Rejected { .. }) => (Value::Null, Some(("receiptRefused", said(&e)))),
+            Err(e) => (Value::Null, Some(("receiptNotKept", said(&e)))),
+        };
+        let mut json = json!({ "electionId": election_id, "outcome": outcome, "leafIndex": leaf,
+                               "kept": kept });
+        if let Some((what, why)) = &problem {
+            json[*what] = json!(why);
+        }
+        let mut lines = Vec::new();
+        let unkept = matches!(&problem, Some((what, _)) if *what != "receiptNotChecked");
+        if unkept {
+            json["receipt"] = receipt.clone();
+            lines.push(format!(
+                "{YELLOW}Your VTA has not kept this receipt. Save it, and show it to nobody but \
+                 the community: it says which entry on the board is yours.{RESET}"
+            ));
+            lines.push(plain_json(receipt).to_string());
+        }
+        let failed = if let Some(why) = fault {
+            json["receiptFault"] = json!(why);
+            let refused = match &problem {
+                Some((_, vta)) => format!(" Your VTA said: {vta}."),
+                None => String::new(),
+            };
+            Some(format!(
+                "the ballot box answered your cast ({outcome}), but its receipt cannot be relied \
+                 on: {why}.{refused}\n\nYou cannot check this vote later with `{verify}`. Do not \
+                 take it that your vote is counted: tell the community, and do not vote again \
+                 before you have asked it."
+            ))
+        } else {
+            match &problem {
+                Some(("receiptRefused", why)) => Some(format!(
+                    "The ballot box answered ({outcome}), but its receipt was refused: {why}. Your \
+                     vote may or may not have been counted, and you cannot check it later with \
+                     `{verify}`. Do not vote again before you have asked the community."
+                )),
+                Some(("receiptNotKept", why)) => Some(format!(
+                    "The ballot box answered ({outcome}). Your VTA could not be asked to keep the \
+                     receipt: {why}. Without it you cannot check your vote later with `{verify}`. \
+                     Do not vote again because of this."
+                )),
+                _ => None,
+            }
+        };
+        if failed.is_some() {
+            return Self {
+                json,
+                lines,
+                failed,
+            };
+        }
+        json["voted"] = json!(true);
+        lines.push(match &problem {
+            None => format!("{GREEN}voted{RESET} in {election_id}: {outcome} (board entry {leaf})"),
+            Some((_, why)) => format!(
+                "{YELLOW}your vote in {election_id} was sent.{RESET} The ballot box answered: \
+                 {outcome} (board entry {leaf}). Your VTA has not checked its receipt: {why}"
+            ),
+        });
+        if outcome == "alreadyCounted" {
+            lines.push(format!(
+                "{YELLOW}the ballot box says that it already holds this same ballot of yours. If \
+                 you changed an answer, your change is not counted: check it once voting has \
+                 closed{RESET}"
+            ));
+        }
+        lines.push(format!(
+            "{DIM}the ballot box publishes its board at most once an hour until voting closes. \
+             Check your vote with `{verify} {election_id}` after the next full hour, and again \
+             once voting has closed{RESET}"
+        ));
+        Self {
+            json,
+            lines,
+            failed,
+        }
+    }
+}
+
+/// What the VTA says, in the details of its refusal, of a receipt that verifies against no document
+/// of the ballot box it has read: whether it `stored` it, and whether the cast is `onBoard`.
+pub(super) fn of_unproven(e: &VtaError, what: &str) -> Option<bool> {
+    e.rejection_details()?[v0_5::ELECTIONS_EXT][what].as_bool()
+}
+
+/// The VTA's own words for a refusal.
+pub(super) fn said(e: &VtaError) -> String {
+    match e {
+        VtaError::Rejected { message, .. } => plain(message.trim_end_matches('.')),
+        e => plain(&e.to_string()),
+    }
+}
+
+/// Said of a receipt whose key was still in none of the ballot box's documents after close.
+pub(super) const UNPROVEN: &str = "The ballot box signed this receipt with a key it does not publish. Your VTA \
+     cannot use it as evidence. Raise it with the community now: your VTA deletes the receipt 30 \
+     days after voting closed.";
+
+/// Said of one the VTA could not check yet.
+pub(super) const NOT_YET: &str = "Your VTA has not checked the signature of this receipt: it has not read the \
+     ballot box's DID document since the closing time of the election. Check again later, and before \
+     your VTA deletes the receipt 30 days after that time.";
+
+/// What a member is told where the community shows no head from the close to check against.
+const NO_CLOSING_HEAD: &str = "the community has not kept the head from the close of this \
+     election's board yet: try again in a little while. If it stays so, ask the community for it: \
+     your VTA keeps your receipts for 30 days after voting closes";
+
+/// The head to check receipts against.
+#[derive(Debug, PartialEq)]
+struct ClosingHead {
+    /// The ballot box's signed `voting/board/head` answer, which the VTA checks.
+    document: Value,
+    /// When the ballot box signed it, and the board's size then: from `document`, never from what
+    /// the community writes beside it.
+    issued: String,
+    size: u64,
+    /// The head is from before the closing time: the election was closed early or, where the board
+    /// is deleted, may have been.
+    early: bool,
+}
+
+/// The newest head the community kept, once voting has closed. From `vtc/elections/show`, only once
+/// the election is closed or tallied, or its manifest's `votingClosesAt` is before `now` whatever
+/// state the community gives, and only a head dated at or after the close. An election whose
+/// manifest allows an early close may have been closed before that time: its last head is then
+/// older, and `early`. From a tombstone, the newest it keeps — a board is deleted only after its
+/// elections have ended (VTI-BRD-007).
+fn closing_checkpoint(
+    shown: &Value,
+    ticketed: &Value,
+    from_tombstone: bool,
+    now: std::time::SystemTime,
+) -> Result<ClosingHead, String> {
+    let manifest = &shown["manifest"];
+    let time = |at: &str| affinidi_time::parse_rfc3339(at).ok();
+    // The record of a deleted election has no manifest: the VTA says when the election the ticket
+    // was taken for closes.
+    let closes = if from_tombstone { ticketed } else { manifest };
+    let closes = closes["votingClosesAt"].as_str().and_then(time);
+    let closed = matches!(shown["state"].as_str(), Some("closed" | "tallied"));
     if !from_tombstone {
         match shown["state"].as_str().unwrap_or_default() {
-            "closed" | "tallied" => {}
+            _ if closed => {}
             "cancelled" => {
                 return Err("the election was cancelled: no cast in it is counted".into());
             }
+            _ if closes.is_some_and(|closes| closes <= now) => {}
             other => {
                 return Err(format!(
                     "voting has not closed (the election is {other}): check your vote once it has"
@@ -1214,65 +1373,37 @@ fn closing_checkpoint(shown: &Value, from_tombstone: bool) -> Result<Value, Stri
             }
         }
     }
-    let last = shown["checkpoints"]
+    let document = shown["checkpoints"]
         .as_array()
         .and_then(|c| c.last())
-        .ok_or("the community has kept no head of this election's board yet: try again later")?;
-    if !from_tombstone
-        && let (Some(at), Some(closes)) = (
-            last["head"]["issuedAt"].as_str(),
-            shown["manifest"]["votingClosesAt"].as_str(),
-        )
-        && let (Ok(at), Ok(closes)) = (
-            affinidi_time::parse_rfc3339(at),
-            affinidi_time::parse_rfc3339(closes),
-        )
-        && at < closes
-        && shown["manifest"]["allowEarlyClose"] != true
-    {
-        return Err(
-            "the community has not kept the head from the close yet: try again in a little while"
-                .into(),
-        );
-    }
-    Ok(last["document"].clone())
-}
-
-/// The date of `checkpoint`, a [`closing_checkpoint`], if it is from before the manifest's closing
-/// time: voting was closed early.
-///
-/// # Errors
-/// If it is also from before one of the casts `receipts` are for. The community asks for its last
-/// head right after an early close, so one that lacks a cast then may only be the one before.
-fn closed_early(
-    shown: &Value,
-    checkpoint: &Value,
-    receipts: &[Value],
-) -> Result<Option<String>, String> {
-    let head = &checkpoint["payload"]["head"];
-    let time = |v: &Value| affinidi_time::parse_rfc3339(v.as_str()?).ok();
-    let (Some(at), Some(closes)) = (
-        time(&head["issuedAt"]),
-        time(&shown["manifest"]["votingClosesAt"]),
-    ) else {
-        return Ok(None);
-    };
-    if at >= closes {
-        return Ok(None);
-    }
+        .map(|c| c["document"].clone())
+        .ok_or(NO_CLOSING_HEAD)?;
+    let head = &document["payload"]["head"];
     let issued = head["issuedAt"].as_str().unwrap_or_default().to_string();
-    let size = head["treeSize"].as_u64();
-    if receipts
-        .iter()
-        .any(|r| r["payload"]["leafIndex"].as_u64() >= size)
-    {
-        return Err(format!(
-            "voting was closed early, and the newest head the community shows, of {issued}, is from \
-             before one of your casts: try again in a little while. If it stays so, ask the \
-             community for the head from the close"
-        ));
+    let (Some(at), Some(size)) = (time(&issued), head["treeSize"].as_u64()) else {
+        return Err(
+            "the head the community shows has no date or no size the ballot box signed".into(),
+        );
+    };
+    let early = if from_tombstone {
+        closes.is_none_or(|closes| at < closes)
+    } else {
+        at < closes.ok_or("the election says no time at which voting closes")?
+    };
+    let may_be = if from_tombstone {
+        ticketed["allowEarlyClose"] != false
+    } else {
+        closed && manifest["allowEarlyClose"] == true
+    };
+    if early && !may_be {
+        return Err(NO_CLOSING_HEAD.into());
     }
-    Ok(Some(issued))
+    Ok(ClosingHead {
+        document,
+        issued,
+        size,
+        early,
+    })
 }
 
 /// The inclusion proof of `leaf` in a tree of `size`, from the ballot box over its HTTPS door,
@@ -1348,13 +1479,32 @@ async fn receipts_kept(
     election_id: &str,
 ) -> CliResult<Value> {
     let kept = receipts_listed(client, t, election_id).await?;
-    if kept["receipts"].as_array().is_none_or(Vec::is_empty) {
+    if all_receipts(&kept).next().is_none() {
         return Err(format!(
             "your VTA keeps no receipt for {election_id}: there is nothing to check"
         )
         .into());
     }
     Ok(kept)
+}
+
+/// The receipts the VTA checked, then those it stored and could not check.
+fn all_receipts(kept: &Value) -> impl Iterator<Item = &Value> {
+    [
+        &kept["receipts"],
+        &kept["ext"][v0_5::ELECTIONS_EXT]["unchecked"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_array)
+    .flatten()
+}
+
+/// Whether the VTA read the ballot box's DID document since voting closed: a receipt still
+/// unchecked then stays so.
+pub(super) fn settled(ticketed: &Value) -> bool {
+    let time = |member: &str| affinidi_time::parse_rfc3339(ticketed[member].as_str()?).ok();
+    matches!((time("documentReadAt"), time("votingClosesAt")),
+             (Some(read), Some(closes)) if read >= closes)
 }
 
 /// Whether `doc` answers the task `slug` (with its version).
@@ -1394,12 +1544,13 @@ async fn verify_0_5(
         community: t.vtc_did,
         election_id,
     };
-    let receipts = kept["receipts"].as_array().cloned().unwrap_or_default();
+    let receipts: Vec<Value> = all_receipts(kept).cloned().collect();
     let shown = v0_5::Shown {
         answer: shown,
         deleted,
         compared,
         rules,
+        ticketed: &kept["ext"][v0_5::ELECTIONS_EXT],
     };
     v0_5::verify(client, t, &door, shown, &receipts).await
 }
@@ -1452,17 +1603,8 @@ pub async fn cmd_verify(
         )
         .await;
     }
-    let checkpoint = closing_checkpoint(&shown, from_tombstone)?;
-    let size = checkpoint["payload"]["head"]["treeSize"]
-        .as_u64()
-        .ok_or("the community's head carries no tree size")?;
     let kept = receipts_kept(client, &t, election_id).await?;
-    let receipts = kept["receipts"].as_array().cloned().unwrap_or_default();
-    if from_tombstone
-        && receipts
-            .iter()
-            .any(|r| is_type(r, "voting/ballot/cast/0.2"))
-    {
+    if from_tombstone && all_receipts(&kept).any(|r| is_type(r, "voting/ballot/cast/0.2")) {
         return verify_0_5(
             client,
             &t,
@@ -1475,27 +1617,66 @@ pub async fn cmd_verify(
         )
         .await;
     }
-    if !v0_5::same_as_ticketed(&kept, &shown, rules)? {
+    // Before anything else is read from it, the closing time included: another manifest under the
+    // same id is another election.
+    let compared = v0_5::same_as_ticketed(&kept, &shown, rules)?;
+    if !compared {
         say(&v0_5::not_compared());
     }
-    if let Some(issued) = closed_early(&shown, &checkpoint, &receipts)?
-        && !is_json_output()
-    {
-        tell!("voting was closed early: checking against the board's head of {issued}");
-    }
+    let ticketed = &kept["ext"][v0_5::ELECTIONS_EXT];
+    let ClosingHead {
+        document: checkpoint,
+        issued,
+        size,
+        early,
+    } = closing_checkpoint(&shown, ticketed, from_tombstone, affinidi_time::now())?;
+    let receipts: Vec<Value> = all_receipts(&kept).cloned().collect();
+    let settled = settled(ticketed);
     let ballot_box = kept["ballotBox"].as_str().unwrap_or_default();
+    // Between an early close and the head the community asks for then, its newest head may be from
+    // before one of these casts, which says nothing against the ballot box.
+    let after_head = |r: &Value| {
+        r["payload"]["leafIndex"]
+            .as_u64()
+            .is_some_and(|i| i >= size)
+    };
+    if early && receipts.iter().any(after_head) {
+        return Err(if from_tombstone {
+            format!(
+                "The newest head in the record of the deleted election, of {issued}, is from before \
+                 one of your casts. This does not show that the ballot box left it out. Ask the \
+                 community for the head from the close."
+            )
+        } else {
+            format!(
+                "voting was closed early, and the newest head the community shows, of {issued}, is \
+                 from before one of your casts: try again in a little while. If it stays so, ask \
+                 the community for the head from the close"
+            )
+        }
+        .into());
+    }
     pause(no_delay, "asking the ballot box").await;
     let url = ballot_box_url(ballot_box).await?;
     let mut checked = Vec::new();
-    for receipt in receipts {
-        let proof = inclusion(&url, ballot_box, t.vtc_did, &receipt, size).await?;
+    let mut unproven = Vec::new();
+    for receipt in &receipts {
+        let proof = inclusion(&url, ballot_box, t.vtc_did, receipt, size).await?;
         let answer = client
             .pcs_voter_receipt_json(json!({
                 "contextId": t.context, "community": t.vtc_did, "electionId": election_id,
                 "receipt": receipt, "checkpoint": checkpoint, "inclusion": proof,
             }))
-            .await?;
-        checked.push(answer);
+            .await;
+        match answer {
+            Ok(answer) => checked.push(answer),
+            Err(e) => match of_unproven(&e, "onBoard") {
+                Some(on_board) => unproven.push(json!({
+                    "leafIndex": receipt["payload"]["leafIndex"].as_u64(), "onBoard": on_board,
+                })),
+                None => return Err(e.into()),
+            },
+        }
     }
     let missing = checked
         .iter()
@@ -1503,9 +1684,26 @@ pub async fn cmd_verify(
         .count();
     if is_json_output() {
         print_json(
-            &json!({ "electionId": election_id, "treeSize": size, "deleted": from_tombstone, "receipts": checked }),
+            &json!({ "electionId": election_id, "treeSize": size, "deleted": from_tombstone,
+                     "comparedWithTicket": compared, "receipts": checked,
+                     "headIssuedAt": issued, "closedEarly": early,
+                     "unchecked": unproven, "uncheckedIsFinal": settled }),
         )?;
     } else {
+        tell!(
+            "{}checked against the board's head of {issued}",
+            if early && !from_tombstone {
+                "voting was closed early; "
+            } else {
+                ""
+            }
+        );
+        if early && from_tombstone {
+            tell!(
+                "{YELLOW}Your VTA does not know that this head is from after the close: entries \
+                 added later are not in it.{RESET}"
+            );
+        }
         for a in checked.iter().map(plain_json) {
             match a["status"].as_str() {
                 Some("included") => tell!(
@@ -1518,11 +1716,35 @@ pub async fn cmd_verify(
                 ),
             }
         }
+        for a in &unproven {
+            let about = if settled { UNPROVEN } else { NOT_YET };
+            let entry = &a["leafIndex"];
+            if a["onBoard"] == true {
+                tell!(
+                    "{YELLOW}{BOLD}RECEIPT NOT CHECKED{RESET} board entry {entry} is your vote, and is in the head the community kept ({size} entries). {about}"
+                );
+            } else {
+                tell!(
+                    "{RED}{BOLD}NOT INCLUDED{RESET} board entry {entry} in the head the community kept is not your vote. {about}"
+                );
+            }
+        }
     }
     if missing > 0 {
         return Err(format!(
             "{missing} of your casts in {election_id} is missing from the board the community kept. \
              Your VTA keeps the receipt as evidence: raise it with the community."
+        )
+        .into());
+    }
+    if !unproven.is_empty() {
+        let absent = unproven.iter().filter(|a| a["onBoard"] != true).count();
+        let on_board = unproven.len() - absent;
+        return Err(format!(
+            "your VTA could not verify {} of your receipts in {election_id}: {on_board} of those \
+             votes on the board, {absent} not. {}",
+            unproven.len(),
+            if settled { UNPROVEN } else { NOT_YET }
         )
         .into());
     }
@@ -1543,23 +1765,87 @@ mod tests {
         })
     }
 
+    /// The date and the size are what the ballot box signed, not what the community writes beside
+    /// it.
+    /// A checkpoint whose signed head is dated `at`.
+    fn closing_head(at: &str) -> Value {
+        let head = json!({ "issuedAt": at, "treeSize": 9 });
+        json!({ "head": head, "document": { "payload": { "head": head } } })
+    }
+
+    #[test]
+    fn vti_vot_053_the_closing_head_is_read_from_the_signed_document() {
+        let after = affinidi_time::parse_rfc3339("2026-11-10T00:01:00Z").unwrap();
+        let shown = |checkpoint: Value| {
+            json!({ "state": "closed", "checkpoints": [checkpoint],
+                    "manifest": { "votingClosesAt": "2026-11-10T00:00:00Z" } })
+        };
+        let mut old = closing_head("2026-11-09T00:00:00Z");
+        old["head"]["issuedAt"] = json!("2026-11-10T00:00:05Z");
+        let e = closing_checkpoint(&shown(old), &Value::Null, false, after).unwrap_err();
+        assert!(e.contains("not kept the head"), "{e}");
+
+        let mut resized = closing_head("2026-11-10T00:00:05Z");
+        resized["head"]["treeSize"] = json!(400);
+        let head = closing_checkpoint(&shown(resized), &Value::Null, false, after).unwrap();
+        assert_eq!(head.size, 9);
+
+        for (member, bad) in [
+            ("issuedAt", json!("soon")),
+            ("issuedAt", Value::Null),
+            ("treeSize", json!("9 entries")),
+            ("treeSize", json!(-1)),
+        ] {
+            let mut c = closing_head("2026-11-10T00:00:05Z");
+            c["document"]["payload"]["head"][member] = bad;
+            for tombstone in [false, true] {
+                let e = closing_checkpoint(&shown(c.clone()), &Value::Null, tombstone, after)
+                    .unwrap_err();
+                assert!(e.contains("no date or no size"), "{e}");
+            }
+        }
+    }
+
+    /// An election its manifest let the community close early is checked against its last head,
+    /// which is older than the closing time; no other election is.
+    #[test]
+    fn vti_vot_053_an_early_close_is_checked_against_the_last_head() {
+        let after = affinidi_time::parse_rfc3339("2026-11-10T00:01:00Z").unwrap();
+        let mut shown = json!({
+            "state": "closed", "checkpoints": [closing_head("2026-11-05T00:00:00Z")],
+            "manifest": { "votingClosesAt": "2026-11-10T00:00:00Z", "allowEarlyClose": true },
+        });
+        for state in ["closed", "tallied"] {
+            shown["state"] = json!(state);
+            let head = closing_checkpoint(&shown, &Value::Null, false, after).unwrap();
+            assert!(head.early, "{state}");
+            assert_eq!(head.issued, "2026-11-05T00:00:00Z");
+        }
+        shown["state"] = json!("voting");
+        assert!(closing_checkpoint(&shown, &Value::Null, false, after).is_err());
+        shown["state"] = json!("closed");
+        shown["manifest"]["allowEarlyClose"] = json!(false);
+        assert!(closing_checkpoint(&shown, &Value::Null, false, after).is_err());
+    }
+
     #[test]
     fn vti_vot_053_a_receipt_is_checked_against_the_head_kept_after_close() {
-        let cp = |at: &str| json!({ "head": { "issuedAt": at, "treeSize": 9 }, "document": { "at": at } });
+        let cp = closing_head;
+        let before = affinidi_time::parse_rfc3339("2026-11-09T23:59:59Z").unwrap();
         let mut shown = json!({
             "state": "voting",
             "manifest": { "votingClosesAt": "2026-11-10T00:00:00Z" },
             "checkpoints": [cp("2026-11-09T00:00:00Z")],
         });
         assert!(
-            closing_checkpoint(&shown, false)
+            closing_checkpoint(&shown, &Value::Null, false, before)
                 .unwrap_err()
                 .contains("not closed")
         );
         shown["state"] = json!("closed");
         // Only a head from before the close: not yet.
         assert!(
-            closing_checkpoint(&shown, false)
+            closing_checkpoint(&shown, &Value::Null, false, before)
                 .unwrap_err()
                 .contains("not kept the head")
         );
@@ -1568,52 +1854,60 @@ mod tests {
             .unwrap()
             .push(cp("2026-11-10T00:00:05Z"));
         assert_eq!(
-            closing_checkpoint(&shown, false).unwrap(),
-            json!({ "at": "2026-11-10T00:00:05Z" })
+            closing_checkpoint(&shown, &Value::Null, false, before)
+                .unwrap()
+                .issued,
+            "2026-11-10T00:00:05Z"
         );
         shown["state"] = json!("cancelled");
-        assert!(closing_checkpoint(&shown, false).is_err());
+        assert!(closing_checkpoint(&shown, &Value::Null, false, before).is_err());
         // A tombstone: the newest head it keeps, with no state or manifest to read.
         let tomb =
             json!({ "checkpoints": [cp("2026-11-08T00:00:00Z"), cp("2026-11-09T00:00:00Z")] });
         assert_eq!(
-            closing_checkpoint(&tomb, true).unwrap(),
-            json!({ "at": "2026-11-09T00:00:00Z" })
+            closing_checkpoint(&tomb, &Value::Null, true, before)
+                .unwrap()
+                .issued,
+            "2026-11-09T00:00:00Z"
         );
-        assert!(closing_checkpoint(&json!({ "checkpoints": [] }), true).is_err());
+        assert!(
+            closing_checkpoint(&json!({ "checkpoints": [] }), &Value::Null, true, before).is_err()
+        );
+        assert!(
+            closing_checkpoint(&json!({ "checkpoints": [] }), &Value::Null, false, before).is_err()
+        );
     }
 
-    /// An election its manifest let the community close early has no head from after the closing
-    /// time: it is checked against the last one, and a cast that one is too early for is not
-    /// reported as missing.
+    /// VTI-VOT-053: receipts are kept for 30 days after the manifest's closing time, so from then
+    /// on the check does not wait for the community to call the election closed. The head must
+    /// still be from after the close.
     #[test]
-    fn vti_vot_053_an_election_closed_early_is_checked_against_the_last_head() {
-        let head = json!({ "issuedAt": "2026-11-05T00:00:00Z", "treeSize": 9 });
-        let document = json!({ "payload": { "head": head } });
+    fn vti_vot_053_the_closing_time_counts_whatever_state_is_given() {
+        let cp = closing_head;
         let mut shown = json!({
-            "state": "closed",
-            "manifest": { "votingClosesAt": "2026-11-10T00:00:00Z", "allowEarlyClose": true },
-            "checkpoints": [{ "head": head, "document": document }],
+            "manifest": { "votingClosesAt": "2026-11-10T00:00:00Z" },
+            "checkpoints": [cp("2026-11-09T00:00:00Z"), cp("2026-11-10T00:00:05Z")],
         });
-        for state in ["closed", "tallied"] {
+        let before = affinidi_time::parse_rfc3339("2026-11-09T23:59:59Z").unwrap();
+        let after = affinidi_time::parse_rfc3339("2026-11-10T00:01:00Z").unwrap();
+        for state in ["registered", "voting", "any other"] {
             shown["state"] = json!(state);
-            assert_eq!(closing_checkpoint(&shown, false).unwrap(), document);
+            assert!(
+                closing_checkpoint(&shown, &Value::Null, false, after).is_ok(),
+                "{state}"
+            );
+            let early = closing_checkpoint(&shown, &Value::Null, false, before).unwrap_err();
+            assert!(early.contains("not closed"), "{early}");
         }
-        let receipt = |leaf: u64| json!({ "payload": { "leafIndex": leaf } });
-        assert_eq!(
-            closed_early(&shown, &document, &[receipt(8)]).unwrap(),
-            Some("2026-11-05T00:00:00Z".to_string())
+        shown["checkpoints"].as_array_mut().unwrap().pop();
+        let missing = closing_checkpoint(&shown, &Value::Null, false, after).unwrap_err();
+        assert!(
+            missing.contains("ask the community") && missing.contains("30 days"),
+            "{missing}"
         );
-        let later = closed_early(&shown, &document, &[receipt(8), receipt(9)]).unwrap_err();
-        assert!(later.contains("closed early"), "{later}");
-        shown["manifest"]["votingClosesAt"] = json!("2026-11-05T00:00:00Z");
-        assert_eq!(
-            closed_early(&shown, &document, &[receipt(9)]).unwrap(),
-            None
-        );
-
-        shown["manifest"] = json!({ "votingClosesAt": "2026-11-10T00:00:00Z" });
-        assert!(closing_checkpoint(&shown, false).is_err());
+        shown["state"] = json!("cancelled");
+        let cancelled = closing_checkpoint(&shown, &Value::Null, false, after).unwrap_err();
+        assert!(cancelled.contains("cancelled"), "{cancelled}");
     }
 
     #[test]

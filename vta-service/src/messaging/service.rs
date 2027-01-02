@@ -51,6 +51,9 @@ use crate::messaging::sender_order::{FrameOrder, SenderOrder};
 use crate::messaging::shim::{DIDCommResponse, ProblemReport, ServiceProblemReport};
 use crate::server::AppState;
 use crate::store::KeyspaceHandle;
+use vta_sdk::did_scid::identity;
+use vti_common::inbound_places::InboundPlaces;
+use vti_common::placed_inbox::PlacedInbox;
 
 /// The live delivery-layer wiring for the VTA's mediator socket, returned by
 /// [`build_messaging`]. The `service` is published into the outbound bridge and
@@ -58,6 +61,8 @@ use crate::store::KeyspaceHandle;
 /// `pack_encrypted`, TSP via `tsp().send_routed`).
 pub struct VtaMessaging {
     pub service: Arc<MessagingService>,
+    /// The service's inbox, which takes a message when there is room for it.
+    pub placed: Arc<PlacedInbox>,
     pub atm: Arc<ATM>,
     pub profile: Arc<ATMProfile>,
     /// This session's TSP transport, built once here rather than per frame.
@@ -151,7 +156,9 @@ pub async fn build_messaging(
     did_resolver: Option<&DIDCacheClient>,
     resolver_url: Option<&str>,
     receipt_policy: Arc<dyn affinidi_messaging_delivery::ReceiptPolicy>,
+    known: vti_common::placed_inbox::Known,
 ) -> Result<VtaMessaging, String> {
+    let placed = PlacedInbox::new(InboundPlaces::default(), known);
     // Reuse the app's initialized resolver when available so the listener sees
     // the same seeded self-DID cache entry; else fall back to resolver-url mode.
     let mut builder = TDKConfig::builder().with_load_environment(false);
@@ -322,7 +329,8 @@ pub async fn build_messaging(
                 profile.clone(),
             )),
         )
-        .with_receipt_policy(receipt_policy),
+        .with_receipt_policy(receipt_policy)
+        .with_inbox(placed.clone()),
     );
     // Durable outbox: drain sends due entries + retries; outbox-drain confirms
     // Delivered on recipient pickup; confirmation sweep settles expired entries.
@@ -385,6 +393,7 @@ pub async fn build_messaging(
 
     Ok(VtaMessaging {
         service,
+        placed,
         atm,
         profile,
         #[cfg(feature = "tsp")]
@@ -498,11 +507,15 @@ pub async fn run_inbound_loop_until(
     // serialisation, so handlers cannot have been relying on it.
     //
     // Bounded rather than unbounded: an unbounded spawn turns a burst (or a
-    // hostile sender) into unbounded task and memory growth. At the cap, the
-    // loop waits for a permit — degrading to the old serialised behaviour under
-    // extreme load instead of falling over.
-    const MAX_INFLIGHT_INBOUND: usize = 32;
-    let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_INBOUND));
+    // hostile sender) into unbounded task and memory growth
+    // ([`vti_common::inbound_places`]). What there is no room for stays with
+    // the mediator, and is asked for again.
+    let ask_for_left = tokio::spawn(vti_common::inbox::ask_for_left(
+        messaging.atm.clone(),
+        messaging.profile.clone(),
+        messaging.placed.places(),
+        messaging.inbox.clone(),
+    ));
 
     // Spawning gives up arrival order, and one ordering matters: a TSP
     // relationship request must be answered before the traffic its sender sent
@@ -558,14 +571,9 @@ pub async fn run_inbound_loop_until(
                     break;
                 };
 
-                // Acquire before spawning so the cap actually bounds in-flight
-                // work; the permit is released when the handler task ends.
-                let permit = match Arc::clone(&inflight).acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => {
-                        warn!("inbound concurrency semaphore closed — stopping");
-                        break;
-                    }
+                // Admitted before spawning, so the caps bound the tasks too.
+                let Some(admission) = messaging.placed.admit(&inbound).await else {
+                    continue;
                 };
 
                 let ticket = sender_order
@@ -578,11 +586,11 @@ pub async fn run_inbound_loop_until(
                 let vta_did = vta_did.clone();
                 let end = end.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
                     // Held to the end of the handler: dropping a barrier's
                     // ticket is what releases the frames queued behind it.
                     ticket.ready().await;
                     let _ticket = ticket;
+                    let _place = admission.place().await;
                     // Two call sites rather than one with a `#[cfg]` argument:
                     // attributes on call arguments are not stable, while
                     // attributes on the parameter (below) and on a statement
@@ -608,7 +616,49 @@ pub async fn run_inbound_loop_until(
         }
     }
     watch.abort();
+    ask_for_left.abort();
     info!("VTA messaging stopped");
+}
+
+/// Whom this VTA knows, for the places of its inbound messages
+/// ([`vti_common::inbound_places`]).
+pub fn known_senders(state: &AppState) -> vti_common::placed_inbox::Known {
+    let state = state.clone();
+    Arc::new(move |sender| {
+        let state = state.clone();
+        Box::pin(async move { is_known(&state, &sender).await })
+    })
+}
+
+/// Whether `sender`, a DID the transport proved, holds a live access-control
+/// entry, is this VTA's mediator, owes it a reply, or is named in its
+/// configuration as a party to deal with. A failed read is a no.
+///
+/// A credential the VTA holds makes nobody known: anyone may send it one.
+async fn is_known(state: &AppState, sender: &str) -> bool {
+    let party = identity(sender);
+    if state.pending_replies.awaits(sender) || state.pending_replies.awaits(&party) {
+        return true;
+    }
+    {
+        let config = state.config.read().await;
+        let named = |dids: &[String]| dids.iter().any(|d| identity(d) == party);
+        if config
+            .messaging
+            .as_ref()
+            .is_some_and(|m| identity(&m.mediator_did) == party)
+            || named(&config.notifications.accept_from)
+            || named(&config.trusted_presentation_verifiers)
+        {
+            return true;
+        }
+    }
+    let now = vti_common::auth::session::now_epoch();
+    crate::acl::get_acl_entry(&state.acl_ks, &party)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|entry| !entry.is_expired(now))
 }
 
 /// How one inbound frame takes part in per-sender ordering.
@@ -1360,6 +1410,38 @@ mod tests {
     use affinidi_messaging_core::{Protocol, ReceivedMessage};
 
     const SENDER: &str = "did:key:z6MkSenderUnderTest";
+
+    /// Who counts as known is what the operator or this VTA itself set down.
+    #[tokio::test]
+    async fn known_are_those_the_operator_or_the_vta_named() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let known = super::known_senders(&state);
+        assert!(!known(SENDER.to_string()).await);
+
+        state.config.write().await.notifications.accept_from = vec![SENDER.to_string()];
+        assert!(known(format!("{SENDER}#key-0")).await);
+        state.config.write().await.notifications.accept_from.clear();
+
+        state.config.write().await.trusted_presentation_verifiers = vec![SENDER.to_string()];
+        assert!(known(SENDER.to_string()).await);
+        state
+            .config
+            .write()
+            .await
+            .trusted_presentation_verifiers
+            .clear();
+        assert!(!known(SENDER.to_string()).await);
+
+        // A `did:scid` with a source is the DID its entry names.
+        let bare = format!("did:scid:vh:1:{}", "Q".repeat(46));
+        vti_common::acl::store_acl_entry(
+            &state.acl_ks,
+            &vti_common::acl::AclEntry::new(&bare, vti_common::acl::Role::Application, "test"),
+        )
+        .await
+        .unwrap();
+        assert!(known(format!("{bare}?src=example.com#key-0")).await);
+    }
 
     /// #3284 third review, S4: a session's loops stop at its teardown — the
     /// delivery crate's loops never end on their own — and a second stop,

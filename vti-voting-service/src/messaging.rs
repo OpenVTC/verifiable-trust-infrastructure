@@ -35,6 +35,12 @@ impl vti_common::host_session::Responder for BallotBoxResponder {
         &self.state.identity.did
     }
 
+    /// The communities the operator listed. (A voter's one-time key is a
+    /// `did:key`, for which the session has places apart.)
+    fn knows(&self, sender: &str) -> bool {
+        self.state.communities.allowed.iter().any(|c| c == sender)
+    }
+
     async fn answer(&self, sender: &str, document: &[u8]) -> Option<Value> {
         dispatch::answer(&self.state, document, Some(sender))
             .await

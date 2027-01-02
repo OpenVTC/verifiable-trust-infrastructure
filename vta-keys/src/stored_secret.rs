@@ -167,7 +167,7 @@ async fn find(
         _ => return Ok(None),
     };
     let opener = match record.origin {
-        KeyOrigin::Imported => Some(imported::Opener::new(keys_ks, seed).await?),
+        KeyOrigin::Imported => Some(imported::Opener::across_generations(keys_ks, seed).await?),
         _ => None,
     };
     let ours = |name: &str, blob: &[u8]| {
@@ -261,6 +261,9 @@ pub enum SecretFinding {
     OfRevoked { key_id: String, stored_as: String },
     /// A secret no key record is of, or one that cannot be read.
     Unmatched { stored_as: String },
+    /// The secret stored under the key's name opens under no seed generation of
+    /// this VTA, so nobody can tell whose it is.
+    Unreadable { key_id: String },
 }
 
 /// Every imported or internal key whose secret is not where its record says,
@@ -286,12 +289,13 @@ pub async fn check(
             _ => (internal_ks, internal::SECRET_PREFIX),
         };
         let opener = match origin {
-            KeyOrigin::Imported => Some(imported::Opener::new(keys_ks, seed).await?),
+            KeyOrigin::Imported => Some(imported::Opener::across_generations(keys_ks, seed).await?),
             _ => None,
         };
         // Each secret's public half, as recorded, and the names it is under.
         let mut names: HashMap<String, Vec<String>> = HashMap::new();
         let mut stored: Vec<String> = Vec::new();
+        let mut unreadable: HashSet<String> = HashSet::new();
         for (row, blob) in ks.prefix_iter_raw(prefix).await? {
             let Some(name) = std::str::from_utf8(&row)
                 .ok()
@@ -307,6 +311,9 @@ pub async fn check(
                 }),
                 None => internal::decode(&blob),
             };
+            if opened.is_none() {
+                unreadable.insert(name.to_string());
+            }
             if let Some((key_type, secret)) = opened
                 && let Some(public) = public_of(&key_type, &secret)
             {
@@ -339,6 +346,10 @@ pub async fn check(
                     key_id,
                     stored_as: name.clone(),
                 },
+                None if unreadable.contains(&key_id) => {
+                    claimed.insert(key_id.clone());
+                    SecretFinding::Unreadable { key_id }
+                }
                 None => SecretFinding::Missing {
                     other: stored.contains(&key_id),
                     key_id,
@@ -508,6 +519,97 @@ mod tests {
         assert_eq!(count, 2);
         let at = stored_as(&s.imported, &s.internal, &s.keys, new, &first);
         assert_eq!(at.await.unwrap().as_deref(), Some("before"));
+    }
+
+    /// After a seed rotation: the secrets it sealed again open under the active
+    /// seed, and those it did not under the retired one. A seed that is no
+    /// generation of this VTA opens none.
+    #[tokio::test]
+    async fn a_secret_opens_under_the_generation_that_sealed_it() {
+        let s = stores();
+        let left = imported_key(&s, "left", "left", &[7; 32]).await;
+        let (active, other): (&[u8], &[u8]) = (&[2; 32], &[3; 32]);
+        assert!(
+            load_imported(&s.imported, &s.keys, active, &left)
+                .await
+                .is_err()
+        );
+
+        let salt = imported::get_or_create_salt(&s.keys).await.unwrap();
+        let archive = crate::seeds::SeedRecord {
+            id: 0,
+            seed_hex: None,
+            seed_enc: Some(crate::seeds::encrypt_archived_seed(active, &salt, 0, SEED).unwrap()),
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            retired_at: None,
+        };
+        crate::seeds::save_seed_record(&s.keys, &archive)
+            .await
+            .unwrap();
+        store_imported(&s.imported, &s.keys, active, "new", "ed25519", &[8; 32])
+            .await
+            .unwrap();
+        let new = record(
+            &s,
+            "new",
+            KeyOrigin::Imported,
+            public(&KeyType::Ed25519, &[8; 32]),
+        )
+        .await;
+        for (key, secret) in [(&left, 7), (&new, 8)] {
+            let loaded = load_imported(&s.imported, &s.keys, active, key).await;
+            assert_eq!(loaded.unwrap().as_slice(), [secret; 32]);
+            let at = stored_as(&s.imported, &s.internal, &s.keys, active, key).await;
+            assert_eq!(at.unwrap().as_deref(), Some(key.key_id.as_str()));
+            assert!(
+                load_imported(&s.imported, &s.keys, other, key)
+                    .await
+                    .is_err()
+            );
+        }
+        let found = check(&s.imported, &s.internal, &s.keys, active).await;
+        assert_eq!(found.unwrap(), []);
+        let found = check(&s.imported, &s.internal, &s.keys, other)
+            .await
+            .unwrap();
+        let unreadable = |id: &str| SecretFinding::Unreadable { key_id: id.into() };
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.contains(&unreadable("left")) && found.contains(&unreadable("new")));
+        // Nothing was changed by looking.
+        assert!(s.imported.get_raw("secret:left").await.unwrap().is_some());
+    }
+
+    /// An archive that does not open under the active seed is no generation: a
+    /// seed in clear in its record is not used.
+    #[tokio::test]
+    async fn only_an_authenticated_archive_is_a_generation() {
+        let s = stores();
+        let key = imported_key(&s, "key", "key", &[7; 32]).await;
+        let active: &[u8] = &[2; 32];
+        let salt = imported::get_or_create_salt(&s.keys).await.unwrap();
+        let under_another = crate::seeds::encrypt_archived_seed(&[9; 32], &salt, 0, SEED).unwrap();
+        let for_another = crate::seeds::encrypt_archived_seed(active, &salt, 5, SEED).unwrap();
+        for (seed_hex, seed_enc) in [
+            (Some(hex::encode(SEED)), None),
+            (None, Some(under_another)),
+            (None, Some(for_another)),
+        ] {
+            let record = crate::seeds::SeedRecord {
+                id: 0,
+                seed_hex,
+                seed_enc,
+                created_at: std::time::SystemTime::UNIX_EPOCH,
+                retired_at: None,
+            };
+            crate::seeds::save_seed_record(&s.keys, &record)
+                .await
+                .unwrap();
+            assert!(
+                load_imported(&s.imported, &s.keys, active, &key)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

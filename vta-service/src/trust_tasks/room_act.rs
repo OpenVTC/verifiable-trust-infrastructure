@@ -1296,6 +1296,7 @@ mod tests {
                     valid_until: None,
                     received_at: "2026-01-01T00:00:00Z".into(),
                     source: None,
+                    accepted: false,
                     tags: Default::default(),
                     body: serde_json::to_vec(cred).unwrap(),
                     lifecycle: vti_common::vault::VaultStatus::Active,

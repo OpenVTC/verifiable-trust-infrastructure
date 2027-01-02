@@ -855,6 +855,15 @@ async fn retire(
     if is_own_identity(deps, did, &log_did).await? {
         return Err(KeyRoleRetireError::OwnIdentity);
     }
+    // An apply that resumes its own signed entry was judged before it was
+    // signed, and the end of a rotation's overlap is the rotation's.
+    if mode == Mode::ByRequest
+        && resuming.is_none()
+        && let Some(why) =
+            super::key_roles_held::refuse_party(deps, &log_did, role, &auth.did).await?
+    {
+        return Err(KeyRoleRetireError::Denied(why));
+    }
     // A retirement removes the key from the document at once; a holder
     // outside this VTA still decrypting with it, or signing as it, is stranded
     // (VTI-KEY-233, VTI-KEY-231; `holder_guard`). Asked by request only: an

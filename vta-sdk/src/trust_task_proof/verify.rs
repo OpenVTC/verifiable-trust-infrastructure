@@ -376,6 +376,13 @@ fn split_received(received: &Value) -> Result<(Value, Vec<DataIntegrityProof>), 
 fn parse_proofs(proof: &Value) -> Result<Vec<DataIntegrityProof>, DiProofError> {
     match proof {
         Value::Array(members) if members.is_empty() => Err(DiProofError::NotDataIntegrity),
+        Value::Array(members) if members.len() > super::proof_set::MAX_PROOFS => {
+            Err(DiProofError::VerifyFailed(format!(
+                "the proof set has {} members; at most {} are accepted",
+                members.len(),
+                super::proof_set::MAX_PROOFS
+            )))
+        }
         Value::Array(members) => members.iter().map(parse_proof).collect(),
         single => Ok(vec![parse_proof(single)?]),
     }
@@ -431,6 +438,12 @@ async fn verify_core(
     let Some(first) = proofs.first() else {
         return Err(DiProofError::NotDataIntegrity);
     };
+    // Read off the set before any key of it is resolved.
+    if super::proof_set::one_signer(proofs).is_err() {
+        return Err(DiProofError::VerifyFailed(
+            "the proof set's members name more than one signer".to_string(),
+        ));
+    }
     let mut signer: Option<String> = None;
     for di in proofs {
         if di.proof_purpose != first.proof_purpose {
@@ -755,6 +768,23 @@ mod proof_set_tests {
 
     fn resolver() -> TrustTaskVmResolver {
         TrustTaskVmResolver::did_key_only()
+    }
+
+    /// A valid proof repeated past the limit is refused.
+    #[tokio::test]
+    async fn a_set_past_the_limit_is_refused() {
+        let (did, key) = signer(12);
+        let doc = unsigned(&did);
+        let one = proof(&doc, &key, "authentication").await;
+        let max = super::super::proof_set::MAX_PROOFS;
+        let set = |n: usize| with_proof(doc.clone(), Value::Array(vec![one.clone(); n]));
+        verify_trust_task_proof_signer_only(&set(max), &resolver())
+            .await
+            .expect("the limit is accepted");
+        assert!(matches!(
+            verify_trust_task_proof_signer_only(&set(max + 1), &resolver()).await,
+            Err(DiProofError::VerifyFailed(why)) if why.contains("at most")
+        ));
     }
 
     /// One proof object still verifies, as it always has.

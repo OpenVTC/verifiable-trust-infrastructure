@@ -112,6 +112,7 @@ pub mod token;
 pub mod vc_evidence;
 pub mod vc_status;
 pub mod vta_provider;
+pub mod withdrawals;
 
 #[cfg(test)]
 mod audit_members_tests;
@@ -151,6 +152,8 @@ mod rules_tests;
 mod tests;
 #[cfg(test)]
 mod vc_evidence_tests;
+#[cfg(test)]
+mod withdrawals_tests;
 
 pub use check::{CategoryDemand, Demand, VerifiedGrant};
 pub use ctx::{HcpCtx, HcpKeys, ManagementAuthority, RequestOrigin, Standing, Transport, Vid};
@@ -235,11 +238,11 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::import::v0_1 as import;
     /// `hcp/import/0.2`: as 0.1, with the completion-only answer (HCP 5.6).
     pub use vti_specs_hcp::hcp::import::v0_2 as import_0_2;
-    /// `hcp/management-client/get/0.2`: which Management Client is asked
-    /// (0.1 with its DIDs bounded at 4,096 characters, trust-tasks-tf #1543).
-    pub use vti_specs_hcp::hcp::management_client::get::v0_2 as management_client_get;
-    /// `hcp/management-client/set/0.2`: name the Management Client.
-    pub use vti_specs_hcp::hcp::management_client::set::v0_2 as management_client_set;
+    /// `hcp/management-client/get/0.3`: which Management Client is asked
+    /// (0.1 with its DIDs bounded at 8,192 characters, trust-tasks-tf #1648).
+    pub use vti_specs_hcp::hcp::management_client::get::v0_3 as management_client_get;
+    /// `hcp/management-client/set/0.3`: name the Management Client.
+    pub use vti_specs_hcp::hcp::management_client::set::v0_3 as management_client_set;
     pub use vti_specs_hcp::hcp::rules::list::v0_1 as rules_list;
     pub use vti_specs_hcp::hcp::rules::remove::v0_1 as rules_remove;
     pub use vti_specs_hcp::hcp::rules::set::v0_1 as rules_set;

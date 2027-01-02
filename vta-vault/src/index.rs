@@ -112,6 +112,12 @@ pub(crate) fn stage_reindex(
     }
 }
 
+/// How many entries `field` has, whatever their value.
+pub(crate) async fn count(vault: &KeyspaceHandle, field: IndexField) -> Result<usize, AppError> {
+    let prefix = format!("{INDEX_PREFIX}{}:", field.token());
+    Ok(vault.prefix_keys(prefix).await?.len())
+}
+
 /// Scan the index for every credential id stored under `(field, value)`.
 ///
 /// This is the **only** discovery primitive the vault exposes: it requires

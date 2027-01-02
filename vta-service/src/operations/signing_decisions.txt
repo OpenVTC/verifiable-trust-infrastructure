@@ -291,10 +291,13 @@ hcp/import/finalize/0.1
 hcp/import/initiate/0.1
 hcp/management-client/get/0.1
 hcp/management-client/get/0.2
+hcp/management-client/get/0.3 = an administrator reads who answers for the person; it changes nothing, and only its DID bound differs from 0.2
 hcp/management-client/removal-notice/0.1
 hcp/management-client/removal-notice/0.2
+hcp/management-client/removal-notice/0.3 = the provider reports a removal it already recorded; it asks for nothing, and only its DID bound differs from 0.2
 hcp/management-client/set/0.1
 hcp/management-client/set/0.2
+hcp/management-client/set/0.3 = acts with its signer's standing as an administrator, which the provider checks against the ACL and the list, never as an approval; only its DID bound differs from 0.2
 hcp/rules/list/0.1
 hcp/rules/remove/0.1
 hcp/rules/set/0.1

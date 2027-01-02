@@ -15,6 +15,7 @@ use vti_common::policy_engine;
 pub use vti_common::policy_engine::POLICY_MODULE_PATH;
 
 use super::types::{PolicyDecision, PolicyInput};
+use super::versions::{NamedVersion, named_versions};
 
 /// The rule the maintainer queries. Every policy module MUST define
 /// `package vta.policy` and a `decision` rule; an undefined `decision`
@@ -22,15 +23,40 @@ use super::types::{PolicyDecision, PolicyInput};
 pub const DECISION_QUERY: &str = "data.vta.policy.decision";
 
 /// A Rego module that compiled cleanly and is ready to evaluate, stored under
-/// the policy's string id.
-pub type CompiledPolicy = policy_engine::CompiledPolicy<String>;
+/// the policy's string id, with the task versions its source names
+/// ([`crate::versions`]).
+#[derive(Debug, Clone)]
+pub struct CompiledPolicy {
+    compiled: policy_engine::CompiledPolicy<String>,
+    named: std::sync::Arc<[NamedVersion]>,
+}
+
+impl CompiledPolicy {
+    /// The policy's id, for log lines and explanations.
+    pub fn id(&self) -> &str {
+        self.compiled.id()
+    }
+
+    /// SHA-256 of the Rego source bytes.
+    pub fn source_sha256(&self) -> &[u8; 32] {
+        self.compiled.source_sha256()
+    }
+
+    /// The task versions the source names in a string literal.
+    pub(crate) fn named(&self) -> &[NamedVersion] {
+        &self.named
+    }
+}
 
 /// Compile Rego source into a [`CompiledPolicy`].
 ///
 /// Returns [`AppError::Validation`] on parse failure so the upload handler
 /// maps it straight to `malformedRequest`/400.
 pub fn compile(rego_source: &str, id: &str) -> Result<CompiledPolicy, AppError> {
-    policy_engine::compile(rego_source, id.to_string())
+    Ok(CompiledPolicy {
+        compiled: policy_engine::compile(rego_source, id.to_string())?,
+        named: named_versions(rego_source).into(),
+    })
 }
 
 /// Evaluate one compiled policy's `decision` rule against a [`PolicyInput`].
@@ -47,7 +73,7 @@ pub fn evaluate_decision(
     input: &PolicyInput,
 ) -> Result<Option<PolicyDecision>, AppError> {
     let input_json = serde_json::to_value(input)?;
-    let raw = policy_engine::evaluate(compiled, DECISION_QUERY, input_json)?;
+    let raw = policy_engine::evaluate(&compiled.compiled, DECISION_QUERY, input_json)?;
 
     // QueryResults shape: { result: [ { expressions: [ { value: V } ] } ] }.
     // An undefined `decision` yields no result rows (or an empty object value):

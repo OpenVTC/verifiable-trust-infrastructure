@@ -64,8 +64,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     // ── Seed-wide operations, gated on instance authority ────────────────
     (
         "vta-service/src/operations/seeds.rs",
-        3,
-        "seed rotation: the engine's seed store, and old and new seed to re-encrypt imported keys; gated by require_authority_over_all",
+        2,
+        "seed rotation, which no door reaches: old and new seed to re-encrypt imported keys",
     ),
     (
         "vta-service/src/server.rs",

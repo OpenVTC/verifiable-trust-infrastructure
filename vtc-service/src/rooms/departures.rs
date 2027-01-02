@@ -105,6 +105,8 @@ pub struct Removed {
     /// The room's revocation list head the host accepted, and the withdrawal's
     /// `revokedAt` — on `open` and `attributed` rooms.
     pub revocation: Option<(Value, String)>,
+    /// What the VTA answered to the advance, for [`super::community_profile::after_advance`].
+    pub answer: Option<Value>,
 }
 
 fn request<P: serde::de::DeserializeOwned + serde::Serialize>(
@@ -152,12 +154,7 @@ pub async fn remove_member(
 ) -> Result<Removed, HolderError> {
     let room_id = room.room_id.as_str();
     if room.visibility == "private" {
-        return remove_from_group(holder, room_id, host, member, reason)
-            .await
-            .map(|epoch| Removed {
-                epoch,
-                revocation: None,
-            });
+        return remove_from_group(holder, room_id, host, member, reason).await;
     }
     if room.visibility != "open" && !offered {
         // 0.4 settles an earlier removal the VTA was still settling first, and never
@@ -186,6 +183,7 @@ pub async fn remove_member(
                         answer["revocation"].clone(),
                         answer["revokedAt"].as_str().unwrap_or_default().to_string(),
                     )),
+                    answer: Some(answer),
                 });
             }
             // No leaf — admitted here, never joined at the VTA: withdrawn alone, below.
@@ -215,6 +213,7 @@ pub async fn remove_member(
     Ok(Removed {
         epoch: None,
         revocation: Some((answer["head"].clone(), revoked_at)),
+        answer: None,
     })
 }
 
@@ -314,7 +313,7 @@ pub async fn remove_from_group(
     host: &str,
     member: &str,
     reason: &str,
-) -> Result<Option<u64>, HolderError> {
+) -> Result<Removed, HolderError> {
     let request = request::<owner_remove::Payload>(json!({
         "roomId": room_id,
         "host": host,
@@ -325,12 +324,17 @@ pub async fn remove_from_group(
         .ask(OWNER_GROUP_REMOVE, request, ADVANCE_TIMEOUT)
         .await
     {
-        Ok(answer) => shape::<owner_remove::Response>("rooms/owner/group/remove", &answer)
-            .map(|r| u64::try_from(r.epoch).ok()),
+        Ok(answer) => {
+            shape::<owner_remove::Response>("rooms/owner/group/remove", &answer).map(|r| Removed {
+                epoch: u64::try_from(r.epoch).ok(),
+                revocation: None,
+                answer: Some(answer),
+            })
+        }
         Err(HolderError::Refused { code, .. })
             if code == owner_remove::error_codes::NOT_MEMBER.code =>
         {
-            Ok(None)
+            Ok(Removed::default())
         }
         Err(HolderError::Refused { code, message })
             if code == owner_remove::error_codes::HOST_UNREACHABLE.code =>
@@ -526,6 +530,9 @@ async fn drive_one(
                     Ok(r) => {
                         epoch = r.epoch;
                         withdrawn_at_host = r.revocation.is_some();
+                        if let Some(answer) = &r.answer {
+                            super::community_profile::after_advance(cr, room_id, answer).await;
+                        }
                         None
                     }
                     Err(HolderError::Unavailable(why) | HolderError::NoAnswer(why)) => {

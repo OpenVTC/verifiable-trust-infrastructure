@@ -187,7 +187,7 @@ async fn stale_keys_are_ignored_then_dropped_with_their_period_closed() {
     assert_eq!(r.primary.as_ref().unwrap().as_str(), THIRD);
     assert_eq!(r.dropped, vids(&[OTHER]));
     assert_eq!(stored(&h).await.keys.len(), 2, "a read leaves it");
-    management_client::drop_stale(&h.stores, &r).await;
+    let _ = management_client::drop_stale(&h.stores, &r).await;
     let record = stored(&h).await;
     assert_eq!(record.keys.len(), 1);
     assert_eq!(record.primary.as_ref().unwrap().as_str(), THIRD);
@@ -204,7 +204,7 @@ async fn stale_keys_are_ignored_then_dropped_with_their_period_closed() {
         .unwrap();
     assert_eq!(r.source, Source::SoleAdmin);
     assert_eq!(r.person.as_ref().unwrap().as_str(), OTHER);
-    management_client::drop_stale(&h.stores, &r).await;
+    let _ = management_client::drop_stale(&h.stores, &r).await;
     let record = stored(&h).await;
     assert!(record.keys.is_empty() && record.primary.is_none());
     assert_eq!(record.history.len(), 2, "the history is kept");
@@ -1000,7 +1000,7 @@ async fn a_mark_survives_its_target_leaving_and_a_plain_removal_does_not() {
     let r = management_client::resolve(&h.stores, None, &vids(&[OTHER]))
         .await
         .unwrap();
-    management_client::drop_stale(&h.stores, &r).await;
+    let _ = management_client::drop_stale(&h.stores, &r).await;
     let record = stored(&h).await;
     assert_eq!(record.pending.len(), 1, "the plain removal ended");
     assert_eq!(record.pending[0].did.as_str(), THIRD);
@@ -1092,7 +1092,7 @@ async fn with_no_stored_list_only_the_sole_admin_acts_on_pending_removals() {
     let r = management_client::resolve(&h.stores, None, &vids(&[ADMIN]))
         .await
         .unwrap();
-    management_client::drop_stale(&h.stores, &r).await;
+    let _ = management_client::drop_stale(&h.stores, &r).await;
     assert!(matches!(
         apply_at(
             &h,
@@ -1530,7 +1530,7 @@ async fn a_lapse_names_its_reason() {
     let r = management_client::resolve(&h.stores, None, &vids(&[OTHER]))
         .await
         .unwrap();
-    let dropped = management_client::drop_stale_with_events(&h.stores, &r).await;
+    let dropped = management_client::drop_stale(&h.stores, &r).await;
     let [e] = dropped.as_slice() else {
         panic!("{dropped:?}");
     };
@@ -1935,7 +1935,7 @@ async fn vti_hcp_024_a_rotation_does_not_shed_or_revive_a_mark() {
     let r = management_client::resolve(&h.stores, None, &vids(&[OTHER, THIRD]))
         .await
         .unwrap();
-    management_client::drop_stale(&h.stores, &r).await;
+    let _ = management_client::drop_stale(&h.stores, &r).await;
     assert_eq!(dids(&stored(&h).await), [OTHER]);
 }
 

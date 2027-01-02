@@ -90,6 +90,15 @@ enum Script {
     Refuse(&'static str),
     /// Serve the request — its effect happens — and then lose the answer.
     ServeThenSilent,
+    /// Serve the request, with this `ext` in the answer.
+    ServeWithExt(Value),
+    /// A refusal with this whole error payload.
+    RefuseAs(Value),
+    /// Serve the request, and answer once told to: says when it was asked, then waits.
+    ServeWhenTold {
+        asked: Arc<tokio::sync::Notify>,
+        answer: Arc<tokio::sync::Notify>,
+    },
 }
 
 #[derive(Default)]
@@ -599,6 +608,28 @@ impl VtaChannel for FakeVta {
             Some(Script::ServeThenSilent) => {
                 let _ = self.serve(type_uri, payload).await;
                 return Err(PeerError::Transient("the answer was lost".into()));
+            }
+            Some(Script::ServeWhenTold { asked, answer }) => {
+                asked.notify_one();
+                answer.notified().await;
+            }
+            Some(Script::RefuseAs(error)) => {
+                return Ok(reply(
+                    "https://trusttasks.org/spec/trust-task-error/0.5",
+                    error,
+                ));
+            }
+            Some(Script::ServeWithExt(ext)) => {
+                return Ok(match self.serve(type_uri, payload).await {
+                    Ok(mut answer) => {
+                        answer["ext"] = ext;
+                        reply(&format!("{type_uri}#response"), answer)
+                    }
+                    Err((code, message)) => reply(
+                        "https://trusttasks.org/spec/trust-task-error/0.5",
+                        json!({ "code": code, "message": message }),
+                    ),
+                });
             }
             None => {}
         }
@@ -2881,6 +2912,273 @@ async fn vtc_rooms_community_update_does_not_write_the_profile_when_it_cannot_re
         json!({ "name": "Board pack — 2028", "description": "Papers for the board's meetings.",
                 "tags": ["minutes"], "recordMembers": ["kind", "inReplyTo", "writtenAt"] }),
     );
+}
+
+/// A profile read where a newer record, naming `author`, could not be checked.
+fn in_doubt(author: &str) -> Script {
+    Script::ServeWithExt(json!({ "org.openvtc.rooms": {
+        "newerInDoubt": true, "newerNamesAuthor": author,
+    } }))
+}
+
+/// A profile read while the DID of the profile's author does not answer.
+fn author_unread() -> Script {
+    use vta_sdk::protocols::trust_task_reject_details as details;
+    Script::RefuseAs(json!({
+        "code": "unavailable",
+        "message": "the profile is not known yet: did:web:curator.example does not answer",
+        "details": { details::REASON: details::NOT_KNOWN_YET },
+    }))
+}
+
+/// With the author's DID not answering, the write waits, and says what settles it; an
+/// administrator who gives the whole set settles it. Another failure of the read is not settled
+/// by one.
+#[tokio::test]
+async fn vtc_rooms_community_record_members_settle_a_profile_not_known_yet() {
+    let mut fix = fixture().await;
+    let reply = create_v0_3(&mut fix, "Board pack", "attributed").await;
+    let room = reply["payload"]["room"]["room"]["roomId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let set = json!({ "name": "Board pack", "tags": ["minutes"], "recordMembers": ["preview"] });
+    fix.vta.set_profile(&room, set.clone());
+    fix.vta.clear_calls();
+
+    fix.vta.script(PROFILE_READ, author_unread());
+    let update = json!({ "roomId": room, "label": "Board pack 2027", "reason": "the cycle" });
+    let r = call_as(&fix, &fix.admin, UPDATE, update).await;
+    assert_eq!(r["payload"]["roomProfile"], "pending", "{r}");
+    let got = call_as(&fix, &fix.admin, GET, json!({ "roomId": room })).await;
+    let why = got["payload"]["ext"]["org.openvtc"]["roomProfile"]["lastError"]
+        .as_str()
+        .unwrap_or_default();
+    for part in ["did:web:curator.example", "cnm rooms update"] {
+        assert!(why.contains(part), "{part}: {got}");
+    }
+
+    let members = json!({ "roomId": room, "recordMembers": ["kind"], "reason": "settled" });
+    fix.vta.script(
+        PROFILE_READ,
+        Script::Refuse("rooms/keys/profile/read:hostUnreachable"),
+    );
+    let r = call_as(&fix, &fix.admin, UPDATE_V5, members.clone()).await;
+    assert_eq!(r["payload"]["roomProfile"], "pending", "{r}");
+    assert!(profile_writes(&fix).is_empty());
+    assert_eq!(fix.vta.profile(&room).unwrap(), set);
+
+    fix.vta.script(PROFILE_READ, author_unread());
+    let r = call_as(&fix, &fix.admin, UPDATE_V5, members).await;
+    assert_eq!(r["payload"]["roomProfile"], "written", "{r}");
+    assert_eq!(
+        fix.vta.profile(&room).unwrap(),
+        json!({ "name": "Board pack 2027", "description": "Papers for the board's meetings.",
+                "recordMembers": ["kind"] }),
+    );
+}
+
+/// Where that record names the community itself, the write is the community's own last word: its
+/// label and description now, and the record members it last wrote. They come from its own store.
+#[tokio::test]
+async fn vtc_rooms_community_update_writes_its_own_last_word_over_one_of_its_own_in_doubt() {
+    let mut fix = fixture().await;
+    let (_, reply) = admin_call(
+        &mut fix,
+        CREATE_V6,
+        json!({ "label": "Board pack", "visibility": "attributed", "reason": "the papers",
+                "recordMembers": ["kind", "inReplyTo"] }),
+    )
+    .await;
+    let room = reply["payload"]["room"]["room"]["roomId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // What the read gives beside the record in doubt is not the community's word either.
+    fix.vta.set_profile(
+        &room,
+        json!({ "name": "Another name", "description": "Another text", "tags": ["other"],
+                "emoji": "📋", "recordMembers": ["preview"] }),
+    );
+    fix.vta.script(PROFILE_READ, in_doubt(TEST_VTC_DID));
+    let r = call_as(
+        &fix,
+        &fix.admin,
+        UPDATE,
+        json!({ "roomId": room, "label": "Board pack 2027", "reason": "the cycle" }),
+    )
+    .await;
+    assert_eq!(r["payload"]["roomProfile"], "written", "{r}");
+    assert_eq!(
+        fix.vta.profile(&room).unwrap(),
+        json!({ "name": "Board pack 2027", "recordMembers": ["kind", "inReplyTo"] }),
+    );
+}
+
+/// An administrator who sets the record members settles a write that waits: nothing has to be
+/// carried over then. The set may be the one the community last wrote.
+#[tokio::test]
+async fn vtc_rooms_community_record_members_settle_a_profile_in_doubt() {
+    let mut fix = fixture().await;
+    let reply = create_v0_3(&mut fix, "Board pack", "attributed").await;
+    let room = reply["payload"]["room"]["room"]["roomId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fix.vta.set_profile(
+        &room,
+        json!({ "name": "Board pack", "tags": ["minutes"], "recordMembers": ["preview"] }),
+    );
+    for (n, set) in [json!(["kind", "inReplyTo"]), json!(["kind", "inReplyTo"])]
+        .into_iter()
+        .enumerate()
+    {
+        let label = format!("Board pack {n}");
+        fix.vta
+            .script(PROFILE_READ, in_doubt("did:web:curator.example"));
+        let update = json!({ "roomId": room, "label": label, "reason": "the cycle" });
+        let r = call_as(&fix, &fix.admin, UPDATE, update).await;
+        assert_eq!(r["payload"]["roomProfile"], "pending", "{r}");
+
+        fix.vta
+            .script(PROFILE_READ, in_doubt("did:web:curator.example"));
+        let update = json!({ "roomId": room, "recordMembers": set, "reason": "settled" });
+        let r = call_as(&fix, &fix.admin, UPDATE_V5, update).await;
+        assert_eq!(r["payload"]["roomProfile"], "written", "{r}");
+        assert_eq!(
+            fix.vta.profile(&room).unwrap(),
+            json!({ "name": label, "description": "Papers for the board's meetings.",
+                    "recordMembers": set }),
+        );
+    }
+}
+
+/// A member joins, and is removed: where the VTA says that the profile was not carried on to the
+/// new epoch, the community owes it a write.
+#[tokio::test]
+async fn vtc_rooms_community_profile_not_carried_on_by_an_advance_is_written_again() {
+    use vtc_service::rooms::community_profile::sweep;
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "attributed").await;
+    let alice = member(&fix).await;
+    add_member(&mut fix, &room, &alice.did, &in_a_year()).await;
+    let why = "the profile was not written again";
+    let withheld =
+        || Script::ServeWithExt(json!({ "org.openvtc.rooms": { "profileNotCarried": why } }));
+
+    fix.vta.script(GROUP_ADD, withheld());
+    let accept = json!({ "roomId": room, "keyPackage": "S1A" });
+    let r = call_as(&fix, &alice, ACCEPT, accept).await;
+    assert_eq!(r["payload"]["state"], "admitted", "{r}");
+    owes_a_profile(&fix, &room, why).await;
+    fix.vta.clear_calls();
+    let now = vti_rooms::clock::now();
+    let report = sweep(&fix.vtc.state, now).await.unwrap();
+    assert_eq!(report.written, vec![room.clone()]);
+    assert_eq!(profile_writes(&fix).len(), 1);
+
+    fix.vta.script(GROUP_REMOVE, withheld());
+    let remove = json!({ "roomId": room, "member": alice.did, "reason": "left the board" });
+    let (status, r) = admin_call(&mut fix, REMOVE, remove).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    owes_a_profile(&fix, &room, why).await;
+}
+
+/// An advance that does not carry the profile on while a write is under way: that write may
+/// have gone to the epoch before, so another one is still owed.
+#[tokio::test]
+async fn vtc_rooms_community_profile_not_carried_on_during_a_write_is_still_owed() {
+    use vtc_service::rooms::community_profile::{after_advance, sweep};
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "attributed").await;
+    let why = "the profile was not written again";
+    let answer = json!({ "ext": { "org.openvtc.rooms": { "profileNotCarried": why } } });
+    let state = &fix.vtc.state;
+    after_advance(&state.community_rooms, &room, &answer).await;
+
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let told = Arc::new(tokio::sync::Notify::new());
+    fix.vta.script(
+        PROFILE_WRITE,
+        Script::ServeWhenTold {
+            asked: asked.clone(),
+            answer: told.clone(),
+        },
+    );
+    fix.vta.clear_calls();
+    let (report, ()) = tokio::join!(sweep(state, vti_rooms::clock::now()), async {
+        asked.notified().await;
+        after_advance(&state.community_rooms, &room, &answer).await;
+        told.notify_one();
+    });
+    assert_eq!(report.unwrap().failed, vec![room.clone()]);
+    assert_eq!(profile_writes(&fix).len(), 1);
+    owes_a_profile(&fix, &room, why).await;
+
+    // The next pass writes it, and then nothing is owed.
+    let report = sweep(state, vti_rooms::clock::now()).await.unwrap();
+    assert_eq!(report.written, vec![room.clone()]);
+    assert_eq!(profile_writes(&fix).len(), 2);
+    assert_eq!(
+        sweep(state, vti_rooms::clock::now()).await.unwrap(),
+        Default::default()
+    );
+}
+
+async fn owes_a_profile(fix: &Fixture, room: &str, why: &str) {
+    let got = call_as(fix, &fix.admin, GET, json!({ "roomId": room })).await;
+    let state = &got["payload"]["ext"]["org.openvtc"]["roomProfile"];
+    assert_eq!(state["state"], "pending", "{got}");
+    assert_eq!(state["lastError"], why, "{got}");
+}
+
+/// Nor is anything carried over from a profile that may not be the present one: the VTA says
+/// so where a newer record is in doubt.
+#[tokio::test]
+async fn vtc_rooms_community_update_carries_nothing_from_a_profile_a_newer_one_puts_in_doubt() {
+    let mut fix = fixture().await;
+    let reply = create_v0_3(&mut fix, "Board pack", "attributed").await;
+    let room = reply["payload"]["room"]["room"]["roomId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let older = json!({ "name": "Board pack", "tags": ["minutes"], "recordMembers": ["kind"] });
+    fix.vta.set_profile(&room, older.clone());
+    fix.vta.clear_calls();
+    fix.vta
+        .script(PROFILE_READ, in_doubt("did:web:curator.example"));
+    let update = |label: &str| json!({ "roomId": room, "label": label, "reason": "the cycle" });
+    let r = call_as(&fix, &fix.admin, UPDATE, update("Board pack 2027")).await;
+    assert_eq!(r["payload"]["roomProfile"], "pending", "{r}");
+    assert!(profile_writes(&fix).is_empty());
+    assert_eq!(fix.vta.profile(&room).unwrap(), older);
+    // Its administrators are told why, and what settles it, from the first attempt on.
+    let got = call_as(&fix, &fix.admin, GET, json!({ "roomId": room })).await;
+    let state = &got["payload"]["ext"]["org.openvtc"]["roomProfile"];
+    assert_eq!(state["state"], "pending", "{got}");
+    assert_eq!(state["attempts"], 1, "{got}");
+    assert!(state["nextAttemptAt"].is_string(), "{got}");
+    let why = state["lastError"].as_str().unwrap_or_default();
+    for part in [
+        "names did:web:curator.example as its author",
+        "Replies and reactions",
+        "cnm rooms update",
+        &format!("--host-did {TEST_VTC_DID} --member {TEST_VTC_DID}"),
+        "--record-members",
+    ] {
+        assert!(why.contains(part), "{part}: {got}");
+    }
+    // And it is not asked again before its wait is over.
+    let now = vti_rooms::clock::now();
+    let report = vtc_service::rooms::community_profile::sweep(&fix.vtc.state, now)
+        .await
+        .unwrap();
+    assert_eq!(report, Default::default());
+
+    // Once it is settled, the next attempt writes.
+    let r = call_as(&fix, &fix.admin, UPDATE, update("Board pack 2028")).await;
+    assert_eq!(r["payload"]["roomProfile"], "written", "{r}");
+    assert_eq!(fix.vta.profile(&room).unwrap()["tags"], json!(["minutes"]));
 }
 
 /// Item 10: a room made before create 0.3 (by an older VTC) has never had its profile

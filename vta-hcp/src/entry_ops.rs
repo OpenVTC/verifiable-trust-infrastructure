@@ -662,8 +662,8 @@ async fn withdraw_at(
     )
 }
 
-/// Set `id` `deleted`, re-reading it while a concurrent revision changes it; a
-/// withdrawn entry stays withdrawn (question 10).
+/// Set `id` `deleted` whatever its status, re-reading it while a concurrent
+/// change lands; a withdrawn entry stays withdrawn (question 10).
 async fn mark_deleted(ctx: &HcpCtx<'_>, id: &EntryId) -> Result<(), HcpError> {
     for _ in 0..WITHDRAW_ATTEMPTS {
         let Some(read_current) = ctx.stores().entry_for_update(id).await? else {
@@ -671,7 +671,7 @@ async fn mark_deleted(ctx: &HcpCtx<'_>, id: &EntryId) -> Result<(), HcpError> {
                 "entry vanished during a withdrawal".into(),
             ));
         };
-        if !read_current.record.is_active() {
+        if read_current.record.status == EntryStatus::Deleted {
             return Ok(());
         }
         let mut next = read_current.record.clone();

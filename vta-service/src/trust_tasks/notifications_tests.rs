@@ -708,3 +708,312 @@ async fn a_deposited_notification_is_kept_only_for_a_caller_who_still_stands() {
         assert_eq!(held.is_empty(), ends);
     }
 }
+
+/// VTI-NTF-030: a credential that only arrived is not a relationship of the principal. A
+/// party with no entry here has no more standing after it sent one than before.
+async fn standing_after_sending(types: &[&str], subject: &str) {
+    let (state, _dir, member) = state().await;
+    let stranger = did_for_seed(STRANGER).0;
+    let receipts = crate::messaging::receipt_policy::VtaReceiptPolicy::new(state.clone());
+    ok(&deliver(
+        &state,
+        notify_doc(STRANGER, &member, notification("a", 1, "available", true)),
+    )
+    .await);
+    let held = ok(&list(&state, CTX, json!({})).await);
+    assert!(held["items"].as_array().unwrap().is_empty(), "before");
+    use affinidi_messaging_delivery::ReceiptPolicy as _;
+    assert!(!receipts.has_standing(&stranger).await, "before");
+
+    let now = now_secs();
+    let mut credential = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": types,
+        "issuer": stranger,
+        "validFrom": now,
+        "credentialSubject": { "id": if subject == "member" { member.as_str() } else { subject } },
+    });
+    sign_received_as(STRANGER, "assertionMethod", &now, &mut credential);
+    let vta = state.config.read().await.vta_did.clone().unwrap();
+    let issue = signed(
+        "https://trusttasks.org/spec/credential-exchange/issue/0.1",
+        STRANGER,
+        &vta,
+        json!({ "credential_response": { "credential": credential } }),
+    );
+    // The front door every transport ends at.
+    let out = super::super::accept_from_proven_sender(
+        &state,
+        &stranger,
+        &serde_json::to_vec(&issue).unwrap(),
+        super::super::transport::TransportConfidentiality::EndToEnd,
+    )
+    .await;
+    ok(&out);
+
+    ok(&deliver(
+        &state,
+        notify_doc(STRANGER, &member, notification("b", 1, "available", true)),
+    )
+    .await);
+    let held = ok(&list(&state, CTX, json!({})).await);
+    let kept = held["items"].as_array().unwrap().len();
+    let receipt = receipts.has_standing(&stranger).await;
+    assert_eq!(
+        (kept, receipt),
+        (0, false),
+        "(notifications kept, receipt given) after"
+    );
+}
+
+#[tokio::test]
+async fn vti_ntf_030_an_unasked_membership_credential_gives_no_standing() {
+    standing_after_sending(&["VerifiableCredential", "MembershipCredential"], "member").await;
+}
+
+#[tokio::test]
+async fn vti_ntf_030_an_unasked_membership_credential_of_another_gives_no_standing() {
+    standing_after_sending(
+        &["VerifiableCredential", "MembershipCredential"],
+        "did:example:nobody",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn vti_ntf_030_an_unasked_relationship_credential_gives_no_standing() {
+    standing_after_sending(
+        &["VerifiableCredential", "RelationshipCredential"],
+        "member",
+    )
+    .await;
+}
+
+/// A credential from `seed`'s DID, of `types`, about `subject`.
+fn credential_from(seed: u8, types: &[&str], subject: &str) -> Value {
+    let now = now_secs();
+    let mut credential = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": types,
+        "issuer": did_for_seed(seed).0,
+        "validFrom": now,
+        "credentialSubject": { "id": subject },
+    });
+    sign_received_as(seed, "assertionMethod", &now, &mut credential);
+    credential
+}
+
+const MEMBERSHIP: &[&str] = &["VerifiableCredential", "MembershipCredential"];
+
+/// `seed`'s DID sends this VTA `credential`, over the front door.
+async fn send_credential(state: &AppState, seed: u8, credential: &Value) -> TrustTaskOutcome {
+    let vta = state.config.read().await.vta_did.clone().unwrap();
+    let issue = signed(
+        "https://trusttasks.org/spec/credential-exchange/issue/0.1",
+        seed,
+        &vta,
+        json!({ "credential_response": { "credential": credential } }),
+    );
+    super::super::accept_from_proven_sender(
+        state,
+        &did_for_seed(seed).0,
+        &serde_json::to_vec(&issue).unwrap(),
+        super::super::transport::TransportConfidentiality::EndToEnd,
+    )
+    .await
+}
+
+/// How many notifications from `seed`'s DID to `member` are kept.
+async fn kept_from(state: &AppState, seed: u8, member: &str) -> usize {
+    let id = uuid::Uuid::new_v4().to_string();
+    ok(&deliver(
+        state,
+        notify_doc(seed, member, notification(&id, 1, "available", true)),
+    )
+    .await);
+    let held = ok(&list(state, CTX, json!({})).await);
+    held["items"].as_array().unwrap().len()
+}
+
+/// VTI-NTF-030: a credential that a client deposits is a relationship of the principal.
+#[tokio::test]
+async fn vti_ntf_030_a_deposited_credential_gives_standing() {
+    for types in [
+        MEMBERSHIP,
+        &["VerifiableCredential", "RelationshipCredential"],
+    ] {
+        let (state, _dir, member) = state().await;
+        let credential = credential_from(COMMUNITY, types, &member);
+        ok(&send_credential(&state, COMMUNITY, &credential).await);
+        assert_eq!(kept_from(&state, COMMUNITY, &member).await, 0, "{types:?}");
+        ok(&super::super::cred_vault::handle_receive(
+            &state,
+            &admin_claims_for_context(CTX),
+            task(
+                "https://trusttasks.org/spec/vault/credentials/receive/0.1",
+                json!({ "credential": credential }),
+            ),
+        )
+        .await);
+        assert_eq!(kept_from(&state, COMMUNITY, &member).await, 1, "{types:?}");
+    }
+}
+
+/// A second DID of the principal, and its key.
+async fn applicant(state: &AppState) -> (String, String) {
+    let persona = personas::did_key_persona(
+        &state.keys_ks,
+        &state.internal_ks,
+        &state.contexts_ks,
+        &state.acl_ks,
+        &state.key_engine,
+        &state.audit_sink,
+        CTX,
+        "applicant",
+    )
+    .await;
+    (persona.did, persona.key_id)
+}
+
+fn join_request(applicant: &str) -> Value {
+    json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": "https://trusttasks.org/spec/vtc/join-requests/submit/0.3",
+        "issuer": applicant,
+        "recipient": did_for_seed(COMMUNITY).0,
+        "issuedAt": now_secs(),
+        "payload": {},
+    })
+}
+
+/// VTI-NTF-030: the membership credential of a community that `applicant` asked to join
+/// counts, and one that the community sends about another DID does not. Nor does another
+/// party's.
+async fn only_what_was_asked_for_counts(state: &AppState, applicant: &str, member: &str) {
+    for (seed, subject) in [(COMMUNITY, member), (STRANGER, applicant)] {
+        ok(&send_credential(state, seed, &credential_from(seed, MEMBERSHIP, subject)).await);
+        assert_eq!(kept_from(state, seed, member).await, 0, "{seed}");
+    }
+    let own = credential_from(COMMUNITY, MEMBERSHIP, applicant);
+    ok(&send_credential(state, COMMUNITY, &own).await);
+    assert_eq!(kept_from(state, COMMUNITY, member).await, 1);
+}
+
+#[tokio::test]
+async fn vti_ntf_030_a_join_request_signed_with_a_key_gives_the_community_standing() {
+    let (state, _dir, member) = state().await;
+    let (applicant, key_id) = applicant(&state).await;
+    let client = admin_claims_for_context(CTX);
+    crate::test_support::give_key_to(&state, &key_id, &client.did).await;
+    ok(&super::super::keys::handle_sign_document(
+        &state,
+        &client,
+        task(
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_6,
+            json!({
+                "keyId": key_id,
+                "keyOwner": client.did,
+                "document": join_request(&applicant),
+                "proofPurpose": "authentication",
+            }),
+        ),
+    )
+    .await);
+    only_what_was_asked_for_counts(&state, &applicant, &member).await;
+}
+
+#[tokio::test]
+async fn vti_ntf_030_a_join_request_signed_from_the_vault_gives_the_community_standing() {
+    let (state, _dir, member) = state().await;
+    let applicant = crate::test_support::seed_holder_key(&state, "m/26'/2'/0'/0'", Some(CTX)).await;
+    let key_id = format!("{applicant}#{}", applicant.trim_start_matches("did:key:"));
+    let entry: vti_common::vault::StoredVaultEntry = serde_json::from_value(json!({
+        "entry": {
+            "id": "applicant",
+            "contextId": CTX,
+            "targets": [{ "kind": "web-origin", "origin": "https://community.example" }],
+            "label": "Applicant",
+            "secretKind": "did-self-issued",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "version": 1,
+            "principalDid": applicant,
+        },
+        "secret": { "kind": "did-self-issued", "did": applicant, "signingKeyId": key_id },
+    }))
+    .expect("a vault entry");
+    vti_common::vault::put_stored_vault_entry(&state.vault_ks, &entry)
+        .await
+        .unwrap();
+    ok(&super::super::vault::handle_sign_trust_task(
+        &state,
+        &admin_claims_for_context(CTX),
+        task(
+            "https://trusttasks.org/spec/vault/sign-trust-task/0.2",
+            json!({ "entryId": "applicant", "unsignedEnvelope": join_request(&applicant) }),
+        ),
+    )
+    .await);
+    only_what_was_asked_for_counts(&state, &applicant, &member).await;
+}
+
+/// What arrives is bounded for each sender and in all; what a client deposits is neither
+/// counted nor displaced.
+#[tokio::test]
+async fn arrived_credentials_are_bounded_and_deposited_ones_are_not() {
+    use crate::operations::accepted_credentials::{MAX_ARRIVED, MAX_ARRIVED_PER_SENDER};
+    use crate::vault::storage;
+    let (state, _dir, member) = state().await;
+    let stranger = did_for_seed(STRANGER).0;
+    let credential = credential_from(STRANGER, MEMBERSHIP, &member);
+    ok(&send_credential(&state, STRANGER, &credential).await);
+    let one = storage::find_by_index(
+        &state.vault_ks,
+        crate::vault::model::IndexField::IssuerDid,
+        &stranger,
+    )
+    .await
+    .unwrap()
+    .remove(0);
+    let copies = async |sender: String, accepted: bool, n: usize| {
+        for _ in 0..n {
+            let mut c = one.clone();
+            c.id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+            c.source = Some(sender.clone());
+            c.accepted = accepted;
+            storage::put(&state.vault_ks, &c).await.unwrap();
+        }
+    };
+    // Deposited ones use up nothing.
+    copies(stranger.clone(), true, MAX_ARRIVED_PER_SENDER).await;
+    copies(stranger.clone(), false, MAX_ARRIVED_PER_SENDER - 2).await;
+    ok(&send_credential(&state, STRANGER, &credential).await);
+    let full = (MAX_ARRIVED_PER_SENDER, MAX_ARRIVED_PER_SENDER);
+    let count = async || {
+        storage::count_arrived(&state.vault_ks, &stranger)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count().await, full);
+    let refused = send_credential(&state, STRANGER, &credential).await;
+    assert_eq!(code(&refused), "unavailable", "{:#}", body(&refused));
+    assert_eq!(count().await, full, "nothing is stored or displaced");
+
+    // Another sender has room, until as many wait in all.
+    let other = credential_from(PARTNER, MEMBERSHIP, &member);
+    ok(&send_credential(&state, PARTNER, &other).await);
+    copies("did:example:many".into(), false, MAX_ARRIVED - full.0 - 1).await;
+    let refused = send_credential(&state, PARTNER, &other).await;
+    assert_eq!(code(&refused), "unavailable", "{:#}", body(&refused));
+
+    // A client still deposits.
+    ok(&super::super::cred_vault::handle_receive(
+        &state,
+        &admin_claims_for_context(CTX),
+        task(
+            "https://trusttasks.org/spec/vault/credentials/receive/0.1",
+            json!({ "credential": other }),
+        ),
+    )
+    .await);
+}

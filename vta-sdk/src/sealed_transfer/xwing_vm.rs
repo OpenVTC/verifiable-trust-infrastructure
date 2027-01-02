@@ -49,7 +49,8 @@ pub fn decode_public_key_multibase(text: &str) -> Result<XWingPublicKey, String>
     if !text.starts_with('z') {
         return Err("publicKeyMultibase must be base58btc (begin with `z`)".into());
     }
-    let (_, bytes) = multibase::decode(text).map_err(|e| format!("publicKeyMultibase: {e}"))?;
+    let (_, bytes) =
+        crate::bounded_multibase::decode(text).map_err(|e| format!("publicKeyMultibase: {e}"))?;
     if bytes.len() != XWING_PUBLIC_KEY_LEN {
         return Err(format!(
             "publicKeyMultibase decodes to {} bytes, not the {XWING_PUBLIC_KEY_LEN} of an \
