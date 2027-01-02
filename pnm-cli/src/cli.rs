@@ -7032,8 +7032,12 @@ pub(crate) enum KeyCommands {
         /// gone permanently, along with every signature it was the sole
         /// authority for. Cannot sign did:webvh log entries; may be a signing
         /// verificationMethod inside a DID document.
-        #[arg(long)]
+        #[arg(long, requires = "key_id")]
         internal: bool,
+        /// The internal key's id, which you choose: it has no derivation path
+        /// to be named after. Must not be in use yet.
+        #[arg(long, value_name = "ID", requires = "internal")]
+        key_id: Option<String>,
         /// Skip the internal-key confirmation prompt (automation only).
         #[arg(long)]
         yes: bool,
@@ -7548,6 +7552,26 @@ mod bootstrap_connect_flag_tests {
         let args = ["pnm", "acl", "re-establish", "did:key:zService", "--yes"];
         assert!(Cli::try_parse_from(args).is_ok());
         assert!(Cli::try_parse_from(&args[..3]).is_err());
+    }
+
+    /// The VTA refuses an internal key without an id, and only such a key is
+    /// named here: a derived one is named after its path.
+    #[test]
+    fn an_internal_key_is_created_with_an_id() {
+        let create = |more: &[&str]| {
+            let base = ["pnm", "keys", "create", "--key-type", "ed25519"];
+            Cli::try_parse_from(base.iter().chain(more).copied()).map(|cli| cli.command)
+        };
+        let Ok(Commands::Keys {
+            command: KeyCommands::Create { key_id, .. },
+        }) = create(&["--internal", "--key-id", "signer"])
+        else {
+            panic!("an internal key with an id")
+        };
+        assert_eq!(key_id.as_deref(), Some("signer"));
+        assert!(create(&[]).is_ok());
+        assert!(create(&["--internal"]).is_err());
+        assert!(create(&["--key-id", "signer"]).is_err());
     }
 
     #[test]

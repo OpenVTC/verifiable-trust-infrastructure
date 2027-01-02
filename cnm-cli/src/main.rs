@@ -1101,8 +1101,12 @@ enum KeyCommands {
         /// will only ever sign with it. If this VTA's storage is lost the key is
         /// gone permanently. Cannot sign did:webvh log entries; may be a signing
         /// verificationMethod inside a DID document.
-        #[arg(long)]
+        #[arg(long, requires = "key_id")]
         internal: bool,
+        /// The internal key's id, which you choose: it has no derivation path
+        /// to be named after. Must not be in use yet.
+        #[arg(long, value_name = "ID", requires = "internal")]
+        key_id: Option<String>,
         /// Skip the internal-key confirmation prompt (automation only).
         #[arg(long)]
         yes: bool,
@@ -2242,7 +2246,8 @@ async fn main() {
                 mnemonic,
                 label,
                 context_id,
-                internal,
+                internal: _,
+                key_id,
                 yes,
             } => match keys::read_mnemonic(mnemonic_file.as_deref(), mnemonic) {
                 Err(e) => Err(e),
@@ -2254,7 +2259,7 @@ async fn main() {
                         mnemonic.map(|m| m.to_string()),
                         label,
                         context_id,
-                        internal,
+                        key_id,
                         yes,
                     )
                     .await
