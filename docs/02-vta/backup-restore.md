@@ -67,6 +67,34 @@ used. A plain or hardened VTA takes both from the backup. An enclave takes them
 from its own configuration — if they differ, update the deployment (or the DID)
 so the two agree.
 
+### Do again what was done after the backup
+
+A new machine knows only what the backup holds. Whatever was withdrawn after the
+backup was taken is in force again, so go through it as soon as the restored VTA
+runs, access first:
+
+| Done since the backup | Do it again with |
+|---|---|
+| Access removed | `pnm acl delete <did>` |
+| Access reduced | `pnm acl change-role <did> --from <role> --to <role>`, `pnm acl update <did>` |
+| Device disabled | `pnm device disable <device-id>` |
+| Key revoked | `pnm keys revoke <key-id>`. If a DID still lists the key, first put its published log back with `vta did-mgmt dids restore-log` |
+| Policy changed or removed | `pnm policy upsert`, `pnm policy delete` |
+| Issued credential revoked | the Trust Task `vta/credentials/revoke/0.1` |
+| Messaging consent withdrawn | the Trust Task `consent/revoke/1.0` |
+
+If you do not know what it was, the old VTA's audit log says, where it still
+answers. The same lines are in the log of its service:
+
+```sh
+pnm audit list --action acl.delete --from 2026-11-01T00:00:00Z   # when the backup was taken
+```
+
+The other actions are `acl.change_role`, `acl.update`, `device.disable`,
+`key.revoke`, `policy.upsert`, `policy.delete`, `credentials.revoke` and
+`consent.revoke`. With neither log, read `pnm acl list` and remove whoever you do
+not know.
+
 ### DIDs created after the backup
 
 The restored VTA has no record of a DID created after its backup was made, while
