@@ -171,6 +171,33 @@ confirm for those of the backup, and again in its answer. The audit row
 - **The operating system gives no random number:** the restore stops before it
   changes anything, and the next boot tries again.
 
+### If the restore fails because the disk cannot be read
+
+The VTA does not start, and each start ends with this line in its log:
+
+```
+applying the committed backup restore failed: store error: … The restore is still staged and is applied again on the next start.
+```
+
+Nothing is lost by starting again. If the error stays, stop the VTA, move its data
+folder aside, and keep it. There is no way to give up one damaged row and start
+with the rest. Two ways were tried:
+
+- **Put back a copy of the data folder** that was made while the VTA was stopped.
+  The VTA then starts as it was at that time, without the restore, and its
+  internal keys still sign. Do this only if both hold:
+  - The backup was made by this same VTA, and its seed was not rotated between the
+    backup and the copy. The import has already put the backup's seed into the
+    secret store, and the copy opens only with the seed it was written under.
+  - Nothing was changed since the copy: no key or DID created or changed, and no
+    access withdrawn. The VTA does not know of it: it could use the path of a key
+    again, and somebody whose access you removed would have it back.
+- **Set up a new VTA and import the backup there** with `pnm backup import --move`.
+  The VTA's identity and the keys derived from its seed come back. **Its internal
+  keys are lost for good**, and `pnm health` names them. What changed after the
+  backup is missing too, so withdraw again any access you have withdrawn since.
+  Never start the old VTA again after that.
+
 ### Keys a change was retiring when the backup was taken
 
 A key-role change (`vta/dids/upgrade`, `vta/dids/keys/retire`) marks the keys it

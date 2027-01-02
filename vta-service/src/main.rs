@@ -3240,7 +3240,8 @@ async fn main() {
                 .await
                 {
                     tracing::error!(
-                        "applying the committed backup restore failed: {e}. The restore is                          still staged and is applied again on the next start."
+                        "applying the committed backup restore failed: {e}. The restore is \
+                         still staged and is applied again on the next start."
                     );
                     std::process::exit(1);
                 }

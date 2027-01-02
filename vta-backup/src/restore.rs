@@ -491,25 +491,27 @@ async fn reconcile_internal_keys(target: &BackupTarget<'_>) -> Result<Vec<String
         .store
         .unsealed_keyspace(vta_keyspaces::INTERNAL_KEYS)?;
     let sealed = target.keyspace(vta_keyspaces::INTERNAL_KEYS)?;
-    let mut kept = std::collections::BTreeSet::new();
-    for key in bare.prefix_keys(Vec::<u8>::new()).await? {
-        let id = key
-            .strip_prefix(INTERNAL_KEY_PREFIX.as_bytes())
-            .and_then(|id| std::str::from_utf8(id).ok())
-            .map(str::to_owned);
-        let keep = match &id {
-            Some(id) if restored_internal.contains(id) => {
-                matches!(sealed.get_raw(key.clone()).await, Ok(Some(_)))
-            }
-            _ => false,
-        };
-        if keep {
-            kept.extend(id);
+    // The bare scan yields names as they are on disk, which may be hidden.
+    let (mut lost, mut kept) = (Vec::new(), std::collections::BTreeSet::new());
+    for id in restored_internal {
+        let row = format!("{INTERNAL_KEY_PREFIX}{id}");
+        // A row that can't be read now stops the restore, which the next start
+        // runs again: only a row that was read and does not open may go.
+        let opens = sealed.opens(row.clone()).await;
+        #[cfg(test)]
+        let opens = crate::fault::at(crate::fault::At::InternalKey).and(opens);
+        if opens? == Some(true) {
+            kept.insert(sealed.disk_name(row)?);
         } else {
+            lost.push(id);
+        }
+    }
+    for key in bare.prefix_keys(Vec::<u8>::new()).await? {
+        if !kept.contains(&key) {
             bare.remove(key).await?;
         }
     }
-    Ok(restored_internal.difference(&kept).cloned().collect())
+    Ok(lost)
 }
 
 /// The restore replaced a different identity: registrations on DID-hosting

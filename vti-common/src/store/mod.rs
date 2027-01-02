@@ -667,6 +667,30 @@ impl KeyspaceHandle {
         }
     }
 
+    /// Whether the row `key` opens under this handle's storage key; `None` if
+    /// there is no such row. An error means that it could not be read, which
+    /// says nothing about the key: [`Self::get_raw`] gives one for both.
+    pub async fn opens(&self, key: impl Into<Vec<u8>>) -> Result<Option<bool>, AppError> {
+        let key = checked_key(key)?;
+        match self {
+            KeyspaceHandle::Local(h) => h.opens(key).await,
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(h) => h.opens(key).await,
+        }
+    }
+
+    /// The name the row `key` has on disk, which is what a scan of
+    /// [`Store::unsealed_keyspace`] yields: `key` itself unless this handle
+    /// hides names.
+    pub fn disk_name(&self, key: impl Into<Vec<u8>>) -> Result<Vec<u8>, AppError> {
+        let key = checked_key(key)?;
+        match self {
+            KeyspaceHandle::Local(h) => h.codec.disk_key(&key),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(_) => Ok(key),
+        }
+    }
+
     pub fn is_encrypted(&self) -> bool {
         match self {
             KeyspaceHandle::Local(h) => h.is_encrypted(),
@@ -1875,6 +1899,19 @@ impl LocalKeyspaceHandle {
                 Ok(Some(bytes))
             }
             None => Ok(None),
+        })
+        .await
+    }
+
+    /// See [`KeyspaceHandle::opens`].
+    pub async fn opens(&self, key: impl Into<Vec<u8>>) -> Result<Option<bool>, AppError> {
+        let key = self.codec.disk_key(&checked_key(key)?)?;
+        let ks = self.keyspace.clone();
+        let codec = self.codec.clone();
+        let db = self.db.clone();
+        blocking_with_timeout(move || {
+            let stored = read_snapshot(&db).get(&ks, &key)?;
+            Ok(stored.map(|bytes| codec.open_value(&key, &bytes).is_ok()))
         })
         .await
     }
@@ -3314,6 +3351,8 @@ mod tests {
                 ks.prefix_keys("acl:").await.unwrap(),
                 vec![format!("acl:{DID}").into_bytes()]
             );
+            let on_disk = disk_rows(&store).await.remove(0).0;
+            assert_eq!(ks.disk_name(format!("acl:{DID}")).unwrap(), on_disk);
 
             // On disk: neither the DID nor the value in clear.
             let bare = store.keyspace("acl").unwrap();
@@ -3325,6 +3364,22 @@ mod tests {
 
             ks.remove(format!("acl:{DID}")).await.unwrap();
             assert!(ks.prefix_iter_raw("acl:").await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_row_is_missing_opens_or_does_not() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            let row = format!("acl:{DID}");
+            assert_eq!(ks.opens(row.clone()).await.unwrap(), None);
+            ks.insert(row.clone(), &"admin").await.unwrap();
+            assert_eq!(ks.opens(row.clone()).await.unwrap(), Some(true));
+
+            let bare = store.keyspace("acl").unwrap();
+            let (key, mut value) = disk_rows(&store).await.remove(0);
+            *value.last_mut().unwrap() ^= 1;
+            bare.insert_raw(key, value).await.unwrap();
+            assert_eq!(ks.opens(row).await.unwrap(), Some(false));
         }
 
         #[tokio::test]

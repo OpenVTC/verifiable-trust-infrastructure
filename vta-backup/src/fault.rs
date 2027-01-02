@@ -10,6 +10,8 @@ pub(crate) enum At {
     Wiped,
     /// A restore being applied has written the backup's rows and stops there.
     StateWritten,
+    /// An internal key's row could not be read while a restore was applied.
+    InternalKey,
 }
 
 tokio::task_local! {
