@@ -1603,7 +1603,7 @@ async fn activation_batch(
     let mut key_ids = Vec::with_capacity(plan.pending_keys.len());
     let mut scheduled = Vec::new();
     for key in &plan.pending_keys {
-        let (record, bound) = records_for(&plan, key, did, level, now)?;
+        let (record, bound) = records_for(&plan.preview_id, key, did, level, now)?;
         let record_key = crate::keys::store_key(&record.key_id);
         let binding_row = binding_key(&record.key_id);
         match (
@@ -1847,7 +1847,7 @@ pub async fn stage_for_holder(
     let mut out = Vec::new();
     for key in &plan.pending_keys {
         let Some(switch) = &key.switch else { continue };
-        let (record, bound) = records_for(plan, key, did, level, now)?;
+        let (record, bound) = records_for(&plan.preview_id, key, did, level, now)?;
         let record_key = crate::keys::store_key(&record.key_id);
         let binding_row = binding_key(&record.key_id);
         let schedule_row = schedule_key(&record.key_id);
@@ -1942,6 +1942,80 @@ pub async fn destroy_unpublished(
         record.updated_at = crate::clock::now();
         batch.require_unchanged(record_key.clone(), raw);
         batch.insert(record_key, &record)?;
+    }
+    if keys_ks.apply_batch(batch).await?.is_applied() {
+        Ok(())
+    } else {
+        Err(changed())
+    }
+}
+
+/// Give the `staged` successors of one rotation, whose keys the version
+/// `version` of their identity's log published, the rows an activation would
+/// have written: the record of it was lost (`key_roles_held::settle_listed`).
+/// Each comes with whether the key it replaces is still in force; such a key
+/// retires from the switch. The times are `switch`'s, counted from `now`. Where
+/// no replaced key is left, the new ones are in use at once.
+pub async fn settle_staged(
+    keys_ks: &KeyspaceHandle,
+    staged: &[(KeySchedule, bool)],
+    version: &str,
+    started_at: Option<i64>,
+    switch: &vta_key_roles::rotate::Switch,
+    now: i64,
+) -> Result<(), AppError> {
+    let changed =
+        || AppError::Conflict("a staged key's schedule changed while it was being settled".into());
+    let (horizon, switch_at, overlap_until) = if staged.iter().any(|(_, in_force)| *in_force) {
+        let switch_at = switch.effective_activation(now);
+        (
+            now.saturating_add(switch.horizon_secs),
+            switch_at,
+            switch.moved_overlap_until(switch_at),
+        )
+    } else {
+        (now, now, now)
+    };
+    let mut rows = Vec::new();
+    let mut batch = Batch::new();
+    for (row, replaced_in_force) in staged {
+        let key = schedule_key(&row.key_id);
+        let raw = keys_ks.get_raw(key.clone()).await?.ok_or_else(changed)?;
+        if serde_json::from_slice::<KeySchedule>(&raw).ok().as_ref() != Some(row) {
+            return Err(changed());
+        }
+        let successor = KeySchedule {
+            started_in_version_id: version.to_string(),
+            cache_horizon_at: horizon,
+            switch_at,
+            overlap_until,
+            ..row.clone()
+        };
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &successor)?;
+        if *replaced_in_force {
+            let key = schedule_key(&row.counterpart);
+            match keys_ks.get_raw(key.clone()).await? {
+                Some(raw) => batch.require_unchanged(key.clone(), raw),
+                None => batch.require_absent(key.clone()),
+            };
+            let predecessor = KeySchedule {
+                key_id: row.counterpart.clone(),
+                side: ScheduleSide::Predecessor,
+                counterpart: row.key_id.clone(),
+                ..successor.clone()
+            };
+            batch.insert(key, &predecessor)?;
+            rows.push(predecessor);
+        }
+        rows.push(successor);
+    }
+    if let Some(record) = KeyRotationRecord::from_rows(&rows, started_at) {
+        let key = rotation_record_key(&record.did, &record.rotation_id);
+        if keys_ks.get_raw(key.clone()).await?.is_none() {
+            batch.require_absent(key.clone());
+            batch.insert(key, &record)?;
+        }
     }
     if keys_ks.apply_batch(batch).await?.is_applied() {
         Ok(())
@@ -3037,9 +3111,38 @@ pub fn refuse_shared_secret(did: &str, shared: &[KeyRecord]) -> AppError {
     ))
 }
 
-/// The key record and custodian record of one pending key, as `did`'s.
+/// Write the key record and custodian record of `key`, a role key of `did` found
+/// again from the seed (`did_webvh::key_recovery`), where it has neither: the
+/// change that made it is lost, and its plan with it.
+pub async fn record_recovered(
+    keys_ks: &KeyspaceHandle,
+    key: &PendingKey,
+    did: &str,
+    level: KeyAssuranceLevel,
+) -> Result<(), AppError> {
+    let (record, bound) = records_for("recovered", key, did, level, crate::clock::now())
+        .map_err(|e| AppError::Validation(e.to_string()))?;
+    let record_key = crate::keys::store_key(&record.key_id);
+    let binding_row = binding_key(&record.key_id);
+    let mut batch = Batch::new();
+    batch.require_absent(record_key.clone());
+    batch.require_absent(binding_row.clone());
+    batch.insert(record_key, &record)?;
+    batch.insert(binding_row, &bound)?;
+    if keys_ks.apply_batch(batch).await?.is_applied() {
+        Ok(())
+    } else {
+        Err(AppError::Conflict(format!(
+            "{} has a record already",
+            record.key_id
+        )))
+    }
+}
+
+/// The key record and custodian record of one pending key, as `did`'s, minted
+/// by the plan `preview_id`.
 fn records_for(
-    plan: &Plan,
+    preview_id: &str,
     key: &PendingKey,
     did: &str,
     level: KeyAssuranceLevel,
@@ -3103,7 +3206,7 @@ fn records_for(
         slot: key.slot,
         assurance_level: level.number(),
         export,
-        preview_id: plan.preview_id.clone(),
+        preview_id: preview_id.to_string(),
         bound_at: crate::clock::unix_secs(now),
     };
     Ok((record, bound))

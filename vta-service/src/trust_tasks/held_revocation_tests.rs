@@ -26,6 +26,10 @@ impl Service {
     }
 
     async fn add_operational(&self) -> Value {
+        self.add_key("operational", "ed25519").await
+    }
+
+    pub(super) async fn add_key(&self, role: &str, key_type: &str) -> Value {
         let call = |payload: Value| async {
             body(
                 &crate::trust_tasks::dids_keys_add::handle_keys_add(
@@ -37,7 +41,7 @@ impl Service {
             )
         };
         let mut add = json!({
-            "did": self.held.did, "role": "operational", "keyType": "ed25519",
+            "did": self.held.did, "role": role, "keyType": key_type,
             "ext": { "org.openvtc.holder-break": { "acknowledge": true } },
         });
         let b = call(add.clone()).await;

@@ -1257,6 +1257,33 @@ pub async fn published(
     .await
 }
 
+/// The identity's log lists the new keys of the rotation `rotation_id`, though
+/// its open change does not know that it was published: the record of that was
+/// lost. From here it counts as `publishing`, as it did then.
+pub async fn found_published(
+    webvh_ks: &KeyspaceHandle,
+    log_did: &str,
+    rotation_id: &str,
+) -> Result<Option<RotationTerms>, AppError> {
+    edit(webvh_ks, log_did, |row| {
+        let change = row.changes.iter_mut().find(|c| {
+            c.terms
+                .as_ref()
+                .is_some_and(|t| t.rotation_id == rotation_id)
+        });
+        let Some(change) = change else {
+            return Ok(None);
+        };
+        if change.state.is_open() && change.phase == Phase::Deliver && change.published_in.is_none()
+        {
+            change.state = State::Publishing;
+            change.let_out = true;
+        }
+        Ok(change.terms.clone())
+    })
+    .await
+}
+
 /// Why an administrator's step on a change is refused.
 #[derive(Debug)]
 #[non_exhaustive]

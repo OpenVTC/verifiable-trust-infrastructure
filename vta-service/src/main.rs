@@ -1189,6 +1189,23 @@ enum WebvhCommands {
         #[arg(long)]
         context: Option<String>,
     },
+    /// Find the keys of a DID again whose records this VTA lost, such as in a
+    /// power failure, while the DID's host has the entry that names them. They
+    /// are derived from the seed again and recorded.
+    ///
+    /// First put the log back that the host publishes (`restore-log`). Shows
+    /// what it found, and writes it after a question. The VTA daemon must be
+    /// stopped (fjall lock).
+    RecoverKeys {
+        /// The DID, as this VTA records it (did:webvh).
+        did: String,
+        /// How many derivation paths past each counter of the context to try.
+        #[arg(long, default_value_t = operations::did_webvh::key_recovery::LOOK_AHEAD)]
+        look_ahead: u32,
+        /// Do not ask before the records are written.
+        #[arg(long)]
+        no_confirm: bool,
+    },
     /// Print the raw `did.jsonl` log for a webvh DID the VTA knows.
     ///
     /// Snapshot from provisioning time — use this for audit or
@@ -1482,6 +1499,23 @@ enum DidMgmtDidCommands {
         #[arg(long)]
         context: Option<String>,
     },
+    /// Find the keys of a DID again whose records this VTA lost, such as in a
+    /// power failure, while the DID's host has the entry that names them. They
+    /// are derived from the seed again and recorded.
+    ///
+    /// First put the log back that the host publishes (`restore-log`). Shows
+    /// what it found, and writes it after a question. The VTA daemon must be
+    /// stopped (fjall lock).
+    RecoverKeys {
+        /// The DID, as this VTA records it (did:webvh).
+        did: String,
+        /// How many derivation paths past each counter of the context to try.
+        #[arg(long, default_value_t = operations::did_webvh::key_recovery::LOOK_AHEAD)]
+        look_ahead: u32,
+        /// Do not ask before the records are written.
+        #[arg(long)]
+        no_confirm: bool,
+    },
     /// Print the raw `did.jsonl` log for a DID the VTA knows.
     ///
     /// Snapshot from provisioning time — use this for audit or
@@ -1591,6 +1625,15 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     file,
                     current,
                     context,
+                },
+                DidMgmtDidCommands::RecoverKeys {
+                    did,
+                    look_ahead,
+                    no_confirm,
+                } => WebvhCommands::RecoverKeys {
+                    did,
+                    look_ahead,
+                    no_confirm,
                 },
                 DidMgmtDidCommands::GetLog { did, out } => WebvhCommands::DidLog { did, out },
             },
@@ -3410,6 +3453,11 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
             current,
             context,
         } => webvh_cli::run_restore_log(config_path, did, file, current, context).await,
+        WebvhCommands::RecoverKeys {
+            did,
+            look_ahead,
+            no_confirm,
+        } => webvh_cli::run_recover_keys(config_path, did, look_ahead, no_confirm).await,
         WebvhCommands::DidLog { did, out } => webvh_cli::run_did_log(config_path, did, out).await,
         WebvhCommands::EditDid {
             did,

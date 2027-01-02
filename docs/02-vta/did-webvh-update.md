@@ -617,6 +617,45 @@ Run `check-logs` after an upgrade, and after you restore a backup made by an ear
 version: that backup holds logs as the earlier version kept them. A restore adds what
 this VTA knew of its DIDs and keys to what the backup brings; it never drops it.
 
+### A DID whose new keys this VTA lost
+
+After a power failure, or after a restored copy of the data directory, a DID's host can
+have an entry that this VTA does not know, naming keys whose records are gone. The keys
+themselves are not lost: this VTA derives them from its seed. With the VTA stopped:
+
+```sh
+curl -sS https://<host>/<path>/did.jsonl -o did.jsonl
+vta did-mgmt dids restore-log <did> --file did.jsonl
+vta did-mgmt dids recover-keys <did>
+```
+
+`restore-log` says if keys have no record here. `recover-keys` then tries the derivation
+paths of the DID's context, up to 200 past the context's counter (`--look-ahead`), and
+shows what it found before it writes anything:
+
+- The key that signs the DID's next entry, and the keys of its document, get their
+  records again, with their role at level 2. The record a key replaces is kept, revoked.
+- At level 2, a key that the document no longer has, or has as revoked, is revoked. An old
+  messaging key then decrypts nothing more, also a message sent to it shortly before.
+- The counter is moved past the keys found, so that no new key is made where one of
+  them was. A new key may have been made there already, if the VTA ran in between. The
+  command then names it: replace both.
+- A key that is revoked, retired or deleted here is not brought back. Neither is one that
+  was imported, or generated without the seed. The command names each.
+- A restore begins a new range of paths in each context, with a counter of its own. All
+  ranges are tried, and only the counter of the one in use is moved. If the data directory
+  was put back to before a restore, this VTA does not know the range that restore began:
+  keys made there are not found, however far you look.
+
+The audit row is `did.keys-recovered`.
+
+A new key that was delivered to the service holding the role, and whose publication was
+lost here, still has its record. The VTA sees at its next start that the restored log lists
+the key, and goes on with the rotation from there. Keep to the order above: before the log
+is put back, the VTA does not know that the key is published, so do not end the rotation
+(`vta/dids/changes/abort`) before that. And if the old key has left the document already,
+the rotation ends only once `recover-keys` has revoked that key here.
+
 ### Which stored logs a start uses
 
 The VTA knows a DID's document at a start, without its host, where it can tell from its
