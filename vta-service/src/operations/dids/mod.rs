@@ -183,6 +183,7 @@ impl<'a> DidStores<'a> {
         }
     }
 
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
     fn persona(&self) -> PersonaStores<'a> {
         PersonaStores {
             approvers: None,
@@ -370,6 +371,7 @@ pub fn methods(config: &vta_config::AppConfig) -> Vec<MethodInfo> {
 /// The VTA's id for the key `did` signs with, through the persona oracle the
 /// VTA already uses to act as an identity — the one rule for "which key is
 /// this DID's", rather than a second per-method copy of it.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 async fn signing_key_id(
     stores: DidStores<'_>,
     auth: &AuthClaims,

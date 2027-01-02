@@ -123,6 +123,7 @@ const PENDING_LIST_EXT: &str = "org.openvtc.pending-presentations";
 
 /// How long a pushed exchange step may take to be delivered. A counterparty
 /// that misses one can ask again: an issuer re-offers, a verifier re-queries.
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 const EXCHANGE_DELIVER_BY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// The steps a **counterparty** — an issuer, a verifier — sends this holder.
@@ -130,6 +131,7 @@ const EXCHANGE_DELIVER_BY: std::time::Duration = std::time::Duration::from_secs(
 /// with the VTA's own, under its own gate, so the envelope lets a sender the
 /// ACL does not know dispatch them on a zero-authority claim
 /// (`messaging::auth::auth_for_trust_task_envelope`).
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) fn is_counterparty_task(type_uri: &str) -> bool {
     type_uri == cx::OFFER || type_uri == cx::ISSUE || type_uri == cx::QUERY
 }

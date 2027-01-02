@@ -132,6 +132,7 @@ fn bound_subject(plan: &Plan) -> &str {
 }
 
 const APPROVES_PAYLOAD: &str = "approvesPayload";
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 const PERSON_PRESENT: &str = "personPresent";
 
 fn approves_payload(plan: &Plan) -> bool {

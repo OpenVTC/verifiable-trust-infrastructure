@@ -60,6 +60,7 @@ impl VerifiedSigner {
 }
 
 /// Verify `received`'s proof as received.
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn verify_received(
     received: &Value,
     resolver: &TrustTaskVmResolver,
@@ -77,12 +78,14 @@ pub(crate) async fn verify_received(
 /// (`trust_tasks::bind_document_to_sender`). The spine takes this rather than
 /// the bytes, so the proof is not verified again for the same document
 /// (#2624; the workspace's typestate rule for verified wire forms).
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) struct VerifiedDocument {
     received: Arc<Value>,
     doc: TrustTask<Value>,
     proof: Option<VerifiedSigner>,
 }
 
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 impl VerifiedDocument {
     /// Pair `received` — and `doc`, its parse — with the verification already
     /// run over it. `proof` is `None` only for a document that carries no
@@ -206,6 +209,7 @@ pub(crate) async fn verify_trust_task_proof(
 /// ML-DSA member of a set that verifies is itself a verified ML-DSA
 /// signature. A dispatch that recorded no received document (a direct handler
 /// call), or a document without one, is not protected.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 pub(crate) async fn pq_protected(resolver: &TrustTaskVmResolver) -> bool {
     let Ok(received) = RECEIVED.try_with(Arc::clone) else {
         return false;

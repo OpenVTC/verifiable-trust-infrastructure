@@ -33,6 +33,7 @@ use crate::server::AppState;
 /// The `type` of the service entry an anchor lives in.
 const ANCHOR_SERVICE_TYPE: &str = "RoomEpochAnchor";
 /// Its fragment, so an anchor replaces its predecessor rather than joining it.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 const ANCHOR_FRAGMENT: &str = "#epoch-anchor";
 
 /// What is about to be written.

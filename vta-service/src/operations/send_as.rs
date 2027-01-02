@@ -139,7 +139,9 @@ async fn send_inner(
     identifier: &str,
     recipient: &str,
     document: &Value,
-    wait: Option<std::time::Duration>,
+    #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))] wait: Option<
+        std::time::Duration,
+    >,
 ) -> Result<(SentAs, Option<Value>), AppError> {
     let issuer = document.get("issuer").and_then(Value::as_str);
     if issuer.map(vta_sdk::notifications::identity)

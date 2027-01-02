@@ -428,6 +428,7 @@ pub(super) async fn handle_registrations_decide(
 
 /// Who an invitee request reached and who proved it: the host the collector holds, and the
 /// transport-proven sender.
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) struct InviteeCall<'a> {
     pub context_id: &'a str,
     pub host: &'a str,
@@ -524,6 +525,7 @@ fn roster_for(e: &HostedEvent, regs: &[Registration], me: Option<&Registration>)
     ))
 }
 
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn handle_invitee_show(
     state: &AppState,
     call: &InviteeCall<'_>,
@@ -599,6 +601,7 @@ fn instant(v: &Value) -> Option<SystemTime> {
     v.as_str().and_then(clock::parse)
 }
 
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn handle_invitee_register(
     state: &AppState,
     call: &InviteeCall<'_>,
@@ -802,6 +805,7 @@ pub(crate) async fn handle_invitee_register(
 /// pairwise with the host (VTI-PEV-024), and the record names the registration.
 const ACTOR_INVITEE: &str = "invitee";
 
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn handle_invitee_withdraw(
     state: &AppState,
     call: &InviteeCall<'_>,
@@ -866,6 +870,7 @@ pub(crate) async fn handle_invitee_withdraw(
     )
 }
 
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn handle_invitee_access_show(
     state: &AppState,
     call: &InviteeCall<'_>,
@@ -910,6 +915,7 @@ pub(crate) async fn handle_invitee_access_show(
     respond::<t::Response>(&doc, json!({ "access": access, "sequence": e.sequence }))
 }
 
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn handle_invitee_mine_list(
     state: &AppState,
     call: &InviteeCall<'_>,

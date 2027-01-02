@@ -237,6 +237,7 @@ async fn own_identifiers(gate: &StandingGate<'_>) -> Result<Vec<String>, AppErro
     let webvh_ks = Some(gate.stores.webvh_ks);
     #[cfg(not(feature = "webvh"))]
     let webvh_ks = None;
+    #[cfg_attr(not(feature = "webvh"), allow(unused_mut))]
     let mut own = recorded_identity(gate.vta_did.as_deref(), gate.contexts_ks, webvh_ks).await?;
     #[cfg(feature = "webvh")]
     own.extend(

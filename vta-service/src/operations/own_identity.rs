@@ -1067,6 +1067,7 @@ impl LiveOwnKeys {
     /// Replace what replies' post-quantum proof is read from, the other ids
     /// unchanged: after an in-place posture change of the own identity, which
     /// keeps the method ids and is the newest word on it.
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
     pub(crate) fn set_reply_pq(&self, reply_pq: ReplyPqKey) {
         let mut guard = self.0.write().unwrap_or_else(|p| p.into_inner());
         if guard.reply_pq != reply_pq {
@@ -1144,6 +1145,7 @@ impl OwnSecretHolders for crate::server::AppState {
 /// rotation (#3284 re-review, M1): the webvh operations take no `AppState`.
 impl OwnSecretHolders for crate::didcomm_bridge::DIDCommBridge {
     fn holders(&self) -> Vec<ThreadedSecretsResolver> {
+        #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused_mut))]
         let mut out: Vec<ThreadedSecretsResolver> = self.signer_resolver().into_iter().collect();
         #[cfg(any(feature = "didcomm", feature = "tsp"))]
         if let Some(atm) = self.atm() {

@@ -827,6 +827,10 @@ pub(crate) fn changed_document(
 
 /// Send the pass-on to the watch's caller, the way `task-consent/granted` reaches its
 /// requester, without a doorbell of this VTA's own.
+#[cfg_attr(
+    not(any(feature = "didcomm", feature = "tsp")),
+    allow(clippy::needless_return)
+)]
 async fn pass_on(state: &AppState, watch: &WatchRecord, latest_version: u64) {
     let vta_did = state.config.read().await.vta_did.clone();
     let mut doc = changed_document(vta_did.as_deref(), watch, latest_version);

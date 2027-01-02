@@ -23,6 +23,7 @@ use super::helpers::{TrustTaskOutcome, parse_payload, silence};
 use crate::server::AppState;
 
 /// Whether `type_uri` is the signal: sent by a room's host, which holds no ACL entry.
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) fn is_counterparty_task(type_uri: &str) -> bool {
     type_uri == vta_sdk::trust_tasks::TASK_ROOMS_CHANGED_0_1
 }

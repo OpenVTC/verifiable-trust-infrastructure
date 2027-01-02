@@ -540,6 +540,7 @@ pub(super) struct HeldDocument {
     /// The DID it is kept under.
     pub(super) did: String,
     /// The context its record is in; `None` where a log has no record.
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
     pub(super) context: Option<String>,
     /// `None` where it cannot be read.
     pub(super) document: Option<Value>,

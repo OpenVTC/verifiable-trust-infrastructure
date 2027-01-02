@@ -145,6 +145,7 @@ fn record(
 /// where the two are written one after the other: a move like any other. One
 /// entry is replaced by one other: a second replacement is refused. Asked
 /// before anything of the old entry is carried over, and before it is removed.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 pub(crate) async fn record_replacement(
     acl: &KeyspaceHandle,
     old_did: &str,

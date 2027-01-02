@@ -221,6 +221,7 @@ impl DIDCommBridge {
     /// under the same lock — always ends the session it means. The signal is
     /// also put on the published wiring, so every TSP transport taken from it
     /// refuses to send once the session is ended (#3284 review, S2).
+    #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
     pub(crate) fn begin_session(&self) -> tokio_util::sync::CancellationToken {
         let end = tokio_util::sync::CancellationToken::new();
         {
@@ -496,6 +497,7 @@ impl DIDCommBridge {
     /// [`Self::sign_outbound_request`], with this VTA's ML-DSA proof too where
     /// the document `resolver` has of the recipient asks for it
     /// (`operations::request_proofs`).
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
     pub(crate) async fn sign_request_to_recipient(
         &self,
         resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
