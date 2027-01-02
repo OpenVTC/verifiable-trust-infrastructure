@@ -57,6 +57,10 @@ jobs:
       # input that must not be attacker-reachable. A release runs rarely;
       # paying the cold build is the cheaper side of the trade.
       - name: Assemble VtaMobileCore.xcframework
+        env:
+          # One crate at a time: vti-specs-core and vti-specs-vta take about
+          # 8 GB each to compile, and the runner has 7.
+          CARGO_BUILD_JOBS: 1
         run: ./vta-mobile-core/scripts/package-ios.sh
 
       # The handoff to `publish`. Only the three release assets cross it, so
