@@ -70,6 +70,7 @@ pub mod keys_cli;
 pub mod member_portal;
 pub mod member_push;
 pub mod members;
+pub mod members_cli;
 pub mod messaging;
 pub mod networks;
 pub mod notifications;

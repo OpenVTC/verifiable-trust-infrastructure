@@ -190,7 +190,7 @@ enum Commands {
     },
     /// This VTC's own keys (offline — run on a **stopped** daemon).
     ///
-    /// When the VTA rotates a did:webs VTC's key (`pnm webs rotate`), the VTC
+    /// When the VTA rotates this VTC's keys, the VTC
     /// takes over the new keys by a sealed hand-off: `request` writes a
     /// request, `pnm keys bundle <context> --recipient <request>` seals the
     /// keys to it, `refresh` checks them against the VTC's resolved document
@@ -198,6 +198,11 @@ enum Commands {
     Keys {
         #[command(subcommand)]
         command: KeysCommands,
+    },
+    /// The community's members (offline — run on a **stopped** daemon).
+    Members {
+        #[command(subcommand)]
+        command: MembersCommands,
     },
     /// The admin console's files (offline).
     ///
@@ -259,8 +264,10 @@ enum KeysCommands {
     },
     /// Open the bundle `pnm keys bundle <context>` sealed to the request,
     /// check its keys against this VTC's DID document, and store them in place
-    /// of the keys the VTA rotated out. For a did:webs, and for a did:webvh at
-    /// key assurance level 2. Run it with the VTC stopped.
+    /// of the keys the VTA rotated out. Run it with the VTC stopped.
+    ///
+    /// At key assurance level 1, credentials that this VTC signed before the
+    /// rotation no longer verify: run `vtc members reissue` afterwards.
     Refresh {
         /// The armored bundle file.
         #[arg(long)]
@@ -276,6 +283,30 @@ enum KeysCommands {
         /// have leaked: that publishes the claim.
         #[arg(long)]
         take_newest: bool,
+        /// At key assurance level 1: take over the new key although every
+        /// credential this VTC signed before no longer verifies. Without this
+        /// the command says what is affected and changes nothing.
+        #[arg(long)]
+        acknowledge_credential_break: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MembersCommands {
+    /// Give every member new membership and role credentials, after a key
+    /// rotation at key assurance level 1 ended the old ones.
+    ///
+    /// Run it after `vtc keys refresh`. Without --yes it only shows how many
+    /// members it would take. The VTC issues and sends the credentials once it
+    /// runs again, and waits up to 30 days for members who are offline. Run it
+    /// again to send to those whom it did not reach.
+    Reissue {
+        /// Start.
+        #[arg(long)]
+        yes: bool,
+        /// Show the last run, and every member who is not done.
+        #[arg(long, conflicts_with = "yes")]
+        status: bool,
     },
 }
 
@@ -783,7 +814,29 @@ async fn main() {
                     bundle,
                     digest,
                     take_newest,
-                } => keys_cli::run_refresh(cli.config, bundle, digest, take_newest).await,
+                    acknowledge_credential_break,
+                } => {
+                    let options = keys_cli::RefreshOptions {
+                        take_newest,
+                        credential_break: acknowledge_credential_break,
+                    };
+                    keys_cli::run_refresh(cli.config, bundle, digest, options).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(Commands::Members { command }) => {
+            use vtc_service::members_cli;
+            let result = match command {
+                MembersCommands::Reissue { status: true, .. } => {
+                    members_cli::run_status(cli.config).await
+                }
+                MembersCommands::Reissue { yes, .. } => {
+                    members_cli::run_reissue(cli.config, yes).await
+                }
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");

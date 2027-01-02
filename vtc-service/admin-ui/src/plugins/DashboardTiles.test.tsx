@@ -18,6 +18,7 @@ const reads = vi.hoisted(() => ({
   failMembers: false,
   served: [] as string[],
   actions: [] as unknown[],
+  diagnostics: {} as Record<string, unknown>,
   viewerLabel: null as string | null,
 }));
 
@@ -25,7 +26,7 @@ vi.mock("@/lib/api", async (original) => ({
   ...(await original<typeof import("@/lib/api")>()),
   fetchHealth: vi.fn(async () => ({ status: "ok" })),
   fetchBuildInfo: vi.fn(async () => ({ version: "0.0.0", mode: "test" })),
-  fetchDiagnostics: vi.fn(async () => ({})),
+  fetchDiagnostics: vi.fn(async () => reads.diagnostics),
   postSignedRead: vi.fn(async (type: string, payload: Record<string, unknown>) => {
     reads.calls.push([type, payload]);
     const rows = (n: number, status?: string) =>
@@ -76,6 +77,7 @@ beforeEach(() => {
   reads.failMembers = false;
   reads.served = [];
   reads.actions = [];
+  reads.diagnostics = {};
   reads.viewerLabel = null;
 });
 
@@ -252,5 +254,32 @@ describe("the redesigned dashboard", () => {
     expect(healthRow("Build")?.textContent).toContain("0.0.0");
     expect(healthRow("VTA")?.textContent).toContain("Not set");
     expect(healthRow("VTA")?.textContent).toContain("Needs attention");
+  });
+});
+
+describe("the member credentials health row", () => {
+  const run = { startedAt: "2027-01-01T00:00:00Z", done: 1, open: 2, missing: 0, missingMembers: [] };
+  const show = (ext: Record<string, unknown>) => {
+    reads.diagnostics = { ext: { "org.openvtc": ext } };
+    renderWithProviders(<Dashboard />, { whoami: viewer([]) });
+  };
+  const rows = () =>
+    document.querySelectorAll('.health-row[data-health="New member credentials"]').length;
+
+  it("names the command that is missing after a key rotation, in place of an earlier run", async () => {
+    show({ memberReissueDue: true, memberReissue: run });
+    await waitFor(() =>
+      expect(healthRow("New member credentials")?.textContent).toContain("Not issued again"),
+    );
+    expect(healthRow("New member credentials")?.textContent).toContain("vtc members reissue --yes");
+    expect(rows()).toBe(1);
+  });
+
+  it("shows the run once there is one", async () => {
+    show({ memberReissue: run });
+    await waitFor(() =>
+      expect(healthRow("New member credentials")?.textContent).toContain("2 to go"),
+    );
+    expect(rows()).toBe(1);
   });
 });

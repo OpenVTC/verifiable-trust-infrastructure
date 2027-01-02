@@ -110,6 +110,7 @@ mod key_refresh_live;
 mod member_portal;
 mod member_portal_oob;
 mod member_push_didcomm;
+mod member_reissue;
 mod members_crud;
 mod members_role_set;
 mod networks;

@@ -52,6 +52,7 @@ import { useNameBook, type NameBook } from "@/lib/names";
 import { useCapabilities, useViewerDid } from "@/lib/viewer";
 import { SIGNING_STATUS_KEY } from "@/pages/SetupSigning";
 import { useVerifiedSummary } from "@/plugins/actions";
+import { REISSUE_DUE, reissueDetail, reissueValue } from "@/plugins/dashboard/reissue";
 import {
   fetchPendingWithVetting,
   fetchRevocations,
@@ -192,6 +193,9 @@ export function Dashboard() {
   // `unknown`, never latched (R6.2), and the status lists it signs.
   const vtaLink = diagnostics.data?.ext?.["org.openvtc"]?.vtaLink;
   const statusLists = diagnostics.data?.ext?.["org.openvtc"]?.statusLists ?? [];
+  // The last run of `vtc members reissue`, after a key rotation.
+  const reissue = diagnostics.data?.ext?.["org.openvtc"]?.memberReissue;
+  const reissueDue = diagnostics.data?.ext?.["org.openvtc"]?.memberReissueDue;
   const listsBehind = statusLists.filter((l) => !l.current).length;
   const linkValue: Record<string, string> = {
     unknown: "Not checked yet",
@@ -439,6 +443,22 @@ export function Dashboard() {
                     : "Signed as they stand"
                 }
                 tone={listsBehind ? "warn" : "ok"}
+              />
+            )}
+            {reissueDue && (
+              <HealthRow
+                label="New member credentials"
+                value="Not issued again"
+                detail={REISSUE_DUE}
+                tone="warn"
+              />
+            )}
+            {reissue && !reissueDue && (
+              <HealthRow
+                label="New member credentials"
+                value={reissueValue(reissue)}
+                detail={reissueDetail(reissue)}
+                tone={reissue.missing ? "warn" : reissue.finishedAt ? "ok" : "neutral"}
               />
             )}
             <HealthRow

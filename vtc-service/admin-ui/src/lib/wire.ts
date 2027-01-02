@@ -2165,6 +2165,43 @@ export interface components {
             /** Format: date-time */
             registeredAt: string;
         };
+        /** @description A member without credentials under the present key. */
+        MemberReissueMissing: {
+            did: string;
+            reason: components["schemas"]["MemberReissueReason"];
+        };
+        /** @description How far a run is: what the diagnostics and the console show. */
+        MemberReissueProgress: {
+            /**
+             * Format: int64
+             * @description Members who hold credentials under the present key.
+             */
+            done: number;
+            /**
+             * Format: date-time
+             * @description When nothing was left to do. Members may still be missing.
+             */
+            finishedAt?: string | null;
+            /**
+             * Format: int64
+             * @description Members who did not get them, and will not from this run.
+             */
+            missing: number;
+            /** @description Who is missing and why, at most 50 of them. */
+            missingMembers: components["schemas"]["MemberReissueMissing"][];
+            /**
+             * Format: int64
+             * @description Members whose credentials are still to be issued, or on their way.
+             */
+            open: number;
+            /** Format: date-time */
+            startedAt: string;
+        };
+        /**
+         * @description Why a member is missing.
+         * @enum {string}
+         */
+        MemberReissueReason: "notIssued" | "notReached" | "revoked" | "personhoodExpired";
         /**
          * @description Wire shape returned by both endpoints. Joins `members:<did>`
          *     + `acl:<did>` so a caller doesn't need a second request.
@@ -2261,6 +2298,12 @@ export interface components {
              *     the part an operator wants.
              */
             failedJobs: components["schemas"]["FailedSyncJob"][];
+            memberReissue?: components["schemas"]["MemberReissueProgress"] | null;
+            /**
+             * @description `vtc keys refresh` took over a key that ended the members' credentials, and `vtc
+             *     members reissue` was not run since. Absent otherwise.
+             */
+            memberReissueDue?: boolean;
             registryDrift?: components["schemas"]["DriftSnapshot"] | null;
             /**
              * @description Publication of the signed status lists (decision D7): each list is
