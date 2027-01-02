@@ -57,15 +57,29 @@ use syn::{Fields, Item, ItemStruct, Meta, Type};
 /// An entry here is a claim that `null` is the *correct* wire form for this
 /// member — not that the fix is inconvenient. Adding one without a spec that
 /// admits null re-opens the defect this file exists to prevent.
-const NULLABLE_BY_DESIGN: &[(&str, &str, &str)] = &[(
-    "GetKeyResponseBody",
-    "key",
-    "`keys/show/0.1#response` types this `oneOf: [KeyRecord, null]` and \
+const NULLABLE_BY_DESIGN: &[(&str, &str, &str)] = &[
+    (
+        "GetKeyResponseBody",
+        "key",
+        "`keys/show/0.1#response` types this `oneOf: [KeyRecord, null]` and \
          requires it present. Null is the answer meaning \"the custodian holds \
          no key for this identifier\" — a successful answer, not an error, and \
          a caller that cannot tell absence from failure retries a lookup that \
          will never succeed. Omitting the member would violate `required`.",
-)];
+    ),
+    (
+        "PersonaBindingSetBody",
+        "profile_id",
+        "`persona/binding/set` admits null here, and null is how it clears the \
+         binding.",
+    ),
+    (
+        "PersonaLocalBindingSetBody",
+        "profile_id",
+        "`persona/local/binding/set` admits null here, and null is how it clears \
+         the binding.",
+    ),
+];
 
 /// One `Option` member that would reach the wire as `null`.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]

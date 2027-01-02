@@ -4212,6 +4212,53 @@ async fn a_face_is_worn_here_as_the_persona_the_holder_already_uses() {
     assert_eq!(named, vec!["did:key:z6MkOne", "did:key:z6MkTwo"]);
 }
 
+/// `profileId: null` takes the face off, for a face of the pool and for a
+/// context-local one.
+#[tokio::test]
+async fn a_null_profile_clears_the_binding() {
+    let (router, ctx) = build_test_app().await;
+    let holder = authed_holder(&ctx, "null-clears", &[]).await;
+    for (put, set, persona, mut profile) in [
+        (
+            PROFILE_PUT,
+            BINDING_SET,
+            "did:key:z6MkPool",
+            json!({ "name": "Pool face", "entries": [] }),
+        ),
+        (
+            LOCAL_PROFILE_PUT,
+            LOCAL_BINDING_SET,
+            "did:key:z6MkLocal",
+            json!({ "contextId": CTX, "name": "Local face", "entries": [{
+                "inline": { "type": "x:handle", "value": "ada99", "valueType": "string" }
+            }] }),
+        ),
+    ] {
+        let (status, body) = post(&router, &holder, put, profile.take()).await;
+        assert!(!refused(status, &body), "{put}: {status} {body}");
+        let face = payload_of(&body)["profileId"].clone();
+        for (profile_id, bound) in [(face, true), (Value::Null, false)] {
+            let (status, body) = post(
+                &router,
+                &holder,
+                set,
+                json!({ "contextId": CTX, "personaDid": persona, "profileId": profile_id }),
+            )
+            .await;
+            assert!(!refused(status, &body), "{set}: {status} {body}");
+            let (status, body) = post(
+                &router,
+                &holder,
+                BINDING_GET,
+                json!({ "contextId": CTX, "personaDid": persona }),
+            )
+            .await;
+            assert!(!refused(status, &body), "binding/get: {status} {body}");
+            assert_eq!(payload_of(&body)["bound"], json!(bound), "{set}: {body}");
+        }
+    }
+}
+
 /// The correlation flag on a context-local write is the holder's, and a
 /// context-scoped caller is told nothing.
 ///

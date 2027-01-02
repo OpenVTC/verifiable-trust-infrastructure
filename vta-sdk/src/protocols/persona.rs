@@ -466,8 +466,9 @@ pub struct PersonaBindingSetBody {
     /// already uses in the context — refused when there is none or several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona_did: Option<String>,
-    /// The agent-scoped profile to project. Omit to clear the binding.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The agent-scoped profile to project. `None` clears the binding, and is
+    /// sent as `null`: the specification clears with `null`, not by omission.
+    #[serde(default)]
     pub profile_id: Option<String>,
     /// Attributes disclosed without asking — the subset a verifier in this
     /// context receives with no per-disclosure decision.
@@ -905,8 +906,9 @@ pub struct PersonaLocalBindingSetBody {
     pub context_id: String,
     /// The persona DID.
     pub persona_did: String,
-    /// The context-local profile to bind. Omit to clear.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The context-local profile to bind. `None` clears, and is sent as `null`,
+    /// as in [`PersonaBindingSetBody::profile_id`].
+    #[serde(default)]
     pub profile_id: Option<String>,
     /// What the context may call the face worn there. A context-scoped
     /// reader is given this, never the holder's own name for the face.
@@ -927,6 +929,40 @@ pub struct PersonaLocalBindingSetBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clearing a binding says so: `profileId` is sent as `null`, not left out.
+    #[test]
+    fn a_cleared_binding_is_sent_as_null() {
+        let pool = PersonaBindingSetBody {
+            context_id: "ctx".into(),
+            persona_did: None,
+            profile_id: None,
+            public_entries: Vec::new(),
+            label: None,
+            until: None,
+            expected_version: None,
+            ext: None,
+        };
+        assert_eq!(
+            serde_json::to_value(pool).unwrap(),
+            serde_json::json!({ "contextId": "ctx", "profileId": null })
+        );
+        let local = PersonaLocalBindingSetBody {
+            context_id: "ctx".into(),
+            persona_did: "did:example:p".into(),
+            profile_id: None,
+            label: None,
+            until: None,
+            expected_version: None,
+            ext: None,
+        };
+        assert_eq!(
+            serde_json::to_value(local).unwrap(),
+            serde_json::json!({
+                "contextId": "ctx", "personaDid": "did:example:p", "profileId": null
+            })
+        );
+    }
 
     /// The four profile-entry forms must stay distinguishable.
     ///
