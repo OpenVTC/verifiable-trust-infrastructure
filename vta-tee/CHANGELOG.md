@@ -2,6 +2,9 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.47.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.47.3...vta-tee-v0.47.4) — 2027-01-02
+
+
 ## [0.47.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.47.2...vta-tee-v0.47.3) — 2026-12-14
 
 
