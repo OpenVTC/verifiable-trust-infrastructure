@@ -103,7 +103,7 @@ multibase = { workspace = true }
 # MLS (RFC 9420) for room group keys, behind the `mls` feature. The design note
 # adopts MLS rather than a hand-rolled epoch scheme: post-compromise security and
 # O(log n) membership change are not things to reimplement.
-openmls = { version = "0.9", optional = true }
+openmls = { version = "0.10", optional = true }
 openmls_rust_crypto = { workspace = true, optional = true }
 openmls_basic_credential = { version = "0.6", optional = true }
 openmls_traits = { version = "0.6", optional = true }
