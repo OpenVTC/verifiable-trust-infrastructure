@@ -1197,8 +1197,10 @@ When adding a flow, add it here and a line to the root index.
   1.5, a conflict that starts with it before). The
   webvh guard runs only for a
   caller with standing over the DID, so a refusal never tells a stranger
-  what holds it. The offline revoke/apply command the refusals name does not
-  exist yet.
+  what holds it. The connected mediator is raised offline
+  (`vta did-mgmt dids upgrade`, `did_webvh/offline_key_change.rs`): the running
+  VTA never publishes an entry that command signed, and warns of it. The
+  other offline commands the refusals name do not exist yet.
 - **Code**: `vta-service/src/operations/did_webvh/holder_guard.rs`,
   `vta-service/src/operations/dids/holder_record.rs`,
   `vta-service/src/operations/dids/held_change.rs`,

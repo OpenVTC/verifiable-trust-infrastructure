@@ -302,9 +302,9 @@ vta did-mgmt dids edit --did <mediator-did> --options-file update.json
   mediator has not loaded the key, and goes on when you type the DID (or with
   `--no-confirm`). If the hosting server cannot be reached, the signed entry waits
   and the VTA publishes it by itself after its start.
-- *Still without a way on this mediator:* raising its DID to level 2 while the VTA
-  already connects through it, and retiring a key of it. Raise the DID before the
-  VTA uses it as its mediator.
+- *Raising its DID to level 2* is offline too: see "Raising the mediator this VTA
+  connects through" below.
+- *Still without a way on this mediator:* retiring one of its keys at level 2.
 
 A key change of any other kind to that mediator, a removed or replaced key or one
 taken out of a relationship, is offline in the same way, with the keys delivered
@@ -332,6 +332,69 @@ is never lowered.
 pnm did-mgmt dids upgrade --did <did>          # level 2, previous keys kept
 pnm did-mgmt dids posture --did <did> hybrid   # then the posture
 ```
+
+#### Raising the mediator this VTA connects through
+
+The running VTA refuses this raise (`vta/dids:wouldStrandTransport`): the mediator
+could not fetch its new keys over the connection the raise cuts. It is made with the
+VTA stopped, in this order:
+
+1. On the mediator, make the key request: `mediator-setup`, phase 1, with
+   `vta_mode = "sealed-export"`.
+2. Stop the VTA, then the mediator. Offline commands need an unsealed VTA: run `vta
+   unseal` first if it is sealed.
+
+   If a hosting server has the mediator's DID, it checks this VTA's signature, so it
+   must be able to fetch the VTA's own DID document while the VTA is stopped. A VTA
+   that serves that document itself needs a stand-in: write its log with `vta
+   did-mgmt dids get-log <vta-did> --out did.jsonl` and serve the file at the same
+   address with another web server until step 5. Without it the raise is refused, and
+   nothing is changed.
+3. On the VTA:
+
+   ```sh
+   vta did-mgmt dids upgrade --did <mediator-did>   # [--previous-keys keep|retire]
+   ```
+
+   It shows every change and goes on when you type the DID (or with `--no-confirm`).
+   It refuses before it signs anything if the DID's hosting server does not answer or
+   is not at this VTA's version, if the DID's log needs witnesses, or if another
+   change of the DID is in progress. If no registered hosting server has the DID, put
+   the new `did.jsonl` where it is served (`vta did-mgmt dids get-log`). That can be
+   the mediator itself.
+4. Deliver the keys: `vta contexts reprovision --id <context> --recipient
+   <request.json> --out <bundle>`, then install the bundle on the mediator
+   (`mediator-setup`, phase 2). On a mediator that is already set up, phase 2 needs
+   `--force-reprovision`. Do not install a bundle from before the raise again: it holds
+   the old keys.
+5. Take the stand-in from step 2 away, start the mediator, then the VTA.
+
+Senders that hold the old document fail until their copy expires. The raise is
+audited as `did.keys.holder_break` (`pending` before it is signed, then `success` or
+`failure`) and `did.upgrade`.
+
+#### If that command was interrupted
+
+If the command stops after it has signed the new entry, the entry is kept. Nobody
+knows then whether it was published, so from that moment the VTA hands out none of
+the keys it removes, and the new keys are not in force. **The mediator and the VTA may
+not connect until the command has been run again.** Run it again with the same DID,
+before you start either of them. It publishes the same signed entry, and then you go
+on with step 4. It may first wait up to two minutes for the earlier attempt to lapse.
+
+If the VTA is started before that:
+
+- It does not publish the entry. It logs a warning at each start and once a day, with
+  the command that finishes the change.
+- With the VTA stopped, `vta status` and `vta key-roles plans list` show the same.
+- If the hosting server has the entry already, the VTA records the change as done.
+  Go on with step 4.
+
+To withdraw the entry instead, use `vta key-roles plans discard <previewId> --reason
+<text>`. For a DID on a hosting server it is accepted only once the running VTA
+has read that the server still has another version, at least ten minutes after the last
+attempt. The signed entry has used the DID's update key, which
+is accepted for one raise only, so a later raise needs a new update key first.
 
 An identity that signs through the vault (an active entry of kind
 `did-self-issued` or `didcomm-peer` names it) is not moved to `pq`:

@@ -2209,7 +2209,7 @@ mod holder_break_rows {
         }
     }
 
-    fn refuse(h: &mut H, outcome: &'static str) {
+    pub(super) fn refuse(h: &mut H, outcome: &'static str) {
         let inner = vta_audit::KeyspaceAuditSink::new(h.state.audit_ks.clone());
         h.state.audit_sink = std::sync::Arc::new(Refusing { outcome, inner });
     }
@@ -2397,5 +2397,410 @@ async fn an_acknowledged_addition_nobody_approved_is_no_break() {
         assert!(b["payload"]["expects"].is_array(), "it waits: {b}");
         assert_eq!(h.head(&did).await.version_id, at);
         assert_eq!(holder_breaks(&h).await, NONE, "{b}");
+    }
+}
+
+/// A level-1 identity as the mediator this VTA connects through: its raise to
+/// level 2, refused online, is made offline (`vta did-mgmt dids upgrade`).
+#[cfg(feature = "cli-synthesis")]
+mod offline_raise {
+    use super::*;
+    use crate::operations::did_webvh::key_role_append::AppendDeps;
+    use crate::operations::did_webvh::key_role_reconcile::{Reconciled, reconcile_stalled};
+    use crate::operations::did_webvh::offline_key_change::{OfflineRaise, waiting};
+    use crate::operations::dids::DidStores;
+    use crate::operations::key_custody::key_out_of_force;
+
+    fn cli() -> AuthClaims {
+        AuthClaims::unsafe_local_cli_super_admin("webvh")
+    }
+
+    fn deps<'a>(h: &'a H, config: &'a crate::config::AppConfig) -> AppendDeps<'a> {
+        AppendDeps::from_app_state(&h.state, config, h.state.did_resolver.as_ref().unwrap())
+    }
+
+    async fn preview_as(h: &H, auth: &AuthClaims, did: &str) -> Result<OfflineRaise, String> {
+        let config = h.state.config.read().await.clone();
+        let stores = DidStores::from_state(&h.state);
+        OfflineRaise::preview(&deps(h, &config), stores, auth, did, false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn preview(h: &H, did: &str) -> Result<OfflineRaise, String> {
+        preview_as(h, &cli(), did).await
+    }
+
+    async fn apply(h: &H, raise: &OfflineRaise) -> Result<Value, String> {
+        let config = h.state.config.read().await.clone();
+        let stores = DidStores::from_state(&h.state);
+        raise
+            .apply(&deps(h, &config), stores, &cli())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// What the VTA runs `secs` from now, after its start.
+    async fn reconcile(h: &H, secs: i64) -> Vec<(String, Reconciled)> {
+        let config = h.state.config.read().await.clone();
+        let later = || affinidi_time::unix_seconds(crate::clock::now()) + secs;
+        reconcile_stalled(&deps(h, &config), &later).await.unwrap()
+    }
+
+    fn level(document: &Value) -> usize {
+        role_ids(document, "operational").len()
+    }
+
+    /// A level-1 identity on the stub hosting service, the mediator of this VTA.
+    async fn hosted_mediator(h: &mut H) -> (vta_test_support::StubWebvhHost, String) {
+        let host = super::super::retire::hosted(h).await;
+        let did = h.level_one_on(Some(super::super::retire::HOST_ID)).await;
+        transport(h, &did).await;
+        (host, did)
+    }
+
+    fn preview_id(raise: &OfflineRaise) -> String {
+        raise.preview["previewId"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn vti_key_231_the_connected_mediator_is_raised_offline() {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let did = h.level_one().await;
+        transport(&h, &did).await;
+        let online = typed(json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }));
+        let b = call_as(&h, &sa, UPGRADE_1_5, online).await;
+        declared(&b, "vta/dids:wouldStrandTransport");
+        assert!(message(&b).contains("vta did-mgmt dids upgrade"), "{b}");
+
+        let before = h.head(&did).await;
+        let old = before.document["authentication"][0].clone();
+        let raise = preview(&h, &did).await.unwrap();
+        assert!(!raise.resumes);
+        assert_eq!(h.head(&did).await.version_id, before.version_id);
+        assert_eq!(holder_breaks(&h).await, NONE, "a preview breaks nothing");
+
+        let done = apply(&h, &raise).await.unwrap();
+        let after = h.head(&did).await;
+        assert_eq!(done["newVersionId"], after.version_id);
+        assert_eq!(after.document, raise.preview["document"]);
+        assert_eq!(level(&after.document), 1);
+        let old = old.as_str().unwrap();
+        assert!(key_out_of_force(&h.state.keys_ks, old).await.is_some());
+        let audit = h.audit_text().await;
+        assert_eq!(holder_breaks(&h).await, APPLIED);
+        assert!(audit.contains("did.upgrade") && audit.contains("vta-cli-offline"));
+        for row in holder_break_rows(&h).await {
+            assert_eq!(row.actor, cli().did);
+            assert_eq!(row.channel.as_deref(), Some("vta-cli-offline"));
+            let detail = row.detail.unwrap_or_default();
+            assert!(detail.contains(&preview_id(&raise)), "{detail}");
+            assert!(
+                detail.contains("the mediator this VTA connects"),
+                "{detail}"
+            );
+        }
+        assert!(waiting(&h.state.dids_plans_ks).await.unwrap().is_empty());
+        // At level 2 there is nothing left to raise.
+        assert!(preview(&h, &did).await.is_err());
+    }
+
+    /// Only the local operator, only for that mediator, and never for the
+    /// VTA's own DID.
+    #[tokio::test]
+    async fn the_offline_raise_is_for_the_connected_mediator_alone() {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let did = h.level_one().await;
+        let why = preview(&h, &did).await.unwrap_err();
+        assert!(why.contains("pnm did-mgmt dids upgrade"), "{why}");
+        transport(&h, &did).await;
+        let why = preview_as(&h, &sa.auth, &did).await.unwrap_err();
+        assert!(why.contains("offline command"), "{why}");
+        h.state.config.write().await.vta_did = Some(did.clone());
+        assert!(preview(&h, &did).await.is_err());
+        assert_eq!(holder_breaks(&h).await, NONE);
+    }
+
+    /// A host that is away, or not at this VTA's version, refuses the raise
+    /// before anything is minted, signed or audited as done.
+    #[tokio::test]
+    async fn a_host_that_is_away_refuses_the_raise_before_it_is_signed() {
+        let mut h = H::new().await;
+        let (host, did) = hosted_mediator(&mut h).await;
+        let raise = preview(&h, &did).await.unwrap();
+        let keys = h.state.keys_ks.prefix_keys("").await.unwrap().len();
+        let before = h.head(&did).await;
+        drop(host);
+
+        let why = apply(&h, &raise).await.unwrap_err();
+        assert!(why.contains("did not answer"), "{why}");
+        // What the operator can do about it: the host cannot check a
+        // signature by a DID whose document the stopped VTA serves.
+        assert!(why.contains("did-mgmt dids get-log"), "{why}");
+        let why = preview(&h, &did).await.unwrap_err();
+        assert!(why.contains("Nothing was changed"), "{why}");
+        assert_eq!(h.state.keys_ks.prefix_keys("").await.unwrap().len(), keys);
+        assert_eq!(h.head(&did).await.version_id, before.version_id);
+        assert_eq!(holder_breaks(&h).await, NONE);
+        let plan = h.plans().get(&preview_id(&raise)).await.unwrap().unwrap();
+        assert!(!plan.holds_signed_entry());
+    }
+
+    /// The publish failed after the entry was signed: a started VTA keeps the
+    /// entry, sends nothing and hands out no key it removes, and the command run
+    /// again publishes that very entry.
+    #[tokio::test]
+    async fn an_interrupted_raise_waits_for_the_command_and_is_finished_by_it() {
+        let mut h = H::new().await;
+        let (host, did) = hosted_mediator(&mut h).await;
+        let before = h.head(&did).await;
+        let old = before.document["authentication"][0].as_str().unwrap();
+        let served = || host.served_version(&before.record.mnemonic);
+
+        let raise = preview(&h, &did).await.unwrap();
+        host.fail_next_publishes(1);
+        apply(&h, &raise).await.unwrap_err();
+        assert_eq!(holder_breaks(&h).await, ["pending"]);
+        let config = h.state.config.read().await.clone();
+        assert!(raise.waits(&deps(&h, &config)).await.unwrap());
+        let plan = h.plans().get(&preview_id(&raise)).await.unwrap().unwrap();
+        let entry = plan.prepared.expect("the signed entry")["versionId"].clone();
+
+        for secs in [600, 1200] {
+            let done = reconcile(&h, secs).await;
+            assert!(
+                matches!(done.as_slice(), [(_, Reconciled::ForOperator { .. })]),
+                "{done:?}"
+            );
+        }
+        assert_eq!(served().as_deref(), Some(before.version_id.as_str()));
+        assert_eq!(h.head(&did).await.version_id, before.version_id);
+        assert!(key_out_of_force(&h.state.keys_ks, old).await.is_some());
+        let shown = waiting(&h.state.dids_plans_ks).await.unwrap();
+        assert_eq!(shown.len(), 1);
+        assert!(
+            shown[0]
+                .advice()
+                .contains(&format!("vta did-mgmt dids upgrade --did {did}"))
+        );
+
+        // The same entry, whatever is asked for now.
+        let again = OfflineRaise::preview(
+            &deps(&h, &config),
+            DidStores::from_state(&h.state),
+            &cli(),
+            &did,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(again.resumes);
+        assert_eq!(preview_id(&again), preview_id(&raise));
+        assert!(again.held_for(&deps(&h, &config)).await.unwrap() > 0);
+        let named = json!({ "previewId": preview_id(&raise) });
+        super::super::retire::lapse_lease(&h, &named).await;
+        assert_eq!(again.held_for(&deps(&h, &config)).await.unwrap(), 0);
+        let done = apply(&h, &again).await.unwrap();
+        assert_eq!(done["newVersionId"], entry);
+        assert_eq!(served().as_deref(), entry.as_str());
+        assert_eq!(h.head(&did).await.version_id, entry);
+        assert_eq!(holder_breaks(&h).await, APPLIED, "one break, one pair");
+        assert!(waiting(&h.state.dids_plans_ks).await.unwrap().is_empty());
+        assert!(reconcile(&h, 1800).await.is_empty());
+    }
+
+    /// The host took the entry although the command was not told: the VTA
+    /// records the change as done.
+    #[tokio::test]
+    async fn an_entry_the_host_serves_already_is_recorded_as_done() {
+        let mut h = H::new().await;
+        let (host, did) = hosted_mediator(&mut h).await;
+        let before = h.head(&did).await;
+        let raise = preview(&h, &did).await.unwrap();
+        host.fail_next_publishes(1);
+        apply(&h, &raise).await.unwrap_err();
+        let plan = h.plans().get(&preview_id(&raise)).await.unwrap().unwrap();
+        let entry = plan.prepared.expect("the signed entry");
+        let log = format!(
+            "{}\n{}\n",
+            before.log.trim_end(),
+            entry["logEntry"].as_str().unwrap()
+        );
+        host.serve_log_late(&before.record.mnemonic, &log);
+
+        let version_id = entry["versionId"].as_str().unwrap().to_string();
+        assert_eq!(
+            reconcile(&h, 600).await,
+            vec![(
+                preview_id(&raise),
+                Reconciled::Completed {
+                    version_id: version_id.clone()
+                }
+            )]
+        );
+        assert_eq!(h.head(&did).await.version_id, version_id);
+        assert_eq!(holder_breaks(&h).await, APPLIED);
+    }
+
+    /// Without its row nothing is signed, and the same preview goes through once
+    /// it can be written.
+    #[tokio::test]
+    async fn an_offline_raise_that_cannot_be_recorded_is_not_made() {
+        let mut h = H::new().await;
+        let did = h.level_one().await;
+        transport(&h, &did).await;
+        let before = h.head(&did).await.version_id;
+        let raise = preview(&h, &did).await.unwrap();
+        let sink = h.state.audit_sink.clone();
+        super::holder_break_rows::refuse(&mut h, "pending");
+        let why = apply(&h, &raise).await.unwrap_err();
+        assert!(why.contains("audit trail"), "{why}");
+        assert_eq!(h.head(&did).await.version_id, before);
+        let plan = h.plans().get(&preview_id(&raise)).await.unwrap().unwrap();
+        assert!(!plan.holds_signed_entry());
+
+        h.state.audit_sink = sink;
+        apply(&h, &raise).await.unwrap();
+        assert_ne!(h.head(&did).await.version_id, before);
+    }
+
+    /// What the running VTA refuses stays refused there: only the local command
+    /// line answers for a holder, and never for a change that revokes.
+    #[tokio::test]
+    async fn only_the_offline_command_answers_for_a_holder() {
+        use holder_guard::{Break, answered_offline};
+        let h = H::new().await;
+        let did = h.level_one().await;
+        transport(&h, &did).await;
+        let config = h.state.config.read().await.clone();
+        let deps = deps(&h, &config);
+        let planned = || Break::Planned {
+            what: "a raise".into(),
+            safe: String::new(),
+        };
+        let last = Break::LastKey {
+            what: "a raise".into(),
+        };
+        let wire = Caller::super_admin().auth;
+        for (auth, brk, allowed) in [
+            (&cli(), planned(), true),
+            (&wire, planned(), false),
+            (&cli(), last, false),
+        ] {
+            let answer = answered_offline(deps.guard_stores(), auth, &did, &did, brk).await;
+            assert_eq!(answer.is_ok(), allowed, "{}: {answer:?}", auth.did);
+        }
+    }
+
+    /// A log that needs witness proofs refuses the raise before anything is
+    /// minted or signed.
+    #[tokio::test]
+    async fn a_witnessed_log_refuses_the_raise() {
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+        use didwebvh_rs::parameters::Parameters;
+        use didwebvh_rs::prelude::{DIDWebVHState, Multibase};
+        use didwebvh_rs::witness::{Witness, Witnesses};
+        use std::sync::Arc;
+
+        let h = H::new().await;
+        let did = h.level_one().await;
+        transport(&h, &did).await;
+        let mut key = Secret::generate_ed25519(None, None);
+        let public = key.get_public_keymultibase().unwrap();
+        key.id = format!("did:key:{public}#{public}");
+        let parameters = Parameters {
+            update_keys: Some(Arc::new(vec![Multibase::new(public.clone())])),
+            ..Default::default()
+        };
+        let named = Parameters {
+            witness: Some(Arc::new(Witnesses::Value {
+                threshold: 1,
+                witnesses: vec![Witness::new(&*format!("did:key:{public}"))],
+            })),
+            ..Default::default()
+        };
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": "did:webvh:{SCID}:legacy.example",
+        });
+        let mut log = DIDWebVHState::default();
+        let at = |secs: u64| {
+            Some(std::time::SystemTime::now() - std::time::Duration::from_secs(1000 - secs))
+        };
+        log.create_log_entry(at(0), &document, &parameters, &key)
+            .await
+            .unwrap();
+        // The entry that first names witnesses needs none; the next one does.
+        let document = log.log_entries()[0].get_state().clone();
+        log.create_log_entry(at(1), &document, &named, &key)
+            .await
+            .unwrap();
+        let log: String = log
+            .log_entries()
+            .iter()
+            .map(|e| serde_json::to_string(&e.log_entry).unwrap() + "\n")
+            .collect();
+        crate::webvh_store::store_did_log(&h.state.webvh_ks, &did, &log)
+            .await
+            .unwrap();
+        let keys = h.state.keys_ks.prefix_keys("").await.unwrap().len();
+
+        let why = preview(&h, &did).await.unwrap_err();
+        assert_eq!(why.matches("Nothing was changed").count(), 1, "{why}");
+        assert!(why.to_lowercase().contains("witness"), "{why}");
+        assert_eq!(h.state.keys_ks.prefix_keys("").await.unwrap().len(), keys);
+    }
+
+    /// The bundle `vta contexts reprovision` seals holds the raised document's
+    /// keys and none the raise removed.
+    #[tokio::test]
+    async fn the_bundle_after_a_raise_holds_the_new_keys_alone() {
+        use crate::operations::export::{ExportDeps, gather_context_did_material};
+        let h = H::new().await;
+        let did = h.level_one().await;
+        let mut context = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+            .await
+            .unwrap()
+            .unwrap();
+        context.did = Some(did.clone());
+        crate::contexts::store_context(&h.state.contexts_ks, &context)
+            .await
+            .unwrap();
+        transport(&h, &did).await;
+        let bundle = || async {
+            let deps = ExportDeps {
+                keys_ks: &h.state.keys_ks,
+                contexts_ks: &h.state.contexts_ks,
+                imported_ks: &h.state.imported_ks,
+                audit: &h.state.audit_sink,
+                acl_ks: &h.state.acl_ks,
+                plans_ks: &h.state.dids_plans_ks,
+                webvh_ks: &h.state.webvh_ks,
+                webs_ks: &h.state.webs_ks,
+                engine: &h.state.key_engine,
+                approvers: None,
+            };
+            let (_, material) = gather_context_did_material(&deps, &cli(), CONTEXT, "test")
+                .await
+                .unwrap();
+            let material = material.unwrap();
+            let mut ids: Vec<String> = material.secrets.iter().map(|s| s.key_id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        let before = bundle().await;
+        let raise = preview(&h, &did).await.unwrap();
+        apply(&h, &raise).await.unwrap();
+
+        let after = bundle().await;
+        assert!(before.iter().all(|id| !after.contains(id)), "{after:?}");
+        let document = h.head(&did).await.document;
+        for role in ["operational", "messaging"] {
+            for id in role_ids(&document, role) {
+                assert!(after.contains(&id), "{role} {id}: {after:?}");
+            }
+        }
     }
 }

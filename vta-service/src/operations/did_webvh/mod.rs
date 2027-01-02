@@ -27,6 +27,7 @@ mod lifecycle;
 pub(crate) mod log_authority;
 pub mod log_check;
 pub(crate) mod method_ids;
+pub mod offline_key_change;
 pub mod own_raise;
 pub(crate) mod pq_accept;
 pub(crate) mod presentation;

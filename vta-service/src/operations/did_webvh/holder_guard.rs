@@ -63,6 +63,7 @@ use serde_json::{Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
+use crate::auth::AuthClaims;
 use crate::operations::dids::plans::PlanStore;
 
 /// The `ext` namespace carrying the interim acknowledgement.
@@ -406,6 +407,12 @@ const OFFLINE: &str = "There is no online path: stop the VTA and make the change
      --recipient <request.json>`, installed at the holder), then restart. The offline command \
      for this change is not yet available";
 
+/// [`OFFLINE`] for `vta/dids/upgrade`.
+const OFFLINE_UPGRADE: &str = "There is no online path: stop the VTA and the mediator and raise \
+     it with `vta did-mgmt dids upgrade --did <did>`, then re-deliver its keys (`vta contexts \
+     reprovision --id <context> --recipient <request.json>`, installed at the mediator) and \
+     start the mediator, then the VTA. docs/02-vta/did-webvh-update.md has the steps";
+
 /// [`OFFLINE`] for `vta/webvh/dids/update`, and `vta/dids/update` (refused only
 /// for the hybrid profile), which have their offline command.
 const OFFLINE_UPDATE: &str = "There is no online path: stop the VTA and make the change with \
@@ -452,9 +459,12 @@ pub async fn check(
     };
     if held.is_transport() && !matches!(brk, Break::Listed { .. }) {
         let updates = ["/vta/webvh/dids/update/", "/vta/dids/update/"];
-        let offline = match updates.iter().any(|t| type_uri.contains(t)) {
-            true => OFFLINE_UPDATE,
-            false => OFFLINE,
+        let offline = if updates.iter().any(|t| type_uri.contains(t)) {
+            OFFLINE_UPDATE
+        } else if type_uri.contains("/vta/dids/upgrade/") && !matches!(brk, Break::LastKey { .. }) {
+            OFFLINE_UPGRADE
+        } else {
+            OFFLINE
         };
         let what = match &brk {
             Break::Planned { what, .. }
@@ -531,6 +541,35 @@ pub async fn check(
             }))
         }
     }
+}
+
+/// `brk` of whoever holds `did`, answered for by the operator of a stopped VTA:
+/// the [`AcknowledgedBreak`] to record, as [`check`]'s, without its refusals.
+///
+/// For the offline command alone. [`check`] refuses a change of the mediator
+/// this VTA connects through, because online nobody could deliver the new keys
+/// to it; offline the operator does. So only the local command line is
+/// answered here, and only for a planned change: one that revokes is not.
+pub(crate) async fn answered_offline(
+    stores: GuardStores<'_>,
+    auth: &AuthClaims,
+    did: &str,
+    log_did: &str,
+    brk: Break,
+) -> Result<AcknowledgedBreak, AppError> {
+    let (true, Break::Planned { what, .. }) = (auth.is_local_cli_principal(), brk) else {
+        return Err(AppError::Forbidden(
+            "only the offline command, for a planned change, answers for a DID's holder".into(),
+        ));
+    };
+    let held = holding(stores, did, log_did).await?;
+    Ok(AcknowledgedBreak {
+        actor: auth.did.clone(),
+        did: did.to_string(),
+        what,
+        evidence: held.describe(),
+        begun: Arc::default(),
+    })
 }
 
 /// A break of what holds a DID that its caller acknowledged ([`check`]), and

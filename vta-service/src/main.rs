@@ -1236,6 +1236,18 @@ enum WebvhCommands {
         #[arg(long)]
         no_confirm: bool,
     },
+    /// Raise the mediator this VTA connects through to key assurance level 2
+    /// (offline; see `vta did-mgmt dids upgrade`).
+    UpgradeDid {
+        /// The mediator's DID.
+        #[arg(long)]
+        did: String,
+        /// What becomes of its single key.
+        #[arg(long, value_enum, default_value = "keep")]
+        previous_keys: webvh_cli::PreviousKeysArg,
+        #[arg(long)]
+        no_confirm: bool,
+    },
     /// Register an existing serverless WebVH DID with a registered
     /// hosting server. Pushes the local `did.jsonl` to the host and
     /// flips the DID's `server_id` so future updates auto-publish.
@@ -1414,6 +1426,24 @@ enum DidMgmtDidCommands {
         #[arg(long)]
         no_confirm: bool,
     },
+    /// Raise the mediator this VTA connects through to key assurance level 2:
+    /// a key for each role. The running VTA refuses it, since the mediator
+    /// loses the connection until it has its new keys. Any other DID is raised
+    /// with `pnm did-mgmt dids upgrade`. The VTA must be stopped (fjall lock).
+    ///
+    /// Run again after an interruption, it finishes the change it signed.
+    Upgrade {
+        /// The mediator's DID.
+        #[arg(long)]
+        did: String,
+        /// What becomes of its single key: `keep` it as the operational key,
+        /// or `retire` it.
+        #[arg(long, value_enum, default_value = "keep")]
+        previous_keys: webvh_cli::PreviousKeysArg,
+        /// Do not ask for the DID to be typed before the change is made.
+        #[arg(long)]
+        no_confirm: bool,
+    },
     /// Register an existing serverless DID with a registered
     /// hosting server. Pushes the local `did.jsonl` to the host and
     /// flips the DID's `server_id` so future updates auto-publish.
@@ -1563,6 +1593,15 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     watchers,
                     no_watchers,
                     label,
+                    no_confirm,
+                },
+                DidMgmtDidCommands::Upgrade {
+                    did,
+                    previous_keys,
+                    no_confirm,
+                } => WebvhCommands::UpgradeDid {
+                    did,
+                    previous_keys,
                     no_confirm,
                 },
                 DidMgmtDidCommands::Register { did, server, force } => {
@@ -3436,6 +3475,11 @@ async fn run_webvh_dispatch(config_path: Option<PathBuf>, command: WebvhCommands
             )
             .await
         }
+        WebvhCommands::UpgradeDid {
+            did,
+            previous_keys,
+            no_confirm,
+        } => webvh_cli::run_upgrade_did(config_path, did, previous_keys, no_confirm).await,
         WebvhCommands::RegisterDid { did, server, force } => {
             webvh_cli::run_register_did(config_path, did, server, force).await
         }

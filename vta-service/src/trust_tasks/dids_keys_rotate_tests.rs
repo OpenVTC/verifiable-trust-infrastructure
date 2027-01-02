@@ -208,6 +208,11 @@ impl H {
 
     /// A single-key (level-1) did:webvh this VTA minted, with pre-rotation.
     async fn level_one(&self) -> String {
+        self.level_one_on(None).await
+    }
+
+    /// [`Self::level_one`], published on the hosting service `server_id`.
+    async fn level_one_on(&self, server_id: Option<&str>) -> String {
         use crate::operations::did_webvh::{
             CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
         };
@@ -219,8 +224,10 @@ impl H {
             &Caller::super_admin().auth,
             CreateDidWebvhParams {
                 context_id: CONTEXT.into(),
-                server_id: None,
-                url: Some("https://legacy.example/".into()),
+                server_id: server_id.map(str::to_string),
+                url: server_id
+                    .is_none()
+                    .then(|| "https://legacy.example/".into()),
                 path_mode: Default::default(),
                 domain: None,
                 label: Some("legacy".into()),

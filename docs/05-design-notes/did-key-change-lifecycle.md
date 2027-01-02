@@ -999,9 +999,9 @@ overlap.
   then reprovision the mediator (`vta contexts reprovision --id <ctx>
   --recipient <req>`, `mediator-setup` phase 2), then restart."
 
-The offline commands the last two name (an offline revoke and an offline
-apply) do not exist yet; the interim guard ships the refusal, and the offline
-commands follow.
+Of the offline commands the last two name, the hybrid profile (`vta did-mgmt
+dids edit`) and the raise to level 2 (`vta did-mgmt dids upgrade`) exist. The
+others do not yet; the interim guard ships the refusal, and they follow.
 
 **This guard alone would have prevented the incident.**
 
