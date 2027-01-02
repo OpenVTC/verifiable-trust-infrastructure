@@ -168,13 +168,33 @@ fn select_holder_key(
         return Err(refuse("its DID document is not the bundle's DID's"));
     }
     let entry = bundle.trust_task_signing_key_for(document).ok_or_else(|| {
-        refuse(
+        let passed_over = ended_key_of(bundle, document).map_or_else(String::new, |id| {
+            format!(
+                ". It holds {id}, which the document lists but marks as revoked or expired: get a \
+                 new secrets bundle"
+            )
+        });
+        refuse(&format!(
             "holds no Ed25519 key that its DID document lists under `authentication` (and, at \
-             key level 2 or 3, binds to `operational`) to sign with",
-        )
+             key level 2 or 3, binds to `operational`) to sign with{passed_over}"
+        ))
     })?;
     HolderKey::new(entry.key_id.clone(), entry.private_key_multibase.clone())
         .map_err(|e| VtcError::Signing(e.to_string()))
+}
+
+/// The Ed25519 key `bundle` holds that `document` lists to sign with and marks
+/// as revoked or expired, if there is one.
+fn ended_key_of<'a>(bundle: &'a DidSecretsBundle, document: &serde_json::Value) -> Option<&'a str> {
+    let did = vta_sdk::did_scid::strip_src(&bundle.did);
+    let ended = vta_sdk::node_keys::NodeKeyIds::ended_authentication_keys(&did, document).ok()?;
+    bundle
+        .secrets
+        .iter()
+        .find(|e| {
+            matches!(e.key_type, vta_sdk::keys::KeyType::Ed25519) && ended.contains(&e.key_id)
+        })
+        .map(|e| e.key_id.as_str())
 }
 
 /// What a community's DID document advertises, by service type.
@@ -709,6 +729,29 @@ mod tests {
         assert_eq!(chosen(&held, &document).unwrap(), format!("{DID}#ed"));
         let only_pq = bundle(vec![entry("pq", KeyType::MlDsa44)]);
         assert!(chosen(&only_pq, &document).is_err());
+    }
+
+    /// A held key that the document marks as revoked or expired is not signed
+    /// with, and the refusal says that this is why.
+    #[test]
+    fn the_refusal_names_a_held_key_that_has_ended() {
+        let held = bundle(vec![entry("old", KeyType::Ed25519)]);
+        for (member, at) in [
+            ("revoked", "2026-01-01T00:00:00Z"),
+            ("expires", "2026-01-01T00:00:00Z"),
+        ] {
+            let mut old = serde_json::json!({ "id": "#old", "type": "Multikey" });
+            old[member] = serde_json::json!(at);
+            let document = serde_json::json!({
+                "id": DID, "verificationMethod": [old], "authentication": ["#old"],
+            });
+            let why = chosen(&held, &document).unwrap_err().to_string();
+            assert!(why.contains(&format!("{DID}#old")), "{why}");
+            assert!(why.contains("revoked or expired"), "{why}");
+        }
+        let other = serde_json::json!({ "id": DID, "authentication": ["#other"] });
+        let why = chosen(&held, &other).unwrap_err().to_string();
+        assert!(!why.contains("revoked or expired"), "{why}");
     }
 
     /// Refused, not guessed: nothing listed, a document that is not the
