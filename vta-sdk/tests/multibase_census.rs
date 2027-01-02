@@ -40,7 +40,7 @@ const CHECKED: &[(&str, usize, &str)] = &[
     ),
     (
         "vtc-service/src/setup/refresh.rs",
-        4,
+        5,
         "this VTC's own DID document, and the public keys in its own bundle",
     ),
     ("vti-oidc-provider/src/keys.rs", 1, "this service's own key"),
