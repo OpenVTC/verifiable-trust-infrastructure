@@ -40,6 +40,12 @@ caller's own namespace.
 The VTA serves the 0.1 versions beside the new ones. A 0.1 request cannot
 carry `keyOwner`, so a bare name there also means the caller's own key.
 
+The client in `vta-sdk` asks a version from before owners last, and only of a
+VTA that serves no newer one, such as VTI-Fig. That VTA has no owners: a name
+belongs to one key in the whole VTA, and the caller's access to the key's
+context decides. A request that names an owner is not sent to it; the call fails
+and says that the VTA is older than the client.
+
 From the command line, `--owner <DID>` names the owner (`pnm keys get`,
 `revoke`, `rename`, `set-exportability`, `bundle-key`, `sign-csr`, and the
 `cnm` equivalents). On `keys list`, `--owner` filters by owner.
