@@ -39,6 +39,17 @@ struct Vta {
     answer: Answer,
     /// Every task asked, with whether it is served.
     asked: Mutex<Vec<(String, bool)>>,
+    /// Requests that do not fit the schema of the version they were asked at.
+    malformed: Mutex<Vec<String>>,
+}
+
+impl Drop for Vta {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let wrong = self.malformed.get_mut().unwrap();
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+    }
 }
 
 impl LoopbackSink for Vta {
@@ -49,9 +60,11 @@ impl LoopbackSink for Vta {
             .unwrap()
             .push((type_uri.to_string(), served));
         if served {
-            if let Some(schema) = vti_specs::schema_index::schema_for(type_uri) {
-                trust_tasks_rs::validate::against_schema(schema, payload)
-                    .unwrap_or_else(|e| panic!("{type_uri}: {e}\n{payload:#}"));
+            if let Some(schema) = vti_specs::schema_index::schema_for(type_uri)
+                && let Err(e) = trust_tasks_rs::validate::against_schema(schema, payload)
+            {
+                let wrong = format!("{type_uri}: {e}\n{payload:#}");
+                self.malformed.lock().unwrap().push(wrong);
             }
             return (self.answer)(type_uri);
         }
@@ -75,6 +88,7 @@ impl Vta {
             names_versions: true,
             answer,
             asked: Mutex::default(),
+            malformed: Mutex::default(),
         }
     }
 
@@ -214,14 +228,13 @@ async fn every_call_openvtc_and_did_git_sign_make_reaches_a_fig_vta() {
             // was asked is the subject.
             let outcome = c.$method($($arg),*).await.err();
             let asked = vta.take_asked();
-            assert!(!asked.is_empty(), "{} asked nothing: {outcome:?}", stringify!($method));
             if !asked.iter().any(|(_, served)| *served) {
-                dead.push(format!("{}: {asked:?}", stringify!($method)));
+                dead.push(format!("{}: {asked:?} {outcome:?}", stringify!($method)));
             }
         )+};
     }
     let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
-    let id = "018f6b0e-7c1d-7a52-9d3f-0a1b2c3d4e5f";
+    let id = "01JH0000000000000000000000";
     let webvh = "did:webvh:QmScid:a.example";
     let invitation = "invitation";
     let new_did = vta_sdk::client::CreateDidWebvhRequest {
@@ -310,10 +323,10 @@ async fn every_call_openvtc_and_did_git_sign_make_reaches_a_fig_vta() {
         );
         device_heartbeat_named(None, Some("laptop"));
         device_list(json!({}));
-        notifications_list_json(json!({}));
-        notifications_deposit_json(json!({ "contextId": "ctx", "document": {} }));
-        collection_claim_json(json!({ "identifier": did }));
-        collection_release_json(json!({ "identifier": did }));
+        notifications_list_json(json!({ "contextId": "ctx" }));
+        notifications_deposit_json(json!({ "contextId": "ctx", "document": { "id": "urn:uuid:1" } }));
+        collection_claim_json(json!({ "contextId": "ctx", "identifier": did }));
+        collection_release_json(json!({ "contextId": "ctx", "identifier": did }));
         restore_status();
         supported_trust_tasks(&[]);
         // credentials
@@ -377,9 +390,10 @@ async fn every_call_openvtc_and_did_git_sign_make_reaches_a_fig_vta() {
         room_list(false);
         room_welcome(did, invitation, "AAEAAgADAAQ", None);
     }
+    dead.append(&mut vta.malformed.lock().unwrap());
     assert!(
         dead.is_empty(),
-        "a VTA of the supported release serves no version these methods ask for:\n{}",
+        "a VTA of the supported release serves no version these methods ask for, or they asked nothing:\n{}",
         dead.join("\n")
     );
 }
@@ -525,6 +539,7 @@ async fn the_answers_of_a_fig_vta_are_read() {
             "list" => json!({ "keys": [old_record()] }),
             "show" | "create" | "import" => json!({ "key": old_record() }),
             "import-wrapping-key" => json!({
+                "keyId": "wrap-1",
                 "wrappingKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
                 "expiresAt": "2026-11-01T00:05:00Z",
             }),
