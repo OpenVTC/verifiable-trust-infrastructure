@@ -69,6 +69,8 @@
 //!    second one. From here the plan [holds a signed
 //!    entry](vta_key_roles::plan::Plan::holds_signed_entry): it is never
 //!    released, aborted or reaped, so its successor survives.
+//!    Plan and key records are forced to the disk here, so this holds for a
+//!    power failure too.
 //! 4. **Publish** the log with the entry to the hosting service. A refusal is
 //!    not taken at its word, and neither is any read-back that does not
 //!    confirm: a failed or timed-out send may still land (R1.1). The host's
@@ -1566,6 +1568,13 @@ async fn apply_locked(
         }
     };
 
+    // The held entry and the records of its keys, on the disk before anybody
+    // else gets the entry: after a power failure the host may have it, and the
+    // plan is what this VTA finishes it by. Here as well as in [`publish`]: a
+    // self-published entry goes to the caller, and a failure here is this
+    // VTA's own, not an unconfirmed publish.
+    deps.plans_ks.persist().await?;
+
     let full_log = if head.version_id == entry.version_id {
         head.log.clone()
     } else {
@@ -2005,11 +2014,14 @@ pub(super) async fn commit_local(
         .await
 }
 
+/// Send the log to its host, what this VTA holds of it forced to the disk
+/// first: if that fails, nothing is sent.
 pub(super) async fn publish(
     deps: &AppendDeps<'_>,
     record: &WebvhDidRecord,
     full_log: &str,
 ) -> Result<(), AppError> {
+    deps.plans_ks.persist().await?;
     host_client(deps, record)
         .await?
         .publish_did(&record.mnemonic, full_log, None)

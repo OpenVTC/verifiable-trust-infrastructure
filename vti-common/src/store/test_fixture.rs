@@ -91,6 +91,72 @@ pub fn open_with_keyspaces(data_dir: &Path, keyspaces: &[&str]) -> Result<Store,
     }
 }
 
+/// The directories [`keep_synced`] watches, each with its image.
+static SYNCED: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+/// From now on keep in `image` what a power failure leaves of the open store at
+/// `data_dir`: its files as they stood at the last `persist()`. Open `image` with
+/// [`Store::open`] to see it. The system may have written more by itself, so this
+/// is the least that is left.
+pub fn keep_synced(data_dir: &Path, image: &Path) -> Result<(), AppError> {
+    SYNCED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((data_dir.to_path_buf(), image.to_path_buf()));
+    synced(data_dir)
+}
+
+/// The directories whose `persist()` fails ([`fail_syncs`]).
+static FAILING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// From now on every `persist()` of the open store at `data_dir` fails, as on a
+/// full or broken disk.
+pub fn fail_syncs(data_dir: &Path) {
+    FAILING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(data_dir.to_path_buf());
+}
+
+/// `data_dir` is about to be synced.
+pub(super) fn syncing(data_dir: &Path) -> Result<(), AppError> {
+    let failing = FAILING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if failing.iter().any(|dir| dir == data_dir) {
+        return Err(std::io::Error::other("injected: the disk does not sync").into());
+    }
+    Ok(())
+}
+
+/// `data_dir` has just been synced.
+pub(super) fn synced(data_dir: &Path) -> Result<(), AppError> {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let to = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &to)?;
+            } else {
+                std::fs::copy(entry.path(), to)?;
+            }
+        }
+        Ok(())
+    }
+    // Held across the copy, so that two syncs do not write one image.
+    let watched = SYNCED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, image) in watched.iter().filter(|(dir, _)| dir == data_dir) {
+        if image.exists() {
+            std::fs::remove_dir_all(image)?;
+        }
+        copy(data_dir, image)?;
+    }
+    Ok(())
+}
+
 fn copy_and_open(snapshot: &Snapshot, data_dir: &Path) -> Result<Store, AppError> {
     for (rel, bytes) in snapshot.iter() {
         let path = data_dir.join(rel);

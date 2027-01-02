@@ -31,7 +31,9 @@ pub(crate) async fn host_client<'a>(
     .await
 }
 
-/// Publish a DID log to a slot this VTA owns.
+/// Publish a DID log to a slot this VTA owns. The caller has stored the log and
+/// its keys; they are forced to the disk before the host gets it, so that after
+/// a power failure this VTA knows every entry its host may have.
 pub async fn publish_log_to_server(
     deps: &super::WebvhDeps<'_>,
     vta_did: &str,
@@ -40,6 +42,7 @@ pub async fn publish_log_to_server(
     log_content: &str,
     domain: Option<&str>,
 ) -> Result<(), AppError> {
+    deps.webvh_ks.persist().await?;
     host_client(deps, vta_did, server)
         .await?
         .publish_did(mnemonic, log_content, domain)
@@ -90,6 +93,7 @@ pub async fn register_account_on_server(
     admission: &AccountAdmission,
     referral: Option<&AccountReferral>,
 ) -> Result<(RequestUriResponse, HostingAccount), AppError> {
+    deps.webvh_ks.persist().await?;
     host_client(deps, vta_did, server)
         .await?
         .asking_for(auth)
@@ -98,7 +102,7 @@ pub async fn register_account_on_server(
 }
 
 /// Claim a slot and publish its log in one call, for `auth`, who is asked about
-/// again before it is sent.
+/// again before it is sent. On the disk first, as [`publish_log_to_server`].
 #[allow(clippy::too_many_arguments)]
 pub async fn register_did_atomic_on_server(
     deps: &super::WebvhDeps<'_>,
@@ -110,6 +114,7 @@ pub async fn register_did_atomic_on_server(
     force: bool,
     domain: Option<&str>,
 ) -> Result<RequestUriResponse, AppError> {
+    deps.webvh_ks.persist().await?;
     host_client(deps, vta_did, server)
         .await?
         .asking_for(auth)
@@ -119,7 +124,8 @@ pub async fn register_did_atomic_on_server(
 
 /// Bind, release, park or resume an agent name, submitting the signed new
 /// `did.jsonl`. `verb.host_state()` is `Some` for the three verbs the host
-/// serves through `agent-name/update` and `None` for `remove`.
+/// serves through `agent-name/update` and `None` for `remove`. On the disk
+/// first, as [`publish_log_to_server`].
 #[allow(clippy::too_many_arguments)]
 pub async fn agent_name_op_on_server(
     deps: &super::WebvhDeps<'_>,
@@ -131,6 +137,7 @@ pub async fn agent_name_op_on_server(
     did_log: &str,
     domain: Option<&str>,
 ) -> Result<(), AppError> {
+    deps.webvh_ks.persist().await?;
     let client = host_client(deps, vta_did, server).await?;
     match verb.host_state() {
         Some(state) => {

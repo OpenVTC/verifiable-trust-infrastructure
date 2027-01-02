@@ -1508,6 +1508,8 @@ async fn publish(deps: &CreateDidWebvhDeps<'_>, prepared: &Prepared) -> Result<(
         deps.tsp.clone(),
     )
     .await?;
+    // The plan and its keys, on the disk before the host has the log.
+    deps.webvh_ks.persist().await?;
     transport
         .publish_did(path_label, &prepared.log_entry, domain.as_deref())
         .await
