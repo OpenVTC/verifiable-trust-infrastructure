@@ -167,6 +167,97 @@ async fn the_keys_of_a_lost_rotation_are_found_again() {
     }
 }
 
+/// New keys are derived below branch `b` from now on, as after a restore.
+async fn enter(h: &H, b: u32) {
+    let (keys, contexts) = (&h.state.keys_ks, &h.state.contexts_ks);
+    vta_support::key_counters::enter_branch(keys, contexts, b)
+        .await
+        .unwrap();
+}
+
+/// After a restore drew a branch, keys are found below the base they were made
+/// under: the one before, or the branch itself, before and after its first path.
+/// Only the counter in force moves.
+#[tokio::test]
+async fn keys_are_found_below_every_base_of_the_context() {
+    let h = H::new().await;
+    let did = h.level_one(0).await;
+    let before = rows(&h).await;
+    rotate(&h, &did).await.unwrap();
+
+    // Made below the plain base, past the counter the restore brought.
+    lose(&h, &before).await;
+    let first = vti_common::store::branch::FIRST;
+    enter(&h, first).await;
+    let found = looked(&h, &did).await;
+    assert!(
+        found.left.is_empty() && !found.found.is_empty(),
+        "{found:#?}"
+    );
+    recover(&h.state.keys_ks, &found).await.unwrap();
+    assert_eq!(counter(&h).await, 0, "the branch handed out nothing");
+
+    for _ in 0..2 {
+        let before = rows(&h).await;
+        rotate(&h, &did).await.unwrap();
+        let reached = counter(&h).await;
+        lose(&h, &before).await;
+        let found = looked(&h, &did).await;
+        assert!(found.left.is_empty(), "{found:#?}");
+        let below = format!("/{first}'/");
+        assert!(
+            found
+                .found
+                .iter()
+                .all(|k| k.derivation_path.contains(&below))
+        );
+        recover(&h.state.keys_ks, &found).await.unwrap();
+        assert_eq!(counter(&h).await, reached, "no path is used twice");
+    }
+    rotate(&h, &did).await.unwrap();
+}
+
+/// A counter or a base that changed after the search writes nothing, also where
+/// no path would be allocated.
+#[tokio::test]
+async fn a_recovery_looked_for_before_a_change_is_refused() {
+    let h = H::new().await;
+    let did = h.level_one(0).await;
+    let before = rows(&h).await;
+    rotate(&h, &did).await.unwrap();
+    let now = rows(&h).await;
+    let (id, _) = published(&h, &did).await.remove(0);
+    let context = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap();
+    for lost_all in [true, false] {
+        for new_base in [true, false] {
+            match lost_all {
+                true => lose(&h, &before).await,
+                false => {
+                    lose(&h, &now).await;
+                    let key = crate::keys::store_key(&id);
+                    h.state.keys_ks.remove(key).await.unwrap();
+                }
+            }
+            let found = looked(&h, &did).await;
+            assert!(!found.found.is_empty(), "{found:#?}");
+            if new_base {
+                enter(&h, vti_common::store::branch::FIRST).await;
+            } else {
+                crate::keys::paths::allocate_path(&h.state.keys_ks, &context.base_path)
+                    .await
+                    .unwrap();
+            }
+            let held = rows(&h).await;
+            let e = recover(&h.state.keys_ks, &found).await.unwrap_err();
+            assert!(matches!(e, vti_common::error::AppError::Conflict(_)), "{e}");
+            assert_eq!(rows(&h).await, held);
+        }
+    }
+}
+
 /// At level 2: the update key and the added key, each with its role again.
 #[tokio::test]
 async fn the_role_keys_of_a_lost_change_are_found_again() {

@@ -5,9 +5,9 @@
 //! while the DID's host already has the entry that names the new keys. The path
 //! counter goes back with the records, so nothing here says where the keys
 //! were. They are derived, though: each lies under the base path of the DID's
-//! context, at an index near the counter. So the stored log (put back first
-//! with `restore-log`) says which keys are wanted, and every index up to some
-//! way past the counter is tried.
+//! context, or a branch of it that a restore drew, at an index near the counter
+//! there. So the stored log (put back first with `restore-log`) says which keys
+//! are wanted, and every index up to some way past each counter is tried.
 //!
 //! - **What is wanted** is only what the log's last entry names: the keys that
 //!   authorize the next entry, and the keys of the document.
@@ -15,7 +15,8 @@
 //!   another's making gives the context no key it does not have.
 //! - **A key out of force** (revoked, retired or deleted) is not brought back.
 //! - **The counter** is moved past the highest index found before any record is
-//!   written, so that no later key is made at the same path.
+//!   written, so that no later key is made at the same path. Only the base in
+//!   force needs it: no path is handed out below another one any more.
 
 use std::collections::BTreeSet;
 
@@ -31,7 +32,7 @@ use vti_common::store::KeyspaceHandle;
 use super::key_role_append::{IdentityHead, read_head};
 use super::webvh_keys::{self, WebvhKeyHandle, WebvhKeyRole};
 use crate::keys::engine::KeyEngine;
-use crate::keys::paths::{allocate_paths, path_at, peek_path_counter};
+use crate::keys::paths::{PathPin, allocate_paths, counted_bases, path_at, peek_pin};
 use crate::operations::dids::plans::PlanStore;
 use crate::operations::dids::role_keys;
 use crate::operations::key_custody;
@@ -91,6 +92,8 @@ pub struct Found {
     pub shared_with: Option<String>,
     role: Option<IdentityKeyRole>,
     seed_id: u32,
+    /// The base it lies below, and its index there.
+    base: String,
     index: u32,
 }
 
@@ -117,11 +120,12 @@ pub struct Recovery {
     pre_rotation: bool,
     level: KeyAssuranceLevel,
     base_path: String,
-    counter: u32,
+    /// Where new keys were derived when this was looked for.
+    pin: PathPin,
 }
 
 /// The keys `did`'s stored log names that have no record here, and where the
-/// seed has them, up to `look_ahead` paths past the counter.
+/// seed has them, up to `look_ahead` paths past each counter of the context.
 pub async fn look(
     stores: Stores<'_>,
     engine: &KeyEngine,
@@ -157,7 +161,8 @@ pub async fn look(
                 head.record.context_id
             ))
         })?;
-    let counter = peek_path_counter(keys_ks, &context.base_path).await?;
+    let pin = peek_pin(keys_ks, &context.base_path).await?;
+    let bases = bases(keys_ks, &context.base_path, &pin).await?;
     let records = key_records(keys_ks).await?;
     let wanted = missing(keys_ks, &head, &records).await?;
     let mut recovery = Recovery {
@@ -170,18 +175,17 @@ pub async fn look(
         pre_rotation: !head.next_key_hashes.is_empty(),
         level: level(&head.document)?,
         base_path: context.base_path,
-        counter,
+        pin,
         did,
     };
-    for (w, found) in search(keys_ks, engine, &recovery, wanted, look_ahead).await? {
+    for (w, found) in search(keys_ks, engine, &bases, wanted, look_ahead).await? {
         let Some(mut key) = found else {
             recovery.left.push(Left {
                 purpose: w.purpose,
                 why: format!(
-                    "the seed has no such key up to path {} of the context. Look further with \
-                     --look-ahead, unless the key was never this VTA's, or was imported or \
-                     generated without the seed",
-                    counter.saturating_add(look_ahead)
+                    "the seed has no such key among the context's paths, up to {look_ahead} past \
+                     the last one used. Look further with --look-ahead, unless the key was never \
+                     this VTA's, or was imported or generated without the seed"
                 ),
             });
             continue;
@@ -229,20 +233,45 @@ pub async fn count_missing(stores: Stores<'_>, did: &str) -> Result<usize, AppEr
     Ok(missing(stores.keys_ks, &head, &records).await?.len())
 }
 
-/// Write the records of what `recovery` found.
+/// Every base the context's keys may lie below, each with its counter: the one
+/// in force first, then those before it.
+async fn bases(
+    keys_ks: &KeyspaceHandle,
+    base_path: &str,
+    pin: &PathPin,
+) -> Result<Vec<PathPin>, AppError> {
+    // The one in force has no counter before its first path, so it may not be
+    // among those counted.
+    let mut bases = vec![pin.clone()];
+    for counted in counted_bases(keys_ks, base_path).await? {
+        if counted.path != pin.base {
+            bases.push(PathPin {
+                base: counted.path,
+                counter: counted.next,
+            });
+        }
+    }
+    Ok(bases)
+}
+
+/// Write the records of what `recovery` found. Refused, with nothing written, if
+/// new keys are derived elsewhere than when it was looked for.
 pub async fn recover(keys_ks: &KeyspaceHandle, recovery: &Recovery) -> Result<(), AppError> {
     let r = recovery;
-    if let Some(highest) = r.found.iter().map(|k| k.index).max()
-        && highest >= r.counter
+    if peek_pin(keys_ks, &r.base_path).await? != r.pin {
+        return Err(AppError::Conflict(
+            "since the search, keys were made in this context or a restore changed where they are \
+             made. Nothing was changed; run the command again"
+                .into(),
+        ));
+    }
+    let highest = r.found.iter().filter(|k| k.base == r.pin.base);
+    if let Some(highest) = highest.map(|k| k.index).max()
+        && highest >= r.pin.counter
     {
-        // Persisted by the allocation itself.
-        allocate_paths(
-            keys_ks,
-            &r.base_path,
-            highest - r.counter + 1,
-            Some(r.counter),
-        )
-        .await?;
+        // Persisted by the allocation itself, which holds to the pin too.
+        let count = highest - r.pin.counter + 1;
+        allocate_paths(keys_ks, &r.base_path, count, Some(&r.pin)).await?;
     }
     let records = key_records(keys_ks).await?;
     for key in &r.found {
@@ -509,13 +538,13 @@ async fn gone(keys_ks: &KeyspaceHandle, head: &IdentityHead) -> Result<Vec<Strin
         .collect())
 }
 
-/// Each of `wanted` with the path the seed has it at: first past the counter,
-/// where a lost allocation lies, then below it; the seed in use first, then its
-/// earlier generations.
+/// Each of `wanted` with the path the seed has it at: below each of `bases`,
+/// first past the counter, where a lost allocation lies, then below it; the seed
+/// in use first, then its earlier generations.
 async fn search(
     keys_ks: &KeyspaceHandle,
     engine: &KeyEngine,
-    recovery: &Recovery,
+    bases: &[PathPin],
     wanted: Vec<Wanted>,
     look_ahead: u32,
 ) -> Result<Vec<(Wanted, Option<Found>)>, AppError> {
@@ -531,9 +560,14 @@ async fn search(
             .map(|s| s.id)
             .filter(|id| *id != active),
     );
-    let counter = recovery.counter;
+    let paths = || {
+        bases.iter().flat_map(|b| {
+            let ahead = b.counter..b.counter.saturating_add(look_ahead);
+            ahead.chain(0..b.counter).map(move |index| (b, index))
+        })
+    };
     for seed_id in seeds {
-        for index in (counter..counter.saturating_add(look_ahead)).chain(0..counter) {
+        for (at, index) in paths() {
             let types: Vec<KeyType> = out
                 .iter()
                 .filter(|(_, found)| found.is_none())
@@ -547,7 +581,7 @@ async fn search(
             if types.is_empty() {
                 return Ok(out);
             }
-            let path = path_at(&recovery.base_path, index);
+            let path = path_at(&at.base, index);
             for key_type in types {
                 let public_key = match engine
                     .public_key_at(keys_ks, seed_id, &path, &key_type)
@@ -577,6 +611,7 @@ async fn search(
                             shared_with: None,
                             role: w.role,
                             seed_id,
+                            base: at.base.clone(),
                             index,
                         });
                     }

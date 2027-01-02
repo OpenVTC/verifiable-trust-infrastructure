@@ -1199,7 +1199,7 @@ enum WebvhCommands {
     RecoverKeys {
         /// The DID, as this VTA records it (did:webvh).
         did: String,
-        /// How many derivation paths past the context's counter to try.
+        /// How many derivation paths past each counter of the context to try.
         #[arg(long, default_value_t = operations::did_webvh::key_recovery::LOOK_AHEAD)]
         look_ahead: u32,
         /// Do not ask before the records are written.
@@ -1509,7 +1509,7 @@ enum DidMgmtDidCommands {
     RecoverKeys {
         /// The DID, as this VTA records it (did:webvh).
         did: String,
-        /// How many derivation paths past the context's counter to try.
+        /// How many derivation paths past each counter of the context to try.
         #[arg(long, default_value_t = operations::did_webvh::key_recovery::LOOK_AHEAD)]
         look_ahead: u32,
         /// Do not ask before the records are written.

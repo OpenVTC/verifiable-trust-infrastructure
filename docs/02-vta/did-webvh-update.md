@@ -642,6 +642,10 @@ shows what it found before it writes anything:
   command then names it: replace both.
 - A key that is revoked, retired or deleted here is not brought back. Neither is one that
   was imported, or generated without the seed. The command names each.
+- A restore begins a new range of paths in each context, with a counter of its own. All
+  ranges are tried, and only the counter of the one in use is moved. If the data directory
+  was put back to before a restore, this VTA does not know the range that restore began:
+  keys made there are not found, however far you look.
 
 The audit row is `did.keys-recovered`.
 
