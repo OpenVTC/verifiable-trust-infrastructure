@@ -36,7 +36,7 @@ use serde_json::Value;
 pub use dtg_credentials::IssuerScope;
 
 use super::card::{CLOCK_SKEW, VerifiedVettingCard};
-use super::{VettingError, did_of, digest, verify_attached_proof};
+use super::{VettingError, did_of, digest, verify_signed_by};
 #[cfg(doc)]
 use crate::protocols::vetting::VETTED_PREDICATE;
 use crate::protocols::vetting::{CheckShape, VettedObjectValue};
@@ -270,7 +270,8 @@ impl VerifiedVettingStatement {
 /// # Errors
 ///
 /// The first failed check: [`VettingError::Malformed`], [`VettingError::Expired`],
-/// [`VettingError::Proof`] or [`VettingError::WrongSigner`].
+/// [`VettingError::Proof`], [`VettingError::KeyNotRetrieved`] (not checked, so a
+/// later try may end differently) or [`VettingError::WrongSigner`].
 pub async fn verify_statement(
     value: &Value,
     now: std::time::SystemTime,
@@ -325,13 +326,7 @@ pub async fn verify_statement(
     }
     let issuer = credential.issuer().to_string();
 
-    let signer = verify_attached_proof(WHAT, value, "assertionMethod", resolver).await?;
-    if signer != issuer {
-        return Err(VettingError::WrongSigner {
-            what: WHAT,
-            role: "issuer",
-        });
-    }
+    verify_signed_by(WHAT, "issuer", &issuer, value, "assertionMethod", resolver).await?;
 
     Ok(VerifiedVettingStatement {
         id,
@@ -499,6 +494,32 @@ pub(crate) mod tests {
         )
         .await
         .unwrap_err();
+        assert!(matches!(err, VettingError::Proof { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_statement_whose_key_is_out_of_reach_is_not_called_wrong() {
+        use crate::vetting::test_support::{answering, hosted};
+        const VETTER: &str = "did:web:vetter.example";
+        let (applicant, vetter) = (secret(1), hosted(2, VETTER));
+        let e = vetted_value("zCommitment", "zCard");
+        let signed = sign_statement(statement_draft(&vetter, &did(&applicant), e), &vetter)
+            .await
+            .unwrap();
+        let now = affinidi_time::now();
+        let err = verify_statement(&signed, now, &TrustTaskVmResolver::did_key_only())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, VettingError::KeyNotRetrieved { .. }),
+            "{err:?}"
+        );
+        verify_statement(&signed, now, &answering(VETTER, 2))
+            .await
+            .expect("verifies once the key can be read");
+        let err = verify_statement(&signed, now, &answering(VETTER, 9))
+            .await
+            .unwrap_err();
         assert!(matches!(err, VettingError::Proof { .. }), "{err:?}");
     }
 

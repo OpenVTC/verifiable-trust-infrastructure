@@ -66,7 +66,7 @@
 
 use serde_json::Value as JsonValue;
 
-use affinidi_data_integrity::{DataIntegrityProof, crypto_suites::CryptoSuite};
+use affinidi_data_integrity::{DataIntegrityError, DataIntegrityProof, crypto_suites::CryptoSuite};
 
 use super::purpose::{ProofPurpose, PurposeBound, PurposeVmResolver};
 use crate::data_integrity_suites;
@@ -237,17 +237,47 @@ pub async fn verify_one<S>(
 where
     S: serde::Serialize + Sync,
 {
-    let bound = PurposeBound::for_proof(resolver, proof).map_err(|e| e.to_string())?;
+    check_one(proof, doc, resolver, expected)
+        .await
+        .map_err(|e| e.detail)
+}
+
+/// Why one proof did not verify.
+struct OneProofError {
+    detail: String,
+    /// The signer's key could not be retrieved, so the proof was not checked
+    /// ([`is_unretrievable`](super::is_unretrievable)).
+    unread: bool,
+}
+
+/// [`verify_one`], saying whether the key was there to check the proof with.
+async fn check_one<S>(
+    proof: &DataIntegrityProof,
+    doc: &S,
+    resolver: &(dyn PurposeVmResolver + '_),
+    expected: ProofPurpose,
+) -> Result<(), OneProofError>
+where
+    S: serde::Serialize + Sync,
+{
+    let refused = |e: DataIntegrityError| OneProofError {
+        unread: super::is_unretrievable(&e),
+        detail: e.to_string(),
+    };
+    let bound = PurposeBound::for_proof(resolver, proof).map_err(refused)?;
     if bound.purpose() != expected {
-        return Err(format!(
-            "proofPurpose is {}, but this document is relied on for {expected}",
-            bound.purpose()
-        ));
+        return Err(OneProofError {
+            detail: format!(
+                "proofPurpose is {}, but this document is relied on for {expected}",
+                bound.purpose()
+            ),
+            unread: false,
+        });
     }
     proof
         .verify(doc, &bound, crate::data_integrity_suites::verify_options())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(refused)
 }
 
 /// Apply the acceptance rule to the outcome of verifying each proof.
@@ -306,6 +336,19 @@ pub enum ProofSetError {
     /// A proof did not verify, or the proofs name more than one signer.
     #[error("proof set did not verify: {0}")]
     NotVerified(String),
+    /// The signer's keys could not be retrieved (the verifier has no resolver,
+    /// or the DID did not resolve), and nothing else is known to be
+    /// wrong with the proofs. The document is refused like any other that did
+    /// not verify; only a later try may end differently. A proof that fails
+    /// with its key at hand is [`Self::NotVerified`], whatever became of the
+    /// others.
+    #[error("the signer's keys could not be retrieved: {detail}")]
+    KeyNotRetrieved {
+        /// The DID the proofs name. Nothing proves that it made them.
+        signer: String,
+        /// Which lookup failed, for the log.
+        detail: String,
+    },
 }
 
 /// A document whose proof set verified under the acceptance rule — only
@@ -360,12 +403,24 @@ pub async fn verify_proof_set(
     let unsigned = JsonValue::Object(unsigned);
 
     let mut outcomes = Vec::with_capacity(proofs.len());
+    // Whether a proof failed for another reason than that its key was not there.
+    let mut wrong = false;
     for proof in &proofs {
         let did = proof_signer_did(proof).to_string();
-        let r = verify_one(proof, &unsigned, resolver, expected).await;
-        outcomes.push((did, r));
+        let r = check_one(proof, &unsigned, resolver, expected).await;
+        wrong |= r.as_ref().is_err_and(|e| !e.unread);
+        outcomes.push((did, r.map_err(|e| e.detail)));
     }
-    let signer = accept_all(&outcomes).map_err(ProofSetError::NotVerified)?;
+    let signer = match (accept_all(&outcomes), outcomes.first()) {
+        (Ok(signer), _) => signer,
+        (Err(detail), Some((signer, _))) if !wrong => {
+            return Err(ProofSetError::KeyNotRetrieved {
+                signer: signer.clone(),
+                detail,
+            });
+        }
+        (Err(detail), _) => return Err(ProofSetError::NotVerified(detail)),
+    };
 
     // VTI-KEY-222: an attestation artefact must carry a verifying proof under
     // every algorithm its signer publishes for attestation that this build
@@ -375,9 +430,16 @@ pub async fn verify_proof_set(
             .published_key_types(&signer, expected)
             .await
             .map_err(|e| {
-                ProofSetError::NotVerified(format!(
-                    "the signer's published attestation keys could not be read: {e}"
-                ))
+                let detail =
+                    format!("the signer's published attestation keys could not be read: {e}");
+                if super::is_unretrievable(&e) {
+                    ProofSetError::KeyNotRetrieved {
+                        signer: signer.clone(),
+                        detail,
+                    }
+                } else {
+                    ProofSetError::NotVerified(detail)
+                }
             })?;
         require_published_algorithms(&proofs, &published).map_err(ProofSetError::NotVerified)?;
     }
@@ -916,6 +978,62 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A key that cannot be looked up is told apart from a proof that is wrong,
+    /// and a wrong proof decides over a lookup that failed beside it.
+    #[tokio::test]
+    async fn a_key_not_retrieved_is_not_a_wrong_proof() {
+        /// [`FixedKeys`], with the host of the methods not listed out of reach.
+        struct HostAway(FixedKeys);
+        #[async_trait::async_trait]
+        impl PurposeVmResolver for HostAway {
+            async fn resolve_vm_for_purpose(
+                &self,
+                vm: &str,
+                purpose: ProofPurpose,
+            ) -> Result<ResolvedKey, DataIntegrityError> {
+                self.0
+                    .resolve_vm_for_purpose(vm, purpose)
+                    .await
+                    .map_err(super::super::unretrievable)
+            }
+            async fn published_key_types(
+                &self,
+                _did: &str,
+                _purpose: ProofPurpose,
+            ) -> Result<Vec<affinidi_secrets_resolver::secrets::KeyType>, DataIntegrityError>
+            {
+                Err(super::super::unretrievable("the host is away"))
+            }
+        }
+        let (ed, pq) = hybrid_keys();
+        let signed = sign_set(doc(), &[&ed, &pq], "assertionMethod").await;
+        let check = |signed: JsonValue, known: Vec<(String, ResolvedKey)>| async move {
+            verify_proof_set(
+                &signed,
+                ProofPurpose::AssertionMethod,
+                &HostAway(FixedKeys(known)),
+            )
+            .await
+            .expect_err("refused either way")
+        };
+        let unread = |e: &ProofSetError| matches!(e, ProofSetError::KeyNotRetrieved { signer, .. } if signer == ISSUER);
+
+        // No key, one of the two keys, and both keys but not the list of them.
+        for known in [vec![], vec![key_of(&ed)], vec![key_of(&ed), key_of(&pq)]] {
+            let err = check(signed.clone(), known).await;
+            assert!(unread(&err), "{err:?}");
+        }
+
+        // The key that is there shows the proof to be wrong.
+        let mut altered = signed;
+        altered["credentialSubject"]["id"] = json!("did:example:mallory");
+        let err = check(altered.clone(), vec![key_of(&ed)]).await;
+        assert!(matches!(&err, ProofSetError::NotVerified(_)), "{err:?}");
+        // Without any key nobody can tell.
+        let err = check(altered, vec![]).await;
+        assert!(unread(&err), "{err:?}");
     }
 
     /// VTI-KEY-222: a signer publishing Ed25519 and ML-DSA-44 attestation keys

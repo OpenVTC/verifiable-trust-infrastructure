@@ -31,7 +31,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-use super::{VettingError, did_of, digest, verify_attached_proof};
+use super::{VettingError, did_of, digest, verify_signed_by};
 use crate::protocols::vetting::session::v0_1::{
     DataIntegrityProof, Response as SessionResponse, VettingCard, VettingCardClaim,
 };
@@ -273,7 +273,8 @@ impl VerifiedVettingCard {
 ///
 /// The first failed check: [`VettingError::Malformed`], [`VettingError::Binding`],
 /// [`VettingError::Expired`], [`VettingError::WrongSigner`],
-/// [`VettingError::Proof`], [`VettingError::MissingClaim`] or
+/// [`VettingError::Proof`], [`VettingError::KeyNotRetrieved`] (not checked, so a
+/// later try may end differently), [`VettingError::MissingClaim`] or
 /// [`VettingError::Commitment`].
 pub async fn verify_card(
     value: &Value,
@@ -314,13 +315,15 @@ pub async fn verify_card(
         return Err(VettingError::Expired(WHAT));
     }
 
-    let signer = verify_attached_proof(WHAT, value, CARD_PROOF_PURPOSE, resolver).await?;
-    if signer != card.publisher.as_str() {
-        return Err(VettingError::WrongSigner {
-            what: WHAT,
-            role: "publisher",
-        });
-    }
+    verify_signed_by(
+        WHAT,
+        "publisher",
+        card.publisher.as_str(),
+        value,
+        CARD_PROOF_PURPOSE,
+        resolver,
+    )
+    .await?;
 
     for required in expect.required_claims {
         if !card
@@ -470,6 +473,53 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, VettingError::Proof { .. }), "{err:?}");
+    }
+
+    /// The key is looked up at the publisher's DID: out of reach, there and
+    /// right, there and wrong.
+    #[tokio::test]
+    async fn a_card_whose_key_is_out_of_reach_is_not_called_wrong() {
+        use crate::vetting::test_support::{answering, hosted};
+        const APPLICANT: &str = "did:web:applicant.example";
+        let (applicant, vetter) = (hosted(1, APPLICANT), secret(2));
+        let now = affinidi_time::now();
+        let signed = sign_card(draft(&applicant, &vetter, now), &applicant)
+            .await
+            .unwrap();
+        let required = vec!["name.legal".to_string()];
+        let v = did(&vetter);
+        let expect = expectations(APPLICANT, &v, &required, now);
+
+        let err = verify_card(&signed, &expect, &TrustTaskVmResolver::did_key_only())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, VettingError::KeyNotRetrieved { .. }),
+            "{err:?}"
+        );
+        // A counterparty reads the same words for both; the log has the reason.
+        assert_eq!(err.to_string(), "vetting card proof verification failed");
+        assert!(
+            err.cause()
+                .is_some_and(|c| c.contains("could not be retrieved"))
+        );
+
+        verify_card(&signed, &expect, &answering(APPLICANT, 1))
+            .await
+            .expect("verifies once the key can be read");
+        let err = verify_card(&signed, &expect, &answering(APPLICANT, 9))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VettingError::Proof { .. }), "{err:?}");
+
+        // A proof that names someone else is never the publisher's, whether or
+        // not that DID can be looked up.
+        let mut by_another = signed;
+        by_another["proof"]["verificationMethod"] = json!("did:web:other.example#key-0");
+        let err = verify_card(&by_another, &expect, &TrustTaskVmResolver::did_key_only())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VettingError::WrongSigner { .. }), "{err:?}");
     }
 
     #[tokio::test]
