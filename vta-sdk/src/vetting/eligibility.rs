@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::card::CLOCK_SKEW;
-use super::{VettingError, did_of, verify_attached_proof};
+use super::{VettingError, did_of, verify_signed_by};
 use crate::protocols::vetting::{role_matches, role_of_action};
 use crate::trust_task_proof::TrustTaskVmResolver;
 
@@ -234,10 +234,11 @@ impl OneOrMany {
 ///
 /// The first failed check: [`VettingError::Malformed`],
 /// [`VettingError::WrongSigner`], [`VettingError::Binding`],
-/// [`VettingError::Proof`], [`VettingError::Expired`], or
+/// [`VettingError::Proof`], [`VettingError::KeyNotRetrieved`] (not checked, so
+/// a later try may end differently), [`VettingError::Expired`], or
 /// [`VettingError::NoRoleCredential`] when no credential names this vetter in
 /// this role for this community. When several candidates fail, the first one's
-/// error is returned.
+/// error is returned, a [`VettingError::KeyNotRetrieved`] before any other.
 pub async fn verify_eligibility_vp(
     vp: &Value,
     expect: &EligibilityExpectations<'_>,
@@ -266,15 +267,19 @@ pub async fn verify_eligibility_vp(
     if wire.domain.as_deref() != Some(expect.domain) {
         return Err(VettingError::Binding("domain"));
     }
-    let signer = verify_attached_proof(VP_WHAT, vp, ELIGIBILITY_PROOF_PURPOSE, resolver).await?;
-    if signer != wire.holder {
-        return Err(VettingError::WrongSigner {
-            what: VP_WHAT,
-            role: "holder",
-        });
-    }
+    verify_signed_by(
+        VP_WHAT,
+        "holder",
+        &wire.holder,
+        vp,
+        ELIGIBILITY_PROOF_PURPOSE,
+        resolver,
+    )
+    .await?;
 
-    let mut first_error = None;
+    // The first failure, except that a credential whose issuer could not be
+    // looked up goes before one that is wrong: it may be the good one.
+    let mut first_error: Option<VettingError> = None;
     for credential in &wire.credentials {
         let Some((community, roles)) = community_roles(credential) else {
             continue;
@@ -285,7 +290,13 @@ pub async fn verify_eligibility_vp(
         match verify_role_credential(credential, expect, resolver).await {
             Ok(verified) => return Ok(verified),
             Err(e) => {
-                first_error.get_or_insert(e);
+                let unread = |e: &VettingError| matches!(e, VettingError::KeyNotRetrieved { .. });
+                if first_error
+                    .as_ref()
+                    .is_none_or(|first| unread(&e) && !unread(first))
+                {
+                    first_error = Some(e);
+                }
             }
         }
     }
@@ -355,19 +366,15 @@ async fn verify_role_credential(
     {
         return Err(VettingError::Expired(ROLE_WHAT));
     }
-    let signer = verify_attached_proof(
+    verify_signed_by(
         ROLE_WHAT,
+        "issuer",
+        &issuer,
         credential,
         ROLE_CREDENTIAL_PROOF_PURPOSE,
         resolver,
     )
     .await?;
-    if signer != issuer {
-        return Err(VettingError::WrongSigner {
-            what: ROLE_WHAT,
-            role: "issuer",
-        });
-    }
     Ok(VerifiedEligibility {
         credential_id: vac.id().map(str::to_string),
         valid_from,
@@ -538,6 +545,77 @@ mod tests {
         verify(&vp, &did(&vetter), &did(&community), "custom:vetter")
             .await
             .unwrap();
+    }
+
+    /// Both keys of an eligibility presentation: the vetter's and the
+    /// community's.
+    #[tokio::test]
+    async fn a_key_out_of_reach_does_not_call_the_vetter_ineligible() {
+        use crate::vetting::test_support::{answering, hosted};
+        const VETTER: &str = "did:web:vetter.example";
+        const COMMUNITY: &str = "did:web:community.example";
+        async fn check(
+            vp: &Value,
+            vetter: &str,
+            resolver: TrustTaskVmResolver,
+        ) -> Result<VerifiedEligibility, VettingError> {
+            let expect = EligibilityExpectations {
+                vetter,
+                community: COMMUNITY,
+                role: "vetter",
+                challenge: CHALLENGE,
+                domain: DOMAIN,
+                now: affinidi_time::now(),
+            };
+            verify_eligibility_vp(vp, &expect, &resolver).await
+        }
+        let unread = |r: Result<VerifiedEligibility, VettingError>, artifact: &str| match r {
+            Err(VettingError::KeyNotRetrieved { what, .. }) => assert_eq!(what, artifact),
+            other => panic!("{other:?}"),
+        };
+        let community = hosted(0xC0, COMMUNITY);
+
+        // The vetter's key.
+        let vetter = hosted(0x11, VETTER);
+        let vac = live_vac(&community, &vetter, "vetter").await;
+        let vp = build_eligibility_vp(&vetter, vec![vac], CHALLENGE, DOMAIN)
+            .await
+            .unwrap();
+        unread(
+            check(&vp, VETTER, TrustTaskVmResolver::did_key_only()).await,
+            VP_WHAT,
+        );
+
+        // The community's key.
+        let vetter = secret(0x11);
+        let v = did(&vetter);
+        let vac = live_vac(&community, &vetter, "vetter").await;
+        let vp = build_eligibility_vp(&vetter, vec![vac.clone()], CHALLENGE, DOMAIN)
+            .await
+            .unwrap();
+        unread(
+            check(&vp, &v, TrustTaskVmResolver::did_key_only()).await,
+            ROLE_WHAT,
+        );
+        check(&vp, &v, answering(COMMUNITY, 0xC0))
+            .await
+            .expect("verifies once the key can be read");
+        assert!(matches!(
+            check(&vp, &v, answering(COMMUNITY, 0xC9)).await,
+            Err(VettingError::Proof { .. })
+        ));
+
+        // Beside a credential that is wrong, the one not checked decides what
+        // is said: it may be the good one.
+        let mut expired = vac.clone();
+        expired["validUntil"] = expired["validFrom"].clone();
+        let vp = build_eligibility_vp(&vetter, vec![expired, vac], CHALLENGE, DOMAIN)
+            .await
+            .unwrap();
+        unread(
+            check(&vp, &v, TrustTaskVmResolver::did_key_only()).await,
+            ROLE_WHAT,
+        );
     }
 
     #[tokio::test]

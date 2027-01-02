@@ -77,6 +77,19 @@ pub enum VettingError {
         /// Verifier detail, for the log.
         detail: String,
     },
+    /// The signer's key could not be looked up, so the proof was not checked:
+    /// the verifier has no resolver, or the DID did not resolve. Refused as
+    /// [`Self::Proof`] is, and worded the same for a counterparty; unlike that,
+    /// a later try may end differently. Only given when the proof names the
+    /// party that has to sign. A DID method this build does not resolve at all
+    /// is [`Self::Proof`].
+    #[error("{what} proof verification failed")]
+    KeyNotRetrieved {
+        /// Which artifact.
+        what: &'static str,
+        /// Which lookup failed, for the log.
+        detail: String,
+    },
     /// The identity commitment does not recompute from the card.
     #[error("identity commitment does not recompute from the card")]
     Commitment,
@@ -114,6 +127,7 @@ impl VettingError {
         match self {
             Self::Malformed { detail, .. }
             | Self::Proof { detail, .. }
+            | Self::KeyNotRetrieved { detail, .. }
             | Self::Sign(detail)
             | Self::Digest(detail)
             | Self::Random(detail) => Some(detail),
@@ -139,19 +153,50 @@ pub(crate) async fn verify_attached_proof(
     expected_purpose: &str,
     resolver: &TrustTaskVmResolver,
 ) -> Result<String, VettingError> {
-    use crate::trust_task_proof::{ProofPurpose, verify_proof_set};
-
-    let expected = ProofPurpose::parse(expected_purpose).map_err(|e| VettingError::Proof {
-        what,
-        detail: e.to_string(),
-    })?;
-    verify_proof_set(signed, expected, resolver)
+    attached_proof_signer(what, signed, expected_purpose, resolver)
         .await
-        .map(|verified| verified.into_signer())
-        .map_err(|e| VettingError::Proof {
-            what,
-            detail: e.to_string(),
-        })
+        .map_err(|(_, e)| e)
+}
+
+/// [`verify_attached_proof`], and that the signer is `party`, the artifact's
+/// `role`. A proof that names someone else is [`VettingError::WrongSigner`],
+/// also when that DID cannot be looked up: no later try makes it `party`'s.
+/// One that is wrong with its key at hand is [`VettingError::Proof`], whoever
+/// it names.
+pub(crate) async fn verify_signed_by(
+    what: &'static str,
+    role: &'static str,
+    party: &str,
+    signed: &Value,
+    expected_purpose: &str,
+    resolver: &TrustTaskVmResolver,
+) -> Result<(), VettingError> {
+    match attached_proof_signer(what, signed, expected_purpose, resolver).await {
+        Ok(signer) if signer == party => Ok(()),
+        Err((unread, e)) if unread.as_deref().is_none_or(|named| named == party) => Err(e),
+        _ => Err(VettingError::WrongSigner { what, role }),
+    }
+}
+
+/// The signer of the verified proof block; or the error, with the DID the
+/// proof names when its key could not be looked up.
+async fn attached_proof_signer(
+    what: &'static str,
+    signed: &Value,
+    expected_purpose: &str,
+    resolver: &TrustTaskVmResolver,
+) -> Result<String, (Option<String>, VettingError)> {
+    use crate::trust_task_proof::{ProofPurpose, ProofSetError, verify_proof_set};
+
+    let wrong = |detail: String| (None, VettingError::Proof { what, detail });
+    let expected = ProofPurpose::parse(expected_purpose).map_err(|e| wrong(e.to_string()))?;
+    match verify_proof_set(signed, expected, resolver).await {
+        Ok(verified) => Ok(verified.into_signer()),
+        Err(ProofSetError::KeyNotRetrieved { signer, detail }) => {
+            Err((Some(signer), VettingError::KeyNotRetrieved { what, detail }))
+        }
+        Err(e) => Err(wrong(e.to_string())),
+    }
 }
 
 /// Parse `credential`'s shape as a DTG credential, without its `proof`.
@@ -206,6 +251,29 @@ pub(crate) mod test_support {
 
     pub fn did(secret: &Secret) -> String {
         super::did_of(&secret.id).to_string()
+    }
+
+    /// A key of a DID whose document has to be looked up.
+    pub fn hosted(seed_byte: u8, did: &str) -> Secret {
+        let mut secret = secret(seed_byte);
+        secret.id = format!("{did}#key-0");
+        secret
+    }
+
+    /// Answers for `did` with a document that lists the key of `seed_byte`.
+    pub fn answering(did: &str, seed_byte: u8) -> super::TrustTaskVmResolver {
+        let vm = format!("{did}#key-0");
+        let document = serde_json::from_value(serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": vm, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": secret(seed_byte).get_public_keymultibase().unwrap(),
+            }],
+            "authentication": [vm],
+            "assertionMethod": [vm],
+        }))
+        .unwrap();
+        super::TrustTaskVmResolver::for_document(did, document)
     }
 }
 
