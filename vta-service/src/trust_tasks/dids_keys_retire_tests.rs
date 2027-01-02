@@ -9,7 +9,7 @@ use vta_key_roles::key_use::KeyUse;
 use super::*;
 use crate::error::AppError;
 use crate::operations::key_custody::key_out_of_force;
-use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 const RETIRE: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.2";
 const RETIRE_1_1: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.1";
@@ -2017,6 +2017,319 @@ async fn an_ml_kem_1024_key_is_retired_by_1_3_and_refused_by_1_2() {
     assert!(!role_ids(&after, "messaging").contains(&key));
     assert!(!after.to_string().contains(key.split_once('#').unwrap().1));
     assert!(!in_force(&h, &key).await);
+}
+
+/// A level-2 identity that advertises `service`, and its X25519 `messaging` key.
+async fn with_service(h: &H, sa: &Caller, service: Value) -> (String, String) {
+    let did = h.level_one().await;
+    let mut document = h.head(&did).await.document;
+    let mut service = service;
+    service["id"] = json!(format!("{did}#transport"));
+    document["service"] = json!([service]);
+    let b = body(
+        &crate::trust_tasks::webvh::handle_dids_update(
+            &h.state,
+            &sa.auth,
+            doc_with(
+                &sa.auth.did,
+                vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+                json!({ "did": did, "document": document }),
+            ),
+        )
+        .await,
+    );
+    assert!(b["payload"]["code"].is_null(), "{b}");
+    h.raise(sa, &did).await;
+    let x25519 = role_ids(&h.head(&did).await.document, "messaging");
+    assert_eq!(x25519.len(), 1, "{x25519:?}");
+    (did, x25519[0].clone())
+}
+
+/// `vta/dids/_shared/0.7` CONVENTIONS §22.6: a role that keeps a key is not
+/// enough. The ML-KEM-1024 key left beside the last X25519 key serves neither
+/// plain `didcomm/v2` nor TSP, so retiring the X25519 key is refused while the
+/// document advertises one of them, and nothing changes.
+#[tokio::test]
+async fn retiring_the_last_key_a_service_needs_is_refused() {
+    let tsp = json!({ "type": "TSPTransport", "serviceEndpoint": "https://m.example" });
+    for service in [didcomm_service(), tsp] {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let (did, x25519) = with_service(&h, &sa, service).await;
+        added_ml_kem(&h, &sa, &did).await;
+        let before = h.head(&did).await;
+
+        let b = dry(&h, &sa, json!({ "did": did, "verificationMethod": x25519 })).await;
+        assert_eq!(code(&b), "taskFailed", "{b}");
+        let text = b.to_string();
+        assert!(text.contains("vta/dids:capabilityStranded"), "{b}");
+        assert!(text.contains(&format!("{did}#transport")), "{b}");
+        assert_eq!(h.head(&did).await.version_id, before.version_id);
+        assert!(in_force(&h, &x25519).await);
+    }
+}
+
+/// The same retirement is free once nothing advertised needs the key: another
+/// service needs none of the role's.
+#[tokio::test]
+async fn retiring_the_last_x25519_key_no_service_needs_is_not_refused() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let site = json!({ "type": "LinkedDomains", "serviceEndpoint": "https://vtc.example/" });
+    let (did, x25519) = with_service(&h, &sa, site).await;
+    added_ml_kem(&h, &sa, &did).await;
+    let b = dry(&h, &sa, json!({ "did": did, "verificationMethod": x25519 })).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+}
+
+/// A rotation whose successor cannot serve the service its predecessor serves
+/// is refused before anything is minted; one that keeps the algorithm is not,
+/// and its predecessor is then retired at the overlap's end.
+#[tokio::test]
+async fn a_rotation_away_from_the_algorithm_a_service_needs_is_refused() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, x25519) = with_service(&h, &sa, didcomm_service()).await;
+    let keys = h.state.keys_ks.prefix_keys("").await.unwrap().len();
+    let b = dry_rotate(&h, &sa, &did, &x25519, Some("mlkem1024")).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    let text = b.to_string();
+    assert!(text.contains("vta/dids:capabilityStranded"), "{b}");
+    assert_eq!(h.state.keys_ks.prefix_keys("").await.unwrap().len(), keys);
+
+    let (old, new, _) = rotated_past_overlap(&h, &sa, &did, "messaging", None).await;
+    let done = auto_retire_pass(&h).await;
+    assert!(matches!(done[0].1, AutoRetired::Applied { .. }), "{done:?}");
+    let left = role_ids(&h.head(&did).await.document, "messaging");
+    assert!(left.contains(&new) && !left.contains(&old), "{left:?}");
+}
+
+fn didcomm_service() -> Value {
+    json!({
+        "type": "DIDCommMessaging",
+        "serviceEndpoint": [{ "uri": "https://m.example", "accept": ["didcomm/v2"] }],
+    })
+}
+
+/// The dry run of a rotation of `old` to `key_type`.
+async fn dry_rotate(h: &H, sa: &Caller, did: &str, old: &str, key_type: Option<&str>) -> Value {
+    let mut payload = json!({
+        "did": did, "role": "messaging", "replace": [old], "dryRun": true,
+    });
+    if let Some(t) = key_type {
+        payload["keyType"] = json!(t);
+    }
+    h.call(
+        sa,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+        payload,
+    )
+    .await
+}
+
+/// Rotate `old` to an ML-KEM-1024 key; its successor and the rotation.
+async fn rotated_to_ml_kem(h: &H, sa: &Caller, did: &str, old: &str) -> (String, Value) {
+    let (_, rotated) = h
+        .rotate(
+            sa,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+            json!({
+                "did": did, "role": "messaging", "replace": [old], "keyType": "mlkem1024",
+            }),
+        )
+        .await;
+    let rotation = rotated["rotation"].clone();
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    (new, rotation)
+}
+
+/// Before a rotation switches, the key it replaces does not count as staying:
+/// with one X25519 key on its way to ML-KEM-1024, the other is the last one
+/// the service will have. Aborting the rotation gives the first one back.
+#[tokio::test]
+async fn a_key_being_rotated_away_does_not_count_as_staying() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, first) = with_service(&h, &sa, didcomm_service()).await;
+    let added = h
+        .add(
+            &sa,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+        )
+        .await;
+    let second = added["keys"][0]["verificationMethod"].as_str().unwrap();
+    let (successor, _) = rotated_to_ml_kem(&h, &sa, &did, &first).await;
+
+    let b = dry(&h, &sa, json!({ "did": did, "verificationMethod": second })).await;
+    assert!(b.to_string().contains("vta/dids:capabilityStranded"), "{b}");
+    let abort = json!({ "did": did, "verificationMethod": successor, "dryRun": true });
+    let b = call_retire(&h, &sa, RETIRE_1_3, abort).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+}
+
+/// Aborting a rotation of the only key a service needs leaves that key, so it
+/// is not refused.
+#[tokio::test]
+async fn aborting_a_rotation_of_the_last_key_a_service_needs_is_not_refused() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, only) = with_service(&h, &sa, didcomm_service()).await;
+    added_ml_kem(&h, &sa, &did).await;
+    let (_, rotated) = h
+        .rotate(
+            &sa,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+            json!({ "did": did, "role": "messaging", "replace": [only] }),
+        )
+        .await;
+    let successor = &rotated["rotation"]["successors"][0];
+    let b = dry(
+        &h,
+        &sa,
+        json!({ "did": did, "verificationMethod": successor }),
+    )
+    .await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+}
+
+/// `did` with a DIDComm and a TSP service added to its document, and the
+/// overlap of `rotation`, begun before, ended.
+async fn with_transports_past_overlap(h: &H, sa: &Caller, did: &str, rotation: &Value) {
+    let mut document = h.head(did).await.document;
+    let mut services = document["service"].as_array().cloned().unwrap_or_default();
+    let mut didcomm = didcomm_service();
+    didcomm["id"] = json!(format!("{did}#didcomm"));
+    services.push(didcomm);
+    services.push(json!({
+        "id": format!("{did}#tsp"), "type": "TSPTransport",
+        "serviceEndpoint": "https://m.example",
+    }));
+    document["service"] = json!(services);
+    h.through(
+        sa,
+        json!({ "did": did, "document": document }),
+        |p| async move {
+            let doc = doc_with(
+                &sa.auth.did,
+                vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2,
+                p,
+            );
+            body(&crate::trust_tasks::dids_update::handle_update(&h.state, &sa.auth, doc).await)
+        },
+    )
+    .await;
+    let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
+    h.advance(
+        rotation["rotationId"].as_str().unwrap(),
+        overlap_until - affinidi_time::unix_seconds(crate::clock::now()) + 1,
+    )
+    .await;
+}
+
+/// Judged for each service: DIDComm has no key in use already, and a change
+/// that takes the last one from TSP is refused all the same, naming TSP.
+#[tokio::test]
+async fn a_service_that_lacks_a_key_does_not_hide_one_that_loses_its_last() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    let (h_ref, sa_ref) = (&h, &sa);
+    h.through(
+        &sa,
+        json!({
+            "did": did, "toLevel": 2, "previousKeys": "retire", "layout": [
+                { "role": "operational", "algorithms": ["ed25519"] },
+                { "role": "messaging", "algorithms": ["x25519", "mlkem768x25519"] },
+            ],
+        }),
+        |p| async move {
+            let doc = doc_with(
+                &sa_ref.auth.did,
+                vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5,
+                p,
+            );
+            body(
+                &crate::trust_tasks::dids_upgrade::handle_upgrade(&h_ref.state, &sa_ref.auth, doc)
+                    .await,
+            )
+        },
+    )
+    .await;
+    let document = h.head(&did).await.document;
+    let of_type = |t: KeyType| {
+        vta_key_roles::rotate::role_keys(&document, IdentityKeyRole::Messaging)
+            .unwrap()
+            .into_iter()
+            .find(|k| k.key_type == t)
+            .unwrap()
+            .verification_method
+    };
+    let (x25519, hybrid) = (of_type(KeyType::X25519), of_type(KeyType::Mlkem768x25519));
+    let (_, rotation) = rotated_to_ml_kem(&h, &sa, &did, &x25519).await;
+    with_transports_past_overlap(&h, &sa, &did, &rotation).await;
+
+    let retired = call_retire(
+        &h,
+        &sa,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+        json!({ "did": did, "verificationMethod": hybrid, "dryRun": true }),
+    )
+    .await;
+    let rotated = h
+        .call(
+            &sa,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6,
+            json!({
+                "did": did, "role": "messaging", "replace": [hybrid],
+                "keyType": "mlkem1024", "dryRun": true,
+            }),
+        )
+        .await;
+    for b in [retired, rotated] {
+        let text = b.to_string();
+        assert!(text.contains("vta/dids:capabilityStranded"), "{b}");
+        assert!(text.contains(&format!("the service {did}#tsp")), "{b}");
+    }
+}
+
+/// A service added after the rotation's preview: the automatic retirement is
+/// refused and the key stays listed, used for nothing. Changes that are not
+/// the cause go on, and an added X25519 key lets the next pass retire it.
+#[tokio::test]
+async fn a_service_added_during_a_rotation_keeps_its_last_key_listed() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let site = json!({ "type": "LinkedDomains", "serviceEndpoint": "https://vtc.example/" });
+    let (did, old) = with_service(&h, &sa, site).await;
+    let (ml_kem, rotation) = rotated_to_ml_kem(&h, &sa, &did, &old).await;
+
+    with_transports_past_overlap(&h, &sa, &did, &rotation).await;
+    let done = auto_retire_pass(&h).await;
+    let AutoRetired::Refused { reason, .. } = &done[0].1 else {
+        panic!("{done:?}");
+    };
+    assert!(reason.contains("vta/dids:capabilityStranded"), "{reason}");
+    assert!(role_ids(&h.head(&did).await.document, "messaging").contains(&old));
+    assert!(!in_force(&h, &old).await);
+
+    // Neither of these takes a key from the service.
+    let b = dry_rotate(&h, &sa, &did, &ml_kem, None).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    let other = added_ml_kem(&h, &sa, &did).await;
+    let one_of_two = json!({ "did": did, "verificationMethod": other, "dryRun": true });
+    let b = call_retire(&h, &sa, RETIRE_1_3, one_of_two).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+
+    h.add(
+        &sa,
+        json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+    )
+    .await;
+    let done = auto_retire_pass(&h).await;
+    assert!(matches!(done[0].1, AutoRetired::Applied { .. }), "{done:?}");
+    assert!(!role_ids(&h.head(&did).await.document, "messaging").contains(&old));
 }
 
 /// Rotate 1.3 no longer refuses `autoRetire: false` for an ML-KEM rotation:

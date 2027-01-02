@@ -502,6 +502,17 @@ fn a_transport_is_stranded_by_the_change_that_ends_its_last_key() {
     let mut keyless = level_two(&classical_keys(), pq_didcomm());
     keyless["keyAgreement"] = json!([]);
     assert_eq!(stranded_transport(&keyless, &[Mlkem1024]), None);
+
+    // Judged for each service: DIDComm had no key in use, TSP loses its last.
+    let mut both = level_two(&classical_keys(), pq_didcomm());
+    both["service"].as_array_mut().unwrap().push(tsp[0].clone());
+    let newly = |before: &[KeyType], after: &[KeyType]| {
+        newly_stranded_transport(&both, before, after).map(|(id, _)| id)
+    };
+    let in_use = [Mlkem1024, Mlkem768x25519];
+    assert_eq!(newly(&in_use, &[Mlkem1024]).as_deref(), Some("#tsp"));
+    assert_eq!(newly(&in_use, &[Mlkem768x25519]), None);
+    assert_eq!(newly(&[Mlkem1024], &[Mlkem1024]), None);
 }
 
 /// A document holding an ML-KEM-1024 `messaging` key keeps the advertisement.
