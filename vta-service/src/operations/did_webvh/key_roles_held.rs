@@ -278,9 +278,9 @@ pub(crate) async fn may_retire(
 }
 
 /// `change` as the tasks answer it (`HeldKeyChange`), each holder by its
-/// credential as it is now. One that is `unanswered` has no name before
-/// `vta/dids/changes/list/0.3` and `advance/0.3`: an earlier version leaves it
-/// out.
+/// credential as it is now. One that is `unanswered`, and a
+/// `removal`, have no name before `vta/dids/changes/list/0.3` and
+/// `advance/0.3`: an earlier version leaves them out.
 pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<Value, AppError> {
     let at = held_change::rfc3339;
     let mut holders = Vec::new();
@@ -320,6 +320,7 @@ pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<V
         .iter()
         .map(|k| k.messaging)
         .chain(change.remove.iter().map(|k| k.messaging))
+        .chain(change.replaced.iter().map(|k| k.messaging))
         .map(|m| if m { "messaging" } else { "operational" })
         .collect();
     roles.sort_unstable();
@@ -328,7 +329,11 @@ pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<V
         "changeId": change.change_id,
         "did": change.did,
         "contextId": change.context_id,
-        "kind": if change.is_revocation() { "revocation" } else { "rotation" },
+        "kind": match (change.is_revocation(), change.is_removal()) {
+            (true, _) => "revocation",
+            (_, true) => "removal",
+            _ => "rotation",
+        },
         "roles": roles,
         "state": match change.is_unanswered() {
             true => json!("unanswered"),
@@ -373,6 +378,17 @@ pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<V
         (
             "predecessors",
             ids(change.remove.iter().map(|k| &k.key_id).collect()),
+        ),
+        (
+            "replaced",
+            (!change.replaced.is_empty()).then(|| {
+                let of = |k: &held_change::ReplacedKey| {
+                    json!({
+                        "keyId": k.key_id, "formerPublicKeyMultibase": k.former_public_key,
+                    })
+                };
+                change.replaced.iter().map(of).collect()
+            }),
         ),
         (
             "publishedInVersionId",
@@ -606,6 +622,7 @@ pub(crate) async fn deliver(
             holders,
             started_by: plan.caller.clone(),
             revoked_at_version: None,
+            removal: None,
             terms: Some(RotationTerms {
                 rotation_id: plan.preview_id.clone(),
                 role: role.to_string(),
@@ -867,9 +884,9 @@ async fn advance(
             held_change::removed(deps.webvh_ks, log_did, id, &version, hold_until).await?;
             Ok(Step::Asked(Phase::Retire))
         }
-        Phase::Retire | Phase::Revoke => Ok(Step::Waits(
-            "a holder has not destroyed the old keys".into(),
-        )),
+        Phase::Retire | Phase::Revoke | Phase::Removed => {
+            Ok(Step::Waits("a holder has not given up the old keys".into()))
+        }
     }
 }
 

@@ -186,7 +186,10 @@ pub async fn sweep_loop(state: AppState) {
 #[cfg(feature = "webvh")]
 pub(crate) async fn tidy_held_changes(state: &AppState) {
     match crate::operations::dids::held_change::prune(&state.webvh_ks, &state.acl_ks).await {
-        Ok(ended) => crate::trust_tasks::held_changes::record_unanswered(state, &ended).await,
+        Ok(ended) => {
+            crate::trust_tasks::held_changes::record_unanswered(state, &ended).await;
+            crate::trust_tasks::held_changes::record_silent(state).await;
+        }
         Err(e) => warn!(error = %e, "ended key changes not tidied up; retrying later"),
     }
 }

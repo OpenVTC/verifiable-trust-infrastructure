@@ -19,7 +19,7 @@
 //!
 //! From then on it is any other held change: who is told is read again for
 //! every notice, the push engine repeats it, and it ends after
-//! [`held_change::REVOCATION_WAITS_SECS`]. An owed row that cannot be worked
+//! [`held_change::UNANSWERED_AFTER_SECS`]. An owed row that cannot be worked
 //! off is on record after an hour ([`REPORT_AFTER_SECS`]), and ends after the
 //! same time.
 
@@ -38,12 +38,14 @@ use crate::operations::export::ExportDeps;
 /// The audit action of a revocation its holders are told of, or are not, and
 /// why.
 pub const TOLD_ACTION: &str = "did.held_change.revocation";
+/// The same of a removal.
+pub const TOLD_OF_REMOVAL_ACTION: &str = "did.held_change.removal";
 
 /// How long a notice is held up before that is on record: past what a retry
 /// clears.
 const REPORT_AFTER_SECS: i64 = 3600;
 
-/// How many attempts fail, past [`held_change::REVOCATION_WAITS_SECS`], before
+/// How many attempts fail, past [`held_change::UNANSWERED_AFTER_SECS`], before
 /// an owed notice is given up: an hour of passes.
 const LATE_ATTEMPTS: u32 = 60;
 
@@ -183,6 +185,7 @@ async fn open(
             holders,
             started_by: owed.revoked_by.clone(),
             revoked_at_version: Some(version),
+            removal: None,
             terms: None,
         },
         &owed.preview_id,
@@ -289,7 +292,7 @@ async fn put_off(
 ) -> Result<(), AppError> {
     let mut next = owed.clone();
     let waited = crate::clock::now_secs() - owed.at;
-    if waited > held_change::REVOCATION_WAITS_SECS {
+    if waited > held_change::UNANSWERED_AFTER_SECS {
         next.late_failures += 1;
         if next.late_failures >= LATE_ATTEMPTS {
             audit(deps, owed, "failure", &format!("{whom}: given up: {e}")).await?;

@@ -154,11 +154,18 @@ fn describe(c: &Value) -> String {
             "revoked" => {
                 "waiting for the service to destroy a revoked key; the key is refused already"
             }
+            "removed" => {
+                "waiting for the service to stop using a key that was removed without waiting for it"
+            }
             _ => "waiting for the service",
         },
         "publishing" => "being published",
         "waitingForTime" => "waiting for its next step",
         "completed" => "completed",
+        "unanswered" if c["kind"] == "removal" => {
+            "ended after 90 days: not every service answered. A service that has not answered may \
+             still use the removed key"
+        }
         "unanswered" => {
             "ended after 90 days: not every service answered. The key is refused, but a service \
              that has not answered may still have it"
@@ -188,10 +195,17 @@ fn describe(c: &Value) -> String {
     for (label, member) in [("New key:", "successors"), ("Old key:", "predecessors")] {
         let keys = list(member);
         if !keys.is_empty() {
-            let revoked = c["kind"] == "revocation" && member == "predecessors";
-            let label = if revoked { "Revoked:" } else { label };
+            let label = match c["kind"].as_str() {
+                Some("revocation") if member == "predecessors" => "Revoked:",
+                Some("removal") if member == "predecessors" => "Removed:",
+                _ => label,
+            };
             out.push_str(&format!("  {label} {keys}\n"));
         }
+    }
+    for k in c["replaced"].as_array().into_iter().flatten() {
+        let id = k["keyId"].as_str().unwrap_or("-");
+        out.push_str(&format!("  Replaced: {id} (now another key)\n"));
     }
     for (label, member) in [
         ("Started:", "startedAt"),

@@ -3927,6 +3927,9 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_ADOPTED_0_2 => held_changes::handle_adopted
         [ Mutating None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_CONTEXTS_SECRETS_ADOPTED_0_3 => held_changes::handle_adopted
+        [ Mutating None false ],
     // 1.1 lets `did` be `null` (clear it).
     vta_sdk::trust_tasks::TASK_CONTEXTS_UPDATE_DID_1_2 => contexts::handle_update_did
         [ Mutating None false ],

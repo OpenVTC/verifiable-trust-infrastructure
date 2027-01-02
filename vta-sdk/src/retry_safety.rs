@@ -307,6 +307,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_CONTEXTS_SECRETS_2_0, RetrySafe),
     // A repeated answer is told what was recorded and records nothing more.
     (trust_tasks::TASK_CONTEXTS_SECRETS_ADOPTED_0_2, RetrySafe),
+    (trust_tasks::TASK_CONTEXTS_SECRETS_ADOPTED_0_3, RetrySafe),
     // ── Audit ───────────────────────────────────────────────────────────
     (trust_tasks::TASK_AUDIT_LIST_0_2, ReadOnly),
     (trust_tasks::TASK_AUDIT_VERIFY_0_1, ReadOnly),
