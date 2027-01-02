@@ -157,7 +157,7 @@ did-management/did/info/0.1
 did-management/did/list/0.2
 did-management/did/problem-report/0.1
 did-management/did/register/0.1
-did-management/did/rollback/0.1
+did-management/did/rollback/0.1 retired
 did-management/did/set-state/0.1
 did-management/domain/assign/0.1
 did-management/domain/create/0.1
