@@ -780,10 +780,11 @@ async fn handle_update(
         next.name = n.to_string();
         changed.push("name".to_string());
     }
-    if let Some(d) = p.get("description").and_then(Value::as_str)
-        && next.description.as_deref() != Some(d)
+    // `null` clears it.
+    if let Some(d) = p.get("description").map(Value::as_str)
+        && next.description.as_deref() != d
     {
-        next.description = Some(d.to_string());
+        next.description = d.map(str::to_string);
         changed.push("description".to_string());
     }
     if let Some(j) = p

@@ -14,6 +14,7 @@ import {
   GROUPS_REQUESTS_DECIDE_TASK,
   GROUPS_REQUESTS_LIST_TASK,
   GROUPS_SHOW_TASK,
+  GROUPS_UPDATE_TASK,
   audienceWithin,
 } from "@/lib/groups";
 import { ROLES_LIST_TASK } from "@/lib/roles";
@@ -107,6 +108,32 @@ describe("the Groups page", () => {
       ]),
     );
     expect(sentPayloads(requests, GROUPS_CREATE_TASK)[0]).not.toHaveProperty("joinPolicy");
+  });
+
+  it("sends an emptied description as null, and an unchanged one not at all", async () => {
+    const requests = mockFetch([
+      ...ROUTES,
+      taskRoute(GROUPS_SHOW_TASK, { group: group(), myMembership: "none" }),
+      taskRoute(GROUPS_MEMBERS_LIST_TASK, { items: [] }),
+      taskRoute(GROUPS_REQUESTS_LIST_TASK, { items: [] }),
+      taskRoute(GROUPS_UPDATE_TASK, { group: group() }),
+    ]);
+    renderWithProviders(<Groups />, {
+      route: `/groups/${encodeURIComponent(GROUP_ID)}`,
+      path: "/groups/*",
+      whoami: whoamiWith(["vtc.groups.manage"]),
+    });
+    const description = await screen.findByLabelText("Description");
+    const save = () => fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    save();
+    await waitFor(() => expect(sentPayloads(requests, GROUPS_UPDATE_TASK)).toHaveLength(1));
+    fireEvent.change(description, { target: { value: " " } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toHaveProperty("disabled", false));
+    save();
+    await waitFor(() => expect(sentPayloads(requests, GROUPS_UPDATE_TASK)).toHaveLength(2));
+    const [unchanged, emptied] = sentPayloads(requests, GROUPS_UPDATE_TASK);
+    expect(unchanged).not.toHaveProperty("description");
+    expect(emptied).toHaveProperty("description", null);
   });
 
   it("offers no new group without vtc.groups.manage", async () => {

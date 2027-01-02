@@ -1363,8 +1363,9 @@ async fn handle_update(
         badge.description = d.to_string();
         fields.push("description".to_string());
     }
-    if let Some(c) = str_of(&p, "criteria") {
-        badge.criteria = Some(c.to_string());
+    // `null` clears it.
+    if let Some(c) = p.get("criteria") {
+        badge.criteria = c.as_str().map(str::to_string);
         fields.push("criteria".to_string());
     }
     if let Some(l) = bool_of(&p, "listed") {
