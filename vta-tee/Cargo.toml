@@ -27,14 +27,14 @@ repository.workspace = true
 tenant-overlay = ["dep:tokio-vsock"]
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.101", features = ["encryption", "openapi"] }
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.75" }
-vta-config = { path = "../vta-config", version = "0.78", features = ["tee"] }
-vta-keys = { path = "../vta-keys", version = "0.79" }
-vta-support = { path = "../vta-support", version = "0.76" }
+vti-common = { path = "../vti-common", version = "0.101.0", features = ["encryption", "openapi"] }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.75.0" }
+vta-config = { path = "../vta-config", version = "0.78.0", features = ["tee"] }
+vta-keys = { path = "../vta-keys", version = "0.79.0" }
+vta-support = { path = "../vta-support", version = "0.76.0" }
 # `webvh_store::own_raised`: whether the `vta` context's DID was minted at key
 # assurance level 2, which decides an interrupted first boot (`did_autogen`).
-vta-webvh = { path = "../vta-webvh", version = "0.75" }
+vta-webvh = { path = "../vta-webvh", version = "0.75.0" }
 aes-gcm = { workspace = true }
 utoipa = { workspace = true }
 rand = { workspace = true }

@@ -20,8 +20,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.101" }
-vta-sdk = { path = "../vta-sdk", version = "0.125" }
+vti-common = { path = "../vti-common", version = "0.101.0" }
+vta-sdk = { path = "../vta-sdk", version = "0.125.0" }
 async-trait = { workspace = true }
 affinidi-time = { workspace = true }
 # Signed audit checkpoints (`checkpoint`): `vti_common::audit::AuditCheckpoint`

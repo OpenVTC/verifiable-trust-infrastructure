@@ -43,7 +43,7 @@ tokio = { workspace = true, optional = true }
 # this node's accepted cryptosuites, so an operator's `[crypto] retired_cryptosuites`
 # (VTI-KEY-013), the set-aside of a suite outside that set (VTI-KEY-102) and the
 # published-algorithm rule (VTI-KEY-222) hold here as on every other VTI verifier.
-vta-sdk = { path = "../vta-sdk", version = "0.125", default-features = false, features = [
+vta-sdk = { path = "../vta-sdk", version = "0.125.0", default-features = false, features = [
   "proof-verify",
 ] }
 affinidi-did-resolver-cache-sdk = { workspace = true, optional = true }

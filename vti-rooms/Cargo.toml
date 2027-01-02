@@ -73,7 +73,7 @@ vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.18" }
 # Optional, and load-bearing that it is: `vti-common` is server-side by its own
 # description and pulls axum, fjall and tokio, none of which build for wasm. It
 # is the `host` feature's whole content.
-vti-common = { path = "../vti-common", version = "0.101", optional = true }
+vti-common = { path = "../vti-common", version = "0.101.0", optional = true }
 # Room files (`blobs`), also host-only: the host lock over reservations and
 # reference counts, per-room record locks, minted transfer handles, and the
 # collection log line. `rt` for `spawn_blocking`: a room's commitment is hashed

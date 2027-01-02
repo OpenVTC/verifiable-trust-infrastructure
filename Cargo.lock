@@ -13056,7 +13056,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtc"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",

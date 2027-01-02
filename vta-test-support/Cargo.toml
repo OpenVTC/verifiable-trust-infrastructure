@@ -24,16 +24,16 @@ transport-harness = [
 
 [dependencies]
 # The VTA itself, with its in-crate fixtures (`test_support`) on.
-vta-service = { path = "../vta-service", version = "0.118", default-features = false, features = [
+vta-service = { path = "../vta-service", version = "0.118.0", default-features = false, features = [
     "test-support",
     "rest",
     "didcomm",
 ] }
 # `proof-verify`: the stub host verifies a request's proof against the
 # issuer's document as it serves it, as the real control plane does.
-vta-sdk = { path = "../vta-sdk", version = "0.125", features = ["proof-verify"] }
-vti-common = { path = "../vti-common", version = "0.101" }
-vti-specs = { path = "../vti-specs", version = "0.41" }
+vta-sdk = { path = "../vta-sdk", version = "0.125.0", features = ["proof-verify"] }
+vti-common = { path = "../vti-common", version = "0.101.0" }
+vti-specs = { path = "../vti-specs", version = "0.41.0" }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-core = { workspace = true }
 affinidi-messaging-sdk = { workspace = true, optional = true }

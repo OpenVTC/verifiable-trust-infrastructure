@@ -28,13 +28,13 @@ url = { workspace = true }
 # The `id` of the `trust-task-next-step` `redeem/0.7` answers before approval.
 uuid = { workspace = true }
 # `AppError`, `KeyspaceHandle`, `now_epoch`.
-vti-common = { path = "../vti-common", version = "0.101" }
+vti-common = { path = "../vti-common", version = "0.101.0" }
 # The generated `auth/oob/*` wire types, at the versions
 # `vti-specs-core/trust-tasks.toml` pins. Only that family is read.
-vti-specs-core = { path = "../vti-specs-core", version = "0.21" }
+vti-specs-core = { path = "../vti-specs-core", version = "0.21.1" }
 # The reject/response helpers, `TrustTaskOutcome`, the accepted-id record and
 # the freshness policy carried documents are held to.
-vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.47" }
+vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.47.0" }
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true }

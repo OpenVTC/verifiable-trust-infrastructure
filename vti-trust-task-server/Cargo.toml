@@ -28,11 +28,11 @@ governor = "0.10"
 metrics = { workspace = true }
 # The proof verifier (`trust_task_proof`) and the shared reject vocabulary
 # (`protocols::trust_task_reject_reasons` / `_details`).
-vta-sdk = { path = "../vta-sdk", version = "0.125", default-features = false, features = [
+vta-sdk = { path = "../vta-sdk", version = "0.125.0", default-features = false, features = [
   "proof-verify",
 ] }
 # `AppError`, the acceptance window every VTI node applies.
-vti-common = { path = "../vti-common", version = "0.101" }
+vti-common = { path = "../vti-common", version = "0.101.0" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

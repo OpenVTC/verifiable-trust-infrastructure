@@ -36,11 +36,11 @@ tee = ["vti-secrets/tee"]
 tpm = ["vti-secrets/tpm"]
 
 [dependencies]
-vta-config = { path = "../vta-config", version = "0.78" }
-vta-signing = { path = "../vta-signing", version = "0.6" }
-vti-common = { path = "../vti-common", version = "0.101" }
-vti-secrets = { path = "../vti-secrets", version = "0.74" }
-vta-sdk = { path = "../vta-sdk", version = "0.125", features = ["sealed-transfer"] }
+vta-config = { path = "../vta-config", version = "0.78.0" }
+vta-signing = { path = "../vta-signing", version = "0.6.0" }
+vti-common = { path = "../vti-common", version = "0.101.0" }
+vti-secrets = { path = "../vti-secrets", version = "0.74.0" }
+vta-sdk = { path = "../vta-sdk", version = "0.125.0", features = ["sealed-transfer"] }
 affinidi-tdk = { workspace = true }
 affinidi-crypto = { workspace = true }
 ed25519-dalek = { workspace = true }
