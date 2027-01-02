@@ -74,6 +74,9 @@ pub struct HostedDidEntry {
     pub disabled: bool,
     /// When the slot was reserved, by the host's clock.
     pub created_at: std::time::SystemTime,
+    /// When the host last changed its record: a reservation, a publication or a
+    /// change of owner. `None` where it gives no usable time.
+    pub changed_at: Option<std::time::SystemTime>,
 }
 
 /// The agent-name registry entry the host keeps for a DID.
@@ -997,12 +1000,17 @@ fn accumulate_did_page(
                 r.mnemonic
             )));
         }
+        let created_at = r.created_at.system_time();
+        // A change dated before the reservation is no time at all: a host that
+        // never stamped it says 1970.
+        let changed_at = Some(r.updated_at.system_time()).filter(|at| *at >= created_at);
         out.push(HostedDidEntry {
             mnemonic: r.mnemonic,
             did_id: r.did_id,
             domain: r.domain,
             disabled: r.disabled.unwrap_or(false),
-            created_at: r.created_at.system_time(),
+            created_at,
+            changed_at,
         });
     }
     match response.next_cursor {

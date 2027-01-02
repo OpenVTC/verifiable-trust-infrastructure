@@ -69,16 +69,17 @@ so the two agree.
 
 ### DIDs created after the backup
 
-The restored VTA has no record of a DID created after its backup was made, while
-the DID-hosting server still lists the DID's slot under this VTA. The DID may be
-in use: another VTA or a service may have been given it.
+The restored VTA has no record of a DID created or taken over after its backup
+was made, while the DID-hosting server still lists the DID's slot under this VTA.
+The DID may be in use: another VTA or a service may have been given it.
 
 So such slots are not orphans to a restored VTA. `pnm did-mgmt servers
 reconcile` lists them apart, and `vta/webvh/servers/retire-orphan` refuses to
-remove them. A slot counts when the server says it was reserved after the
-backup, or up to a day before it, since the two clocks may differ. A backup from
-a VTA that did not yet record when it was made says nothing of its time: then
-every slot without a record counts.
+remove them. A slot counts when the server says it was last changed (reserved,
+published or given to another owner) after the backup, or up to a day before it,
+since the two clocks may differ, and when the server does not say when that was.
+A backup from a VTA that did not yet record when it was made says nothing of its
+time: then every slot without a record counts.
 
 Go through them:
 
@@ -100,6 +101,14 @@ The protection does not end by itself, and covers slots created after the restor
 too: a copy restored beside its source shares the server's listing with it. A
 backup made while it is in force carries it, with the older time. In an enclave,
 where the offline commands do not run, remove a slot nobody uses at the server.
+
+**If this VTA was restored before it had this protection,** nothing marks it as
+restored, and `retire-orphan` removes a slot it has no record of. After such a
+restore, don't use `retire-orphan` on a slot unless you know that its DID is not in
+use. Compare the slots that `reconcile` lists with what you know was created since
+the backup, ask whoever holds those DIDs, and record their owners as in step 1.
+Restoring the same backup again is no way to get the protection: it loses
+everything since.
 
 ### Keys made after a restore
 

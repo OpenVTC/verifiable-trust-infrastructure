@@ -1,4 +1,5 @@
-//! What a restore cannot know: the DIDs created after the backup was made.
+//! What a restore cannot know: the DIDs created, or taken over, after the
+//! backup was made.
 //!
 //! A restored store has no record of them, yet the DID host still lists their
 //! slots under this VTA. By the comparison of `vta/webvh/servers/reconcile`
@@ -7,7 +8,7 @@
 //! that holds its keys.
 //!
 //! So a restore leaves a row with the time of its backup ([`widen`]), and a
-//! slot the host dates later than that ([`RestoreGap::may_hide`]) is not
+//! slot the host says changed later than that ([`RestoreGap::may_hide`]) is not
 //! retired until an operator, who has looked, ends the protection ([`end`]).
 //! It has no other end: a copy restored beside its source shares the source's
 //! listing for as long as that runs.
@@ -23,7 +24,7 @@ use vti_common::store::KeyspaceHandle;
 
 const GAP_KEY: &str = "restored:gap";
 
-/// How much earlier than the backup a slot may be dated and still count as
+/// How much earlier than the backup a change may be dated and still count as
 /// later: the backup's clock and the host's are two clocks. Too much costs an
 /// operator a question; too little may cost a DID.
 const CLOCK_MARGIN: Duration = Duration::from_secs(24 * 60 * 60);
@@ -42,11 +43,11 @@ pub struct RestoreGap {
 }
 
 impl RestoreGap {
-    /// Whether a slot the host dates `created_at`, of which there is no record
-    /// here, may be one the restore forgot.
-    pub fn may_hide(&self, created_at: SystemTime) -> bool {
+    /// Whether a slot the host last changed at `changed_at`, of which there is
+    /// no record here, may be one the restore forgot.
+    pub fn may_hide(&self, changed_at: SystemTime) -> bool {
         match self.since.and_then(|s| s.checked_sub(CLOCK_MARGIN)) {
-            Some(from) => created_at >= from,
+            Some(from) => changed_at >= from,
             None => true,
         }
     }
