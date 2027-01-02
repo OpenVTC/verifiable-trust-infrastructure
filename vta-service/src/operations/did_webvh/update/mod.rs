@@ -441,9 +441,9 @@ mod tests {
         let cfg = StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        std::mem::forget(dir);
         let store = Store::open(&cfg)
             .expect("open store")
+            .holding(dir)
             .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         store.keyspace(crate::keyspaces::KEYS).expect("keyspace")
     }

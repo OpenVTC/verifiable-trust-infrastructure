@@ -68,7 +68,7 @@ mod tests {
         }
 
         // Re-open the same data dir as a fresh process would.
-        let restarted = simulate_restart(&data_dir);
+        let restarted = simulate_restart(&data_dir).holding(dir);
         let snapshot_ks = restarted
             .keyspace(snapshot::KEYSPACE_NAME)
             .expect("re-open snapshot keyspace");
@@ -83,7 +83,7 @@ mod tests {
             }
             other => panic!("expected Didcomm::Enabled, got {other:?}"),
         }
-        // tempdir drops at end of scope — cleanup happens here.
+        // The store holds the tempdir: cleanup happens once it has closed.
     }
 
     /// Spec §7a.6 path 5 — drain entries persisted to fjall survive
@@ -125,7 +125,7 @@ mod tests {
         // Phase 2: re-open the store (simulating fresh process
         // boot), build a fresh registry + sweeper from the persisted
         // set, and assert it arms one timer.
-        let restarted = simulate_restart(&data_dir);
+        let restarted = simulate_restart(&data_dir).holding(dir);
         let drains_ks = restarted.keyspace("drains").unwrap();
         let persisted = drain_store::list_drains(&drains_ks).await.unwrap();
         assert_eq!(

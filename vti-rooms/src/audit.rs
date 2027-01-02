@@ -277,7 +277,7 @@ mod tests {
             PRESENTER,
             NOW,
             &Vouches,
-            crate::revocation::test_keyspace(),
+            &crate::revocation::test_keyspace(),
         )
         .await
         .expect("authorized")

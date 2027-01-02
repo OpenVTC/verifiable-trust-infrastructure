@@ -1951,6 +1951,7 @@ impl MockVta {
             }
             transports.atm.graceful_shutdown().await;
             transports.mediator.shutdown();
+            self.ctx.state.didcomm_bridge.clear_messaging();
         }
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
@@ -1979,6 +1980,10 @@ impl Drop for MockVta {
                 handle.abort();
             }
             transports.mediator.shutdown();
+            // As the server does when a session ends. The published wiring
+            // holds the state, and the state the wiring: left in place, the
+            // store would never close, and its directory would stay.
+            self.ctx.state.didcomm_bridge.clear_messaging();
         }
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());

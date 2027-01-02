@@ -80,7 +80,7 @@ async fn deliver(
     list: Value,
 ) -> Result<Value, Refusal> {
     let payload = json!({ "roomId": room.room_id, "presentation": by, "list": list });
-    revocation_tasks::put(room, presenter, &payload, &verifier(), test_keyspace())
+    revocation_tasks::put(room, presenter, &payload, &verifier(), &test_keyspace())
         .await
         .map(|(body, _)| body)
 }
@@ -101,7 +101,7 @@ async fn read_as(f: &RoomFixture, p: &AuthorityPresentation, who: &str) -> Resul
         who,
         now(),
         &verifier(),
-        test_keyspace(),
+        &test_keyspace(),
     )
     .await
     .map(|_| ())
@@ -302,7 +302,7 @@ async fn the_sequence_and_append_only_rules_hold() {
         &f.owner.did,
         &json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
         &verifier(),
-        test_keyspace(),
+        &test_keyspace(),
     )
     .await
     .expect("get");
@@ -325,7 +325,7 @@ async fn acceptance_waits_for_what_was_authorized_before_it() {
         &f.successor.did,
         now(),
         &verifier(),
-        test_keyspace(),
+        &test_keyspace(),
     )
     .await
     .expect("authorized before the list");
@@ -342,7 +342,7 @@ async fn acceptance_waits_for_what_was_authorized_before_it() {
     let owner_did = f.owner.did.clone();
     let mut delivery = tokio::spawn(async move {
         let payload = json!({ "roomId": room.room_id, "presentation": owner, "list": list });
-        revocation_tasks::put(&room, &owner_did, &payload, &verifier(), test_keyspace())
+        revocation_tasks::put(&room, &owner_did, &payload, &verifier(), &test_keyspace())
             .await
             .map(|(b, _)| b)
     });
@@ -413,7 +413,7 @@ async fn a_withdrawn_nomination_is_refused() {
         &f.successor.did,
         now(),
         &verifier(),
-        test_keyspace(),
+        &test_keyspace(),
     )
     .await
     .expect("the successor still reads");

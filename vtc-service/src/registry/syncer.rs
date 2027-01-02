@@ -799,12 +799,12 @@ mod tests {
     }
 
     async fn test_writer(audit_ks: &KeyspaceHandle) -> AuditWriter {
-        // Leak the tempdir: the writer's key store must outlive this call.
-        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .holding(dir);
         let aks = AuditKeyStore::new(store.keyspace("audit_key").unwrap());
         aks.ensure_initial(&[0xAB; 32]).await.unwrap();
         AuditWriter::new(audit_ks.clone(), aks)
