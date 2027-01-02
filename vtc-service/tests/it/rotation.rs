@@ -901,3 +901,368 @@ async fn the_rotate_task_answers_with_the_codes_its_spec_declares() {
         "{body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A DID that cannot be looked up now, and the one use of a challenge.
+// ---------------------------------------------------------------------------
+
+use affinidi_did_resolver_cache_sdk::{
+    AsyncResolver, DIDCacheClient, MethodName, Resolution, ResolverError,
+    config::DIDCacheConfigBuilder, errors::NetworkFetchError,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+const WEBVH_DID: &str = "did:webvh:QmSCID:members.example.com";
+
+/// How a [`Host`] answers.
+type Answer = Arc<dyn Fn(&str) -> Result<Value, ResolverError> + Send + Sync>;
+
+/// The host of every did:webvh: it answers once `together` requests wait.
+struct Host {
+    answer: Answer,
+    together: tokio::sync::Barrier,
+    asked: Arc<AtomicUsize>,
+}
+
+impl AsyncResolver for Host {
+    fn name(&self) -> &str {
+        "test-host"
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        did: &'a affinidi_tdk::did_common::DID,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.together.wait().await;
+            Some(
+                (self.answer)(&did.to_string())
+                    .map(|doc| serde_json::from_value(doc).expect("a DID document")),
+            )
+        })
+    }
+}
+
+/// Have `fix` look every did:webvh up at a [`Host`]; how often it was asked.
+async fn with_host(fix: &mut Fixture, together: usize, answer: Answer) -> Arc<AtomicUsize> {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    resolver.set_resolver(
+        MethodName::Webvh,
+        Box::new(Host {
+            answer,
+            together: tokio::sync::Barrier::new(together),
+            asked: asked.clone(),
+        }),
+    );
+    fix._vtc.state.did_resolver = Some(resolver);
+    fix._vtc.router = vtc_service::routes::router().with_state(fix._vtc.state.clone());
+    asked
+}
+
+fn webvh_document(did: &str, key: &SigningKey) -> Value {
+    let multikey =
+        affinidi_crypto::did_key::ed25519_pub_to_did_key(&key.verifying_key().to_bytes())
+            .trim_start_matches("did:key:")
+            .to_string();
+    let vm = format!("{did}#key-0");
+    json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": did,
+        "verificationMethod": [{
+            "id": vm, "type": "Multikey", "controller": did, "publicKeyMultibase": multikey,
+        }],
+        "authentication": [vm],
+        "assertionMethod": [vm],
+    })
+}
+
+/// The request that moves `fix`'s member to `new_did`, signed by these two keys.
+fn rotation(
+    fix: &Fixture,
+    (id, expires_at): &(String, i64),
+    new_did: &str,
+    old: &SigningKey,
+    new: &SigningKey,
+) -> Value {
+    let payload = signing_bytes(id, &fix.member_did, new_did, *expires_at);
+    json!({
+        "rotationId": id,
+        "oldDid": fix.member_did,
+        "newDid": new_did,
+        "oldSignature": hex::encode(old.sign(&payload).to_bytes()),
+        "newSignature": hex::encode(new.sign(&payload).to_bytes()),
+    })
+}
+
+fn no_answer(status: Option<u16>) -> ResolverError {
+    let e = NetworkFetchError::new("failed");
+    ResolverError::NetworkFetch(match status {
+        Some(status) => e.with_status(status),
+        None => e,
+    })
+}
+
+async fn has_entry(fix: &Fixture, did: &str) -> bool {
+    get_acl_entry(&fix.acl_ks, did).await.unwrap().is_some()
+}
+
+/// A new DID that cannot be fetched at the moment is no bad signature: the
+/// member is told to try again, and the same challenge is good for that.
+#[tokio::test]
+async fn a_rotation_to_a_did_that_cannot_be_fetched_keeps_its_challenge() {
+    for status in [None, Some(503)] {
+        let mut fix = build_fixture().await;
+        let new = SigningKey::from_bytes(&[0xBB; 32]);
+        let down = Arc::new(AtomicUsize::new(1));
+        let (key, left) = (new.clone(), down.clone());
+        with_host(
+            &mut fix,
+            1,
+            Arc::new(move |did| {
+                if left.load(Ordering::SeqCst) > 0 {
+                    return Err(no_answer(status));
+                }
+                Ok(webvh_document(did, &key))
+            }),
+        )
+        .await;
+        let challenge = mint_challenge(&fix).await;
+        let request = rotation(&fix, &challenge, WEBVH_DID, &fix.member_signing, &new);
+
+        for _ in 0..2 {
+            let (_, body) = finish_rotate(&fix, request.clone()).await;
+            assert_eq!(body["code"], "indeterminate", "{status:?}: {body}");
+            assert_eq!(body["details"], json!({ "reference": "didDocument" }));
+            assert_eq!(body["retryable"], true, "{status:?}: {body}");
+            assert!(has_entry(&fix, &fix.member_did).await, "{status:?}");
+            assert!(!has_entry(&fix, WEBVH_DID).await, "{status:?}");
+        }
+
+        down.store(0, Ordering::SeqCst);
+        let (status, body) = finish_rotate(&fix, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(has_entry(&fix, WEBVH_DID).await);
+        let (_, body) = finish_rotate(&fix, request).await;
+        assert_eq!(rest_error_code(&body), ROTATE_ERR_ROTATION_EXPIRED);
+    }
+}
+
+/// An answer about the DID itself, or a signature that does not verify, is
+/// final and uses the challenge up.
+#[tokio::test]
+async fn a_final_answer_uses_the_challenge_up() {
+    let new = SigningKey::from_bytes(&[0xBB; 32]);
+    let wrong = SigningKey::from_bytes(&[0xDE; 32]);
+    let found = {
+        let new = new.clone();
+        move |did: &str| Ok(webvh_document(did, &new))
+    };
+    let cases: [(&str, Answer, &SigningKey); 4] = [
+        ("404", Arc::new(|_| Err(no_answer(Some(404)))), &new),
+        ("410", Arc::new(|_| Err(no_answer(Some(410)))), &new),
+        (
+            "a log that does not verify",
+            Arc::new(|_| Err(ResolverError::ResolutionFailed("bad log".into()))),
+            &new,
+        ),
+        ("a wrong signature", Arc::new(found), &wrong),
+    ];
+    for (what, answer, signer) in cases {
+        let mut fix = build_fixture().await;
+        with_host(&mut fix, 1, answer).await;
+        let challenge = mint_challenge(&fix).await;
+        let request = rotation(&fix, &challenge, WEBVH_DID, &fix.member_signing, signer);
+
+        let (_, body) = finish_rotate(&fix, request.clone()).await;
+        assert_eq!(
+            rest_error_code(&body),
+            ROTATE_ERR_SIGNATURE_INVALID,
+            "{what}"
+        );
+        let (_, body) = finish_rotate(&fix, request).await;
+        assert_eq!(
+            rest_error_code(&body),
+            ROTATE_ERR_ROTATION_EXPIRED,
+            "{what}"
+        );
+        assert!(has_entry(&fix, &fix.member_did).await, "{what}");
+        assert!(!has_entry(&fix, WEBVH_DID).await, "{what}");
+    }
+}
+
+/// Two requests with one challenge, each to a DID of its own and each properly
+/// signed, both past the look-up at the same time: one gets the challenge.
+#[tokio::test]
+async fn of_two_rotations_at_once_with_one_challenge_one_is_made() {
+    let mut fix = build_fixture().await;
+    let new = SigningKey::from_bytes(&[0xBB; 32]);
+    let key = new.clone();
+    with_host(
+        &mut fix,
+        2,
+        Arc::new(move |did| Ok(webvh_document(did, &key))),
+    )
+    .await;
+    let dids = [
+        "did:webvh:QmSCID:one.example.com",
+        "did:webvh:QmSCID:two.example.com",
+    ];
+    let challenge = mint_challenge(&fix).await;
+    let [one, two] = dids.map(|did| {
+        finish_rotate(
+            &fix,
+            rotation(&fix, &challenge, did, &fix.member_signing, &new),
+        )
+    });
+
+    let answers = tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(one, two) })
+        .await
+        .expect("both are looked up before the challenge is used");
+    let answers = [answers.0, answers.1];
+
+    let made = answers.iter().filter(|(s, _)| *s == StatusCode::OK).count();
+    assert_eq!(made, 1, "{answers:?}");
+    for ((status, body), did) in answers.iter().zip(dids) {
+        let won = *status == StatusCode::OK;
+        if !won {
+            assert_eq!(rest_error_code(body), ROTATE_ERR_ROTATION_EXPIRED, "{body}");
+        }
+        assert_eq!(has_entry(&fix, did).await, won, "{did}");
+    }
+    assert!(!has_entry(&fix, &fix.member_did).await);
+}
+
+/// Nothing is looked up without a challenge of the member's own that has not
+/// expired and the old key's signature, and another member's challenge stays
+/// good for its owner.
+#[tokio::test]
+async fn nothing_is_looked_up_without_a_challenge_and_the_old_keys_signature() {
+    let mut fix = build_fixture().await;
+    let new = SigningKey::from_bytes(&[0xBB; 32]);
+    let key = new.clone();
+    let asked = with_host(
+        &mut fix,
+        1,
+        Arc::new(move |did| Ok(webvh_document(did, &key))),
+    )
+    .await;
+
+    // None.
+    let unknown = (uuid::Uuid::new_v4().to_string(), 0);
+    let request = rotation(&fix, &unknown, WEBVH_DID, &fix.member_signing, &new);
+    let (_, body) = finish_rotate(&fix, request).await;
+    assert_eq!(rest_error_code(&body), ROTATE_ERR_ROTATION_EXPIRED);
+
+    // One that has expired.
+    let (id, _) = mint_challenge(&fix).await;
+    let row = format!("rotation_chal:{id}");
+    let ks = &fix._vtc.state.passkey_ks;
+    let mut stored: Value = ks.get(row.clone()).await.unwrap().unwrap();
+    stored["expiresAt"] = json!("2026-01-01T00:00:00Z");
+    ks.insert(row, &stored).await.unwrap();
+    let request = rotation(
+        &fix,
+        &(id, 1_767_225_600),
+        WEBVH_DID,
+        &fix.member_signing,
+        &new,
+    );
+    let (_, body) = finish_rotate(&fix, request).await;
+    assert_eq!(rest_error_code(&body), ROTATE_ERR_ROTATION_EXPIRED);
+
+    // The old key did not sign.
+    let challenge = mint_challenge(&fix).await;
+    let request = rotation(&fix, &challenge, WEBVH_DID, &new, &new);
+    let (_, body) = finish_rotate(&fix, request).await;
+    assert_eq!(rest_error_code(&body), ROTATE_ERR_SIGNATURE_INVALID);
+
+    // Another member's.
+    let seed = [0xA7; 32];
+    let other = party_from_seed(seed);
+    let other_key = SigningKey::from_bytes(&seed);
+    let challenge = mint_challenge(&fix).await;
+    let payload = signing_bytes(&challenge.0, &other.did, WEBVH_DID, challenge.1);
+    let (_, doc) = crate::common::signed::call(
+        &fix._vtc,
+        &other,
+        ROTATE_TASK,
+        json!({
+            "rotationId": challenge.0,
+            "oldDid": other.did,
+            "newDid": WEBVH_DID,
+            "oldSignature": hex::encode(other_key.sign(&payload).to_bytes()),
+            "newSignature": hex::encode(new.sign(&payload).to_bytes()),
+        }),
+    )
+    .await;
+    assert_eq!(doc["payload"]["code"], "permissionDenied", "{doc}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing was looked up");
+
+    let request = rotation(&fix, &challenge, WEBVH_DID, &fix.member_signing, &new);
+    let (status, body) = finish_rotate(&fix, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The document held does not have the key, and the host does not answer when it
+/// is asked for a newer one: the key may be in that, so nothing is final.
+#[tokio::test]
+async fn a_newer_document_that_does_not_come_in_time_keeps_the_challenge() {
+    let mut fix = build_fixture().await;
+    let new = SigningKey::from_bytes(&[0xBB; 32]);
+    let key = new.clone();
+    // It waits for a second request, which never comes.
+    let asked = with_host(
+        &mut fix,
+        2,
+        Arc::new(move |did| Ok(webvh_document(did, &key))),
+    )
+    .await;
+    let did = "did:webvh:QmSCID:slow.example.com";
+    let held = webvh_document(did, &new)
+        .to_string()
+        .replace("#key-0", "#key-old");
+    let mut resolver = fix._vtc.state.did_resolver.clone().unwrap();
+    resolver
+        .add_did_document(did, serde_json::from_str(&held).unwrap())
+        .await;
+    let challenge = mint_challenge(&fix).await;
+    let request = rotation(&fix, &challenge, did, &fix.member_signing, &new);
+
+    let (_, body) = finish_rotate(&fix, request).await;
+    assert_eq!(body["code"], "indeterminate", "{body}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let row = format!("rotation_chal:{}", challenge.0);
+    let left: Option<Value> = fix._vtc.state.passkey_ks.get(row).await.unwrap();
+    assert!(left.is_some(), "the challenge is still there");
+}
+
+/// The newer document came, and does not have the key either: that is final.
+#[tokio::test]
+async fn a_newer_document_without_the_key_is_final() {
+    let mut fix = build_fixture().await;
+    let new = SigningKey::from_bytes(&[0xBB; 32]);
+    let without = |did: &str, key: &SigningKey| -> Value {
+        let doc = webvh_document(did, key).to_string();
+        serde_json::from_str(&doc.replace("#key-0", "#key-old")).unwrap()
+    };
+    let key = new.clone();
+    let asked = with_host(&mut fix, 1, Arc::new(move |did| Ok(without(did, &key)))).await;
+    let did = "did:webvh:QmSCID:keyless.example.com";
+    let mut resolver = fix._vtc.state.did_resolver.clone().unwrap();
+    resolver
+        .add_did_document(did, serde_json::from_value(without(did, &new)).unwrap())
+        .await;
+    let challenge = mint_challenge(&fix).await;
+    let request = rotation(&fix, &challenge, did, &fix.member_signing, &new);
+
+    let (_, body) = finish_rotate(&fix, request.clone()).await;
+    assert_eq!(rest_error_code(&body), ROTATE_ERR_SIGNATURE_INVALID);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let (_, body) = finish_rotate(&fix, request).await;
+    assert_eq!(rest_error_code(&body), ROTATE_ERR_ROTATION_EXPIRED);
+}
