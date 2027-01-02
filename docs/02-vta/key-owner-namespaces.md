@@ -29,7 +29,7 @@ and the refusal of a taken name showed which names other callers held.
 | Request | Resolves to |
 |---|---|
 | `keyId` is a DID URL | That key. Adding `keyOwner` is refused as `keys:invalidArgument`. |
-| `keyId` with no `keyOwner` | The caller's own namespace, and nowhere else. There is no fallback. |
+| `keyId` with no `keyOwner` | The caller's own namespace, and nowhere else. There is no fallback, except at the 0.1 versions (below). |
 | `keyId` with `keyOwner` (0.2) | That owner's namespace. Whether the caller may act on the key is decided as for any other key: `keyOwner` grants nothing. |
 
 A key the caller may not act on is answered exactly as one that does not
@@ -38,7 +38,10 @@ exist. On every 0.2 door that answer is `keys:notFound`; on `keys/show` it is
 caller's own namespace.
 
 The VTA serves the 0.1 versions beside the new ones. A 0.1 request cannot
-carry `keyOwner`, so a bare name there also means the caller's own key.
+carry `keyOwner`, so a bare name there also means the caller's own key. Only
+when the caller has no key of that name, it means the key that was stored under
+that name before owner namespaces, whoever owns it. The caller's access to that
+key is checked as for any other.
 
 The client in `vta-sdk` asks a version from before owners last, and only of a
 VTA that serves no newer one, such as VTI-Fig. That VTA has no owners: a name

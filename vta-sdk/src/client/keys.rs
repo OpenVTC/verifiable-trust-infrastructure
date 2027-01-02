@@ -83,9 +83,11 @@ impl VtaClient {
     /// Without `keyOwner` the two requests are the same bytes and can differ in
     /// what a bare name means. From 0.2 on (`keys/list` 0.3) it is a key of the
     /// caller's own namespace. Before, it was whichever key of the VTA had that
-    /// name, which may be somebody else's. Our own VTA reads a bare name as the
-    /// caller's at every version since it knows owners, but the old version does
-    /// not promise it, so this client does not ask it of a VTA that knows owners:
+    /// name, which may be somebody else's. A VTA that knows owners still does so
+    /// at the old version: when the caller's own namespace has no such key, it
+    /// takes one stored under that name before owners, whoever owns it. The
+    /// caller's access to it is checked, but it is not the key that was meant.
+    /// So this client never asks the old version of a VTA that knows owners:
     ///
     /// - the old version is sent only after every newer one was answered
     ///   `unsupportedType` / `unsupportedVersion`. A VTA that serves one of them
