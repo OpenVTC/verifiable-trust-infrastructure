@@ -5348,7 +5348,13 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1 => dids_changes::handle_list
         [ None Metadata false ],
     #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_3 => dids_changes::handle_list
+        [ None Metadata false ],
+    #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1 => dids_changes::handle_advance
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_3 => dids_changes::handle_advance
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1 => dids_changes::handle_abort

@@ -4,9 +4,14 @@
 //! VTI-KEY-229).
 
 use serde_json::{Value, json};
+use vta_key_roles::plan::{request_digest, step_up_binding};
 use vta_sdk::client::RotateRoleRequest;
+use vta_sdk::next_step::NextStep;
 use vta_sdk::prelude::*;
-use vta_sdk::trust_tasks::{TASK_VTA_DIDS_CHANGES_ADVANCE_0_1, TASK_VTA_DIDS_KEYS_ROTATE_1_6};
+use vta_sdk::trust_tasks::{
+    TASK_VTA_DIDS_CHANGES_ADVANCE_0_1, TASK_VTA_DIDS_CHANGES_ADVANCE_0_3,
+    TASK_VTA_DIDS_KEYS_ROTATE_1_6,
+};
 
 use super::webvh::{APPLY_ANSWER_WAIT, ApprovalHold, await_apply};
 use crate::render::{CYAN, DIM, GREEN, RESET, YELLOW, is_json_output, print_json};
@@ -114,7 +119,9 @@ pub async fn cmd_key_changes_list(
     }
     let mut changes: Vec<Value> = Vec::new();
     for _ in 0..MAX_PAGES {
-        let page = client.list_key_changes(&typed(payload.clone())?).await?;
+        let page = client
+            .list_key_changes_v0_3(&typed(payload.clone())?)
+            .await?;
         let page = serde_json::to_value(page)?;
         changes.extend(page["changes"].as_array().cloned().unwrap_or_default());
         match page.get("nextCursor") {
@@ -152,6 +159,11 @@ fn describe(c: &Value) -> String {
         "publishing" => "being published",
         "waitingForTime" => "waiting for its next step",
         "completed" => "completed",
+        "unanswered" => {
+            "ended after 90 days: not every service answered. The key is refused, but a service \
+             that has not answered may still have it"
+        }
+        // What a VTA before `changes/list/0.3` says of the same.
         "aborted" if c["kind"] == "revocation" => {
             "ended: not every service said that it destroyed the key"
         }
@@ -248,27 +260,54 @@ pub async fn cmd_key_change_advance(
         "gate": gate,
         "reason": reason,
     });
-    let digest = vta_key_roles::plan::request_digest(TASK_VTA_DIDS_CHANGES_ADVANCE_0_1, &payload)?;
+    let asked = payload.clone();
     let request = typed(payload)?;
     let mut hold = ApprovalHold::new(approve);
     loop {
-        match client.advance_key_change(&request).await {
+        match client.advance_key_change_v0_3(&request).await {
             Ok(answer) => {
                 println!("{GREEN}Recorded{RESET} as your word, not the service's:");
                 print!("{}", describe(&serde_json::to_value(answer)?["change"]));
                 return Ok(());
             }
-            Err(VtaError::NextStep(step))
-                if step.holds_for_approval_of(TASK_VTA_DIDS_CHANGES_ADVANCE_0_1) =>
-            {
-                let types = [TASK_VTA_DIDS_CHANGES_ADVANCE_0_1];
-                if !hold.on_hold(client, &step, &types, Some(&digest)).await? {
+            Err(VtaError::NextStep(step)) => {
+                let Some((uri, digest)) = held_as(&step, &asked)? else {
+                    return Err(VtaError::NextStep(step).into());
+                };
+                if !hold.on_hold(client, &step, &[uri], Some(&digest)).await? {
                     return Ok(());
                 }
             }
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// The version of `vta/dids/changes/advance` that `step` holds `asked` for, and
+/// the digest of the request in it, which names the version: the one the step-up
+/// is bound to. Where it is bound to neither, the newest, and [`ApprovalHold`]
+/// refuses to approve it.
+fn held_as(
+    step: &NextStep,
+    asked: &Value,
+) -> Result<Option<(&'static str, String)>, Box<dyn std::error::Error>> {
+    let ask = step.approve_request.as_ref();
+    let text = |k: &str| ask.and_then(|a| a[k].as_str()).unwrap_or_default();
+    let mut newest = None;
+    for uri in [
+        TASK_VTA_DIDS_CHANGES_ADVANCE_0_3,
+        TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+    ] {
+        if !step.holds_for_approval_of(uri) {
+            continue;
+        }
+        let digest = request_digest(uri, asked)?;
+        if step_up_binding(uri, &digest, text("challenge"))? == text("boundTo") {
+            return Ok(Some((uri, digest)));
+        }
+        newest.get_or_insert((uri, digest));
+    }
+    Ok(newest)
 }
 
 /// End a change nothing of which is published.
@@ -291,6 +330,38 @@ pub async fn cmd_key_change_abort(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hold names the approval and not the request, so the version the VTA
+    /// took is the one its step-up is bound to.
+    #[test]
+    fn a_hold_is_answered_in_the_version_it_is_bound_to() {
+        let asked = json!({ "did": "did:webvh:Qm:r.example", "gate": "loaded" });
+        let held = |bound_to: &str| {
+            let step = NextStep {
+                thread_id: None,
+                continuation: vta_sdk::next_step::Continuation::Resubmit,
+                expects: vec![vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8.into()],
+                retry_after: None,
+                message: None,
+                approve_request: Some(json!({ "challenge": "c-1", "boundTo": bound_to })),
+            };
+            held_as(&step, &asked).unwrap().unwrap()
+        };
+        for uri in [
+            TASK_VTA_DIDS_CHANGES_ADVANCE_0_3,
+            TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+        ] {
+            let digest = request_digest(uri, &asked).unwrap();
+            let bound = step_up_binding(uri, &digest, "c-1").unwrap();
+            assert_eq!(held(&bound), (uri, digest));
+        }
+        // Bound to another request: what is handed on does not match it either,
+        // and is refused there.
+        let other = request_digest(TASK_VTA_DIDS_CHANGES_ADVANCE_0_1, &json!({})).unwrap();
+        let other = step_up_binding(TASK_VTA_DIDS_CHANGES_ADVANCE_0_1, &other, "c-1").unwrap();
+        let (uri, digest) = held(&other);
+        assert_ne!(step_up_binding(uri, &digest, "c-1").unwrap(), other);
+    }
 
     #[test]
     fn a_change_says_what_it_waits_for_and_whose_word_it_has() {
@@ -367,8 +438,11 @@ mod tests {
             text.contains("Revoked: did:webvh:Qm:r.example#key-3"),
             "{text}"
         );
-        change["state"] = json!("aborted");
-        let text = describe(&change);
-        assert!(!text.contains("before it was published"), "{text}");
+        for state in ["aborted", "unanswered"] {
+            change["state"] = json!(state);
+            let text = describe(&change);
+            assert!(!text.contains("before it was published"), "{text}");
+            assert!(text.contains("not every service"), "{text}");
+        }
     }
 }

@@ -15,6 +15,8 @@ use vta_key_roles::rotate::KeySchedule;
 const ROTATE_1_6: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6;
 const LIST: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1;
 const ADVANCE: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1;
+const LIST_0_3: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_3;
+const ADVANCE_0_3: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_3;
 const ABORT: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1;
 const ROTATE_1_3: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3;
 const KEYS_LIST: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2;
@@ -66,8 +68,8 @@ impl Service {
         let doc = doc_with(&caller.auth.did, type_uri, payload);
         let (state, auth) = (self.state(), &caller.auth);
         let out = match type_uri {
-            LIST => dids_changes::handle_list(state, auth, doc).await,
-            ADVANCE => dids_changes::handle_advance(state, auth, doc).await,
+            LIST | LIST_0_3 => dids_changes::handle_list(state, auth, doc).await,
+            ADVANCE | ADVANCE_0_3 => dids_changes::handle_advance(state, auth, doc).await,
             ABORT => dids_changes::handle_abort(state, auth, doc).await,
             KEYS_LIST => dids_keys::handle_keys_list(state, auth, doc).await,
             RETIRE => dids_keys_retire::handle_keys_retire(state, auth, doc).await,

@@ -1,4 +1,4 @@
-//! `vta/dids/changes/{list,advance,abort}/0.1`: what an administrator sees of a
+//! `vta/dids/changes/{list,advance}/0.1` and `0.3` and `abort/0.1`: what an administrator sees of a
 //! key change that waits for the service holding the keys, and the two things
 //! they can do about one (CONVENTIONS §22.8). The change itself is
 //! `operations::did_webvh::key_roles_held`'s.
@@ -10,6 +10,11 @@
 //!   shortens no wait.
 //! - **abort** ends a change nothing of which can have been published, and
 //!   destroys its new keys.
+//!
+//! A revocation that ended after 90 days because a holder never answered is
+//! `unanswered` at 0.3. 0.1 has no name for it: it is left out of the list there,
+//! and unknown to `advance`, never shown as `aborted`, which says that nothing
+//! was published (§22.8).
 //!
 //! Both need the rights a change to a DID's keys does
 //! (`operations::key_authority`), as the rotation that started it did.
@@ -107,6 +112,16 @@ impl Refused {
     }
 }
 
+/// Whether `doc` asks at 0.3, which has a name for an unanswered change.
+fn names_unanswered(doc: &TrustTask<Value>) -> bool {
+    let uri = doc.type_uri.to_string();
+    [
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_3,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_3,
+    ]
+    .contains(&uri.as_str())
+}
+
 fn administers(auth: &AuthClaims, context_id: &str) -> bool {
     auth.role == Role::Admin && auth.has_context_access(context_id)
 }
@@ -129,21 +144,24 @@ fn answer<R: serde::de::DeserializeOwned + serde::Serialize>(
 
 // ── list ────────────────────────────────────────────────────────────────────
 
-/// `vta/dids/changes/list/0.1`.
+/// `vta/dids/changes/list/0.1` and `0.3`. The request is the same in both.
+#[allow(deprecated)] // 0.4 adds what a holder declined, which cannot be recorded yet.
 pub(super) async fn handle_list(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    if let Err(r) = parse_payload::<spec::list::v0_1::Payload>(&doc) {
+    if let Err(r) = parse_payload::<spec::list::v0_3::Payload>(&doc) {
         return r;
     }
+    let unanswered = names_unanswered(&doc);
     let config = state.config.read().await.clone();
     let Some(resolver) = state.did_resolver.as_ref() else {
         return no_resolver(&doc);
     };
     let deps = AppendDeps::from_app_state(state, &config, resolver);
-    match list(&deps, auth, &doc.payload).await {
+    match list(&deps, auth, &doc.payload, unanswered).await {
+        Ok(page) if unanswered => answer::<spec::list::v0_3::Response>(&doc, page),
         Ok(page) => answer::<spec::list::v0_1::Response>(&doc, page),
         Err(e) => app_error_to_reject(&doc, e),
     }
@@ -153,7 +171,12 @@ fn no_resolver(doc: &TrustTask<Value>) -> TrustTaskOutcome {
     app_error_to_reject(doc, AppError::Internal("DID resolver not available".into()))
 }
 
-async fn list(deps: &AppendDeps<'_>, auth: &AuthClaims, raw: &Value) -> Result<Value, AppError> {
+async fn list(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    raw: &Value,
+    unanswered: bool,
+) -> Result<Value, AppError> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let wanted = s("changeId");
     let ended = wanted.is_some() || raw["includeEnded"] == true;
@@ -171,6 +194,7 @@ async fn list(deps: &AppendDeps<'_>, auth: &AuthClaims, raw: &Value) -> Result<V
                 && s("contextId").is_none_or(|id| id == c.context_id)
                 && wanted.is_none_or(|id| id == c.change_id)
                 && (ended || c.state.is_open())
+                && (unanswered || !c.is_unanswered())
         }));
     }
     found.sort_by(|a, b| (b.started_at, &b.change_id).cmp(&(a.started_at, &a.change_id)));
@@ -309,13 +333,19 @@ fn published(state: State) -> Refused {
     )
 }
 
-/// `vta/dids/changes/advance/0.1`.
+/// `vta/dids/changes/advance/0.1` and `0.3`, which adds the gate `removed`.
+#[allow(deprecated)] // 0.1 is superseded by 0.3 and still served beside it.
 pub(super) async fn handle_advance(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    if let Err(r) = parse_payload::<spec::advance::v0_1::Payload>(&doc) {
+    let at_0_3 = names_unanswered(&doc);
+    let parsed = match at_0_3 {
+        true => parse_payload::<spec::advance::v0_3::Payload>(&doc).map(drop),
+        false => parse_payload::<spec::advance::v0_1::Payload>(&doc).map(drop),
+    };
+    if let Err(r) = parsed {
         return r;
     }
     let config = state.config.read().await.clone();
@@ -324,7 +354,16 @@ pub(super) async fn handle_advance(
     };
     let deps = AppendDeps::from_app_state(state, &config, resolver);
     let outcome = advance(state, &deps, auth, &doc).await;
-    finish::<spec::advance::v0_1::Response>(&deps, auth, &doc, ADVANCED_ACTION, outcome).await
+    match at_0_3 {
+        true => {
+            finish::<spec::advance::v0_3::Response>(&deps, auth, &doc, ADVANCED_ACTION, outcome)
+                .await
+        }
+        false => {
+            finish::<spec::advance::v0_1::Response>(&deps, auth, &doc, ADVANCED_ACTION, outcome)
+                .await
+        }
+    }
 }
 
 /// Audit a refusal, and answer.
@@ -361,6 +400,20 @@ async fn advance(
     let raw = &doc.payload;
     let s = |k: &str| raw[k].as_str().unwrap_or_default();
     let Found { log_did, change } = find(state, deps, auth, raw).await?;
+    if change.is_unanswered() && !names_unanswered(doc) {
+        return Err(code(
+            UNKNOWN_CHANGE,
+            format!(
+                "the key change {} ended because not every holder answered, which this version cannot say; \
+                 vta/dids/changes/advance/0.3 and vta/dids/changes/list/0.3 can",
+                change.change_id
+            ),
+        ));
+    }
+    // The gate of a removal, which no change of this VTA waits at.
+    if raw["gate"] == "removed" {
+        return Err(step_refused(StepRefusal::NotWaiting, &change.change_id));
+    }
     let gate: Gate = serde_json::from_value(raw["gate"].clone())
         .map_err(|e| AppError::Validation(e.to_string()))?;
     if held::is_transport(deps, &log_did).await? {
@@ -469,6 +522,13 @@ async fn abort(
     let reason = raw["reason"].as_str();
     let Found { log_did, change } = find(state, deps, auth, raw).await?;
     if !held::may_abort(deps, &log_did, &change).await? {
+        if change.is_unanswered() {
+            // 0.1 has no name for how it ended.
+            return Err(code(
+                ALREADY_PUBLISHED,
+                "a revocation is published, and this one has ended: not every holder answered it",
+            ));
+        }
         return Err(published(change.state));
     }
     let approval = if change.state.is_open() && held::took_keys(deps, &log_did, &auth.did).await? {

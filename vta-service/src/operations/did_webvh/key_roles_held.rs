@@ -277,8 +277,10 @@ pub(crate) async fn may_retire(
     })
 }
 
-/// `change` as the tasks answer it (`HeldChange`), each holder by its
-/// credential as it is now.
+/// `change` as the tasks answer it (`HeldKeyChange`), each holder by its
+/// credential as it is now. One that is `unanswered` has no name before
+/// `vta/dids/changes/list/0.3` and `advance/0.3`: an earlier version leaves it
+/// out.
 pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<Value, AppError> {
     let at = held_change::rfc3339;
     let mut holders = Vec::new();
@@ -328,7 +330,10 @@ pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<V
         "contextId": change.context_id,
         "kind": if change.is_revocation() { "revocation" } else { "rotation" },
         "roles": roles,
-        "state": change.state,
+        "state": match change.is_unanswered() {
+            true => json!("unanswered"),
+            false => json!(change.state),
+        },
         "holders": holders,
         "startedBy": change.started_by,
         "startedAt": at(change.started_at),
