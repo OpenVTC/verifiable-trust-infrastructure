@@ -2,6 +2,48 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.73.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-secrets-v0.73.0...vti-secrets-v0.73.1) — 2027-01-02
+
+
+### Added
+
+- **vtc-service**: Take over the keys of a level 2 did:webvh ([#3678](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3678))
+
+* feat(vtc-service): take over the keys of a level 2 did:webvh
+
+  `vtc keys refresh` took over rotated keys for a did:webs only. It now does so
+  for a did:webvh whose document separates its keys by role, matching each key
+  the VTA hands over with the role the document lists it in. With --take-newest
+  it takes the key listed last where several are in use, which is how a key is
+  replaced: add one at the VTA, refresh, start, retire the old one.
+
+  The replaced messaging key goes on decrypting while the document lists it and
+  does not mark it revoked, because senders use the first key listed. It is kept
+  in the encrypted store, so an earlier version still reads the key bundle.
+
+  A community whose verified document no longer lists a key it holds starts, logs
+  an error that names the refresh, and reports it in the diagnostics, the console
+  and `vtc status`. A did:webs refuses to start, as before. A community that
+  serves its own DID log is judged by that log, verified whole, and reads its own
+  document afresh once a new log is installed.
+
+  A refresh reads the new bundle back before it drops the request, and puts the
+  old one back if the store did not keep it. It refuses while the service runs.
+  The plaintext secret file is replaced in one step.
+
+
+
+### Fixed
+
+- **vti-secrets**: Keep writing a plaintext seed file that is mounted or in a read-only directory ([#3708](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3708))
+
+The plaintext store writes a new file and renames it over the old one. Where
+  no new file can take its place (a file that is a mount of its own, a directory
+  that cannot be written), it writes the file in place, with a warning. A symlink
+  is followed, and new files left by a crash are removed by the next write.
+
+
+
 ## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-secrets-v0.72.0...vti-secrets-v0.73.0) — 2026-12-31
 
 
