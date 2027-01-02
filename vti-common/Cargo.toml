@@ -191,7 +191,7 @@ object_store = { workspace = true, optional = true }
 # S3's XML answers to the multipart and listing requests a direct upload's
 # verification reads (`blob_store::presigned`). Already in the graph through
 # `object_store`.
-quick-xml = { version = "0.42", features = ["serialize"], optional = true }
+quick-xml = { version = "0.43", features = ["serialize"], optional = true }
 
 # Only for `store::test_fixture`'s stderr logger (feature `test-support`):
 # fjall reports why it poisoned a database through `log`, which tests
@@ -203,7 +203,7 @@ affinidi-messaging-delivery = { workspace = true, features = ["conformance"] }
 log = "0.4"
 # `blob_store::presigned` also compiles for this crate's own tests without the
 # `blob-presigned` feature, and reads S3's XML answers.
-quick-xml = { version = "0.42", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 # Parses the config fixtures in the VaultConfig tests.
 toml = { workspace = true }
 tempfile = { workspace = true }
