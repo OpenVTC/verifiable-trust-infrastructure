@@ -1138,15 +1138,88 @@ fn is_delivery_refused_body(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// `Some` iff `e` is a rate limiter's refusal (HTTP 429) of a message or a
+/// login at a mediator: [`VtaError::RateLimited`], with who refused and the wait
+/// asked for.
+///
+/// The limiter refuses before the mediator takes the message, so nobody has seen
+/// it and sending it again is safe.
+#[cfg(feature = "session")]
+pub(crate) fn mediator_rate_limit(e: &(dyn std::error::Error + 'static)) -> Option<VtaError> {
+    use affinidi_messaging_core::MessagingError;
+    use affinidi_tdk::messaging::errors::ATMError;
+    let status = match (
+        e.downcast_ref::<ATMError>(),
+        e.downcast_ref::<MessagingError>(),
+    ) {
+        (Some(e), _) => e.http_status(),
+        (_, Some(e)) => e.http_status(),
+        _ => None,
+    }
+    .filter(|status| status.is_rate_limited())?;
+    // Clamped as in `parse_retry_after`: the mediator chooses the number.
+    let wait = status
+        .retry_after_secs
+        .map(|secs| std::time::Duration::from_secs(secs.min(86_400 * 365)));
+    Some(VtaError::RateLimited {
+        limited_by: RateLimitSource::from_source_header(status.rate_limit_source.as_deref()),
+        retry_after: wait.and_then(|wait| affinidi_time::now().checked_add(wait)),
+        limiter: None,
+        url: status.url.clone(),
+    })
+}
+
+/// `e` as text, but a mediator's rate limit kept typed: for a connect that must
+/// hold its error across an await, which a plain `Box<dyn Error>` cannot be.
+#[cfg(feature = "session")]
+pub(crate) fn sendable(
+    e: &(dyn std::error::Error + 'static),
+) -> Box<dyn std::error::Error + Send + Sync> {
+    match mediator_rate_limit(e) {
+        Some(limited) => limited.into(),
+        None => e.to_string().into(),
+    }
+}
+
+/// [`sendable`] for an error that is boxed already, and may hold a rate limit
+/// that was kept typed further down.
+#[cfg(feature = "session")]
+pub(crate) fn keep(e: Box<dyn std::error::Error>) -> Box<dyn std::error::Error + Send + Sync> {
+    match e.downcast::<VtaError>() {
+        Ok(e) if e.is_rate_limited() => e,
+        Ok(e) => e.to_string().into(),
+        Err(e) => sendable(e.as_ref()),
+    }
+}
+
+/// The [`VtaError`] for a failed connect or request on a mediator session:
+/// [`VtaError::RateLimited`] when a rate limiter refused it, else `other` with
+/// the error's text.
+#[cfg(feature = "session")]
+pub(crate) fn session_error(
+    e: Box<dyn std::error::Error>,
+    other: impl FnOnce(String) -> VtaError,
+) -> VtaError {
+    match e.downcast::<VtaError>() {
+        Ok(limited) if limited.is_rate_limited() => *limited,
+        Ok(e) => other(e.to_string()),
+        Err(e) => mediator_rate_limit(e.as_ref()).unwrap_or_else(|| other(e.to_string())),
+    }
+}
+
 /// The [`VtaError`] for a failure to form a TSP relationship with `peer`.
 ///
 /// A mediator that refused the invite for its recipient
 /// (`e.p.delivery.refused`) becomes [`VtaError::DeliveryRefused`], so a caller
 /// can tell "the peer is not reachable through its mediator" from a transport
-/// failure; anything else stays [`VtaError::TspTransport`].
+/// failure, and a rate limit [`VtaError::RateLimited`]; anything else stays
+/// [`VtaError::TspTransport`].
 #[cfg(all(feature = "tsp", any(feature = "client", feature = "session")))]
 pub(crate) fn tsp_relate_error(peer: &str, e: &(dyn std::error::Error + 'static)) -> VtaError {
     use affinidi_tdk::messaging::errors::ATMError;
+    if let Some(limited) = mediator_rate_limit(e) {
+        return limited;
+    }
     let refused = e
         .downcast_ref::<ATMError>()
         .and_then(ATMError::http_status)
@@ -1639,6 +1712,43 @@ mod tsp_relate_error_tests {
         let shown = tsp_relate_error("did:example:vta", &status(403, REFUSED)).to_string();
         assert!(!shown.contains("sessionId"), "{shown}");
         assert!(shown.contains("did:example:vta"), "{shown}");
+    }
+
+    #[test]
+    fn a_rate_limit_is_typed_with_its_wait() {
+        let limited: ATMError =
+            HttpStatusError::from_parts("send", 429, Some("mediator"), Some("3"), "").into();
+        // As a session constructor hands it on, and straight from the send.
+        let boxed: Box<dyn std::error::Error> = super::sendable(&limited);
+        for mapped in [
+            tsp_relate_error("did:example:vta", &limited),
+            super::session_error(boxed, VtaError::TspTransport),
+            super::session_error(Box::new(limited), VtaError::DidcommTransport),
+        ] {
+            let VtaError::RateLimited {
+                limited_by,
+                retry_after: Some(at),
+                ..
+            } = mapped
+            else {
+                panic!("expected RateLimited with a wait, got {mapped:?}");
+            };
+            assert_eq!(limited_by, super::RateLimitSource::Mediator);
+            let wait = at.duration_since(affinidi_time::now()).unwrap_or_default();
+            assert!(
+                wait.as_secs_f64() > 2.0 && wait.as_secs_f64() <= 3.0,
+                "{wait:?}"
+            );
+        }
+        // The delivery layer's error, which a DIDComm request fails with.
+        let status429 = HttpStatusError::from_parts("send", 429, Some("mediator"), None, "");
+        let delivery = affinidi_messaging_core::MessagingError::from(status429);
+        assert!(super::mediator_rate_limit(&delivery).is_some_and(|e| e.is_rate_limited()));
+        // Another status is no rate limit, and an absurd wait no panic.
+        assert!(super::mediator_rate_limit(&status(503, "")).is_none());
+        let absurd =
+            HttpStatusError::from_parts("send", 429, None, Some("18446744073709551615"), "");
+        assert!(super::mediator_rate_limit(&ATMError::from(absurd)).is_some());
     }
 
     #[test]

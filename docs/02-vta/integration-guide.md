@@ -223,7 +223,9 @@ order:
 When the VTA does not answer on one, the next is tried, and a warning with
 `event = "transport_downgrade"` is logged. `auth.timeout` (30 seconds by
 default) covers all of them together, and each gets an equal share of the time
-left. A refusal from the VTA is an answer: it is returned, not retried on
+left. When a mediator's rate limiter refuses (HTTP 429), the start waits as long
+as the mediator asks, at most 10 seconds at a time, and tries the same transport
+again within its share. A refusal from the VTA is an answer: it is returned, not retried on
 another transport. When an earlier transport went unanswered, the error is
 `VtaError::NotReached` with each transport's own error: a VTA that releases keys
 only over TSP or DIDComm refuses over REST, and that refusal doesn't mean the

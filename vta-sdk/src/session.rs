@@ -4107,7 +4107,7 @@ impl TspSession {
         crate::connect_teardown::settle(client_did, Some(mediator_did)).await;
         let hub = crate::session_hub::SessionHub::new().await?;
         let hub_teardown = hub.arm_shutdown(client_did, mediator_did);
-        // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
+        // Made `Send` before the shutdown await: a `Box<dyn Error>` is not,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
             &hub,
@@ -4117,17 +4117,17 @@ impl TspSession {
             mediator_did,
         )
         .await
-        .map_err(|e| e.to_string());
+        .map_err(crate::error::keep);
 
         match outcome {
             Ok(session) => {
                 hub_teardown.disarm();
                 Ok(session)
             }
-            Err(msg) => {
+            Err(e) => {
                 hub.shutdown().await;
                 hub_teardown.disarm();
-                Err(msg.into())
+                Err(e)
             }
         }
     }
@@ -4188,20 +4188,20 @@ impl TspSession {
         // future is dropped before the session is handed over.
         let teardown = identity.arm_teardown();
 
-        // Stringified before the detach await: a boxed error is not `Send`.
+        // Made `Send` before the detach await: a `Box<dyn Error>` is not.
         let prepared = hub
             .atm()
             .tsp()
             .connect_websocket(&identity.profile)
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| crate::error::sendable(&e));
 
         let ws = match prepared {
             Ok(ws) => ws,
-            Err(msg) => {
+            Err(e) => {
                 identity.detach().await;
                 teardown.disarm();
-                return Err(msg.into());
+                return Err(e);
             }
         };
         // A hub shut down since the attach has detached the identity, or will:
@@ -4510,7 +4510,7 @@ impl TspSession {
         // Registered *before* sending: a reply can land while `send_routed` is
         // still returning, and a waiter registered afterwards would miss it.
         //
-        // Both results are flattened to `String` **before** the deregistering
+        // Both results are made `Send` (`error::keep`, `String`) **before** the deregistering
         // `.await` below. A `Box<dyn Error>` is not `Send`, and holding one
         // across an await makes this future `!Send` — and with it every caller,
         // including `VtaClient::dispatch_trust_task`, whose future `vta-mcp`
@@ -4521,11 +4521,11 @@ impl TspSession {
         let sent = self
             .send_document(vta_did, mediator_did, document)
             .await
-            .map_err(|e| e.to_string());
-        if sent.is_err() {
+            .map_err(crate::error::keep);
+        if let Err(e) = sent {
             self.demux.deregister(&request_id).await;
+            return Err(e);
         }
-        sent?;
 
         let deadline = Instant::now() + timeout;
         let mut outcome = self.await_reply(&request_id, &mut rx, deadline).await;
