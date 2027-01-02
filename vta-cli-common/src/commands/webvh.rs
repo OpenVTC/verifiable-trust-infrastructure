@@ -16,6 +16,8 @@ use crate::render::{
 };
 use crate::render::{eprint_own, own_text};
 
+use super::did_applied::{Applied, print_log_hint};
+
 pub async fn cmd_webvh_server_add(
     client: &VtaClient,
     id: String,
@@ -269,11 +271,15 @@ pub async fn cmd_webvh_did_register_server(
 /// Refuses to publish if the operator changed the DID's top-level
 /// `id` field — the WebVH method treats the DID id as a permanent
 /// commitment from the first LogEntry.
+///
+/// A DID with key roles (level 2) is changed through `vta/dids/update`: a
+/// preview, then a step-up that `approve` answers without asking.
 pub async fn cmd_webvh_did_edit(
     client: &VtaClient,
     did: &str,
     flags: super::webvh_edit::EditFlags,
     no_confirm: bool,
+    approve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use super::webvh_edit::{
         build_options_from_flags, confirm_publish, diff_summary, document_id,
@@ -286,6 +292,16 @@ pub async fn cmd_webvh_did_edit(
     // document. The record's `context_id`/`scid` are no longer needed: the
     // canonical update task keys on the DID we already have.
     let _ = client.get_did_webvh(did).await?;
+    let log = client.get_did_webvh_log(did).await?.log;
+    let current = log.as_deref().map(extract_current_document).transpose()?;
+    let has_key_roles = current
+        .as_ref()
+        .is_some_and(|d| !vta_key_roles::is_single_key_identity(d));
+    let current_version = log
+        .as_deref()
+        .filter(|_| has_key_roles)
+        .map(extract_latest_version_id)
+        .transpose()?;
 
     // Decide between interactive and non-interactive paths. The
     // non-interactive heuristic: any flag set → skip the editor
@@ -303,12 +319,12 @@ pub async fn cmd_webvh_did_edit(
         let body = build_options_from_flags(&flags)?;
         // Validate the supplied document doesn't change the DID id.
         if let Some(edited) = &body.document {
-            let log = client.get_did_webvh_log(did).await?;
-            let log_str = log.log.ok_or_else(|| -> Box<dyn std::error::Error> {
-                "DID has no published log on the VTA — nothing to edit".into()
-            })?;
-            let prior = extract_current_document(&log_str)?;
-            super::webvh_edit::assert_did_id_unchanged(&prior, edited)?;
+            let prior = current
+                .as_ref()
+                .ok_or_else(|| -> Box<dyn std::error::Error> {
+                    "DID has no published log on the VTA — nothing to edit".into()
+                })?;
+            super::webvh_edit::assert_did_id_unchanged(prior, edited)?;
         }
         body
     } else {
@@ -316,8 +332,7 @@ pub async fn cmd_webvh_did_edit(
         // open in $EDITOR, then walk the parameter prompts. Capture
         // the latest versionId so the save call can carry an
         // optimistic-concurrency precondition (lost-update guard).
-        let log = client.get_did_webvh_log(did).await?;
-        let log_str = log.log.ok_or_else(|| -> Box<dyn std::error::Error> {
+        let log_str = log.ok_or_else(|| -> Box<dyn std::error::Error> {
             "DID has no published log on the VTA — nothing to edit".into()
         })?;
         let prior = extract_current_document(&log_str)?;
@@ -347,7 +362,15 @@ pub async fn cmd_webvh_did_edit(
             }
         };
 
-        let mut body = prompt_webvh_params(edited, Some(&pre_rotation_status))?;
+        // A DID with key roles changes none of the parameters asked for here.
+        let mut body = if has_key_roles {
+            vta_sdk::protocols::did_management::update::UpdateDidWebvhBody {
+                document: edited,
+                ..Default::default()
+            }
+        } else {
+            prompt_webvh_params(edited, Some(&pre_rotation_status))?
+        };
         // Stamp the precondition so the VTA refuses the save if the
         // DID was updated by another operator while we were editing.
         body.expected_version_id = fetched_version_id;
@@ -356,6 +379,12 @@ pub async fn cmd_webvh_did_edit(
     // Suppress the unused_mut warning when the flag-driven branch
     // doesn't mutate `body` after construction.
     let _ = &mut body;
+
+    if let Some(at) = current.as_ref().zip(current_version)
+        && has_key_roles
+    {
+        return super::did_key_role_edit::edit(client, did, at, body, no_confirm, approve).await;
+    }
 
     confirm_publish(&body, no_confirm)?;
 
@@ -395,11 +424,7 @@ pub async fn cmd_webvh_did_edit(
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
     // The VTA serves its own DID's log; any other self-hosted DID it manages —
     // a community's, say — is served somewhere this VTA cannot write to.
-    if client.vta_did() == Some(result.did.as_str()) {
-        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
-    } else {
-        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
-    }
+    print_log_hint(client, result.serverless, &result.did).await;
     Ok(())
 }
 
@@ -498,11 +523,7 @@ pub async fn cmd_webvh_did_scid_alias(
         result.update_keys_count
     );
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
-    if client.vta_did() == Some(result.did.as_str()) {
-        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
-    } else {
-        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
-    }
+    print_log_hint(client, result.serverless, &result.did).await;
     Ok(())
 }
 
@@ -583,11 +604,7 @@ pub async fn cmd_webvh_did_xwing_key_remove(
         result.update_keys_count
     );
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
-    if client.vta_did() == Some(result.did.as_str()) {
-        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
-    } else {
-        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
-    }
+    print_log_hint(client, result.serverless, &result.did).await;
     Ok(())
 }
 
@@ -917,26 +934,23 @@ pub async fn cmd_did_posture(
     loop {
         match await_apply(did, APPLY_ANSWER_WAIT, client.set_did_posture(&request)).await? {
             Ok(applied) => {
-                let version = applied.new_version_id.as_deref().unwrap_or("(unchanged)");
                 let now = applied.posture.to_string();
+                let answer = serde_json::to_value(&applied)?;
+                let applied = Applied::new(client, did, &answer).await;
                 if now == posture {
-                    println!(
-                        "{GREEN}{did} is {now}{RESET} at {version}: the document declares it.",
-                        did = shown(did),
-                        version = shown(version)
-                    );
+                    println!("{}", applied.declares(&now));
                 } else {
-                    // Published, but the suite is not whole (nothing declared,
+                    // Applied, but the suite is not whole (nothing declared,
                     // so readers take what the document publishes,
                     // CONVENTIONS §21.1).
                     println!(
-                        "{GREEN}Published{RESET} at {version}. {did} reads as {now}: the \
-                         {posture} suite is not complete on this VTA, so the document does not \
-                         declare {posture}.",
-                        version = shown(version),
+                        "{} {did} reads as {now}: the {posture} suite is not complete on this \
+                         VTA, so the document does not declare {posture}.",
+                        applied.line(),
                         did = shown(did)
                     );
                 }
+                applied.print_hint();
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
@@ -1018,16 +1032,15 @@ pub async fn cmd_did_upgrade(
     loop {
         match await_apply(did, APPLY_ANSWER_WAIT, client.upgrade_did(&request)).await? {
             Ok(applied) => {
-                let version = applied["newVersionId"].as_str().unwrap_or("(unchanged)");
                 let level = applied["assuranceLevel"]
                     .as_u64()
                     .map_or_else(|| to_level.to_string(), |l| l.to_string());
+                let applied = Applied::new(client, did, &applied).await;
                 println!(
-                    "{GREEN}{did} is at key assurance level {level}{RESET} at {version}: the \
-                     document declares it.",
-                    did = shown(did),
-                    version = shown(version)
+                    "{}",
+                    applied.declares(&format!("at key assurance level {level}"))
                 );
+                applied.print_hint();
                 println!(
                     "  Next, to set its posture: pnm did-mgmt dids posture --did {did} hybrid",
                     did = shown(did)
@@ -1293,17 +1306,15 @@ pub async fn cmd_webvh_did_ml_kem_key(
         result.update_keys_count
     );
     println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
-    if client.vta_did() == Some(result.did.as_str()) {
-        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
-    } else {
-        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
-        if result.ml_kem_1024_key_agreement == Some(true) {
-            eprintln!(
-                "  A mediator operating this DID loads the key from the VTA at its next secrets \
-                 refresh (at most an hour) or restart; resolver caches may serve the previous \
-                 document for a while."
-            );
-        }
+    print_log_hint(client, result.serverless, &result.did).await;
+    if result.ml_kem_1024_key_agreement == Some(true)
+        && client.vta_did() != Some(result.did.as_str())
+    {
+        eprintln!(
+            "  A mediator operating this DID loads the key from the VTA at its next secrets \
+             refresh (at most an hour) or restart; resolver caches may serve the previous \
+             document for a while."
+        );
     }
     Ok(())
 }

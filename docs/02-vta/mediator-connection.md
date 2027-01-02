@@ -139,8 +139,9 @@ completion keeps failing, a background task retries it with backoff (from 5
 seconds to 5 minutes, back to 5 seconds after an answer that the keys held are
 still served) and raises a `security_alert` on each attempt once it has been
 pending a minute. Any update of the DID also completes it, for example
-`pnm --transport rest did-mgmt dids edit --did <did> --ttl <seconds> --yes`,
-as does a restart, which holds the rotation at boot and loads the held keys. A
+`pnm --transport rest did-mgmt dids edit --did <did> --ttl <seconds> --yes`
+(for a DID at level 2 a change of its document, since its time to live can't be
+changed), as does a restart, which holds the rotation at boot and loads the held keys. A
 boot that cannot read its staged rotations treats one as pending. Because it
 cannot tell which keys such a rotation replaced, it refuses every key that
 could be its own, at every door, until the first completion attempt has read

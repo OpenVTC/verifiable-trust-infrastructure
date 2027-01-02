@@ -198,6 +198,61 @@ impl RotateRoleRequest {
     }
 }
 
+/// What [`VtaClient::update_did`] asks for (`vta/dids/update/1.3`): a change to
+/// the document of a key-role identity. Its keys have tasks of their own.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct UpdateDidRequest {
+    pub did: String,
+    /// The whole new document.
+    pub document: Option<Value>,
+    /// The method's own parameters, for a `did:webvh` such as
+    /// `{ "ttlSeconds": 300 }`. A VTA refuses those it can't show in a preview.
+    pub method_parameters: Option<Value>,
+    /// Applied only at this version of the log.
+    pub expected_version_id: Option<String>,
+    pub label: Option<String>,
+    pub reason: Option<String>,
+    /// Ask for the preview only; nothing is published.
+    pub dry_run: bool,
+    /// Apply the plan previewed under this id.
+    pub preview_id: Option<String>,
+}
+
+impl UpdateDidRequest {
+    pub fn new(did: impl Into<String>) -> Self {
+        Self {
+            did: did.into(),
+            document: None,
+            method_parameters: None,
+            expected_version_id: None,
+            label: None,
+            reason: None,
+            dry_run: false,
+            preview_id: None,
+        }
+    }
+
+    fn payload(&self) -> Value {
+        let text = |v: &Option<String>| v.as_ref().map(|v| json!(v));
+        let mut p = json!({ "did": self.did });
+        for (member, value) in [
+            ("document", self.document.clone()),
+            ("methodParameters", self.method_parameters.clone()),
+            ("expectedVersionId", text(&self.expected_version_id)),
+            ("label", text(&self.label)),
+            ("reason", text(&self.reason)),
+            ("previewId", text(&self.preview_id)),
+            ("dryRun", self.dry_run.then_some(json!(true))),
+        ] {
+            if let Some(value) = value {
+                p[member] = value;
+            }
+        }
+        p
+    }
+}
+
 /// Round-trip timeout (seconds) for a level raise, which mints a key for
 /// every role and may publish an entry; as [`POSTURE_TT_TIMEOUT`], long
 /// enough for the answer to a raise of the VTA's own identity.
@@ -529,6 +584,28 @@ impl VtaClient {
             .map_err(|e| {
                 VtaError::Protocol(format!("{uri} response does not match its schema: {e}"))
             })
+    }
+
+    /// `vta/dids/update/1.3`, or 1.2 at a VTA without it: change the document
+    /// of a key-role identity. Ask with `dry_run`, show the preview, then send
+    /// the same request with its `previewId`. The VTA holds that for a step-up
+    /// ([`VtaError::NextStep`]) and publishes it once it is approved.
+    pub async fn update_did(&self, request: &UpdateDidRequest) -> Result<Value, VtaError> {
+        let newest = trust_tasks::TASK_VTA_DIDS_UPDATE_1_3;
+        let send =
+            |uri| self.dispatch_trust_task(uri, request.payload(), OWN_KEY_CHANGE_TT_TIMEOUT);
+        let answer = match send(newest).await {
+            Err(VtaError::UnsupportedTaskType { .. }) => {
+                send(trust_tasks::TASK_VTA_DIDS_UPDATE_1_2).await?
+            }
+            answer => answer?,
+        };
+        // The newest version this repository's VTA serves; 1.4 is published only.
+        #[allow(deprecated)]
+        let answer = serde_json::from_value::<dids::update::v1_3::Response>(answer);
+        answer.and_then(serde_json::to_value).map_err(|e| {
+            VtaError::Protocol(format!("vta/dids/update response does not decode: {e}"))
+        })
     }
 
     /// `vta/dids/changes/list/0.1`, one page: the key changes that wait for a

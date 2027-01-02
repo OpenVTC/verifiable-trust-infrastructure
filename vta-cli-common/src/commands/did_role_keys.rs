@@ -14,11 +14,10 @@ use vta_sdk::trust_tasks::{
     TASK_VTA_DIDS_KEYS_ADD_1_4, TASK_VTA_DIDS_KEYS_RETIRE_1_5, TASK_VTA_DIDS_KEYS_REVOKE_1_5,
 };
 
+use super::did_applied::Applied;
 use super::did_raise;
 use super::webvh::{APPLY_ANSWER_WAIT, ApprovalHold, await_apply};
-use crate::render::{
-    CYAN, DIM, GREEN, OwnText, RESET, YELLOW, eprint_own, own_text, shown, shown_json,
-};
+use crate::render::{CYAN, DIM, OwnText, RESET, YELLOW, eprint_own, own_text, shown, shown_json};
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
@@ -129,7 +128,7 @@ pub async fn cmd_role_key_add(
         let sent = client.add_role_key(&request);
         match await_apply(&request.did, APPLY_ANSWER_WAIT, sent).await? {
             Ok(answer) => {
-                published(&answer);
+                published(client, &request.did, &answer).await;
                 println!(
                     "  A service that holds this DID's keys needs the new one before you retire \
                      the old one. For a VTC: `vtc keys request`, then `vtc keys refresh \
@@ -189,7 +188,7 @@ pub async fn cmd_role_key_retire(
         let sent = client.retire_role_key(&request);
         match await_apply(&request.did, APPLY_ANSWER_WAIT, sent).await? {
             Ok(answer) => {
-                published(&answer);
+                published(client, &request.did, &answer).await;
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
@@ -236,7 +235,7 @@ pub async fn cmd_role_key_revoke(
         let sent = client.revoke_role_key(&request);
         match await_apply(&request.did, APPLY_ANSWER_WAIT, sent).await? {
             Ok(answer) => {
-                published(&answer);
+                published(client, &request.did, &answer).await;
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
@@ -271,11 +270,10 @@ fn preview_id(answer: &Value) -> Option<String> {
     answer["preview"]["previewId"].as_str().map(str::to_string)
 }
 
-fn published(answer: &Value) {
-    println!(
-        "{GREEN}Published{RESET} at {}.",
-        shown(answer["newVersionId"].as_str().unwrap_or("(unchanged)"))
-    );
+async fn published(client: &VtaClient, did: &str, answer: &Value) {
+    let applied = Applied::new(client, did, answer).await;
+    println!("{}", applied.line());
+    applied.print_hint();
 }
 
 /// Print what the plan changes and warns of, a line each.
