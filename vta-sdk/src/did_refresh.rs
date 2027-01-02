@@ -186,9 +186,11 @@ pub enum Refreshed {
     /// answered with an older version.
     Current,
     /// Nothing was asked: the cache holds no document for the DID (so nothing
-    /// is stale), no source is known for a `did:scid`, or too many refreshes
-    /// are running.
+    /// is stale), or no source is known for a `did:scid`.
     NotAsked,
+    /// Nothing was asked because too many refreshes are running. The cached
+    /// document stays, and may be out of date.
+    Busy,
     /// The document could not be fetched, now or within
     /// [`FRESH_RESOLVE_MIN_INTERVAL`]. The cached one stays.
     Failed(DIDCacheError),
@@ -215,6 +217,15 @@ pub enum Refreshed {
 /// from its own cache until that entry expires, so there a refresh follows a
 /// rotation only once the remote copy is current.
 pub async fn refresh_cached(resolver: &DIDCacheClient, did: &str) -> Refreshed {
+    refresh_cached_within(&RUNNING, resolver, did).await
+}
+
+/// [`refresh_cached`], with `running` in place of [`RUNNING`].
+async fn refresh_cached_within(
+    running: &'static Semaphore,
+    resolver: &DIDCacheClient,
+    did: &str,
+) -> Refreshed {
     let did = identity(did);
     let did = did.as_ref();
     if !is_cached(resolver, did)
@@ -222,8 +233,8 @@ pub async fn refresh_cached(resolver: &DIDCacheClient, did: &str) -> Refreshed {
     {
         return Refreshed::NotAsked;
     }
-    let Ok(permit) = RUNNING.try_acquire() else {
-        return Refreshed::NotAsked;
+    let Ok(permit) = running.try_acquire() else {
+        return Refreshed::Busy;
     };
     let mut outcome = match LAST_FRESH_RESOLVE.admit(did, Instant::now()) {
         Slot::Taken(outcome) => {
@@ -278,7 +289,9 @@ pub async fn refresh_or_drop(resolver: &DIDCacheClient, did: &str) -> bool {
     match refresh_cached(resolver, did).await {
         Refreshed::Fetched => true,
         Refreshed::Current => false,
-        Refreshed::NotAsked | Refreshed::Failed(_) => resolver.remove(did).await.is_some(),
+        Refreshed::NotAsked | Refreshed::Busy | Refreshed::Failed(_) => {
+            resolver.remove(did).await.is_some()
+        }
     }
 }
 
@@ -312,9 +325,19 @@ fn lists_vm(doc: &affinidi_did_common::Document, vm: &str) -> bool {
 /// its cache entry aged out. A document that was fetched for this call, rather
 /// than served from the cache, is not fetched again.
 ///
-/// A fetch that fails is an error, and leaves the cached document in place
-/// ([`refresh_cached`]).
+/// A fetch that fails, or is not made because too many are running, is an
+/// error, and leaves the cached document in place ([`refresh_cached`]).
 pub async fn resolve_for_vm(
+    resolver: &DIDCacheClient,
+    did: &str,
+    vm: &str,
+) -> Result<ResolveResponse, DIDCacheError> {
+    resolve_for_vm_within(&RUNNING, resolver, did, vm).await
+}
+
+/// [`resolve_for_vm`], with `running` in place of [`RUNNING`].
+async fn resolve_for_vm_within(
+    running: &'static Semaphore,
     resolver: &DIDCacheClient,
     did: &str,
     vm: &str,
@@ -323,10 +346,13 @@ pub async fn resolve_for_vm(
     if !resolved.cache_hit || lists_vm(&resolved.doc, vm) {
         return Ok(resolved);
     }
-    match refresh_cached(resolver, did).await {
+    match refresh_cached_within(running, resolver, did).await {
         // `Current` too: it may have become so after `resolved` was read.
         Refreshed::Fetched | Refreshed::Current => resolver.resolve(did).await,
         Refreshed::NotAsked => Ok(resolved),
+        Refreshed::Busy => Err(DIDCacheError::DIDError(
+            "too many DID documents are being fetched again; this one was not".to_string(),
+        )),
         // Not "the key is not listed": that is only known of a document that
         // may be out of date.
         Refreshed::Failed(e) => Err(e),
@@ -850,6 +876,29 @@ mod changed_document_tests {
             assert!(cached.cache_hit);
             assert!(lists_vm(&cached.doc, &format!("{did}#key-1")));
         }
+    }
+
+    /// While too many refreshes are running, a key the cached document does not
+    /// list is not known to be missing. One it lists is found as ever, and the
+    /// next check after that asks the host.
+    #[tokio::test]
+    async fn a_key_is_not_missing_while_too_many_refreshes_run() {
+        static ONE: Semaphore = Semaphore::const_new(1);
+        let did = "did:web:host-not-asked.example";
+        let (client, host) = holding_the_old_document(did, did).await;
+        let (old, new) = (format!("{did}#key-1"), format!("{did}#key-2"));
+
+        let running = ONE.try_acquire().unwrap();
+        resolve_for_vm_within(&ONE, &client, did, &new)
+            .await
+            .expect_err("the host was not asked");
+        let held = resolve_for_vm_within(&ONE, &client, did, &old).await;
+        assert!(held.expect("still held").cache_hit);
+        assert!(host.asked().is_empty());
+
+        drop(running);
+        let resolved = resolve_for_vm_within(&ONE, &client, did, &new).await;
+        assert!(lists_vm(&resolved.expect("asked").doc, &new));
     }
 
     /// A check waits [`FRESH_RESOLVE_WAIT`] for the answer, and the document
