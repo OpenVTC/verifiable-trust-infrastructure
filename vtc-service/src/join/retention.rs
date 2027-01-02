@@ -81,6 +81,8 @@ impl RetentionSweeper {
     /// - sign-in, step-up, enrolment and revocation passkey ceremony state
     ///   past its five-minute life (`passkey_ks`, `member_passkey_ks`), the
     ///   same storage bound for `vti_passkey::store`.
+    /// - rotation and personhood challenges past their life (`passkey_ks`), the
+    ///   same storage bound for `crate::members::ops`.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         join_requests_ks: KeyspaceHandle,
@@ -119,6 +121,7 @@ impl RetentionSweeper {
             sweep_backup_bundles(&backup_bundles_ks, &backup_blob_dir).await;
             sweep_step_up_passkeys(&step_up_passkeys_ks).await;
             sweep_passkey_ceremonies(&passkey_ks, &member_passkey_ks, now_secs()).await;
+            sweep_member_challenges(&passkey_ks).await;
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
@@ -141,6 +144,7 @@ impl RetentionSweeper {
                         sweep_backup_bundles(&backup_bundles_ks, &backup_blob_dir).await;
                         sweep_step_up_passkeys(&step_up_passkeys_ks).await;
                         sweep_passkey_ceremonies(&passkey_ks, &member_passkey_ks, now_secs()).await;
+                        sweep_member_challenges(&passkey_ks).await;
                     }
                 }
             }
@@ -205,6 +209,19 @@ async fn sweep_passkey_ceremonies(
         }
     }
     swept
+}
+
+/// Drop lapsed rotation and personhood challenges. Its own pass for the same
+/// reason as [`sweep_backup_bundles`].
+async fn sweep_member_challenges(ks: &KeyspaceHandle) {
+    match crate::members::ops::sweep_expired_challenges(ks, SystemTime::now()).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            expired = n,
+            "retention sweep purged lapsed rotation and personhood challenges"
+        ),
+        Err(e) => warn!(error = %e, "member challenge sweep failed"),
+    }
 }
 
 fn now_secs() -> u64 {
@@ -546,5 +563,60 @@ mod tests {
         assert_eq!(sweep_passkey_ceremonies(&console, &portal, later).await, 2);
         assert!(console.get_raw(revoke_pin).await.unwrap().is_none());
         assert!(portal.get_raw(member_pin).await.unwrap().is_none());
+    }
+
+    /// Two rotations and two personhood ceremonies are begun and not finished.
+    /// The sweeper removes the lapsed one of each, and nothing else.
+    #[tokio::test]
+    async fn the_sweeper_removes_lapsed_rotation_and_personhood_challenges() {
+        use crate::members::ops::{personhood, rotate};
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        let state = &vtc.state;
+        let did = "did:key:z6MkMember";
+        crate::test_support::seed_acl(&state.acl_ks, did, crate::acl::VtcRole::Member).await;
+        let (mut lapsed, mut live) = (Vec::new(), Vec::new());
+        for keys in [&mut lapsed, &mut live] {
+            let r = rotate::challenge_inner(state, did, None).await.unwrap();
+            let p = personhood::challenge_inner(state, did).await.unwrap();
+            keys.push(format!("rotation_chal:{}", r.rotation_id));
+            keys.push(format!("personhood_chal:{}", p.challenge_id));
+        }
+        let ks = &state.passkey_ks;
+        for key in &lapsed {
+            let mut row: serde_json::Value = ks.get(key.clone()).await.unwrap().unwrap();
+            row["expiresAt"] = "2026-01-01T00:00:00Z".into();
+            ks.insert(key.clone(), &row).await.unwrap();
+        }
+        ks.insert("other:row", &did).await.unwrap();
+        live.push("other:row".into());
+
+        let (stop, stopped) = watch::channel(false);
+        let sweeper = RetentionSweeper::spawn(
+            state.join_requests_ks.clone(),
+            state.sync_queue_ks.clone(),
+            state.accepted_ids_ks.clone(),
+            state.step_up_marks_ks.clone(),
+            state.step_up_passkeys_ks.clone(),
+            state.passkey_ks.clone(),
+            state.member_passkey_ks.clone(),
+            state.backup_bundles_ks.clone(),
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+            JoinRequestsConfig::default(),
+            stopped,
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for key in &lapsed {
+                while ks.get_raw(key.clone()).await.unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        })
+        .await
+        .expect("the first sweep removes them");
+        stop.send(true).unwrap();
+        sweeper.await.unwrap();
+        for key in live {
+            assert!(ks.get_raw(key.clone()).await.unwrap().is_some(), "{key}");
+        }
     }
 }

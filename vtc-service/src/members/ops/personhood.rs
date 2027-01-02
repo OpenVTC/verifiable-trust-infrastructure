@@ -121,7 +121,7 @@ const CHALLENGE_TTL_SECS: i64 = 10 * 60;
 /// `passkey_ks`. Co-tenanting with the passkey keyspace
 /// avoids a separate AppState field for short-lived state
 /// (same pattern as rotation challenges).
-const CHALLENGE_PREFIX: &[u8] = b"personhood_chal:";
+pub(super) const CHALLENGE_PREFIX: &[u8] = b"personhood_chal:";
 
 // ---------------------------------------------------------------------------
 // Persisted challenge
