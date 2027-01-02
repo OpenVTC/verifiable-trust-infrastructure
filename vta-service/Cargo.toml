@@ -199,18 +199,18 @@ path = "tests/it/main.rs"
 vti-common = { path = "../vti-common", version = "0.101", features = ["encryption", "openapi", "rate-limit", "mediator-account"] }
 # Passkey ceremonies and storage (passkey VMs), shared with the VTC; the
 # relying party underneath is `vti_webauthn::rp` (aws-lc-rs, no OpenSSL).
-vti-passkey = { path = "../vti-passkey", version = "0.21" }
+vti-passkey = { path = "../vti-passkey", version = "0.22" }
 # Seed-store backends + `create_seed_store` factory + `SecretsConfig` (lifted
 # from this crate into a shared crate so external integrations can reuse them).
 # Per-backend features are activated by this crate's matching features below.
-vti-secrets = { path = "../vti-secrets", version = "0.73" }
+vti-secrets = { path = "../vti-secrets", version = "0.74" }
 vta-keyspaces = { path = "../vta-keyspaces", version = "0.75" }
 # The durable accepted-document-id record (`StoreAcceptedIds`, VTI-OPS-025 …
 # 027), shared with the VTC.
-vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.46" }
+vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.47" }
 # Structured audit logging (the `audit!` macro + audit-keyspace helpers),
 # extracted and re-exported as `crate::audit`.
-vta-audit = { path = "../vta-audit", version = "0.72" }
+vta-audit = { path = "../vta-audit", version = "0.73" }
 # VTA configuration types (AppConfig + sub-configs), extracted and re-exported
 # as `crate::config`. `vta-config/tee` is always on: it only adds the
 # `AppConfig.tee` field and its types, and a sibling crate (vta-tee) turns it
@@ -231,11 +231,11 @@ vta-signing = { path = "../vta-signing", version = "0.6" }
 # Holder credential vault (storage/query/receive/present/status), extracted to
 # its own crate and re-exported as `crate::vault`. Feature edges: this crate's
 # `bbs` / `webvh` features enable `vta-vault/bbs` / `vta-vault/webvh`.
-vta-persona = { path = "../vta-persona", version = "0.78" }
+vta-persona = { path = "../vta-persona", version = "0.79" }
 vta-vault = { path = "../vta-vault", version = "0.77" }
 # External accounts — the VTA as the key authority for cloud and third-party
 # accounts (`external/*`), re-exported as `crate::external`.
-vta-external = { path = "../vta-external", version = "0.61" }
+vta-external = { path = "../vta-external", version = "0.62" }
 # The hidden-vetting PCS engine (`vta/pcs/*`): the member-side vetter and
 # applicant engines this VTA runs for its principal. Always compiled — a hosted
 # VTA is what serves a wallet that cannot run PCS itself.
@@ -266,7 +266,7 @@ vti-rooms = { path = "../vti-rooms", version = "0.72", default-features = false,
 vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.74" }
 # Background TTL sweepers (acl/consent/vault), extracted and re-exported as
 # crate::{acl_sweeper,consent_sweeper,vault_sweeper}.
-vta-sweepers = { path = "../vta-sweepers", version = "0.73" }
+vta-sweepers = { path = "../vta-sweepers", version = "0.74" }
 # Backup/restore subsystem (export/import ops + backup-bundle store/sweeper),
 # extracted and re-exported as crate::operations::backup +
 # crate::{backup_bundle_store,backup_bundle_sweeper}. Feature edges: this
@@ -274,7 +274,7 @@ vta-sweepers = { path = "../vta-sweepers", version = "0.73" }
 vta-backup = { path = "../vta-backup", version = "0.78" }
 # TEE bootstrap subsystem (attestation, KMS, anchor MAC, DID autogen),
 # extracted and re-exported as crate::tee behind this crate's `tee` feature.
-vta-tee = { path = "../vta-tee", version = "0.77", optional = true }
+vta-tee = { path = "../vta-tee", version = "0.78", optional = true }
 # The Human Context Protocol provider, behind this crate's `hcp` feature. It
 # does not depend on this crate.
 vta-hcp = { path = "../vta-hcp", version = "0.29", optional = true }
@@ -283,7 +283,7 @@ vta-hcp = { path = "../vta-hcp", version = "0.29", optional = true }
 vta-policy = { path = "../vta-policy", version = "0.74" }
 # The local did:webvh store, extracted to its own crate and re-exported as
 # crate::webvh_store behind this crate's `webvh` feature.
-vta-webvh = { path = "../vta-webvh", version = "0.74", optional = true }
+vta-webvh = { path = "../vta-webvh", version = "0.75", optional = true }
 vta-sdk = { path = "../vta-sdk", version = "0.125", features = ["didcomm", "sealed-transfer", "provision-integration", "openapi", "crypto-provider", "acl-setup", "x509-issuers"] }
 # DID-VM-resolved WebAuthn assertion verifier — drives the
 # `vta/auth/passkey-login-{start,finish}/1.0` trust-task handlers against
@@ -299,7 +299,7 @@ vti-webauthn = { path = "../vti-webauthn", version = "0.7" }
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../vti-specs", version = "0.40" }
+vti-specs = { path = "../vti-specs", version = "0.41" }
 trust-tasks-didcomm = { workspace = true }
 # The TSP envelope type, read by `messaging::tsp_inbound` only.
 trust-tasks-tsp = { workspace = true, optional = true }
