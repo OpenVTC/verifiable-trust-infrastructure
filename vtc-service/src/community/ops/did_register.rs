@@ -143,7 +143,10 @@ pub(crate) async fn register_inner(
             resolver.remove(&did).await;
         }
         let reader = state.clone();
-        tokio::spawn(async move { crate::setup::retiring::recheck(&reader).await });
+        tokio::spawn(async move {
+            crate::did_ended::recheck(&reader).await;
+            crate::setup::retiring::recheck(&reader).await;
+        });
         if let Some(writer) = state.audit_writer.as_ref() {
             writer
                 .write(

@@ -657,11 +657,14 @@ pub(crate) fn records_response(type_uri: &str) -> bool {
         || event_tasks::UNRECORDED_RESPONSES.contains(&type_uri))
 }
 
-/// This community's response signer, while it has one.
+/// This community's response signer, while it has one. None once its DID has
+/// ended ([`crate::did_ended`]): answers then go out unsigned, as before setup,
+/// so that its data can still be read.
 fn response_signer(state: &AppState) -> Option<&dyn vti_trust_task_server::ResponseSigner> {
     state
         .credential_signer
         .as_deref()
+        .filter(|s| s.check_may_sign().is_ok())
         .map(|s| s as &dyn vti_trust_task_server::ResponseSigner)
 }
 

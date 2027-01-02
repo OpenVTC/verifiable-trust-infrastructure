@@ -844,6 +844,7 @@ impl Issuer {
             .credential_signer
             .clone()
             .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+        signer.check_may_sign()?;
         let did = signer.issuer_did().to_string();
         let observation = community_observation(state, &signer)
             .await
@@ -943,6 +944,7 @@ impl Issuer {
     /// made. Level 2 or 3: `vta/dids/attest`, verified, the document replaced
     /// by the one the VTA returned.
     pub async fn attest(&self, kind: ArtefactKind, doc: &mut Value) -> Result<(), AppError> {
+        self.signer.check_may_sign()?;
         match &self.route {
             Route::Local => self.signer.sign_doc(doc).await,
             Route::Vta { holder, resolver } => {
@@ -1069,6 +1071,7 @@ pub async fn community_checkpoint_key(
     let Some(signer) = state.credential_signer.clone() else {
         return Ok(None);
     };
+    signer.check_may_sign().map_err(|e| e.to_string())?;
     let level = community_observation(state, &signer).await?.level;
     Ok(checkpoint_key_at(&signer, level))
 }

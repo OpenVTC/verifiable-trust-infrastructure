@@ -46,6 +46,7 @@ pub mod community_events;
 pub mod config;
 pub mod config_store;
 pub mod credentials;
+pub(crate) mod did_ended;
 pub mod did_hosting;
 pub mod did_key;
 pub mod did_log_install;

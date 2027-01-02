@@ -14,7 +14,7 @@ use affinidi_tdk::messaging::{ATM, DidCommTransport};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
 use futures_util::StreamExt;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{RwLock, broadcast, watch};
 use tracing::{debug, error, info, warn};
 
 use serde_json::json;
@@ -101,9 +101,29 @@ pub struct VtcMessaging {
     /// Recipients the mediator refused `limits.queue.peer` for: reported once
     /// each rather than once per reply, and spared optional sends.
     pub uncollected: Arc<vti_common::inbox::UncollectedPeers>,
+    /// The ids of the keys it was given.
+    pub(crate) key_ids: Vec<String>,
+    /// Read-locked by each request while it is handled.
+    pub(crate) answering: Arc<RwLock<()>>,
 }
 
 impl VtcMessaging {
+    /// Wait until the requests being handled are answered, at most [`LAST_ANSWERS`].
+    /// For when nothing reads new ones any more.
+    pub(crate) async fn finish_answers(&self) {
+        let all = self.answering.write();
+        if tokio::time::timeout(LAST_ANSWERS, all).await.is_err() {
+            warn!("messaging stops before every request was answered");
+        }
+    }
+
+    /// Pack and decrypt nothing more: this VTC's DID has ended.
+    pub(crate) async fn forget_own_keys(&self) {
+        for id in &self.key_ids {
+            self.forget_key(id).await;
+        }
+    }
+
     /// Decrypt no more with the key `id`.
     pub(crate) async fn forget_key(&self, id: &str) {
         self.atm
@@ -691,7 +711,14 @@ pub async fn run_didcomm_service(
         mediator_did: mediator_did.clone(),
         inbox: inbox.clone(),
         uncollected: uncollected.clone(),
+        key_ids: secrets
+            .iter()
+            .map(|s| s.id.clone())
+            .chain(given.iter().cloned())
+            .collect(),
+        answering: Arc::default(),
     });
+    let answering = messaging.answering.clone();
     #[cfg(feature = "tsp")]
     let tsp_messaging = messaging.clone();
     if state.didcomm.set(messaging).is_err() {
@@ -846,7 +873,7 @@ pub async fn run_didcomm_service(
         placed.places(),
         inbox.clone(),
     ));
-    run_inbound_loop(stream, shutdown_rx, placed, move |inbound| {
+    run_inbound_loop(stream, shutdown_rx, placed, answering, move |inbound| {
         let state = state.clone();
         let atm = atm.clone();
         let service = service.clone();
@@ -951,6 +978,9 @@ fn is_past(until: Option<&str>) -> bool {
     until.is_some_and(|until| crate::clock::parse(until).is_none_or(|t| t <= crate::clock::now()))
 }
 
+/// How long requests may still take once messaging stops because the DID has ended.
+const LAST_ANSWERS: Duration = Duration::from_secs(5);
+
 /// Read `stream` in arrival order and run `handle` for each frame on its own
 /// task until the stream ends or `shutdown_rx` fires, as many at a time as
 /// [`InboundPlaces`] allows, by what `placed` decides on it.
@@ -964,6 +994,7 @@ async fn run_inbound_loop<S, H, Fut>(
     mut stream: S,
     shutdown_rx: &mut watch::Receiver<bool>,
     placed: Arc<PlacedInbox>,
+    answering: Arc<RwLock<()>>,
     handle: H,
 ) where
     S: futures_util::Stream<Item = Inbound> + Unpin,
@@ -986,7 +1017,9 @@ async fn run_inbound_loop<S, H, Fut>(
                 let ticket = sender_order
                     .admit(inbound.message.sender.as_deref(), frame_order(&inbound));
                 let work = handle(inbound);
+                let answering = Arc::clone(&answering).read_owned().await;
                 tokio::spawn(async move {
+                    let _answering = answering;
                     // Held to the end of the handler: dropping a barrier's
                     // ticket releases the frames queued behind it.
                     ticket.ready().await;
@@ -2073,6 +2106,7 @@ mod tests {
                 Box::pin(stream),
                 &mut shutdown_rx,
                 placed(|_| true),
+                Arc::default(),
                 move |inbound| {
                     let mut held = held.clone();
                     let done_tx = done_tx.clone();
@@ -2215,17 +2249,23 @@ mod tests {
                 Box::pin(async move { is_known(&state, &Invited::default(), &sender).await })
             });
             let placed = PlacedInbox::new(InboundPlaces::default(), known);
-            run_inbound_loop(Box::pin(stream), &mut shutdown_rx, placed, move |inbound| {
-                let state = state.clone();
-                let answered_tx = answered_tx.clone();
-                async move {
-                    let member_frame = inbound.message.sender.as_deref() == Some(member);
-                    let _ = dispatch(inbound, &state).await;
-                    if member_frame {
-                        let _ = answered_tx.send(());
+            run_inbound_loop(
+                Box::pin(stream),
+                &mut shutdown_rx,
+                placed,
+                Arc::default(),
+                move |inbound| {
+                    let state = state.clone();
+                    let answered_tx = answered_tx.clone();
+                    async move {
+                        let member_frame = inbound.message.sender.as_deref() == Some(member);
+                        let _ = dispatch(inbound, &state).await;
+                        if member_frame {
+                            let _ = answered_tx.send(());
+                        }
                     }
-                }
-            })
+                },
+            )
             .await;
         });
 
@@ -2337,6 +2377,7 @@ mod tests {
                 Box::pin(stream),
                 &mut shutdown_rx,
                 placed(|_| true),
+                Arc::default(),
                 move |inbound| {
                     let answered_tx = answered_tx.clone();
                     let answered_rx = answered_rx.clone();
@@ -2389,6 +2430,7 @@ mod tests {
                 Box::pin(stream),
                 &mut shutdown_rx,
                 placed(|_| true),
+                Arc::default(),
                 move |inbound| {
                     let seen = seen.clone();
                     let done_tx = done_tx.clone();
