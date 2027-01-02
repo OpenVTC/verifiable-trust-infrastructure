@@ -1591,6 +1591,50 @@ mod holder_records {
         body(&crate::trust_tasks::webvh::handle_servers_reconcile(&h.state, &sa.auth, doc).await)
     }
 
+    /// A log is removed from its host, and a DID with its keys from here, only
+    /// once that is on record.
+    #[tokio::test]
+    async fn an_unrecorded_removal_of_a_log_removes_nothing() {
+        use crate::operations::did_webvh as ops;
+        use crate::test_support::refusing_audit_sink;
+        let mut h = H::new().await;
+        let host = super::super::retire::hosted(&mut h).await;
+        let sa = Caller::super_admin();
+        host.list_slot("orphan", None);
+        let did = super::super::retire::create_hosted(&h, &sa).await;
+        let (key, _) = first_key(&h, &did).await;
+        let sink = refusing_audit_sink();
+        let recording = std::mem::replace(&mut h.state.audit_sink, sink.clone());
+
+        let b = retire_orphan(&h, &sa, "orphan").await;
+        assert_eq!(b["payload"]["code"], "internalError", "{b}");
+        assert_eq!(sink.refused(), ["webvh.slot.retire_orphan requested"]);
+        let delete = async |h: &H| {
+            let resolver = h.state.did_resolver.as_ref().unwrap();
+            let deps = ops::WebvhDeps::from_app_state(&h.state, resolver);
+            let vta_did = h.state.config.read().await.vta_did.clone();
+            ops::delete_did_webvh(&deps, &sa.auth, &did, vta_did.as_deref(), "test").await
+        };
+        delete(&h).await.expect_err("not recorded");
+        assert_eq!(sink.refused(), ["did.delete.webvh requested"]);
+        assert_eq!(host.deletes(), 0);
+        let kept = crate::webvh_store::get_did(&h.state.webvh_ks, &did).await;
+        assert!(kept.unwrap().is_some(), "the DID stays");
+        let kept = h.state.keys_ks.get_raw(crate::keys::store_key(&key)).await;
+        assert!(kept.unwrap().is_some(), "and its keys");
+
+        h.state.audit_sink = recording;
+        let b = retire_orphan(&h, &sa, "orphan").await;
+        assert_eq!(b["payload"]["retired"], true, "{b}");
+        delete(&h).await.expect("deleted");
+        assert_eq!(host.deletes(), 2);
+        for action in ["webvh.slot.retire_orphan", ops::DID_DELETED_ACTION] {
+            let outcomes =
+                crate::trust_tasks::removal_audit_tests::outcomes(&h.state, action).await;
+            assert_eq!(outcomes, ["requested", "success"], "{action}");
+        }
+    }
+
     const NOT_ORPHANED: &str = "vta/webvh/servers/retire-orphan:notOrphaned";
 
     /// VTI-KEY-226: a DID created and handed over after the backup this VTA was

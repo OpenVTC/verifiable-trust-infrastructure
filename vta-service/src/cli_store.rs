@@ -146,6 +146,12 @@ impl CliStore {
         Ok(self.audit.get_or_init(|| sink).clone())
     }
 
+    /// Write rows through `sink` from here on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_through(&mut self, sink: vta_audit::SharedAuditSink) {
+        self.audit = std::sync::OnceLock::from(sink);
+    }
+
     /// Record an offline, break-glass write in the audit log.
     ///
     /// The offline CLI has no authenticated caller and makes no authorization

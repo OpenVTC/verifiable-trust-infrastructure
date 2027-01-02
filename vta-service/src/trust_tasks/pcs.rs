@@ -281,22 +281,26 @@ pub(super) async fn handle_applications_delete(
         Ok(r) => r,
         Err(r) => return r,
     };
-    match engine::delete_application(&engine::PcsDeps::of(state), &record).await {
-        Ok(()) => {
-            audit(
-                state,
-                "pcs.application.delete",
-                auth,
-                &record.application_id,
-                &record.context_id,
-                None,
-            )
-            .await;
-            respond::<t::Response>(
-                &doc,
-                json!({ "applicationId": record.application_id, "deleted": true }),
-            )
-        }
+    // Its wrapped state goes for good, so it is on record first.
+    let removal = crate::audit::Removal {
+        sink: &state.audit_sink,
+        action: "pcs.application.delete",
+        actor: &auth.did,
+        resource: &record.application_id,
+        channel: super::helpers::TRANSPORT_TRUST_TASK,
+        context_id: Some(&record.context_id),
+        detail: None,
+    };
+    if let Err(e) = removal.requested().await {
+        return app_error_to_reject(&doc, e);
+    }
+    let deleted = engine::delete_application(&engine::PcsDeps::of(state), &record).await;
+    removal.ended(deleted.is_ok()).await;
+    match deleted {
+        Ok(()) => respond::<t::Response>(
+            &doc,
+            json!({ "applicationId": record.application_id, "deleted": true }),
+        ),
         Err(e) => refuse(&doc, e, |_| None),
     }
 }

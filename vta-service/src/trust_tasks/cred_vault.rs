@@ -791,6 +791,12 @@ pub(super) async fn handle_delete(
             Err(e) => return app_error_to_reject(&doc, e),
             _ => {}
         }
+        if let Err(e) =
+            super::vault::removal_on_record(state, auth, &doc, "vault.cred.delete", &req.id, None)
+                .await
+        {
+            return app_error_to_reject(&doc, e);
+        }
         if let Err(e) = storage::delete(&state.vault_ks, &req.id).await {
             return app_error_to_reject(&doc, e);
         }
@@ -857,6 +863,11 @@ pub(super) async fn handle_purge(
         }
         Ok(None) => return cred_not_found(&doc, "purge", &req.id),
         Err(e) => return app_error_to_reject(&doc, e),
+    }
+    if let Err(e) =
+        super::vault::removal_on_record(state, auth, &doc, "vault.cred.purge", &req.id, None).await
+    {
+        return app_error_to_reject(&doc, e);
     }
     if let Err(e) = storage::delete(&state.vault_ks, &req.id).await {
         return app_error_to_reject(&doc, e);
@@ -1147,6 +1158,35 @@ mod tests {
                 .is_some(),
             "a ctx-a caller must not hard-delete a ctx-b credential"
         );
+    }
+
+    /// A removal for good is on record first, or does not happen.
+    #[tokio::test]
+    async fn an_unrecorded_credential_removal_removes_nothing() {
+        use crate::test_support::refusing_audit_sink;
+        use vta_sdk::trust_tasks as uris;
+        let (mut state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        seed_credential(&state.vault_ks, "cred-kept", Some("ctx-a")).await;
+        let sink = refusing_audit_sink();
+        state.audit_sink = sink.clone();
+
+        let auth = auth_scoped(&["ctx-a"]);
+        let delete = lifecycle_doc(uris::TASK_VAULT_CREDENTIALS_DELETE_0_1, "cred-kept", true);
+        let mut purge = lifecycle_doc(uris::TASK_VAULT_CREDENTIALS_PURGE_0_1, "cred-kept", false);
+        purge.payload = json!({ "id": "cred-kept" });
+        for out in [
+            handle_delete(&state, &auth, delete).await,
+            handle_purge(&state, &auth, purge).await,
+        ] {
+            let body = String::from_utf8_lossy(&out.body).to_string();
+            assert!(!out.status.is_success(), "{body}");
+        }
+        assert_eq!(
+            sink.refused(),
+            ["vault.cred.delete requested", "vault.cred.purge requested"]
+        );
+        let held = crate::vault::storage::get(&state.vault_ks, "cred-kept").await;
+        assert!(held.unwrap().is_some(), "the credential stays");
     }
 
     /// …and the caller's own context still works, so the gate is not a blanket

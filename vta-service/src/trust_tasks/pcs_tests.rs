@@ -423,6 +423,18 @@ async fn the_engine_refuses_with_the_codes_its_specifications_declare() {
 
     // Deleting the application ends it.
     let del = json!({ "applicationId": app_id });
+    // On record first, or not at all: the deletion below still finds it.
+    let mut deaf = state.clone();
+    let sink = crate::test_support::refusing_audit_sink();
+    deaf.audit_sink = sink.clone();
+    let out = handle_applications_delete(
+        &deaf,
+        &carol,
+        doc(uris::TASK_VTA_PCS_APPLICATIONS_DELETE_0_1, del.clone()),
+    )
+    .await;
+    assert!(!out.status.is_success(), "{}", body(&out));
+    assert_eq!(sink.refused(), ["pcs.application.delete requested"]);
     ok(&handle_applications_delete(
         &state,
         &carol,

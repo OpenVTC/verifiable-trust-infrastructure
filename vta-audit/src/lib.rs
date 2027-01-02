@@ -282,6 +282,73 @@ pub fn audit_unavailable(action: &str) -> AppError {
     ))
 }
 
+/// The audit rows of an act that cannot be undone: `requested` before it, which
+/// a sink that refuses withholds, then how it ended.
+///
+/// For a removal (a published log, a stored secret, a context): what it takes is
+/// not there to be asked about afterwards, so the row comes first, and nothing is
+/// removed unrecorded. The row says `requested`, not `success`, because nothing
+/// has happened yet; one with no row after it is an act that was cut short.
+///
+/// Not for an act that withdraws authority (a revocation, a wipe): refusing that
+/// because the trail is full protects nobody. See [`record_best_effort`].
+#[derive(Clone, Copy)]
+pub struct Removal<'a> {
+    pub sink: &'a SharedAuditSink,
+    pub action: &'a str,
+    pub actor: &'a str,
+    pub resource: &'a str,
+    pub channel: &'a str,
+    pub context_id: Option<&'a str>,
+    pub detail: Option<&'a str>,
+}
+
+impl Removal<'_> {
+    /// Record the act before it. On an error nothing may be removed.
+    pub async fn requested(&self) -> Result<(), AppError> {
+        record_with_detail_or_withhold(
+            self.sink,
+            self.action,
+            self.actor,
+            Some(self.resource),
+            "requested",
+            Some(self.channel),
+            self.context_id,
+            self.detail,
+        )
+        .await
+    }
+
+    /// [`Self::requested`], once for each of `details`: what goes may not fit in
+    /// one row ([`details_naming`]). On an error nothing may be removed.
+    pub async fn requested_naming(&self, details: &[String]) -> Result<(), AppError> {
+        for detail in details {
+            Removal {
+                detail: Some(detail),
+                ..*self
+            }
+            .requested()
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Record how it ended. Best effort: the act is on record already.
+    pub async fn ended(&self, done: bool) {
+        record_with_detail_best_effort(
+            self.sink,
+            self.action,
+            self.actor,
+            Some(self.resource),
+            if done { "success" } else { "failure" },
+            Some(self.channel),
+            self.context_id,
+            self.detail,
+        )
+        .await;
+    }
+}
+
 /// How much operator-supplied `detail` an audit row keeps.
 ///
 /// Framework 0.5.0 requires every free-text member to carry a bound, on the
@@ -295,6 +362,44 @@ pub fn audit_unavailable(action: &str) -> AppError {
 /// 4096 characters is generous for a `reason` a human typed and small against
 /// the chain.
 pub const DETAIL_MAX_CHARS: usize = 4096;
+
+/// Everything in `lists` by name, as `label=a,b label2=c`, in as many details as
+/// it takes for none to be cut at [`DETAIL_MAX_CHARS`]. More than one say which
+/// part each is. Never empty.
+#[must_use]
+pub fn details_naming(lists: &[(&str, &[String])]) -> Vec<String> {
+    /// Kept free for `part=<n>/<m> `.
+    const PART_CHARS: usize = 48;
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    for (label, items) in lists {
+        let mut open = false;
+        for item in *items {
+            let more = match (open, part.is_empty()) {
+                (true, _) => format!(",{item}"),
+                (false, true) => format!("{label}={item}"),
+                (false, false) => format!(" {label}={item}"),
+            };
+            let chars = part.chars().count() + more.chars().count();
+            if part.is_empty() || chars <= DETAIL_MAX_CHARS - PART_CHARS {
+                part.push_str(&more);
+            } else {
+                parts.push(std::mem::replace(&mut part, format!("{label}={item}")));
+            }
+            open = true;
+        }
+    }
+    if !part.is_empty() || parts.is_empty() {
+        parts.push(part);
+    }
+    let of = parts.len();
+    if of > 1 {
+        for (n, part) in parts.iter_mut().enumerate() {
+            *part = format!("part={}/{of} {part}", n + 1);
+        }
+    }
+    parts
+}
 
 /// Truncate an over-long `detail`, marking that it was cut.
 ///
@@ -674,6 +779,30 @@ async fn prune_chunk(audit_ks: &KeyspaceHandle, chunk: &[Vec<u8>]) -> Result<u64
 #[cfg(test)]
 mod detail_bound {
     use super::*;
+
+    /// What a row names is never cut: a long list takes several.
+    #[test]
+    fn a_long_list_is_named_in_full() {
+        let ctx = ["a".to_string(), "a/b".to_string()];
+        let few = ["did:example:1".to_string()];
+        assert_eq!(
+            details_naming(&[("contexts", &ctx), ("dids", &few)]),
+            ["contexts=a,a/b dids=did:example:1"]
+        );
+        assert_eq!(details_naming(&[("dids", &[])]), [""]);
+
+        let many: Vec<String> = (0..500).map(|n| format!("did:example:{n:0>90}")).collect();
+        let details = details_naming(&[("contexts", &ctx), ("dids", &many)]);
+        assert!(details.len() > 1);
+        let mut named = Vec::new();
+        for (n, detail) in details.iter().enumerate() {
+            assert_eq!(bound_detail(detail), *detail, "none is cut");
+            assert!(detail.starts_with(&format!("part={}/{} ", n + 1, details.len())));
+            let dids = detail.split("dids=").nth(1).unwrap_or_default();
+            named.extend(dids.split(',').map(str::to_string));
+        }
+        assert_eq!(named, many);
+    }
 
     #[test]
     fn a_short_detail_is_untouched() {

@@ -1176,26 +1176,31 @@ pub(super) async fn handle_delete(
             ),
         );
     }
-    if let Err(e) = store::delete(
+    // The account's secrets go with it, so it is on record first.
+    let removal = crate::audit::Removal {
+        sink: &state.audit_sink,
+        action: "external.account.delete",
+        actor: &auth.did,
+        resource: &id,
+        channel: super::helpers::TRANSPORT_TRUST_TASK,
+        context_id: Some(&context),
+        detail: None,
+    };
+    if let Err(e) = removal.requested().await {
+        return app_error_to_reject(&doc, e);
+    }
+    let deleted = store::delete(
         &state.external_accounts_ks,
         &state.external_secrets_ks,
         &context,
         &id,
     )
-    .await
-    {
+    .await;
+    removal.ended(deleted.is_ok()).await;
+    if let Err(e) = deleted {
         return app_error_to_reject(&doc, e);
     }
     let now = affinidi_time::now();
-    audit(
-        state,
-        "external.account.delete",
-        auth,
-        &id,
-        "success",
-        &context,
-    )
-    .await;
     respond::<t::Response>(&doc, json!({ "id": id, "deletedAt": rfc3339(now) }))
 }
 
@@ -3309,6 +3314,20 @@ mod tests {
             lifecycle(uris::TASK_EXTERNAL_ACCOUNTS_ARCHIVE_0_2),
         )
         .await;
+        // Its removal is on record first, or does not happen.
+        let mut deaf = state.clone();
+        let sink = crate::test_support::refusing_audit_sink();
+        deaf.audit_sink = sink.clone();
+        let out = handle_delete(
+            &deaf,
+            &manager(),
+            lifecycle(uris::TASK_EXTERNAL_ACCOUNTS_DELETE_0_1),
+        )
+        .await;
+        assert!(!out.status.is_success(), "{}", body(&out));
+        assert_eq!(sink.refused(), ["external.account.delete requested"]);
+        let kept = store::get(&state.external_accounts_ks, CTX, "r2-life").await;
+        assert!(kept.unwrap().is_some(), "the account stays");
         let out = handle_delete(
             &state,
             &manager(),

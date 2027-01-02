@@ -1605,6 +1605,42 @@ pub async fn delete_did_webs<H: WebsHost>(
         channel,
     )
     .await?;
+    // On record before it is deactivated, which its host is told and nothing takes
+    // back.
+    let context_id = record.context_id.clone();
+    let removal = vta_audit::Removal {
+        sink: deps.audit,
+        action: "did.delete.webs",
+        actor: &auth.did,
+        resource: did,
+        channel,
+        context_id: Some(&context_id),
+        detail: None,
+    };
+    removal.requested().await?;
+    let result = Box::pin(end_did(
+        deps,
+        auth,
+        record,
+        expected_version_id,
+        host,
+        channel,
+    ))
+    .await;
+    removal.ended(result.is_ok()).await;
+    result
+}
+
+/// End the DID of `record`, which [`delete_did_webs`] found the caller may end
+/// and put on record.
+async fn end_did<H: WebsHost>(
+    deps: &WebsDeps<'_>,
+    auth: &AuthClaims,
+    record: WebsDidRecord,
+    expected_version_id: Option<&str>,
+    host: &H,
+    channel: &str,
+) -> Result<DeleteDidWebsResult, WebsError> {
     let newly_deactivated = !record.deactivated;
     let mut record = if record.deactivated {
         // What is left is its slot, on the host that was looked up.
@@ -1637,17 +1673,6 @@ pub async fn delete_did_webs<H: WebsHost>(
             Err(e) => host_cleanup_error = Some(e.to_string()),
         }
     }
-
-    vta_audit::record_best_effort(
-        deps.audit,
-        "did.delete.webs",
-        &auth.did,
-        Some(did),
-        "success",
-        Some(channel),
-        Some(&record.context_id),
-    )
-    .await;
 
     Ok(DeleteDidWebsResult {
         did: record.did.clone(),

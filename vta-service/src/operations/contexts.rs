@@ -1693,6 +1693,25 @@ pub async fn delete_context_reporting(
     let now_held = collect_subtree_resources(stores, acl_ks, did_templates_ks, &to_delete).await?;
     refuse_if_unclaimed_for_entries(acl_ks, auth, &now_held).await?;
     crate::auth::standing::recheck(auth).await?;
+    // On record before the first host copy goes. Every step after it runs to the
+    // end, so this is the one place where a trail that refuses stops the deletion.
+    #[cfg(feature = "webvh")]
+    let audit = webvh.map(|cleanup| cleanup.deps.audit.clone());
+    #[cfg(not(feature = "webvh"))]
+    let audit = None::<vta_audit::SharedAuditSink>;
+    let audit = audit.unwrap_or_else(|| vta_audit::shared_keyspace_sink(ks.audit.clone()));
+    let names = vta_audit::details_naming(&[("contexts", &to_delete), ("dids", &contents.dids)]);
+    let counts = format!("contexts={} dids={}", to_delete.len(), contents.dids.len());
+    let removal = vta_audit::Removal {
+        sink: &audit,
+        action: CONTEXT_DELETED_ACTION,
+        actor: &auth.did,
+        resource: id,
+        channel,
+        context_id: Some(id),
+        detail: Some(&counts),
+    };
+    removal.requested_naming(&names).await?;
     let whole = async {
         // ---- Host copies, before anything local --------------------------------
         //
@@ -1731,13 +1750,9 @@ pub async fn delete_context_reporting(
         // What opens the stored secrets of the subtree's keys, to destroy each key's
         // own, whatever name it is under.
         #[cfg(feature = "webvh")]
-        let (seeded, audit) = (
-            webvh.map(|cleanup| cleanup.deps.key_engine),
-            webvh.map(|cleanup| cleanup.deps.audit.clone()),
-        );
+        let seeded = webvh.map(|cleanup| cleanup.deps.key_engine);
         #[cfg(not(feature = "webvh"))]
-        let (seeded, audit) = (None, None::<vta_audit::SharedAuditSink>);
-        let audit = audit.unwrap_or_else(|| vta_audit::shared_keyspace_sink(ks.audit.clone()));
+        let seeded = None;
         let secrets = crate::operations::keys::KeySecrets {
             imported_ks: ks.imported,
             internal_ks: ks.internal,
@@ -1852,8 +1867,28 @@ pub async fn delete_context_reporting(
             secrets_left,
         })
     };
-    crate::auth::standing::to_its_end(judged, whole).await
+    let result = crate::auth::standing::to_its_end(judged, whole).await;
+    // Deleted here, but still published at a host: the row that says how it ended
+    // says so.
+    let left = match &result {
+        Ok(deletion) => deletion.body.daemon_cleanup_errors.len(),
+        Err(_) => 0,
+    };
+    let ended = match left {
+        0 => counts.clone(),
+        left => format!("{counts} hostCopiesNotRemoved={left}"),
+    };
+    vta_audit::Removal {
+        detail: Some(&ended),
+        ..removal
+    }
+    .ended(result.is_ok())
+    .await;
+    result
 }
+
+/// The audit action of [`delete_context`].
+pub const CONTEXT_DELETED_ACTION: &str = "context.delete";
 
 /// The `did:webvh` DIDs recorded against `context_id`.
 #[cfg(feature = "webvh")]

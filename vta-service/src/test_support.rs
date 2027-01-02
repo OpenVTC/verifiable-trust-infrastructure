@@ -718,6 +718,37 @@ pub async fn build_signing_test_app_state() -> (crate::server::AppState, tempfil
     build_signing_test_app_state_with_sink(None).await
 }
 
+/// An audit trail that takes no row, as one whose store is full, and remembers
+/// the action and outcome of each it refused.
+#[derive(Default)]
+pub struct RefusingSink(std::sync::Mutex<Vec<(String, String)>>);
+
+impl RefusingSink {
+    /// What was refused since the last call, as `action outcome`.
+    pub fn refused(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+            .into_iter()
+            .map(|(action, outcome)| format!("{action} {outcome}"))
+            .collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl vta_audit::AuditSink for RefusingSink {
+    async fn record(
+        &self,
+        entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+    ) -> Result<(), crate::error::AppError> {
+        let row = (entry.action.clone(), entry.outcome.clone());
+        self.0.lock().unwrap().push(row);
+        Err(crate::error::AppError::Internal("audit store full".into()))
+    }
+}
+
+pub fn refusing_audit_sink() -> std::sync::Arc<RefusingSink> {
+    std::sync::Arc::default()
+}
+
 /// As [`build_signing_test_app_state`], with an audit sink installed.
 ///
 /// Split out for the audit-coverage census, which needs to observe what a
