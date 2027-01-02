@@ -403,11 +403,26 @@ fn to_tool(e: HcpError) -> ToolError {
             operation,
             code,
             message,
-        } => ToolError::new(
-            "hcpRefused",
-            format!("the VTA refused it ({code}): {message}"),
-        )
-        .with_next(next_after_refusal(operation)),
+            detail,
+        } => {
+            let error = ToolError::new(
+                "hcpRefused",
+                format!("the VTA refused it ({code}): {message}"),
+            );
+            match detail.retry_after {
+                Some(wait) => {
+                    // Rounded up: a call within the wait is refused again.
+                    let seconds = (wait.as_secs_f64().ceil() as u64).max(1);
+                    error
+                        .with_next(format!(
+                            "the VTA asked to wait: nothing was done. Wait {seconds} seconds \
+                             and try again after that."
+                        ))
+                        .with_details(json!({ "retryAfterSeconds": seconds }))
+                }
+                None => error.with_next(next_after_refusal(operation)),
+            }
+        }
         HcpError::PutOff {
             handle,
             operation,
@@ -651,6 +666,25 @@ mod tests {
         }
     }
 
+    /// A refusal that says how long to wait tells the model, rounded up.
+    #[test]
+    fn a_refusal_with_a_wait_names_it() {
+        let mut detail = vta_hcp_client::RefusalDetail::default();
+        detail.retry_after = Some(Duration::from_millis(29_200));
+        let body = to_tool(HcpError::Refused {
+            operation: Operation::Request,
+            code: "unavailable".into(),
+            message: "rate limited".into(),
+            detail,
+        })
+        .to_json();
+        assert_eq!(body["error"], "hcpRefused");
+        assert_eq!(body["details"], json!({ "retryAfterSeconds": 30 }));
+        let next = body["next"].as_str().unwrap();
+        assert!(next.contains("Wait 30 seconds"), "{next}");
+        assert!(next.contains("try again after that"), "{next}");
+    }
+
     /// Each library failure keeps the kind the model has always read, so a
     /// model's handling of a shipped kind does not change under it.
     #[test]
@@ -679,6 +713,7 @@ mod tests {
                     operation: Operation::Query,
                     code: "permissionDenied".into(),
                     message: "no".into(),
+                    detail: Default::default(),
                 },
                 "hcpRefused",
             ),
@@ -728,6 +763,7 @@ mod tests {
             operation: Operation::Renew,
             code: "hcp/grants/renew:grantRevoked".into(),
             message: "revoked".into(),
+            detail: Default::default(),
         });
         assert_eq!(
             e.message,

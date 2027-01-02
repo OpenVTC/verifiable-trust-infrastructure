@@ -2733,3 +2733,125 @@ async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
 
 mod persistent;
 mod restore;
+
+/// A refusal of a new payload for `refused`, with `retryAfter` and
+/// `details.reason` as given.
+fn refused_with(vta: &str, code: &str, sent: Value) -> Value {
+    let mut refusal = refused(vta, code, "no");
+    for (name, value) in sent.as_object().unwrap() {
+        refusal["payload"][name] = value.clone();
+    }
+    refusal
+}
+
+/// `retryAfter` 2030 is years away, so the wait left is long whenever this runs.
+fn assert_refused_detail(err: &HcpError, operation: Operation, waits: bool, reason: Option<&str>) {
+    let HcpError::Refused {
+        operation: o,
+        detail,
+        ..
+    } = err
+    else {
+        panic!("{err}")
+    };
+    assert_eq!(*o, operation);
+    assert_eq!(
+        detail.retry_after.is_some_and(|w| w.as_secs() > 3600),
+        waits,
+        "{detail:?}"
+    );
+    assert_eq!(detail.reason.as_deref(), reason);
+}
+
+/// A refusal keeps `retryAfter` and `details.reason`, so a host can tell "rate
+/// limited, try then" from "unavailable"; anything not of that shape is dropped.
+#[tokio::test]
+async fn a_refusal_carries_retry_after_and_reason() {
+    let ahead = "2030-01-01T00:00:00Z";
+    for (code, sent, waits, reason) in [
+        (
+            "unavailable",
+            json!({ "retryAfter": ahead, "details": { "reason": "denied" } }),
+            true,
+            Some("denied"),
+        ),
+        (
+            "unavailable",
+            json!({ "retryAfter": "soon", "details": { "reason": format!("bad {TOKEN}") } }),
+            false,
+            None,
+        ),
+        (
+            "unavailable",
+            json!({ "retryAfter": "2000-01-01T00:00:00Z" }),
+            false,
+            None,
+        ),
+        (
+            "permissionDenied",
+            json!({ "retryAfter": ahead }),
+            false,
+            None,
+        ),
+        ("unavailable", json!({}), false, None),
+    ] {
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        vta.script([granted(&v), refused_with(&v, code, sent)]);
+        let c = client(&vta);
+        let handle = granted_handle(&c).await;
+        let err = c.query(&handle, query_args()).await.unwrap_err();
+        assert_refused_detail(&err, Operation::Query, waits, reason);
+    }
+}
+
+/// A refused request for a grant says when to ask again, too.
+#[tokio::test]
+async fn a_refused_request_carries_retry_after_and_reason() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([refused_with(
+        &v,
+        "unavailable",
+        json!({ "retryAfter": "2030-01-01T00:00:00Z", "details": { "reason": "rate-limited" } }),
+    )]);
+    let c = client(&vta);
+    let err = c.request_access(request()).await.unwrap_err();
+    assert_refused_detail(&err, Operation::Request, true, Some("rate-limited"));
+}
+
+/// A renewal refused for good carries its reason.
+#[tokio::test]
+async fn a_final_renewal_refusal_carries_its_reason() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([
+        granted_persistent(&v, "2000-01-01T00:00:00Z"),
+        refused_with(
+            &v,
+            "hcp/grants/renew:grantRevoked",
+            json!({ "details": { "reason": "revoked" } }),
+        ),
+    ]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert_refused_detail(&err, Operation::Renew, false, Some("revoked"));
+}
+
+/// A token can have the shape of a reason: such a reason is dropped.
+#[test]
+fn a_reason_that_quotes_the_token_is_dropped() {
+    let detail = RefusalDetail {
+        retry_after: None,
+        reason: Some("bad-secretword".into()),
+    };
+    let err = super::refusal(
+        Operation::Query,
+        "permissionDenied",
+        "no",
+        detail,
+        Some("secretword"),
+    );
+    assert_refused_detail(&err, Operation::Query, false, None);
+}

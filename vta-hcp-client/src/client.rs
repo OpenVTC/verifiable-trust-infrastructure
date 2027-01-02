@@ -12,7 +12,7 @@ use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::HolderKey;
 
 use crate::config::HcpConfig;
-use crate::error::{EndReason, HcpError, Operation};
+use crate::error::{EndReason, HcpError, Operation, RefusalDetail};
 use crate::grants::{GrantRecord, GrantStore};
 use crate::observe::HcpEvent;
 use crate::token::{Token, scrub, scrub_text};
@@ -319,7 +319,7 @@ impl State {
             .put_off
             .get(handle)
             .map_or(1, |p| p.times.saturating_add(1));
-        let wait = match refusal.retry_after {
+        let wait = match refusal.detail.retry_after {
             Some(asked) => asked.min(RETRY_AFTER_LONGEST),
             None => PUT_OFF_FIRST
                 .saturating_mul(1 << (times - 1).min(16))
@@ -362,23 +362,19 @@ struct Refusal {
     message: String,
     /// The VTA marked it `retryable: true`.
     retryable: bool,
-    /// How long an `unavailable` asks to wait, from its `retryAfter`.
-    retry_after: Option<Duration>,
+    /// What a caller is told beyond the code and message.
+    detail: RefusalDetail,
 }
 
 impl Refusal {
     fn read(payload: &Value) -> Self {
         let text = |name| payload.get(name).and_then(Value::as_str);
         let code = text("code").unwrap_or("unknown").to_string();
-        let retry_after = text("retryAfter")
-            .filter(|_| code_name(&code) == "unavailable")
-            .and_then(|at| affinidi_time::parse_rfc3339(at).ok())
-            .and_then(|at| at.duration_since(affinidi_time::now()).ok())
-            .filter(|wait| !wait.is_zero());
+        let detail = refusal_detail(&code, payload);
         Self {
             message: text("message").unwrap_or("").to_string(),
             retryable: payload.get("retryable").and_then(Value::as_bool) == Some(true),
-            retry_after,
+            detail,
             code,
         }
     }
@@ -1087,7 +1083,12 @@ impl HcpClient {
                     };
                     (Ok(status), event)
                 }
-                Reply::Refused(Refusal { code, message, .. }) => {
+                Reply::Refused(Refusal {
+                    code,
+                    message,
+                    detail,
+                    ..
+                }) => {
                     let reason = EndReason::Refused { code: code.clone() };
                     state.slots.insert(
                         handle.to_string(),
@@ -1102,7 +1103,7 @@ impl HcpClient {
                         reason,
                     };
                     (
-                        Err(refusal(Operation::Request, &code, &message, None)),
+                        Err(refusal(Operation::Request, &code, &message, detail, None)),
                         event,
                     )
                 }
@@ -1598,12 +1599,17 @@ impl HcpClient {
                     payload: response,
                 })
             }
-            Reply::Refused(Refusal { code, message, .. }) => {
+            Reply::Refused(Refusal {
+                code,
+                message,
+                detail,
+                ..
+            }) => {
                 if refuses_the_token(&code) {
                     self.forget(handle, EndReason::TokenRefused { code: code.clone() })
                         .await;
                 }
-                Err(refusal(operation, &code, &message, Some(token)))
+                Err(refusal(operation, &code, &message, detail, Some(token)))
             }
             Reply::Held { .. } => Err(HcpError::UnexpectedReply(format!(
                 "the VTA answered {operation} with a next step"
@@ -1868,7 +1874,12 @@ impl HcpClient {
                 Reply::Refused(refused) if !refused.is_final() => {
                     return Err(state.put_off(handle, Operation::Renew, &refused, None));
                 }
-                Reply::Refused(Refusal { code, message, .. }) => {
+                Reply::Refused(Refusal {
+                    code,
+                    message,
+                    detail,
+                    ..
+                }) => {
                     state.put_off.remove(handle);
                     let reason = EndReason::RenewalRefused { code: code.clone() };
                     state.slots.insert(
@@ -1884,14 +1895,17 @@ impl HcpClient {
                         grant_id: Some(grant_id.to_string()),
                         reason,
                     };
-                    (Err(refusal(Operation::Renew, &code, &message, None)), event)
+                    (
+                        Err(refusal(Operation::Renew, &code, &message, detail, None)),
+                        event,
+                    )
                 }
                 Reply::Held { .. } => {
                     let refused = Refusal {
                         code: "unavailable".into(),
                         message: "the VTA answered a renewal with a next step".into(),
                         retryable: true,
-                        retry_after: None,
+                        detail: RefusalDetail::default(),
                     };
                     return Err(state.put_off(handle, Operation::Renew, &refused, None));
                 }
@@ -2164,11 +2178,46 @@ fn unknown_handle(handle: &str) -> HcpError {
 
 /// A VTA refusal, its message scrubbed of `token` (a message can quote the
 /// request it refuses).
-fn refusal(operation: Operation, code: &str, message: &str, token: Option<&str>) -> HcpError {
+fn refusal(
+    operation: Operation,
+    code: &str,
+    message: &str,
+    mut detail: RefusalDetail,
+    token: Option<&str>,
+) -> HcpError {
+    // A token could have the shape of a reason.
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        detail.reason = detail.reason.filter(|r| !r.contains(token));
+    }
     HcpError::Refused {
         operation,
         code: code.to_string(),
         message: scrub_text(message, token),
+        detail,
+    }
+}
+
+/// The parts of an error payload a host acts on. Each is kept only in the
+/// shape it should have, so neither can carry free text (or a quoted token).
+/// `retryAfter` is kept only on an `unavailable`, and only while it is ahead.
+fn refusal_detail(code: &str, payload: &Value) -> RefusalDetail {
+    let retry_after = payload
+        .get("retryAfter")
+        .and_then(Value::as_str)
+        .filter(|_| code_name(code) == "unavailable")
+        .and_then(|at| affinidi_time::parse_rfc3339(at).ok())
+        .and_then(|at| at.duration_since(affinidi_time::now()).ok())
+        .filter(|wait| !wait.is_zero());
+    let reason = payload
+        .pointer("/details/reason")
+        .and_then(Value::as_str)
+        .filter(|r| {
+            (1..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+        })
+        .map(str::to_string);
+    RefusalDetail {
+        retry_after,
+        reason,
     }
 }
 

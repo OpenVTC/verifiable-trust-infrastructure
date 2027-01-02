@@ -119,6 +119,20 @@ impl fmt::Display for EndReason {
     }
 }
 
+/// What a refusal said beyond its code and message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefusalDetail {
+    /// How long to wait before trying again, from an `unavailable`'s
+    /// `retryAfter`, counted from when the refusal was read. HCP's "rate
+    /// limited" is `unavailable` with this set. Absent on any other code, and
+    /// when the VTA sent no instant that is still ahead.
+    pub retry_after: Option<std::time::Duration>,
+    /// The error's `details.reason`, where the task's specification gives one
+    /// (`denied`, say). Absent unless it is a short identifier.
+    pub reason: Option<String>,
+}
+
 /// An HCP client operation's failure.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -173,6 +187,8 @@ pub enum HcpError {
         code: String,
         /// Its message, scrubbed of the token.
         message: String,
+        /// When to retry and why, where the VTA said.
+        detail: RefusalDetail,
     },
     /// The VTA refused, but only for now: a renewal, the check of a grant kept
     /// across a restart, or a held request asked again. Nothing was served and
