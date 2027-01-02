@@ -256,15 +256,19 @@ impl CommunityProfile {
 ///
 /// Every field is `Option` so a PUT can update a subset of fields
 /// while leaving the rest unchanged. Setting `extensions: Some(Value::Null)`
-/// clears the blob; omitting it (`None`) leaves it untouched.
+/// clears the blob; omitting it (`None`) leaves it untouched. An explicit
+/// `null` clears `logoUrl`, `publicUrl` and `contactEmail`.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 #[derive(utoipa::ToSchema)]
 pub struct CommunityProfileUpdate {
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "null_or_value")]
     pub logo_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "null_or_value")]
     pub public_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "null_or_value")]
     pub contact_email: Option<Option<String>>,
     pub language: Option<String>,
     /// See [`CommunityProfile::relationship_identifier_default`]. Must be one
@@ -277,6 +281,15 @@ pub struct CommunityProfileUpdate {
     /// claiming PHC status it did not mean to claim.
     pub personhood: Option<PersonhoodGovernance>,
     pub extensions: Option<Value>,
+}
+
+/// Read a member that is there: `null` is `Some(None)`. One left out never gets
+/// here and stays `None`.
+fn null_or_value<'de, D>(de: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(de).map(Some)
 }
 
 impl CommunityProfileUpdate {
