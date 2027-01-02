@@ -83,7 +83,7 @@ pub fn sha256_digest_multibase(digest: &[u8; 32]) -> String {
 /// treat the value as unverifiable — never to skip the check — so an unknown
 /// algorithm is a refusal here, not a pass.
 pub fn sha256_from_digest_multibase(value: &str) -> Option<[u8; 32]> {
-    let (_base, bytes) = multibase::decode(value).ok()?;
+    let (_base, bytes) = crate::bounded_multibase::decode(value).ok()?;
     match bytes.split_at_checked(2) {
         Some(([0x12, 0x20], digest)) => digest.try_into().ok(),
         _ => None,

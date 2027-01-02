@@ -32,6 +32,7 @@
 #![allow(deprecated)]
 
 use crate::clock;
+use affinidi_did_resolver_cache_sdk::errors::DIDCacheError;
 use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1990,6 +1991,9 @@ pub(crate) enum SwapError {
     LinkProofRequired,
     /// `linkProofInvalid`, with the spec's `details.reason`.
     LinkProofInvalid(&'static str, String),
+    /// `newSubject`'s DID document could not be fetched now, so its link proof
+    /// was not checked. Nothing was changed: the caller may try again.
+    NotFetched(String),
     App(AppError),
 }
 
@@ -2326,6 +2330,20 @@ fn link_proof_exp(jws: &str) -> Option<u64> {
     serde_json::from_slice::<Value>(&bytes).ok()?["exp"].as_u64()
 }
 
+/// Whether a failed resolution is an answer about the DID: it is malformed, of
+/// an unsupported method or does not verify, or its host says that there is no
+/// such document (404, 410). Anything else, a kind of error not known here
+/// included, is about reaching it.
+fn says_did_is_unusable(e: &DIDCacheError) -> bool {
+    match e {
+        DIDCacheError::NetworkFetch(fetch) => matches!(fetch.status, Some(404 | 410)),
+        DIDCacheError::UnsupportedMethod(_) | DIDCacheError::ParsingError(_) => true,
+        // By its text: from 0.11.9 on the resolver has a kind of its own for a
+        // deactivated DID, which reads the same.
+        e => e.to_string().starts_with("DID error: "),
+    }
+}
+
 /// `new`'s DID document — built locally for a `did:key`, resolved otherwise.
 async fn new_subject_document(state: &AppState, new: &str) -> Result<Value, SwapError> {
     if let Some(mb) = new.strip_prefix("did:key:") {
@@ -2346,7 +2364,12 @@ async fn new_subject_document(state: &AppState, new: &str) -> Result<Value, Swap
         )
     })?;
     let resolved = resolver.resolve(new).await.map_err(|e| {
-        SwapError::LinkProofInvalid("signature_invalid", format!("resolve {new}: {e}"))
+        let why = format!("resolve {new}: {e}");
+        if says_did_is_unusable(&e) {
+            SwapError::LinkProofInvalid("signature_invalid", why)
+        } else {
+            SwapError::NotFetched(why)
+        }
     })?;
     serde_json::to_value(&resolved.doc)
         .map_err(|e| AppError::Internal(format!("serialise {new}'s DID document: {e}")).into())

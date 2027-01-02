@@ -65,7 +65,7 @@ use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRefusal, RoleKeyReque
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
-use super::holder_guard::{self, Break, Family};
+use super::holder_guard::{self, AcknowledgedBreak, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -253,11 +253,11 @@ async fn refuse_held_elsewhere(
     request: &Request<'_>,
     log_did: &str,
     document: &Value,
-) -> Result<(), KeyRoleAddError> {
+) -> Result<Option<AcknowledgedBreak>, KeyRoleAddError> {
     if !holder_guard::holder_may_hold(request.role)
         || super::key_roles_rotate::is_own_identity(deps, request.did, log_did).await?
     {
-        return Ok(());
+        return Ok(None);
     }
     let what = format!(
         "adding to it publishes a new {} key in `{}`",
@@ -266,7 +266,7 @@ async fn refuse_held_elsewhere(
     let safe = holder_guard::deliver_before_adding();
     let unused =
         request.key_type == KeyType::Mlkem1024 && !holder_guard::advertises_pq_hybrid(document);
-    holder_guard::check(
+    Ok(holder_guard::check(
         deps.guard_stores(),
         Family::Dids,
         &auth.did,
@@ -279,8 +279,7 @@ async fn refuse_held_elsewhere(
             false => Break::Planned { what, safe },
         },
     )
-    .await?;
-    Ok(())
+    .await?)
 }
 
 fn not_found(did: &str) -> KeyRoleAddError {
@@ -514,6 +513,11 @@ async fn add(
     super::holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri)
         .await
         .map_err(AppError::from)?;
+    if let Some(why) =
+        super::key_roles_held::refuse_party(deps, &log_did, request.role, &auth.did).await?
+    {
+        return Err(KeyRoleAddError::Denied(why));
+    }
     if let Some(why) = super::key_roles_held::busy(deps, &log_did, request.role).await? {
         return Err(in_progress(why));
     }
@@ -525,15 +529,26 @@ async fn add(
     refuse_own_identity(deps, &request, &log_did).await?;
     // At the preview and again at the apply. An apply resuming its own signed
     // entry finishes what was checked: that entry may be published already.
-    if !resumes_signed_entry(deps, auth, &request).await? {
-        refuse_held_elsewhere(deps, auth, &request, &log_did, &head.document).await?;
-    }
+    // A break it acknowledged is kept with its plan (`begin_planned_break`).
+    let holder_break = match resumes_signed_entry(deps, auth, &request).await? {
+        true => None,
+        false => refuse_held_elsewhere(deps, auth, &request, &log_did, &head.document).await?,
+    };
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against
         // (§6.1 item 2), and to the document it computed: an apply is the
         // plan's to judge.
-        return apply(deps, auth, &request, &head, preview_id, level).await;
+        return apply(
+            deps,
+            auth,
+            &request,
+            &head,
+            preview_id,
+            level,
+            holder_break.as_ref(),
+        )
+        .await;
     }
     if level != KeyAssuranceLevel::RoleSeparated {
         // Level 3 keys are generated under a role-key KEK this VTA does not
@@ -791,6 +806,7 @@ async fn apply(
     head: &IdentityHead,
     preview_id: &str,
     level: KeyAssuranceLevel,
+    holder_break: Option<&AcknowledgedBreak>,
 ) -> Result<KeyRoleAdd, KeyRoleAddError> {
     let digest = digest(request)?;
     let args = ApplyArgs {
@@ -801,6 +817,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: requires_bound_step_up(KeyChange::AddRotateRetire(request.role), level),
         authority: key_role_append::EntryAuthority::RoleKey,
+        holder_break,
     };
     let change = |plan: &Plan| match plan.preview.get("document") {
         Some(doc) if doc.is_object() => Ok(EntryChange {

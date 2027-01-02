@@ -19,6 +19,10 @@
 //!   confirmed it ([`PlanStore::record_absent`]): the only evidence on which a
 //!   creation that may have been published loses its keys (#3387 review, M1,
 //!   L2).
+//! - `hbrk:<previewId>` — the acknowledged break of a DID's holder that
+//!   applying the plan is, from its `pending` audit row to its outcome
+//!   ([`PlanStore::keep_holder_break`]), so that the reconciler can record the
+//!   outcome of an apply it finishes.
 //! - `provision:<holder>\0<request id>` — the creation a key-role
 //!   provisioning started, for a resubmission of the request to resume, and
 //!   then its sealed answer until it expires
@@ -43,6 +47,8 @@
 //! until then the store is reached by the bound step-up's answer
 //! (`trust_tasks::step_up`) and the sweep.
 
+#[cfg(feature = "webvh")]
+use crate::operations::did_webvh::holder_guard::AcknowledgedBreak;
 use crate::operations::dids::role_keys::is_compromise_plan;
 use std::collections::BTreeMap;
 
@@ -70,6 +76,13 @@ const QUARANTINE_PREFIX: &str = "quarantine:";
 /// an undo: its keys are never destroyed, and the reconciler puts it back
 /// (#3242 re-review).
 const ASIDE_PREFIX: &str = "aside:";
+
+/// `hbrk:<previewId>` → [`AcknowledgedBreak`].
+const HOLDER_BREAK_PREFIX: &str = "hbrk:";
+
+fn holder_break_key(preview_id: &str) -> String {
+    format!("{HOLDER_BREAK_PREFIX}{preview_id}")
+}
 
 /// `absent:<previewId>` → [`Absence`].
 const ABSENT_PREFIX: &str = "absent:";
@@ -961,6 +974,31 @@ impl<'a> PlanStore<'a> {
         self.ks.remove(obs_key(preview_id)).await
     }
 
+    /// Keep the acknowledged break that applying `preview_id` is, before its
+    /// `pending` audit row is written.
+    #[cfg(feature = "webvh")]
+    pub async fn keep_holder_break(
+        &self,
+        preview_id: &str,
+        brk: &AcknowledgedBreak,
+    ) -> Result<(), AppError> {
+        self.ks.insert(holder_break_key(preview_id), brk).await
+    }
+
+    /// The break kept for `preview_id`, its outcome not yet recorded.
+    #[cfg(feature = "webvh")]
+    pub async fn holder_break(
+        &self,
+        preview_id: &str,
+    ) -> Result<Option<AcknowledgedBreak>, AppError> {
+        self.ks.get(holder_break_key(preview_id)).await
+    }
+
+    /// Forget the break kept for `preview_id`: its outcome is recorded.
+    pub async fn forget_holder_break(&self, preview_id: &str) -> Result<(), AppError> {
+        self.ks.remove(holder_break_key(preview_id)).await
+    }
+
     /// Record that the creation `preview_id`'s host was read, at `now`,
     /// serving nothing at its slot — no head named, and its public log URL
     /// answering not-found — and say whether that is now **confirmed**: an
@@ -1068,14 +1106,14 @@ impl<'a> PlanStore<'a> {
         Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
-    /// Drop every observation whose plan is gone: neither in `plan:` nor
+    /// Drop every observation, and every kept holder break, whose plan is gone: neither in `plan:` nor
     /// quarantined. This runs without the identity's update lock, so each is
     /// dropped in one compare-and-set on both rows being absent. A plan moving
     /// between them (set aside, put back) keeps what was recorded of it
     /// (#3242 re-review).
     pub(crate) async fn drop_orphaned_observations(&self) -> Result<usize, AppError> {
         let mut dropped = 0;
-        for prefix in [OBS_PREFIX, ABSENT_PREFIX] {
+        for prefix in [OBS_PREFIX, ABSENT_PREFIX, HOLDER_BREAK_PREFIX] {
             for key in self.ks.prefix_keys(prefix.as_bytes().to_vec()).await? {
                 let id = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
                 let mut batch = Batch::new();

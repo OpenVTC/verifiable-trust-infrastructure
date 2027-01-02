@@ -397,7 +397,7 @@ impl RoomGroup {
             )
             .map_err(|e| RoomKeyError::Group(format!("export storage key: {e:?}")))?;
         let mut key = [0u8; STORAGE_KEY_LEN];
-        key.copy_from_slice(&secret);
+        key.copy_from_slice(secret.as_slice());
         Ok(key)
     }
 

@@ -59,9 +59,18 @@ fn serves_own_log(config: &AppConfig, did: &str) -> bool {
         })
 }
 
-/// The document of the last entry of the log on disk, once the whole log
-/// verifies as this DID's.
-pub(super) async fn own_log(config: &AppConfig, did: &str) -> Result<Value, String> {
+/// The log of `did` on disk, unverified, if this VTC is the host that serves it.
+pub(crate) async fn served_log(config: &AppConfig, did: &str) -> Option<Result<String, String>> {
+    if !serves_own_log(config, did) {
+        return None;
+    }
+    Some(log_on_disk(config, did).await.map(|(_, log)| log))
+}
+
+async fn log_on_disk(
+    config: &AppConfig,
+    did: &str,
+) -> Result<(std::path::PathBuf, String), String> {
     let label = crate::routes::did_log::did_log_label(did).ok_or("the DID names no log")?;
     let path = config
         .store
@@ -71,8 +80,18 @@ pub(super) async fn own_log(config: &AppConfig, did: &str) -> Result<Value, Stri
     let log = tokio::fs::read_to_string(&path)
         .await
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    crate::did_log_install::check(did, &log, &log)
+    Ok((path, log))
+}
+
+/// The document of the last entry of the log on disk, once the whole log
+/// verifies as this DID's. None for a deactivated DID, as from a resolver.
+pub(crate) async fn own_log(config: &AppConfig, did: &str) -> Result<Value, String> {
+    let (path, log) = log_on_disk(config, did).await?;
+    let accepted = crate::did_log_install::check(did, &log, &log)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    if accepted.deactivated {
+        return Err(format!("{}: {did} has been deactivated", path.display()));
+    }
     crate::transport_capability::local_did_document(config)
         .await
         .ok_or_else(|| format!("{}: no document in its last entry", path.display()))

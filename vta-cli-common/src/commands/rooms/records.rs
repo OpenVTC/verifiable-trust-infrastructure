@@ -669,6 +669,98 @@ pub(super) fn stored_line(record: &Value) -> Option<String> {
     Some(line)
 }
 
+/// How long one command waits for the keys of its records' authors, all together,
+/// however many authors the records name.
+const AUTHOR_KEYS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long it waits for those of one author, so that one that does not answer leaves time for
+/// the others.
+const ONE_AUTHOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What is said of a record [`AUTHOR_KEYS_TIMEOUT`] left no time for.
+const OUT_OF_TIME: &str = "there was not enough time to read its author's keys beside those of the \
+                           other records, so it was not checked; read it by itself";
+
+/// Checks record bodies for one command: all together within [`AUTHOR_KEYS_TIMEOUT`], and an
+/// author whose keys could not be read is asked for once, however many records are theirs.
+struct RecordChecker {
+    resolver: vta_sdk::trust_task_proof::TrustTaskVmResolver,
+    /// What is left of [`AUTHOR_KEYS_TIMEOUT`]. Only waiting for keys uses it up, not what the
+    /// command does between two records; and a record whose author's keys are at hand is
+    /// checked with nothing left.
+    left: std::time::Duration,
+    /// Whose keys could not be read, and what was said of it.
+    unread: std::collections::HashMap<Vec<String>, String>,
+}
+
+impl RecordChecker {
+    async fn new() -> Self {
+        let resolver = vta_sdk::resolver::shared_did_resolver_from_env().await.ok();
+        Self::with(vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(resolver))
+    }
+
+    fn with(resolver: vta_sdk::trust_task_proof::TrustTaskVmResolver) -> Self {
+        Self {
+            resolver,
+            left: AUTHOR_KEYS_TIMEOUT,
+            unread: Default::default(),
+        }
+    }
+
+    /// [`verify_record_body`], or why nothing of the record is shown.
+    async fn check(
+        &mut self,
+        plaintext: &[u8],
+        location: RecordLocation<'_>,
+        host_author: Option<&str>,
+    ) -> Result<VerifiedRecordBody, String> {
+        let asked = asked_for(plaintext);
+        if let Some(why) = self.unread.get(&asked) {
+            return Err(why.clone());
+        }
+        let wait = self.left.min(ONE_AUTHOR_TIMEOUT);
+        let started = tokio::time::Instant::now();
+        let checked = verify_record_body(plaintext, location, host_author, &self.resolver);
+        let checked = tokio::time::timeout(wait, checked).await;
+        self.left = self.left.saturating_sub(started.elapsed());
+        let why = match checked {
+            Ok(Ok(body)) => return Ok(body),
+            Ok(Err(e @ vtc_client::rooms::body::BodyError::AuthorUnread { .. })) => e.to_string(),
+            Ok(Err(e)) => return Err(e.to_string()),
+            // Out of the command's time, not of this author's.
+            Err(_) if wait < ONE_AUTHOR_TIMEOUT => return Err(OUT_OF_TIME.into()),
+            Err(_) => format!(
+                "the keys of its author, {}, could not be read, so it was not checked: no answer \
+                 within {} seconds",
+                asked.first().map_or("somebody", String::as_str),
+                ONE_AUTHOR_TIMEOUT.as_secs()
+            ),
+        };
+        self.unread.insert(asked, why.clone());
+        Err(why)
+    }
+}
+
+/// Whose keys checking `plaintext` asks for: the author it names, then the makers of its
+/// proofs. All of them, so that what is said of one record holds for another only where both
+/// ask for the same keys.
+fn asked_for(plaintext: &[u8]) -> Vec<String> {
+    let body: Value = serde_json::from_slice(plaintext).unwrap_or_default();
+    let proofs = match &body["proof"] {
+        Value::Array(all) => all.iter().collect(),
+        one => vec![one],
+    };
+    let mut makers: Vec<String> = proofs
+        .into_iter()
+        .filter_map(|p| p["verificationMethod"].as_str()?.split('#').next())
+        .map(str::to_string)
+        .collect();
+    makers.sort();
+    makers.dedup();
+    let author = body["author"].as_str().unwrap_or_default().to_string();
+    std::iter::once(author).chain(makers).collect()
+}
+
 /// `rooms read` — several records at once, read **by your VTA** (`rooms/keys/read/0.2`):
 /// it fetches each from the host as you, checks what the host asserted, and opens it, and
 /// answers every key on its own — a record, or why that one key was not read. Keys past
@@ -703,9 +795,7 @@ pub async fn cmd_rooms_read(
         crate::render::print_json(&results)?;
         return Ok(());
     }
-    let resolver = vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(
-        vta_sdk::resolver::shared_did_resolver_from_env().await.ok(),
-    );
+    let mut checker = RecordChecker::new().await;
     // Open every record first, so a name read anywhere in the batch shows beside its
     // author's other records (`MemberProfileRecord`, *Showing a name*).
     let mut opened: Vec<Result<Option<serde_json::Map<String, Value>>, String>> =
@@ -731,12 +821,12 @@ pub async fn cmd_rooms_read(
                 key,
                 version: at,
             };
-            match verify_record_body(&bytes, location, r["author"].as_str(), &resolver).await {
+            match checker.check(&bytes, location, r["author"].as_str()).await {
                 Ok(body) => match serde_json::to_value(body.body())? {
                     Value::Object(obj) => Ok(Some(obj)),
                     _ => Ok(None),
                 },
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(e),
             }
         } else {
             // A tombstone, or the room's own profile, which is not opened here.
@@ -786,7 +876,7 @@ pub async fn cmd_rooms_read(
         let shown = match shown {
             Ok(s) => s,
             Err(e) => {
-                println!("  refused: {}", inert_line(&e));
+                println!("  not shown: {}", inert_line(&e));
                 continue;
             }
         };
@@ -1114,6 +1204,7 @@ pub(super) async fn own_name_record_since(
         .filter_map(|r| r.get("key").and_then(Value::as_str).map(str::to_string))
         .collect();
     let mut mine = std::collections::HashSet::<String>::new();
+    let mut checker = None;
     for chunk in keys.chunks(vta_sdk::client::ROOM_READ_MAX_KEYS) {
         let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
         let answer = serde_json::to_value(
@@ -1121,7 +1212,11 @@ pub(super) async fn own_name_record_since(
                 .room_read_batch(target.room_id, host_did, &refs, None)
                 .await?,
         )?;
-        mine.extend(names_signed_by(target, member, &answer).await.into_keys());
+        mine.extend(
+            names_signed_by(target, member, &answer, &mut checker)
+                .await
+                .into_keys(),
+        );
     }
     Ok(pick(
         candidates
@@ -1141,9 +1236,9 @@ async fn names_signed_by(
     target: &RoomTarget<'_>,
     member: &str,
     answer: &Value,
+    checker: &mut Option<RecordChecker>,
 ) -> std::collections::HashMap<String, serde_json::Map<String, Value>> {
     let sealed_at = answer.pointer("/ext/org.openvtc.rooms/sealedAt");
-    let mut resolver = None;
     let mut signed = std::collections::HashMap::new();
     for r in answer["results"].as_array().into_iter().flatten() {
         let (Some(key), Some(version), Some(plaintext)) = (
@@ -1166,14 +1261,11 @@ async fn names_signed_by(
         {
             continue;
         }
-        if resolver.is_none() {
-            resolver = Some(
-                vta_sdk::trust_task_proof::TrustTaskVmResolver::from_optional(
-                    vta_sdk::resolver::shared_did_resolver_from_env().await.ok(),
-                ),
-            );
-        }
-        let Some(resolver) = &resolver else { continue };
+        let one = match checker.take() {
+            Some(one) => one,
+            None => RecordChecker::new().await,
+        };
+        let checker = checker.insert(one);
         let location = RecordLocation {
             room_id: target.room_id,
             key,
@@ -1182,10 +1274,8 @@ async fn names_signed_by(
                 .and_then(Value::as_u64)
                 .unwrap_or(version),
         };
-        if verify_record_body(&bytes, location, r["author"].as_str(), resolver)
-            .await
-            .is_ok_and(|checked| checked.body().author == member)
-        {
+        let checked = checker.check(&bytes, location, r["author"].as_str()).await;
+        if checked.is_ok_and(|checked| checked.body().author == member) {
             signed.insert(key.to_string(), body);
         }
     }
@@ -1223,7 +1313,7 @@ pub(super) async fn name_record_content(
                 .room_read_batch(target.room_id, host_did, &[key], None)
                 .await?,
         )?;
-        let body = names_signed_by(target, member, &answer)
+        let body = names_signed_by(target, member, &answer, &mut None)
             .await
             .remove(key)
             .ok_or_else(|| format!("record {key} could not be read as a name {member} signed"))?;
@@ -1643,6 +1733,68 @@ mod tests {
         let hint = super::older_page_hint("list", &target, &page, &listing).unwrap();
         assert!(hint.contains("\n           or: "), "{hint}");
         assert!(!hint.contains('|'), "{hint}");
+    }
+
+    /// An author whose keys could not be read is asked for once in a command, and that says
+    /// nothing of a record with other proofs.
+    #[tokio::test]
+    async fn an_author_who_cannot_be_read_is_asked_for_once() {
+        use vta_sdk::trust_task_proof::TrustTaskVmResolver;
+        let did = "did:web:author.example";
+        let private = [vec![0x80, 0x26], vec![9; 32]].concat();
+        let private = multibase::encode(multibase::Base::Base58Btc, private);
+        let key = vta_sdk::trust_task_sign::HolderKey::new(format!("{did}#key-0"), private)
+            .expect("a holder key");
+        let at = |key| RecordLocation {
+            room_id: "did:key:zRoom",
+            key,
+            version: 3,
+        };
+        let record = async |name| {
+            let mut body = SealedRecordBody::new(at(name), did);
+            body.body = Some("Text.".into());
+            body.sign(&key).await.expect("signs")
+        };
+        let (first, second) = (record("k1").await, record("k2").await);
+
+        let mut checker = RecordChecker::with(TrustTaskVmResolver::did_key_only());
+        let said = checker.check(&first, at("k1"), None).await.unwrap_err();
+        assert!(said.contains(did), "{said}");
+
+        // From here the document could be read, and is not asked for in this command.
+        let public = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key();
+        let public = [vec![0xed, 0x01], public.to_bytes().to_vec()].concat();
+        let vm = format!("{did}#key-0");
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": vm, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, public),
+            }],
+            "assertionMethod": [vm],
+        });
+        let mut resolver = vta_sdk::resolver::shared_did_resolver(None).await.unwrap();
+        resolver
+            .add_did_document(did, serde_json::from_value(document).unwrap())
+            .await;
+        let resolver = TrustTaskVmResolver::from_optional(Some(resolver));
+        checker.resolver = resolver.clone();
+        assert_eq!(
+            checker.check(&second, at("k2"), None).await.unwrap_err(),
+            said
+        );
+        let another = RecordChecker::with(resolver)
+            .check(&second, at("k2"), None)
+            .await;
+        assert!(another.is_ok(), "{another:?}");
+
+        let mut beside: Value = serde_json::from_slice(&second).unwrap();
+        let mut proof = beside["proof"].clone();
+        proof["verificationMethod"] = "did:web:elsewhere.example#key-0".into();
+        beside["proof"] = json!([beside["proof"].clone(), proof]);
+        let beside = serde_json::to_vec(&beside).unwrap();
+        assert_ne!(asked_for(&beside), asked_for(&second));
     }
 
     /// A newest-first page is shown in the order it was written, never in row order: an old

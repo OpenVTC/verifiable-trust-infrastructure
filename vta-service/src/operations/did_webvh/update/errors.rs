@@ -54,6 +54,11 @@ pub enum UpdateDidWebvhError {
     #[error("invalid parameter: {0}")]
     InvalidParameter(String),
 
+    /// The update breaks what holds the DID, and that could not be recorded in
+    /// the audit trail, so nothing was committed.
+    #[error("the acknowledged break of the DID's holder could not be recorded")]
+    HolderBreakUnrecorded,
+
     /// Underlying `didwebvh-rs` library error *other than* a refused
     /// transition: a malformed stored log, a missing record, an
     /// orchestration invariant that broke. Surface as 500 — there is
@@ -232,6 +237,9 @@ impl From<UpdateDidWebvhError> for AppError {
             }
             UpdateDidWebvhError::SubjectAuthority(msg) => AppError::Forbidden(msg),
             UpdateDidWebvhError::Conflict(msg) => AppError::Conflict(msg),
+            UpdateDidWebvhError::HolderBreakUnrecorded => {
+                vta_audit::audit_unavailable(super::super::holder_guard::HOLDER_BREAK_ACTION)
+            }
             UpdateDidWebvhError::InvalidDocument(msg)
             | UpdateDidWebvhError::InvalidWitness(msg)
             | UpdateDidWebvhError::InvalidWatcher(msg)

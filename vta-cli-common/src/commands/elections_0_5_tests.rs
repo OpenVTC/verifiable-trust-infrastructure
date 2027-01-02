@@ -4,13 +4,13 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use vta_sdk::client::VtaClient;
+use vta_sdk::{client::VtaClient, error::VtaError};
 use vtc_client::election_rules::{entry_leaf, root_of};
 use vti_rooms::merkle::to_multibase;
 
 use super::*;
 use crate::commands::elections::{
-    Presenting, cmd_show, cmd_ticket_confirming, cmd_verify, cmd_vote_confirming, ticket_for,
+    Presenting, Told, cmd_show, cmd_ticket_confirming, cmd_verify, cmd_vote_confirming, ticket_for,
 };
 use crate::commands::elections_confirm::{Ask, VoteConfirmation};
 use crate::commands::elections_trustee::{
@@ -25,6 +25,8 @@ const TAG: &str = "z_tag_of_the_cast";
 const COMMITMENT: &str = "z_commitment_to_the_cast";
 const OTHER_BALLOT: &str = "another ballot";
 const TOKEN: &str = "z_secret_token";
+/// A digest that is no election's here.
+const NO_DIGEST: &str = "zQmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 
 /// The community's key: it signs the ticket count.
 fn community_key() -> &'static (String, String) {
@@ -77,6 +79,8 @@ struct World {
     published: usize,
     /// When the ballot box signed its head.
     head_at: &'static str,
+    /// The date the community writes beside that head, where it is another.
+    head_said_at: Option<&'static str>,
     /// The root the ballot box signs in place of the board's own.
     signs_root: Option<String>,
     /// The ballot box cannot prove its board consistent.
@@ -109,6 +113,16 @@ struct World {
     registered: Option<Value>,
     /// The VTA is from before it recorded that.
     keeps_nothing: bool,
+    /// The VTA could not verify the receipt, and says whether the cast is on the board.
+    unproven: Option<bool>,
+    /// The task the ballot box does not serve: whether it hangs up, or else refuses.
+    withholds: Option<(&'static str, bool)>,
+    /// The ballot box refuses its board under a head of this size.
+    unread: Option<usize>,
+    /// The ballot box signs and gives a head of this size in place of its newest.
+    stale: Option<usize>,
+    /// What else the VTA says of the election the ticket was taken for.
+    ticket_says: Value,
     /// The ballot box's record is not as it signed it.
     record_forged: bool,
     /// Every request, to the VTA and to the others, as it arrived.
@@ -137,6 +151,7 @@ impl World {
             board: Vec::new(),
             published: 0,
             head_at: "2026-01-03T00:00:00Z",
+            head_said_at: None,
             signs_root: None,
             inconsistent: false,
             status: None,
@@ -157,6 +172,11 @@ impl World {
             posted: Vec::new(),
             registered: None,
             keeps_nothing: false,
+            unproven: None,
+            withholds: None,
+            unread: None,
+            stale: None,
+            ticket_says: json!({}),
             record_forged: false,
             order: Vec::new(),
         }
@@ -223,8 +243,9 @@ impl World {
     }
 
     fn head_document(&self, size: usize) -> Value {
+        let version = if self.floor.is_some() { "0.2" } else { "0.1" };
         self.signed(json!({ "id": "urn:uuid:h", "issuer": self.ballot_box,
-                "type": "https://trusttasks.org/spec/voting/board/head/0.2#response",
+                "type": format!("https://trusttasks.org/spec/voting/board/head/{version}#response"),
                 "issuedAt": "2026-01-03T00:00:00Z",
                 "payload": { "head": self.head(size) } }))
     }
@@ -257,8 +278,12 @@ impl World {
             "checkpoints": [],
         });
         if self.published > 0 {
-            shown["checkpoints"] = json!([{ "head": self.head(self.published),
-                                            "document": self.head_document(self.published) }]);
+            let mut said = self.head(self.published);
+            if let Some(at) = self.head_said_at {
+                said["issuedAt"] = json!(at);
+            }
+            shown["checkpoints"] =
+                json!([{ "head": said, "document": self.head_document(self.published) }]);
         }
         shown
     }
@@ -275,6 +300,18 @@ impl World {
                 "head": self.head(size), "receiptToken": TOKEN,
                 "entry": self.board[leaf],
             },
+        })
+    }
+
+    /// What the VTA finds of the cast, whether or not it can verify the receipt.
+    fn status_of(&self, p: &Value) -> &'static str {
+        let mine = json!({ "tag": TAG, "ballot": "mine" });
+        self.status.unwrap_or(match p.get("reveal") {
+            _ if self.unproven == Some(false) => "notIncluded",
+            Some(r) if r["cast"] == mine => "revealed",
+            Some(_) => "revealMismatch",
+            None if p.get("checkpoint").is_some() => "included",
+            None => "kept",
         })
     }
 
@@ -360,17 +397,20 @@ impl World {
                     }
                     kept["ext"] = json!({ ELECTIONS_EXT: now });
                 }
+                for (member, value) in self.ticket_says.as_object().unwrap() {
+                    kept["ext"][ELECTIONS_EXT][member] = value.clone();
+                }
+                if self.unproven.is_some() {
+                    kept["ext"][ELECTIONS_EXT]["unchecked"] = kept["receipts"].take();
+                    kept["receipts"] = json!([]);
+                }
                 kept
             }
+            "voter/receipt/0.1" | "voter/receipt/0.2" if self.unproven.is_some() => {
+                return Err("vta/pcs/voter/receipt:receiptInvalid".into());
+            }
             "voter/receipt/0.1" | "voter/receipt/0.2" => {
-                let mine = json!({ "tag": TAG, "ballot": "mine" });
-                let status = self.status.unwrap_or(match p.get("reveal") {
-                    Some(r) if r["cast"] == mine => "revealed",
-                    Some(_) => "revealMismatch",
-                    None if p.get("checkpoint").is_some() => "included",
-                    None => "kept",
-                });
-                json!({ "electionId": ID, "status": status,
+                json!({ "electionId": ID, "status": self.status_of(p),
                         "leafIndex": p["receipt"]["payload"]["leafIndex"] })
             }
             "trustee/read/0.5" if p["read"] == "status" => signed("voting/trustees/status/0.2"),
@@ -412,6 +452,15 @@ impl World {
         const NEWER: [&str; 2] = ["voting/trustees/status/0.2", "voting/election/show/0.5"];
         if self.old_box && NEWER.contains(&task.as_str()) {
             return refuse("unsupportedVersion");
+        }
+        if let Some((withheld, hangs_up)) = self.withholds
+            && task.contains(withheld)
+        {
+            return if hangs_up {
+                None
+            } else {
+                refuse("unavailable")
+            };
         }
         let at = |k: &str| p[k].as_u64().unwrap() as usize;
         match task.as_str() {
@@ -468,7 +517,10 @@ impl World {
                 }
                 Some((200, receipt))
             }
-            "voting/board/head/0.2" => Some((200, self.head_document(self.published))),
+            "voting/board/head/0.2" => {
+                let size = self.stale.unwrap_or(self.published);
+                Some((200, self.head_document(size)))
+            }
             "voting/board/consistency/0.2" => {
                 assert!(
                     at("secondSize") <= self.published,
@@ -497,6 +549,7 @@ impl World {
                 ok(json!({ "leafIndex": leaf, "treeSize": size,
                            "entryHash": to_multibase(&leaves[leaf]), "path": path }))
             }
+            "voting/board/read/0.3" if self.unread == Some(at("treeSize")) => refuse("unavailable"),
             "voting/board/read/0.3" => {
                 // Two at a time, so that a reader has to follow the pages.
                 let (from, size) = (at("from"), at("treeSize"));
@@ -616,13 +669,25 @@ fn vta_answer(world: &mut World, doc: &Value) -> (u16, Value) {
     let task = doc["type"].as_str().unwrap();
     let task = task.strip_suffix("#request").unwrap_or(task);
     let answer = |kind: String, payload: Value| json!({ "id": "urn:uuid:v", "threadId": doc["id"], "type": kind, "payload": payload });
+    let mut known = json!({ "stored": world.unproven.is_some() });
+    if world.unproven.is_some()
+        && world.vta_refuses.is_none()
+        && doc["payload"].get("checkpoint").is_some()
+    {
+        let status = world.status_of(&doc["payload"]);
+        known["onBoard"] = json!(["included", "revealed"].contains(&status));
+        known["status"] = json!(status);
+    }
     match world.vta(task, &doc["payload"]) {
         Ok(p) => (200, answer(format!("{task}#response"), p)),
         Err(code) => (
             400,
             answer(
                 "https://trusttasks.org/spec/trust-task-error/0.1".into(),
-                json!({ "code": code, "message": "refused", "details": { "typeUri": task } }),
+                json!({ "code": code, "message": "refused", "details": {
+                    "typeUri": task,
+                    ELECTIONS_EXT: known,
+                } }),
             ),
         ),
     }
@@ -729,6 +794,12 @@ async fn start(mut world: World) -> Bench {
     }
 }
 
+impl Report {
+    fn seen(&self) -> Vec<(u64, Found)> {
+        self.found.iter().map(|c| (c.leaf, c.found)).collect()
+    }
+}
+
 impl Bench {
     fn target(&self) -> VoteTarget<'_> {
         VoteTarget {
@@ -773,11 +844,28 @@ impl Bench {
             .map_err(|e| e.to_string())
     }
 
+    fn fault_of(&self, r: &Report) -> Option<String> {
+        let ballot_box = self.world.lock().unwrap().ballot_box.clone();
+        let door = Door {
+            url: self.url.clone(),
+            ballot_box: &ballot_box,
+            community: community(),
+            election_id: ID,
+        };
+        r.fault(&door, community())
+    }
+
     /// [`examine`], for what it found.
     async fn found(&self) -> Report {
-        let (shown, receipts, ballot_box) = {
+        let shown = self.world.lock().unwrap().shown();
+        self.found_in(&shown).await
+    }
+
+    /// [`Self::found`], for what the community shows.
+    async fn found_in(&self, shown: &Value) -> Report {
+        let (receipts, ballot_box) = {
             let w = self.world.lock().unwrap();
-            (w.shown(), w.receipts.clone(), w.ballot_box.clone())
+            (w.receipts.clone(), w.ballot_box.clone())
         };
         let rules = {
             let w = self.world.lock().unwrap();
@@ -792,10 +880,15 @@ impl Bench {
             community: community(),
             election_id: ID,
         };
+        let ticketed = match self.world.lock().unwrap().unproven {
+            Some(_) => json!({ "unchecked": receipts }),
+            None => Value::Null,
+        };
         let shown = Shown {
-            answer: &shown,
+            answer: shown,
             deleted: false,
             compared: true,
+            ticketed: &ticketed,
             rules,
         };
         examine(&self.client, &self.target(), &door, shown, &receipts)
@@ -1010,6 +1103,21 @@ async fn vti_vot_011_a_vote_is_held_to_the_election_its_ticket_was_taken_for() {
         }
         assert!(b.posted("voting/ballot/cast").is_empty());
     }
+    // The record of a deleted election is of the one voted in, or the ballot box is asked nothing.
+    for (ticketed, same) in [(None, true), (Some(NO_DIGEST), false)] {
+        let b = closed(Some(10), None).await;
+        {
+            let mut w = b.world.lock().unwrap();
+            w.deleted = true;
+            w.registered = ticketed.map(|d| json!({ "manifestDigest": d, "crowdFloor": 10 }));
+        }
+        let told = b.verify().await;
+        assert_eq!(told.is_ok(), same, "{told:?}");
+        assert_eq!(!b.posted("voting/").is_empty(), same);
+        if let Err(e) = told {
+            assert!(e.contains("another manifest"), "{e}");
+        }
+    }
     // An earlier election is one still, whatever is shown now.
     let kept = json!({ "ext": { ELECTIONS_EXT: { "manifestDigest": "zD", "crowdFloor": 10 } } });
     let shown = json!({ "manifest": {}, "manifestDigest": "zD" });
@@ -1089,6 +1197,46 @@ async fn vti_vot_054_the_ballot_box_is_asked_nothing_before_the_pause_is_over() 
     }
 }
 
+/// The ballot box's DID is looked up after the pause too: its host sees that request. A DID that does
+/// not resolve shows when that is tried.
+#[tokio::test]
+async fn vti_vot_054_the_ballot_boxs_did_is_not_looked_up_before_the_pause_is_over() {
+    for (verify, last) in [(false, "vote/0.6"), (true, "voter/receipts/list/0.1")] {
+        let b = if verify {
+            closed(Some(10), None).await
+        } else {
+            start(World::new(Some(10))).await
+        };
+        b.world.lock().unwrap().ballot_box = "did:key:zNoSuchKey".into();
+        let e = if verify {
+            cmd_verify(&b.client, b.target(), ID, false).await
+        } else {
+            let by = SmallGroupConfirmation::never();
+            let answers = ["chair=a".to_string()];
+            let sure = named(&b);
+            cmd_vote_confirming(
+                &b.client,
+                b.target(),
+                ID,
+                &answers,
+                None,
+                false,
+                false,
+                by,
+                sure,
+            )
+            .await
+        };
+        let ended = std::time::Instant::now();
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("resolve the ballot box"), "{e}");
+        let order = b.world.lock().unwrap().order.clone();
+        let (at, task) = order.last().unwrap();
+        assert_eq!(task, last);
+        assert!(ended - *at >= std::time::Duration::from_millis(390));
+    }
+}
+
 /// VTI-VOT-066: a vote goes out, and is checked, only where the ballot box's own signed record of
 /// the election is what the community says.
 #[tokio::test]
@@ -1108,7 +1256,8 @@ async fn vti_vot_066_a_vote_is_held_to_the_ballot_boxs_own_record() {
         let b = closed(Some(10), Some(json!({ "tag": TAG, "ballot": "mine" }))).await;
         change(&mut b.world.lock().unwrap());
         assert!(b.verify().await.unwrap_err().contains(why));
-        assert!(b.posted("voting/board").is_empty());
+        // What the board shows is still told; nothing asked for it names this voter's entry.
+        assert!(b.posted("board/inclusion").is_empty() && b.posted("consistency").is_empty());
     }
     // A private board is closed to a voter: nothing is asked of it.
     let mut w = World::new(Some(10));
@@ -1248,6 +1397,94 @@ async fn a_receipt_for_another_election_is_reported() {
     let text = b.vote().await.unwrap_err();
     assert!(text.contains("it is for another election"), "{text}");
     assert!(text.contains("tell the community"), "{text}");
+    assert!(text.contains("do not vote again"), "{text}");
+}
+
+/// Only a receipt the VTA has checked is told as a vote the ballot box took. One it stored unchecked
+/// is an answer without proof; one it did not keep is given to the voter, who is not told to vote
+/// again.
+#[test]
+fn what_is_said_of_a_vote_is_what_the_vta_knows_of_its_receipt() {
+    let mut w = World::new(Some(10));
+    w.ballot_box = "did:web:box.example".into();
+    w.board = vec![json!({ "kind": "committedCast", "tag": TAG })];
+    let receipt = w.receipt(0, 1);
+    let told = |kept| Told::of(&receipt, "did:web:box.example", &w.manifest(), kept);
+    let refused = |details| {
+        Err(VtaError::Rejected {
+            code: "vta/pcs/voter/receipt:receiptInvalid".into(),
+            message: "the VTA's words".into(),
+            details,
+        })
+    };
+    let stored = |s: bool| refused(Some(json!({ ELECTIONS_EXT: { "stored": s } })));
+
+    let t = told(Ok(json!({ "status": "kept" })));
+    let said = t.lines.join("\n");
+    assert!(t.failed.is_none() && said.contains("voted"), "{said}");
+    assert_eq!(t.json["voted"], true);
+    assert_eq!(t.json["kept"]["status"], "kept");
+
+    let t = told(stored(true));
+    let said = t.lines.join("\n");
+    assert!(t.failed.is_none());
+    for part in [
+        "was sent",
+        "The ballot box answered: counted (board entry 0)",
+        "has not checked its receipt: the VTA's words",
+    ] {
+        assert!(said.contains(part), "{part} is not in: {said}");
+    }
+    for promise in ["voted", "has your vote"] {
+        assert!(!said.contains(promise), "{said}");
+    }
+    assert_eq!(t.json["receiptNotChecked"], "the VTA's words");
+    for secret in [TAG, TOKEN] {
+        assert!(!said.contains(secret) && !t.json.to_string().contains(secret));
+    }
+
+    for (kept, member, says) in [
+        (stored(false), "receiptRefused", "may or may not have been"),
+        (refused(None), "receiptRefused", "may or may not have been"),
+        (
+            Err(VtaError::Validation("no answer".into())),
+            "receiptNotKept",
+            "could not be asked to keep the receipt",
+        ),
+    ] {
+        let t = told(kept);
+        let e = t.failed.unwrap();
+        assert!(e.contains(says) && e.contains("Do not vote again"), "{e}");
+        assert!(!e.contains(TAG) && !e.contains(TOKEN), "{e}");
+        assert!(t.json[member].is_string() && t.json.get("voted").is_none());
+        assert_eq!(t.json["receipt"], receipt);
+        assert!(t.lines[0].contains("Save it"), "{:?}", t.lines);
+        let printed: Value = serde_json::from_str(&t.lines[1]).unwrap();
+        assert_eq!(printed, receipt);
+        assert_eq!(t.lines.len(), 2);
+    }
+}
+
+/// The same through the command: the cast goes out once, whatever becomes of its receipt.
+#[tokio::test]
+async fn a_vote_went_well_only_if_the_vta_has_the_receipt() {
+    for (unproven, refuses, well) in [
+        (None, None, true),
+        (Some(true), None, true),
+        (None, Some("vta/pcs/voter/receipt:receiptInvalid"), false),
+        (None, Some("permissionDenied"), false),
+    ] {
+        let mut w = World::new(Some(10));
+        w.unproven = unproven;
+        w.vta_refuses = refuses.map(|code| ("voter/receipt/0.2", code));
+        let b = start(w).await;
+        let told = b.vote().await;
+        assert_eq!(told.is_ok(), well, "{told:?}");
+        if let Err(e) = told {
+            assert!(e.contains("Do not vote again"), "{e}");
+        }
+        assert_eq!(b.posted("voting/ballot/cast").len(), 1);
+    }
 }
 
 /// A lost answer is recovered with the same document; the VTA is not asked for another cast.
@@ -1472,7 +1709,7 @@ async fn closed(tickets: Option<u64>, reveal: Option<Value>) -> Bench {
 async fn vti_vot_061_a_reveal_is_checked_against_the_cast() {
     let b = closed(Some(10), Some(my_cast())).await;
     let r = b.found().await;
-    assert_eq!(r.found, [(1, Found::Revealed)]);
+    assert_eq!(r.seen(), [(1, Found::Revealed)]);
     assert_eq!(r.outcome, Some(Outcome::Disclosed));
     b.verify().await.unwrap();
     let asked = b.sent("voter/receipt/0.2");
@@ -1502,7 +1739,7 @@ async fn vti_vot_053_a_different_reveal_fails_plainly() {
     )
     .await;
     let r = b.found().await;
-    assert_eq!(r.found, [(1, Found::RevealMismatch)]);
+    assert_eq!(r.seen(), [(1, Found::RevealMismatch)]);
     let told = r.lines(false).join("\n");
     assert!(told.contains("REVEAL MISMATCH"), "{told}");
     assert!(told.contains("NOT COUNTED AS YOU CAST IT"), "{told}");
@@ -1519,9 +1756,11 @@ async fn vti_vot_053_a_cast_missing_from_the_board_is_asked_twice_and_fails() {
     let b = closed(Some(10), Some(my_cast())).await;
     b.world.lock().unwrap().status = Some("notIncluded");
     let r = b.found().await;
-    assert_eq!(r.found, [(1, Found::NotIncluded)]);
+    assert_eq!(r.seen(), [(1, Found::NotIncluded)]);
     assert!(r.lines(false)[0].contains("NOT INCLUDED"));
-    assert_eq!(b.posted("board/inclusion").len(), 2);
+    let asked = b.asked();
+    let asked = asked.iter().filter(|t| *t == "voter/receipt/0.2");
+    assert_eq!(asked.count(), 2);
     b.verify().await.unwrap_err();
 }
 
@@ -1529,7 +1768,7 @@ async fn vti_vot_053_a_cast_missing_from_the_board_is_asked_twice_and_fails() {
 #[tokio::test]
 async fn a_cast_left_unrevealed_fails() {
     let b = closed(Some(10), None).await;
-    assert_eq!(b.found().await.found, [(1, Found::NotRevealed)]);
+    assert_eq!(b.found().await.seen(), [(1, Found::NotRevealed)]);
     b.verify().await.unwrap_err();
 }
 
@@ -1549,7 +1788,7 @@ async fn vti_vot_066_a_withheld_election_is_no_fault() {
     ] {
         let b = closed(tickets, None).await;
         let r = b.found().await;
-        assert_eq!(r.found, [(1, Found::Included)]);
+        assert_eq!(r.seen(), [(1, Found::Included)]);
         assert_eq!(r.outcome, Some(outcome));
         let told = r.lines(false).join("\n");
         assert!(told.contains(&outcome.why().unwrap()));
@@ -1641,9 +1880,15 @@ async fn vti_vot_054_an_unpublished_receipt_is_checked_once_its_batch_is_out() {
         w.receipts = vec![w.receipt(2, 3)];
     }
     let r = b.found().await;
-    assert_eq!(r.found, [(2, Found::Pending)]);
+    assert_eq!(r.seen(), [(2, Found::Pending)]);
     assert!(r.lines(false)[0].contains("next full hour"));
     b.verify().await.unwrap();
+    // One whose receipt is not checked yet either is told so, and nothing has failed.
+    b.world.lock().unwrap().unproven = Some(true);
+    let told = b.found().await.lines(false).join("\n");
+    assert!(told.contains("RECEIPT NOT CHECKED"), "{told}");
+    b.verify().await.unwrap();
+    b.world.lock().unwrap().unproven = None;
     assert!(
         b.posted("consistency")
             .iter()
@@ -1651,14 +1896,14 @@ async fn vti_vot_054_an_unpublished_receipt_is_checked_once_its_batch_is_out() {
     );
 
     b.world.lock().unwrap().published = 5;
-    assert_eq!(b.found().await.found, [(2, Found::Included)]);
+    assert_eq!(b.found().await.seen(), [(2, Found::Included)]);
     let asked = b.posted("board/consistency/0.2");
     assert_eq!(asked.last().unwrap()["payload"]["firstSize"], 3);
     b.verify().await.unwrap();
 
     b.world.lock().unwrap().inconsistent = true;
     let r = b.found().await;
-    assert_eq!(r.found, [(2, Found::BoardChanged)]);
+    assert_eq!(r.seen(), [(2, Found::BoardChanged)]);
     assert!(r.lines(false).join("\n").contains("BOARD CHANGED"));
     b.verify().await.unwrap_err();
 }
@@ -1680,7 +1925,7 @@ async fn a_ballot_box_yet_to_close_is_not_accused() {
         w.receipts = vec![w.receipt(2, 3)];
     }
     let r = b.found().await;
-    assert_eq!(r.found, [(2, Found::Pending)]);
+    assert_eq!(r.seen(), [(2, Found::Pending)]);
     assert!(
         r.lines(false)
             .join("\n")
@@ -1695,7 +1940,7 @@ async fn a_ballot_box_yet_to_close_is_not_accused() {
         w.receipts = vec![w.receipt(2, 2)];
     }
     let r = b.found().await;
-    assert_eq!(r.found, [(2, Found::NotIncluded)]);
+    assert_eq!(r.seen(), [(2, Found::NotIncluded)]);
     assert!(!r.before_close);
     {
         let mut w = b.world.lock().unwrap();
@@ -1703,7 +1948,7 @@ async fn a_ballot_box_yet_to_close_is_not_accused() {
         w.head_at = "2026-01-02T00:00:00Z";
         w.receipts = vec![w.receipt(2, 2)];
     }
-    assert_eq!(b.found().await.found, [(2, Found::NotIncluded)]);
+    assert_eq!(b.found().await.seen(), [(2, Found::NotIncluded)]);
 }
 
 #[tokio::test]
@@ -1727,6 +1972,7 @@ async fn a_board_the_community_did_not_keep_fails() {
         answer: &shown,
         deleted: false,
         compared: true,
+        ticketed: &Value::Null,
         rules: ElectionRules::V0_5 {
             crowd_floor: 10,
             small_group: false,
@@ -1762,6 +2008,7 @@ async fn a_head_the_ballot_box_did_not_sign_is_no_evidence_against_it() {
         answer: &shown,
         deleted: false,
         compared: true,
+        ticketed: &Value::Null,
         rules: ElectionRules::V0_5 {
             crowd_floor: 10,
             small_group: false,
@@ -1814,7 +2061,7 @@ async fn an_encrypted_election_is_checked_for_inclusion_alone() {
         w.receipts = vec![w.receipt(1, 2)];
     }
     let r = b.found().await;
-    assert_eq!(r.found, [(1, Found::Included)]);
+    assert_eq!(r.seen(), [(1, Found::Included)]);
     assert_eq!(r.outcome, Some(Outcome::Disclosed));
     b.verify().await.unwrap();
 }
@@ -1826,7 +2073,7 @@ async fn a_private_board_is_checked_against_the_communitys_head() {
     let b = closed(Some(10), Some(my_cast())).await;
     b.world.lock().unwrap().visibility = "private";
     let r = b.found().await;
-    assert_eq!(r.found, [(1, Found::Included)]);
+    assert_eq!(r.seen(), [(1, Found::Included)]);
     assert!(r.reveal_unread);
     b.verify().await.unwrap();
     for closed_to_voters in ["board/read", "board/head", "consistency", "election/show"] {
@@ -1861,6 +2108,7 @@ async fn a_deleted_election_is_never_said_to_have_checked() {
         answer: &tomb,
         deleted: true,
         compared: false,
+        ticketed: &Value::Null,
         rules: ElectionRules::Earlier,
     };
     let r = examine(&b.client, &b.target(), &door, shown, &receipts)
@@ -1875,6 +2123,516 @@ async fn a_deleted_election_is_never_said_to_have_checked() {
     assert_eq!(said["receipts"][0]["status"], "onKeptBoardOnly");
     assert_eq!(said["notChecked"], json!(["reveal", "boardHistory"]));
     assert!(said["boardConsistent"].is_null());
+}
+
+/// A receipt the VTA stored and could not check yet is no failed vote, whichever rules the
+/// election has; and it is looked for on the board like any other.
+#[tokio::test]
+async fn an_unproven_receipt_is_looked_for_on_the_board() {
+    let mut w = World::new(Some(10));
+    w.unproven = Some(true);
+    start(w).await.vote().await.unwrap();
+
+    for on_board in [true, false] {
+        for (read, said) in [
+            ("2026-01-01T12:00:00Z", "Check again later"),
+            ("2026-01-02T00:00:00Z", "Raise it with the community now"),
+        ] {
+            let b = closed(Some(10), Some(my_cast())).await;
+            {
+                let mut w = b.world.lock().unwrap();
+                w.unproven = Some(on_board);
+                w.ticket_says = json!({ "votingClosesAt": w.closes, "documentReadAt": read });
+            }
+            let e = b.verify().await.unwrap_err();
+            // One not found is asked about once more, as with a receipt that is verified.
+            let asked = if on_board { 1 } else { 2 };
+            let sent = b.asked();
+            let sent = sent.iter().filter(|t| *t == "voter/receipt/0.2");
+            assert_eq!(sent.count(), asked);
+            let absent = if on_board { "and 0 of" } else { "and 1 of" };
+            assert!(e.contains(absent) && e.contains(said), "{e}");
+            assert!(!e.contains("did not keep its word"), "{e}");
+        }
+    }
+}
+
+/// What a voter is told, for each state of the receipt, of the ballot and of the result, and for
+/// each answer the ballot box may withhold or falsify. A ballot box can sign a receipt with a key it
+/// does not publish or name another board in it; what the board shows is told first all the same.
+#[tokio::test]
+async fn what_is_told_hangs_on_the_board_alone() {
+    const BALLOTS: [(&str, &str); 6] = [
+        ("revealed", "revealed"),
+        ("not revealed", "NOT REVEALED"),
+        ("revealed as another", "REVEAL MISMATCH"),
+        ("not on the board", "NOT INCLUDED"),
+        ("on another board", "BOARD CHANGED"),
+        ("on another board, not revealed", "NOT REVEALED"),
+    ];
+    const UNDISCLOSED: [(&str, &str); 3] = [
+        ("not revealed", "included"),
+        ("not on the board", "NOT INCLUDED"),
+        ("on another board", "BOARD CHANGED"),
+    ];
+    let mut cells = Vec::new();
+    for unproven in [false, true] {
+        // Nothing withheld, and what is never asked once the board was read.
+        for task in ["", "consistency", "inclusion"] {
+            for hangs_up in [false, true] {
+                for (ballot, first) in BALLOTS {
+                    cells.push(("disclosed", ballot, first, task, hangs_up, unproven));
+                }
+                for result in ["no count", "too few tickets", "too few ballots"] {
+                    for (ballot, first) in UNDISCLOSED {
+                        cells.push((result, ballot, first, task, hangs_up, unproven));
+                    }
+                }
+            }
+        }
+        // Its record, its newest head, or another in place of either: the board shows what it does.
+        for task in ["election/show", "board/head", "stale head", "other floor"] {
+            for hangs_up in [false, true] {
+                for (ballot, first) in BALLOTS {
+                    cells.push(("disclosed", ballot, first, task, hangs_up, unproven));
+                }
+            }
+        }
+        // No board: what the head proves, and that the reveal is not known.
+        for (ballot, first) in [
+            ("not revealed", "included"),
+            ("not on the board", "NOT INCLUDED"),
+        ] {
+            for hangs_up in [false, true] {
+                cells.push(("disclosed", ballot, first, "board/read", hangs_up, unproven));
+            }
+        }
+        for (ballot, first) in [
+            ("revealed", "NOT CHECKED"),
+            ("not revealed", "NOT REVEALED"),
+            ("not on the board, by its VTA alone", "NOT REVEALED"),
+        ] {
+            cells.push(("disclosed", ballot, first, "the VTA", false, unproven));
+        }
+        cells.push((
+            "no count",
+            "not on the board, by its VTA alone",
+            "NOT CHECKED",
+            "the VTA",
+            false,
+            unproven,
+        ));
+    }
+    for (result, ballot, first, task, hangs_up, unproven) in cells {
+        let cell = format!("{result}, {ballot}, no {task} ({hangs_up}), unproven: {unproven}");
+        let reveal = match ballot {
+            _ if result != "disclosed" => None,
+            "revealed as another" => Some(json!({ "tag": TAG, "ballot": OTHER_BALLOT })),
+            "revealed" | "not on the board" | "on another board" => Some(my_cast()),
+            _ => None,
+        };
+        let tickets = match result {
+            "no count" => None,
+            "too few tickets" => Some(9),
+            _ => Some(10),
+        };
+        let b = closed(tickets, reveal).await;
+        {
+            let mut w = b.world.lock().unwrap();
+            w.text = result == "too few ballots";
+            w.unproven = unproven.then_some(true);
+            match task {
+                "" => {}
+                "stale head" => w.stale = Some(2),
+                "other floor" => w.box_floor = Some(25),
+                "the VTA" => {
+                    let code = "vta/pcs/voter/receipt:evidenceInvalid";
+                    w.vta_refuses = Some(("voter/receipt/0.2", code));
+                }
+                task => w.withholds = Some((task, hangs_up)),
+            }
+            if ballot == "not on the board" {
+                w.status = Some("notIncluded");
+            }
+            if ballot.contains("another board") {
+                w.receipts[0]["payload"]["head"]["rootHash"] = json!(to_multibase(&[7; 32]));
+            }
+        }
+        let r = b.found().await;
+        let lines = r.lines(false);
+        assert!(lines[0].contains(first), "{cell}: {lines:?}");
+        let all = lines.join("\n");
+        assert_eq!(all.contains("RECEIPT NOT CHECKED"), unproven, "{cell}");
+        assert_eq!(
+            all.contains("BOARD CHANGED"),
+            ballot.contains("another board") || task == "stale head",
+            "{cell}"
+        );
+        let withheld = all.contains("WITHHELD");
+        assert_eq!(withheld, result.starts_with("too few"), "{cell}");
+        assert_eq!(all.contains("NO RESULT YET"), result == "no count");
+        if first != "included" {
+            assert!(!all.contains("included"), "{cell}: {all}");
+        }
+        for named in ["board/inclusion", "consistency"] {
+            let asked = !b.posted(named).is_empty();
+            assert!(!asked || task == "board/read", "{cell}: {named}");
+        }
+
+        let fault = b.fault_of(&r);
+        assert_eq!(b.verify().await.is_err(), fault.is_some(), "{cell}");
+        let good = ["revealed", "included"].contains(&first);
+        let harmless = ["", "consistency", "inclusion"].contains(&task);
+        assert_eq!(
+            fault.is_none(),
+            good && !unproven && harmless,
+            "{cell}: {fault:?}"
+        );
+        let fault = fault.unwrap_or_default();
+        let told_first = fault.split("\n\n").next().unwrap();
+        if first == "NOT REVEALED" {
+            assert!(told_first.contains("has not revealed"), "{cell}: {fault}");
+            assert!(fault.contains("Raise it with the community"), "{fault}");
+        }
+        if first == "REVEAL MISMATCH" && unproven {
+            assert!(told_first.contains("differently"), "{cell}: {fault}");
+            assert!(fault.contains("Raise it with the community"), "{fault}");
+        }
+        if unproven {
+            assert!(!fault.contains("receipts as evidence"), "{cell}: {fault}");
+            assert!(fault.contains("could not verify 1 of"), "{cell}: {fault}");
+        }
+        assert_eq!(
+            fault.contains("not everything could be checked"),
+            !harmless && task != "stale head",
+            "{cell}: {fault}"
+        );
+        assert_eq!(
+            r.json(ID, false)["receipts"][0]["receiptChecked"],
+            !unproven
+        );
+        for secret in [TOKEN, TAG, OTHER_BALLOT] {
+            assert!(!all.contains(secret) && !fault.contains(secret), "{cell}");
+        }
+    }
+}
+
+/// What the community shows if it kept the head of `size` entries, while the ballot box gives its
+/// newest head and refuses the board under it.
+fn kept_only(b: &Bench, size: usize) -> Value {
+    let mut w = b.world.lock().unwrap();
+    let newest = std::mem::replace(&mut w.published, size);
+    let shown = w.shown();
+    w.published = newest;
+    w.unread = Some(newest);
+    shown
+}
+
+/// An older board is never told as if it were the newest: what it proves is told, and what hangs on
+/// the newest can't be.
+#[tokio::test]
+async fn an_older_board_is_not_told_as_the_newest() {
+    for unproven in [None, Some(true)] {
+        // Kept as voting closed; the count, and no reveal, are on the newest.
+        let b = closed(Some(10), None).await;
+        b.world.lock().unwrap().unproven = unproven;
+        let kept = kept_only(&b, 4);
+        let r = b.found_in(&kept).await;
+        assert_eq!(r.seen(), [(1, Found::Included)]);
+        assert_eq!(r.outcome, None);
+        let lines = r.lines(true);
+        assert!(lines[0].contains("showed only an older board"), "{lines:?}");
+        for part in ["4 entries", "kept by the community", "5 entries"] {
+            assert!(lines[0].contains(part), "{lines:?}");
+        }
+        let told = lines.join("\n");
+        assert!(told.contains("whether a result is due"), "{told}");
+        for untrue in ["NO RESULT YET", "check again once", "not published yet"] {
+            assert!(!told.contains(untrue), "{told}");
+        }
+        let said = r.json(ID, false);
+        assert_eq!(said["boardRead"]["treeSize"], 4);
+        assert_eq!(said["boardRead"]["from"], "community");
+        assert_eq!(said["newestBoard"]["treeSize"], 5);
+        assert_eq!(said["newestBoard"]["from"], "ballotBox");
+        assert!(b.fault_of(&r).unwrap().contains("not known"));
+
+        // With the count on the older board, the missing reveal is there to see.
+        {
+            let mut w = b.world.lock().unwrap();
+            w.board.push(json!({ "kind": "note" }));
+            w.published = w.board.len();
+        }
+        let kept = kept_only(&b, 5);
+        let r = b.found_in(&kept).await;
+        assert_eq!(r.seen(), [(1, Found::NotRevealed)]);
+        assert!(r.lines(false)[0].contains("showed only an older board"));
+    }
+}
+
+/// A cast that the older board ends before is held to the newest head, whose board is refused.
+#[tokio::test]
+async fn a_cast_past_the_older_board_is_held_to_the_newest_head() {
+    let without_close = async || {
+        let b = closed(Some(10), None).await;
+        b.world.lock().unwrap().board[3] = json!({ "kind": "note" });
+        b
+    };
+    // The newest head covers it.
+    let b = without_close().await;
+    let kept = kept_only(&b, 1);
+    let r = b.found_in(&kept).await;
+    assert_eq!(r.seen(), [(1, Found::Included)]);
+    assert!(r.lines(false)[0].contains("showed only an older board"));
+
+    // It does not, and is from after the close: the cast is missing.
+    let b = without_close().await;
+    {
+        let mut w = b.world.lock().unwrap();
+        w.receipts[0]["payload"]["leafIndex"] = json!(9);
+        w.receipts[0]["payload"]["head"]["treeSize"] = json!(10);
+        w.status = Some("notIncluded");
+    }
+    let kept = kept_only(&b, 1);
+    let r = b.found_in(&kept).await;
+    assert_eq!(r.seen(), [(9, Found::NotIncluded)]);
+    assert!(!r.lines(false).join("\n").contains("not published yet"));
+
+    // From before the close, it may still come.
+    b.world.lock().unwrap().head_at = "2026-01-01T23:59:58Z";
+    let kept = kept_only(&b, 1);
+    assert_eq!(b.found_in(&kept).await.seen(), [(9, Found::Pending)]);
+
+    // Without the ballot box's own head, that can't be told either.
+    b.world.lock().unwrap().withholds = Some(("board/head", false));
+    let kept = kept_only(&b, 1);
+    let r = b.found_in(&kept).await;
+    assert_eq!(r.seen(), [(9, Found::NotKnown)]);
+    let told = r.lines(false).join("\n");
+    for untrue in ["NO RESULT YET", "not published yet"] {
+        assert!(!told.contains(untrue), "{told}");
+    }
+    assert!(b.fault_of(&r).is_some());
+}
+
+/// Where the ballot box's record has another crowd floor, it may be right to keep the ballots back.
+#[tokio::test]
+async fn a_ballot_box_the_community_disagrees_with_is_not_charged() {
+    let b = closed(Some(10), None).await;
+    b.world.lock().unwrap().box_floor = Some(25);
+    let r = b.found().await;
+    assert_eq!(r.seen(), [(1, Found::NotRevealed)]);
+    let said = b.fault_of(&r).unwrap();
+    for part in [
+        "has not revealed 1 of your",
+        "which of them is wrong",
+        "Raise it with",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    for charge in ["keep its word", "as evidence"] {
+        assert!(!said.contains(charge), "{said}");
+    }
+}
+
+/// A ballot box that answered a changed vote with the earlier one, and dropped the new, is never told
+/// as a vote on the board: not where it refuses the proof, nor where the VTA does not answer.
+#[tokio::test]
+async fn a_dropped_new_vote_is_never_called_included() {
+    for (tickets, vta_answers) in [(None, true), (Some(10), true), (None, false)] {
+        for unproven in [false, true] {
+            let b = closed(tickets, None).await;
+            {
+                let mut w = b.world.lock().unwrap();
+                w.receipts[0]["payload"]["outcome"] = json!("alreadyCounted");
+                w.withholds = Some(("board/inclusion", false));
+                w.unproven = unproven.then_some(true);
+                // The VTA alone knows that the entry is that of the earlier vote.
+                w.status = Some("notIncluded");
+                if !vta_answers {
+                    w.vta_refuses = Some(("voter/receipt/0.2", "unavailable"));
+                }
+            }
+            let r = b.found().await;
+            let lines = r.lines(false);
+            let first = if vta_answers {
+                "NOT INCLUDED"
+            } else {
+                "NOT CHECKED"
+            };
+            assert!(lines[0].contains(first), "{lines:?}");
+            assert!(!lines.join("\n").contains("your vote is on the board"));
+            b.verify().await.unwrap_err();
+        }
+    }
+}
+
+/// A count on the board that is not the community's hides neither the one that is nor the reveal that
+/// is due by it.
+#[tokio::test]
+async fn a_false_count_does_not_hide_a_missing_reveal() {
+    let b = closed(None, None).await;
+    let forged = {
+        let (did, key, _) = vta_sdk::did_key::generate_did_key().unwrap();
+        count_by(&(did, key), 3).await
+    };
+    let own = count(10).await;
+    {
+        let mut w = b.world.lock().unwrap();
+        for request in [forged, own] {
+            w.board
+                .push(json!({ "kind": "ticketCount", "request": request }));
+        }
+        w.published = w.board.len();
+    }
+    let r = b.found().await;
+    assert_eq!(r.seen(), [(1, Found::NotRevealed)]);
+    assert!(b.fault_of(&r).unwrap().contains("ticket count"));
+}
+
+/// A ballot that was not revealed is told before the casts that check, and before the head that the
+/// ballot box does not give.
+#[tokio::test]
+async fn a_ballot_that_was_not_revealed_is_told_first() {
+    let b = closed(Some(10), None).await;
+    {
+        let mut w = b.world.lock().unwrap();
+        w.board.push(revealed(1, my_cast()));
+        w.published = w.board.len();
+        w.withholds = Some(("board/head", true));
+        w.receipts = vec![w.receipt(1, 2), w.receipt(2, 3)];
+    }
+    let r = b.found().await;
+    assert!(r.lines(false)[0].contains("NOT REVEALED"));
+    let said = b.fault_of(&r).unwrap();
+    assert!(
+        said.contains("has not revealed 1 of your ballots"),
+        "{said}"
+    );
+    assert!(said.contains("not everything could be checked"), "{said}");
+}
+
+/// A ballot box that publishes a count and dates its head before the close still owes the reveal.
+#[tokio::test]
+async fn a_head_dated_before_the_close_does_not_excuse_a_missing_reveal() {
+    let b = closed(Some(10), None).await;
+    {
+        let mut w = b.world.lock().unwrap();
+        w.head_at = "2026-01-01T23:59:58Z";
+        w.board[3] = json!({ "kind": "note" });
+        w.receipts[0]["payload"]["head"]["treeSize"] = json!(900);
+    }
+    assert_eq!(b.found().await.seen(), [(1, Found::NotRevealed)]);
+}
+
+/// The same checks of an election from before the crowd floor, through the same command.
+#[tokio::test]
+async fn an_earlier_election_is_checked_by_its_closing_time() {
+    // Closed early: the last head serves, and one from before a cast blames nobody.
+    let earlier = async |change: &dyn Fn(&mut World)| {
+        let mut w = World::new(None);
+        w.state = "closed";
+        w.board = vec![json!({ "kind": "cast" }), json!({ "kind": "cast", "n": 2 })];
+        w.published = 1;
+        let b = start(w).await;
+        {
+            let mut w = b.world.lock().unwrap();
+            w.receipts = vec![w.receipt(0, 1)];
+            change(&mut w);
+        }
+        let told = b.verify().await;
+        (told, !b.posted("voting/").is_empty())
+    };
+    let early = |w: &mut World| {
+        w.closes = "2999-01-02T00:00:00Z";
+        w.early_close = true;
+    };
+    assert_eq!(earlier(&early).await, (Ok(()), true));
+    let (told, asked) = earlier(&|w| {
+        early(w);
+        w.receipts = vec![w.receipt(1, 2)];
+    })
+    .await;
+    let e = told.unwrap_err();
+    assert!(e.contains("closed early") && !e.contains("missing"), "{e}");
+    assert!(!asked);
+
+    // Deleted: held to the closing time the VTA knows.
+    let deleted = |w: &mut World, allowed: bool| {
+        w.deleted = true;
+        w.ticket_says =
+            json!({ "votingClosesAt": "2026-01-04T00:00:00Z", "allowEarlyClose": allowed });
+    };
+    assert_eq!(earlier(&|w| deleted(w, true)).await, (Ok(()), true));
+    let (told, asked) = earlier(&|w| {
+        deleted(w, true);
+        w.receipts = vec![w.receipt(1, 2)];
+    })
+    .await;
+    let e = told.unwrap_err();
+    assert!(e.contains("does not show that the ballot box left"), "{e}");
+    assert!(!asked);
+    let (told, asked) = earlier(&|w| deleted(w, false)).await;
+    let e = told.unwrap_err();
+    assert!(e.contains("has not kept the head from the close"), "{e}");
+    assert!(!asked);
+
+    // Past its closing time an election needs no word from the community that it closed.
+    assert_eq!(earlier(&|w| w.state = "voting").await, (Ok(()), true));
+    let still_open = |w: &mut World| {
+        w.state = "voting";
+        w.closes = "2999-01-01T00:00:00Z";
+    };
+    let (told, asked) = earlier(&still_open).await;
+    let e = told.unwrap_err();
+    assert!(e.contains("not closed") && !asked, "{e}");
+    // Another manifest is reported as that, not by the closing time it gives.
+    let (told, asked) = earlier(&|w| {
+        still_open(w);
+        w.registered = Some(json!({ "manifestDigest": NO_DIGEST }));
+    })
+    .await;
+    let e = told.unwrap_err();
+    assert!(e.contains("another manifest") && !asked, "{e}");
+
+    // A receipt the VTA could not verify is looked for on the board, and said to stay so once the
+    // ballot box's document was read after the close.
+    for (on_board, counts) in [(true, "1 of those votes"), (false, "1 not.")] {
+        for (read, said) in [
+            ("2026-01-01T12:00:00Z", "Check again later"),
+            ("2026-01-02T00:00:00Z", "Raise it with the community now"),
+        ] {
+            let (told, asked) = earlier(&|w| {
+                w.unproven = Some(on_board);
+                w.ticket_says = json!({ "votingClosesAt": w.closes, "documentReadAt": read });
+            })
+            .await;
+            let e = told.unwrap_err();
+            assert!(asked && e.contains(counts) && e.contains(said), "{e}");
+        }
+    }
+}
+
+/// Where the VTA says when the election closed, the last head of a deleted one is held to that, by
+/// the date the ballot box signed and not the one the community writes beside it.
+#[tokio::test]
+async fn a_deleted_elections_head_from_after_the_close_shows_a_missing_vote() {
+    for (closes, said_at, missing) in [
+        ("2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z", true),
+        ("2026-01-04T00:00:00Z", "2026-01-05T00:00:00Z", false),
+    ] {
+        let b = closed(Some(10), None).await;
+        {
+            let mut w = b.world.lock().unwrap();
+            w.deleted = true;
+            w.published = 1;
+            w.status = Some("notIncluded");
+            w.head_said_at = Some(said_at);
+            w.ticket_says = json!({ "votingClosesAt": closes });
+        }
+        let e = b.verify().await.unwrap_err();
+        assert_eq!(e.contains("did not keep its word"), missing, "{e}");
+    }
 }
 
 /// The record of a deleted election does not say when voting closed: a head from before a cast does
@@ -1908,7 +2666,7 @@ async fn a_reveal_is_checked_even_where_the_community_still_says_voting_is_open(
                 w.early_close = true;
             }
         }
-        assert_eq!(b.found().await.found, [(1, Found::RevealMismatch)]);
+        assert_eq!(b.found().await.seen(), [(1, Found::RevealMismatch)]);
         b.verify().await.unwrap_err();
     }
 }

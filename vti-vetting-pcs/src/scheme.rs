@@ -29,7 +29,7 @@ use predicate_credential_system::{
         Backend, HelperKey, Protocol, User,
         pairing::{PS, PSVerificationKey, PairingBackend},
     },
-    serialization::{from_bytes, from_multibase, to_bytes, to_multibase},
+    serialization::{from_bytes, to_bytes, to_multibase},
 };
 
 use crate::ProtoError;
@@ -109,6 +109,35 @@ pub fn point_text(p: &Id) -> Result<String, ProtoError> {
     Ok(to_multibase(&to_bytes(p)?))
 }
 
+/// The longest text of ONE value (a key, an identifier, a tag, a scalar, an attestation, a request
+/// without attestations) that is decoded. The longest in use has fewer than 1,000 characters.
+pub const MAX_VALUE_LEN: usize = 2_048;
+/// The longest text of a value that holds a LIST (published keys, a request with its attestations)
+/// that is decoded. A request with 64 attestations, the most the community takes
+/// (`crate::verifier::MAX_ATTESTATIONS`), has about 28,000 characters, and 80 keys as many.
+pub const MAX_LIST_LEN: usize = 32_768;
+
+/// The bytes of a multibase base58btc text of at most `max` characters. A longer one is refused
+/// unread: base58 takes time in the square of the length.
+///
+/// Every text of this crate and of its callers is decoded here, never by the scheme's own
+/// `from_multibase`, which has no limit (`tests/multibase_census.rs`).
+///
+/// # Errors
+/// [`ProtoError::Serialization`] if the text is longer, [`ProtoError::Pcs`] if it is not multibase
+/// base58btc.
+pub fn bytes_from_text(text: &str, max: usize) -> Result<Vec<u8>, ProtoError> {
+    if text.len() > max {
+        return Err(ProtoError::Serialization(format!(
+            "a value of {} characters is longer than any this scheme uses (at most {max})",
+            text.len()
+        )));
+    }
+    Ok(predicate_credential_system::serialization::from_multibase(
+        text,
+    )?)
+}
+
 /// Multibase text of any canonically-encodable value.
 ///
 /// # Errors
@@ -123,7 +152,7 @@ pub fn enc<T: CanonicalSerialize>(v: &T) -> Result<String, ProtoError> {
 /// [`ProtoError::Pcs`] if the text is not multibase base58btc, or the bytes are not a valid
 /// encoding of `T`.
 pub fn dec<T: CanonicalDeserialize>(s: &str) -> Result<T, ProtoError> {
-    Ok(from_bytes(&from_multibase(s)?)?)
+    Ok(from_bytes(&bytes_from_text(s, MAX_VALUE_LEN)?)?)
 }
 
 /// Multibase text of one verification key.
@@ -156,7 +185,7 @@ pub fn keys_text<T: CanonicalSerialize>(keys: &[T]) -> Result<String, ProtoError
 /// # Errors
 /// [`ProtoError::Pcs`] or [`ProtoError::Serialization`] if the text does not decode.
 pub fn keys_from_text<T: CanonicalDeserialize>(text: &str) -> Result<Vec<T>, ProtoError> {
-    let bytes = from_multibase(text)?;
+    let bytes = bytes_from_text(text, MAX_LIST_LEN)?;
     let mut reader = bytes.as_slice();
     let n = u64::deserialize_compressed(&mut reader)
         .map_err(predicate_credential_system::Error::from)?;
@@ -204,7 +233,7 @@ pub fn labelled_text<T: CanonicalSerialize>(label: &str, value: &T) -> Result<St
 /// # Errors
 /// [`ProtoError::Pcs`] or [`ProtoError::Serialization`] if the text does not decode.
 pub fn labelled_from_text<T: CanonicalDeserialize>(text: &str) -> Result<(String, T), ProtoError> {
-    let bytes = from_multibase(text)?;
+    let bytes = bytes_from_text(text, MAX_LIST_LEN)?;
     let mut reader = bytes.as_slice();
     let label = Vec::<u8>::deserialize_compressed(&mut reader)
         .map_err(predicate_credential_system::Error::from)?;
@@ -226,7 +255,7 @@ pub fn labelled_from_text<T: CanonicalDeserialize>(text: &str) -> Result<(String
 /// [`ProtoError::Pcs`] if the text is not multibase base58btc, or the bytes are not a point in
 /// the prime-order subgroup (decoding is validated).
 pub fn point_from_text(text: &str) -> Result<Id, ProtoError> {
-    Ok(from_bytes(&from_multibase(text)?)?)
+    Ok(from_bytes(&bytes_from_text(text, MAX_VALUE_LEN)?)?)
 }
 
 /// Multibase text of a scalar (serials).

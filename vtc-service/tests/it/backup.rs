@@ -284,6 +284,44 @@ async fn a_restore_keeps_the_higher_key_assurance_floor() {
     }
 }
 
+/// What a node knows about the end of its DID is newer than a backup, and stays. A
+/// fresh node takes it from the backup.
+#[tokio::test]
+async fn a_restore_does_not_forget_that_the_did_has_ended() {
+    const LATEST: &[u8] = b"own_did:latest_version";
+    const ENDED: &[u8] = b"own_did:ended";
+    let a = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    set_config_path(&a.state, a.data_dir().join("config.toml")).await;
+    let a_store = PlaintextSecretStore::new(a.data_dir());
+    a_store.set(b"signing-bundle-A").await.unwrap();
+    let put = |vtc: &TestVtc, key: &[u8], value: &[u8]| {
+        let (ks, key, value) = (vtc.state.community_ks.clone(), key.to_vec(), value.to_vec());
+        async move { ks.insert_raw(key, value).await.unwrap() }
+    };
+    put(&a, LATEST, b"old").await;
+    let before = export_backup(&a.state, &a_store, PW, false).await.unwrap();
+    put(&a, ENDED, b"ended").await;
+    let after = export_backup(&a.state, &a_store, PW, false).await.unwrap();
+
+    let restored = |envelope, known: bool| async move {
+        let b = TestVtc::builder().vtc_did(VTC_DID).build().await;
+        set_config_path(&b.state, b.data_dir().join("config.toml")).await;
+        let b_store = PlaintextSecretStore::new(b.data_dir());
+        if known {
+            put(&b, LATEST, b"new").await;
+            put(&b, ENDED, b"ended").await;
+        }
+        import_backup(&b.state, &b_store, &envelope, PW, true)
+            .await
+            .unwrap();
+        let get = |key: &[u8]| b.state.community_ks.get_raw(key.to_vec());
+        (get(LATEST).await.unwrap(), get(ENDED).await.unwrap())
+    };
+    let bytes = |s: &str| Some(s.as_bytes().to_vec());
+    assert_eq!(restored(before, true).await, (bytes("new"), bytes("ended")));
+    assert_eq!(restored(after, false).await, (bytes("old"), bytes("ended")));
+}
+
 #[tokio::test]
 async fn preview_does_not_mutate() {
     let a = TestVtc::builder().vtc_did(VTC_DID).build().await;

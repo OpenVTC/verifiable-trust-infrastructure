@@ -2060,6 +2060,24 @@ async fn boot(
         });
     }
 
+    // Whether the community's DID has ended: then nothing is signed any more.
+    {
+        let state = state.clone();
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let Some(signer) = state.credential_signer.clone() else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(signer.ended_switch().check_again_in()) => {}
+                }
+                crate::did_ended::recheck(&state).await;
+            }
+        });
+    }
+
     // OpenID4VP wallet sessions: close each at `expiresAt` if no wallet
     // answered — dropping its response key, which the specification requires
     // of a closed session — and drop records nothing reads any more. Every
@@ -2105,7 +2123,7 @@ async fn boot(
     // first. A serverless VTC answers its own resolution only once it listens,
     // and its local log is read meanwhile; if neither answers yet the emitter
     // starts as soon as one does, rather than signing with a guessed key.
-    if state.credential_signer.is_some() {
+    if let Some(signer) = state.credential_signer.clone() {
         let state = state.clone();
         let config = boot_cfg.audit_checkpoints.clone();
         let shutdown_rx = shutdown_rx.clone();
@@ -2114,7 +2132,7 @@ async fn boot(
             loop {
                 match crate::credentials::issuer::community_checkpoint_key(&state).await {
                     Ok(Some((signing_key, verification_method))) => {
-                        crate::audit_checkpoint::CheckpointEmitter::spawn(
+                        let emitter = crate::audit_checkpoint::CheckpointEmitter::spawn(
                             state.audit_ks.clone(),
                             state.audit_checkpoint_ks.clone(),
                             signing_key,
@@ -2122,6 +2140,12 @@ async fn boot(
                             config,
                             shutdown_rx,
                         );
+                        // It holds the key itself, and signs a last checkpoint when
+                        // it is told to stop, so an ended DID aborts it.
+                        if let Some(emitter) = emitter {
+                            signer.ended_switch().wait().await;
+                            emitter.abort();
+                        }
                         return;
                     }
                     Ok(None) => {
@@ -2132,6 +2156,8 @@ async fn boot(
                         );
                         return;
                     }
+                    // Nothing signs them any more: the DID has ended.
+                    Err(_) if signer.ended_switch().has_ended() => return,
                     Err(e) => {
                         tracing::warn!(
                             error = %e,
@@ -2621,7 +2647,7 @@ fn run_rest_thread(
             .layer(host_layer)
             .layer(hsts)
             .layer(cors_layer)
-            .layer(TraceLayer::new_for_http())
+            .layer(request_log())
             .layer(TimeoutLayer::with_status_code(
                 axum::http::StatusCode::REQUEST_TIMEOUT,
                 REST_REQUEST_TIMEOUT,
@@ -2632,7 +2658,7 @@ fn run_rest_thread(
             .layer(host_layer)
             .layer(hsts)
             .layer(cors_layer)
-            .layer(TraceLayer::new_for_http())
+            .layer(request_log())
             .layer(TimeoutLayer::with_status_code(
                 axum::http::StatusCode::REQUEST_TIMEOUT,
                 REST_REQUEST_TIMEOUT,
@@ -2670,8 +2696,10 @@ fn run_didcomm_thread(
         .enable_all()
         .build()
         .expect("failed to build DIDComm runtime");
+    let signer = state.credential_signer.clone();
+    let messaging = state.didcomm.clone();
 
-    rt.block_on(async {
+    let run = async {
         info!("DIDComm thread started");
 
         let (sr, did) = match (&secrets_resolver, &vtc_did) {
@@ -2684,10 +2712,55 @@ fn run_didcomm_thread(
             }
         };
 
-        messaging::run_didcomm_service(&config, sr, did, state, shutdown_rx).await;
+        let mut shutdown_rx = shutdown_rx.clone();
+        // Nothing is sent as a DID that may have ended.
+        if let Some(signer) = &signer {
+            tokio::select! {
+                _ = signer.ended_switch().known() => {}
+                _ = shutdown_rx.changed() => return,
+            }
+        }
+
+        messaging::run_didcomm_service(&config, sr, did, state, &mut shutdown_rx).await;
 
         info!("DIDComm thread shutting down");
+    };
+    let ended = async {
+        match &signer {
+            Some(signer) => signer.ended_switch().wait().await,
+            None => std::future::pending().await,
+        }
+    };
+    let stopped_for_good = rt.block_on(async {
+        tokio::select! {
+            biased;
+            _ = ended => true,
+            _ = run => false,
+        }
     });
+    if !stopped_for_good {
+        return;
+    }
+    // The DID has ended. No new request is read, and those being handled are still
+    // answered: one of them may have delivered the deactivation. Then the mediator
+    // session, its outbox and whatever else uses the keys go with this runtime. A
+    // sender that still has the handle finds no key to pack with.
+    rt.block_on(async {
+        if let Some(messaging) = messaging.get() {
+            messaging.finish_answers().await;
+            messaging.forget_own_keys().await;
+        }
+    });
+    info!("messaging stopped: this VTC's DID has ended");
+    drop(rt);
+    wait_for_shutdown(shutdown_rx);
+}
+
+/// Hold this thread until the VTC shuts down.
+fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() {
+        let _ = rt.block_on(shutdown_rx.wait_for(|stop| *stop));
+    }
 }
 
 /// Initialize DID resolver, secrets resolver, and JWT keys for authentication.
@@ -2946,10 +3019,23 @@ async fn init_auth(
     // that, naming `vtc keys request` / `refresh`. A did:webvh at level 2 starts
     // and says so: what does not need the key, such as sign-in with a passkey,
     // works. A document that cannot be read proves nothing, so that is logged.
+    // Once the DID has ended no document says anything about the keys: then that
+    // is all there is to say, and nothing is signed.
     let mut retiring_messaging = Vec::new();
-    if let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored) {
+    let community = at_rest.keyspace(keyspaces::COMMUNITY)?;
+    let (standing, own_document) = tokio::join!(
+        crate::did_ended::at_start(config, &community, &vtc_did),
+        crate::setup::own_document::read(config, &did_resolver, &vtc_did),
+    );
+    let has_ended = matches!(standing, crate::did_ended::Standing::Ended(_));
+    if let Some(signer) = credential_signer.as_ref() {
+        signer.ended_switch().set(standing);
+    }
+    if !has_ended
+        && let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored)
+    {
         use crate::setup::refresh;
-        match crate::setup::own_document::read(config, &did_resolver, &vtc_did).await {
+        match own_document {
             Ok(document) => {
                 if let Some(why) = refresh::stale_signing_key(&bundle, &document) {
                     return Err(AppError::Config(why));
@@ -2957,7 +3043,6 @@ async fn init_auth(
                 for finding in refresh::stale_bundle_findings(&bundle, &document) {
                     error!("{}", finding.message);
                 }
-                let community = at_rest.keyspace(keyspaces::COMMUNITY)?;
                 match crate::setup::retiring::usable(&community, &vtc_did, &document).await {
                     Ok(keys) => retiring_messaging = keys,
                     Err(e) => error!(error = %e, "the replaced messaging key cannot be read"),
@@ -3460,6 +3545,80 @@ async fn audit_offline_change(state: &AppState, w: &crate::install::PendingBreak
     written.is_ok()
 }
 
+/// The layer that logs every request at debug, under its route.
+fn request_log<B>() -> TraceLayer<
+    tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
+    fn(&axum::http::Request<B>) -> tracing::Span,
+> {
+    TraceLayer::new_for_http().make_span_with(
+        (|request: &axum::http::Request<B>| {
+            vti_common::request_log::request_span(request, tracing::Level::DEBUG)
+        }) as fn(&axum::http::Request<B>) -> tracing::Span,
+    )
+}
+
+#[cfg(test)]
+mod request_log_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_secret_in_an_address_is_not_logged() {
+        const SECRET: &str = "5ec3e75ec3e75ec3e7";
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let ok = || axum::routing::get(|| async { "" });
+                    let app = axum::Router::new()
+                        .route("/badges/shared/{token}", ok())
+                        .route("/admin/install", ok())
+                        .layer(request_log());
+                    for path in [
+                        format!("/badges/shared/{SECRET}"),
+                        format!("/admin/install?token={SECRET}"),
+                        format!("/badge/shared/{SECRET}"),
+                    ] {
+                        let request = axum::http::Request::get(path)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                        app.clone().oneshot(request).await.unwrap();
+                    }
+                });
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains(SECRET), "{log}");
+        for route in ["/badges/shared/{token}", "/admin/install", "unmatched"] {
+            assert!(
+                log.contains(&format!("route=\"{route}\"")),
+                "{route}: {log}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod handle_wait_tests {
     use super::*;
@@ -3832,6 +3991,170 @@ mod p0_9_init_auth_tests {
             Err(other) => panic!("expected an Internal boot failure, got {other:?}"),
             Ok(_) => panic!("init_auth booted over an audit_key it cannot migrate"),
         }
+    }
+
+    /// The DID that join requests are addressed to issues the membership and the
+    /// role. A member's VTA relies on it: it knows the credentials of a community
+    /// it asked by that DID (`vta-service`'s `operations::accepted_credentials`).
+    #[tokio::test]
+    async fn a_community_issues_as_the_did_that_join_requests_go_to() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vti_trust_task_server::SpineHooks;
+        let seed = [0x11u8; 32];
+        let key = Secret::generate_ed25519(None, Some(&seed));
+        let community = format!("did:key:{}", key.get_public_keymultibase().unwrap());
+        let secret = FixedStore([seed, [0x22u8; 32]].concat());
+        let (store, _dir) = temp_store();
+        let config = config_with_did(Some(&community));
+        // The signer as a start makes it, in a community of the same DID.
+        let Ok(started) = init_auth(&config, &secret, &store).await else {
+            panic!("the community starts")
+        };
+        let vtc = crate::test_support::TestVtc::builder()
+            .with_credential_signer(started.6.expect("a credential signer"))
+            .build()
+            .await;
+        vtc.state.config.write().await.vtc_did = config.vtc_did.clone();
+        crate::status_list::ensure_initial(
+            &vtc.state.status_lists_ks,
+            affinidi_status_list::StatusPurpose::Revocation,
+            "https://community.example/status".to_string(),
+        )
+        .await
+        .unwrap();
+
+        let spine = crate::trust_tasks::VtcSpine { state: &vtc.state };
+        let recipient = spine.recipient().await.expect("a recipient");
+        assert_eq!(recipient, community);
+        let issued = crate::ceremony::execute::issue_member_credentials(
+            &vtc.state,
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            crate::acl::VtcRole::Member,
+        )
+        .await
+        .expect("issue");
+        for credential in [&issued.0, &issued.1] {
+            let credential = serde_json::to_value(credential).unwrap();
+            assert_eq!(credential["issuer"], recipient, "{credential}");
+        }
+    }
+
+    /// A start that cannot read the DID's log signs nothing once its end was found.
+    #[tokio::test]
+    async fn a_start_after_the_did_has_ended_signs_nothing() {
+        let (store, _d) = temp_store();
+        let did = "did:webvh:QmScid:localhost%3A8200";
+        let raw = [[0x11u8; 32], [0x22u8; 32]].concat();
+        let config = config_with_did(Some(did));
+        let signs = |signer: Option<Arc<crate::credentials::LocalSigner>>| async move {
+            let signer = signer.expect("a signer");
+            signer
+                .sign_doc(&mut serde_json::json!({ "id": "urn:x" }))
+                .await
+                .is_ok()
+        };
+        let first = init_auth(&config, &FixedStore(raw.clone()), &store)
+            .await
+            .map_err(|e| e.to_string())
+            .expect("starts");
+        assert!(
+            signs(first.6).await,
+            "a log that cannot be read ends nothing"
+        );
+
+        let row = serde_json::json!({ "did": did, "versionId": "3-Qm" });
+        let community = first.7.keyspace(keyspaces::COMMUNITY).unwrap();
+        community.insert("own_did:ended", &row).await.unwrap();
+        let second = init_auth(&config, &FixedStore(raw.clone()), &store)
+            .await
+            .map_err(|e| e.to_string())
+            .expect("starts, so that the data can be read");
+        assert!(!signs(second.6).await);
+
+        // Nor while that entry cannot be read.
+        community
+            .insert_raw("own_did:ended", b"{".to_vec())
+            .await
+            .unwrap();
+        let third = init_auth(&config, &FixedStore(raw), &store)
+            .await
+            .map_err(|e| e.to_string())
+            .expect("starts");
+        assert!(!signs(third.6).await);
+    }
+
+    /// What is being handled when the DID ends, such as the delivery of its
+    /// deactivation, is answered before messaging stops.
+    #[tokio::test]
+    async fn messaging_answers_what_it_is_handling_before_it_stops() {
+        let vtc = crate::test_support::TestVtc::builder()
+            .with_signers(true)
+            .build()
+            .await;
+        let messaging = crate::outbound::tests::silent_messaging().await;
+        let state = vtc.state.clone();
+        assert!(state.didcomm.set(messaging.clone()).is_ok());
+        let handling = messaging.answering.clone().read_owned().await;
+        let signer = vtc.state.credential_signer.clone().expect("a signer");
+        let ended = serde_json::json!({ "did": signer.issuer_did(), "versionId": "3-Qm" });
+        signer.ended_switch().set(crate::did_ended::Standing::Ended(
+            serde_json::from_value(ended).unwrap(),
+        ));
+        let (stop, mut stopped) = watch::channel(true);
+        let thread = std::thread::spawn(move || {
+            run_didcomm_thread(config_with_did(None), None, None, state, &mut stopped)
+        });
+        let wait = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        for _ in 0..40 {
+            // What waits for this one lets no other begin.
+            if messaging.answering.try_read().is_err() {
+                break;
+            }
+            wait().await;
+        }
+        assert!(messaging.answering.try_read().is_err());
+        assert!(!thread.is_finished());
+        drop(handling);
+        for _ in 0..40 {
+            if thread.is_finished() {
+                break;
+            }
+            wait().await;
+        }
+        assert!(thread.is_finished(), "nothing is left to answer");
+        drop(stop);
+    }
+
+    /// The messaging thread ends its work with the DID, and stays until the VTC
+    /// stops: a thread that returns is taken for one that is done.
+    #[tokio::test]
+    async fn messaging_stops_with_the_did_and_the_vtc_runs_on() {
+        let vtc = crate::test_support::TestVtc::builder()
+            .with_signers(true)
+            .build()
+            .await;
+        let signer = vtc.state.credential_signer.clone().expect("a signer");
+        let (stop, mut stopped) = watch::channel(false);
+        let state = vtc.state.clone();
+        let thread = std::thread::spawn(move || {
+            run_didcomm_thread(config_with_did(None), None, None, state, &mut stopped)
+        });
+        crate::did_ended::recheck(&vtc.state).await;
+        assert!(!thread.is_finished(), "nothing has ended");
+        let ended = serde_json::json!({ "did": signer.issuer_did(), "versionId": "3-Qm" });
+        signer.ended_switch().set(crate::did_ended::Standing::Ended(
+            serde_json::from_value(ended).unwrap(),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!thread.is_finished(), "the VTC runs on");
+        stop.send(true).unwrap();
+        for _ in 0..100 {
+            if thread.is_finished() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the thread does not stop with the VTC");
     }
 
     #[tokio::test]

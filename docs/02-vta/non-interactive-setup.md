@@ -333,12 +333,12 @@ way to provide your own at setup time — pasting a mnemonic into a
 terminal exposes it to shell history, scrollback, and clipboard, and
 that risk isn't worth the convenience.
 
-If you need a known seed (disaster-recovery import, controlled key
-ceremony), run after setup:
-
-```bash
-vta keys rotate-seed --mnemonic "<your 24 words>"
-```
+The seed is not replaced after setup either. `keys rotate-seed` is refused:
+after a rotation the VTA cannot open its own store when it starts again. To
+replace the keys of a DID, rotate that DID's keys. If an earlier version rotated
+the seed of a VTA that has not been stopped since, do not stop it, not even to
+upgrade it: export a backup, set up a new VTA, and import the backup there with
+`pnm backup import --move`.
 
 If you want a backup of the generated seed, run after the first admin
 connects:

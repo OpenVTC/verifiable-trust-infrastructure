@@ -50,7 +50,7 @@ use vta_key_roles::{RoleKey, registry};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
-use super::holder_guard::{self, Break, Family, redeliver_after};
+use super::holder_guard::{self, AcknowledgedBreak, Break, Family, redeliver_after};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -463,8 +463,9 @@ async fn set(
     }
     // At the preview and again at the apply. Never for the VTA's own identity,
     // whose holder is this process: it loads the new keys itself.
+    let mut acknowledged = None;
     if !own && let Some(brk) = holder_break(&change, request.posture) {
-        holder_guard::check(
+        acknowledged = holder_guard::check(
             deps.guard_stores(),
             Family::Dids,
             &auth.did,
@@ -478,7 +479,17 @@ async fn set(
     }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
-        return apply(deps, auth, &request, &head, preview_id, &change, own).await;
+        return apply(
+            deps,
+            auth,
+            &request,
+            &head,
+            preview_id,
+            &change,
+            own,
+            acknowledged.as_ref(),
+        )
+        .await;
     }
     if let Some(expected) = request.expected_version_id
         && expected != head.version_id
@@ -1051,6 +1062,7 @@ async fn preview(
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
@@ -1059,6 +1071,7 @@ async fn apply(
     preview_id: &str,
     change: &RoleKeyChange,
     own: bool,
+    holder_break: Option<&AcknowledgedBreak>,
 ) -> Result<KeyRolePosture, KeyRolePostureError> {
     // Conformance item 8: nothing to do publishes nothing.
     if change.is_empty() {
@@ -1093,6 +1106,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: step_up(change),
         authority: key_role_append::EntryAuthority::RoleKey,
+        holder_break,
     };
     let entry = |plan: &Plan| match plan.preview.get("document") {
         Some(doc) if doc.is_object() => Ok(EntryChange {

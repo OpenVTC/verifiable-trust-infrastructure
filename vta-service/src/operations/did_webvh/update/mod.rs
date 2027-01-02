@@ -65,7 +65,8 @@ pub(crate) use rotate::{
 };
 pub use rotate::{
     StagedRotationRecovery, any_own_rotation_pending, own_recovery_failed, own_rotation_pending,
-    recover_staged_rotations, rotate_did_webvh_keys, set_own_rotation_pending,
+    recover_staged_rotations, rotate_did_webvh_keys, rotate_did_webvh_keys_breaking,
+    set_own_rotation_pending,
 };
 pub(crate) use rotate::{held_rotation_of, own_head_unconfirmed};
 pub use state::resolve_webvh_did;
@@ -565,6 +566,99 @@ mod tests {
         assert!(
             matches!(err, UpdateDidWebvhError::Library(ref m) if m.contains("no active update key"))
         );
+    }
+
+    /// The search by hash goes through the plain base and every branch a
+    /// restore drew, not only the one in force.
+    #[tokio::test]
+    async fn a_lost_handle_is_found_in_every_branch() {
+        use vti_common::store::branch::{FIRST, KEY_BRANCH_ROW};
+        let ks = test_keys_ks().await;
+        let seed_store = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(MockSeedStore(
+            Mutex::new(Some(vec![0x42u8; 32])),
+        )));
+        let base = "m/26'/0'/0'";
+        let mut made = derive_webvh_keys_block(&ks, &seed_store, base, 2, None)
+            .await
+            .unwrap();
+        for b in [FIRST + 1, FIRST + 2] {
+            ks.insert_raw(KEY_BRANCH_ROW, b.to_le_bytes().to_vec())
+                .await
+                .unwrap();
+            made.extend(
+                derive_webvh_keys_block(&ks, &seed_store, base, 2, None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let keys: std::collections::BTreeSet<_> =
+            made.iter().map(|k| k.public_key.clone()).collect();
+        assert_eq!(keys.len(), 6, "every branch makes its own keys");
+        for key in made {
+            let wanted = [Multibase::from(key.public_key.clone())];
+            let handle = load_active_update_key(&ks, &seed_store, base, "Q123", &wanted)
+                .await
+                .expect("found by its hash");
+            assert_eq!(handle.derivation_path, key.derivation_path);
+        }
+    }
+
+    /// A record at a high path chosen by hand hides neither the counted keys
+    /// from the search after a restore, nor itself.
+    #[tokio::test]
+    async fn a_high_chosen_path_hides_no_lost_handle() {
+        let ks = test_keys_ks().await;
+        let seed_store = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(MockSeedStore(
+            Mutex::new(Some(vec![0x42u8; 32])),
+        )));
+        let base = "m/26'/0'/0'";
+        let mut wanted = derive_webvh_keys_block(&ks, &seed_store, base, 2, None)
+            .await
+            .unwrap();
+        let chosen = format!("{base}/900000'");
+        wanted.extend(
+            super::keys::derive_webvh_keys_at(&ks, &seed_store, std::slice::from_ref(&chosen))
+                .await
+                .unwrap(),
+        );
+        let record = KeyRecord {
+            owner: None,
+            owner_handle: None,
+            exportable: None,
+            key_id: "chosen".into(),
+            derivation_path: chosen,
+            key_type: KeyType::Ed25519,
+            status: KeyStatus::Active,
+            public_key: wanted[2].public_key.clone(),
+            label: None,
+            context_id: Some("primary".into()),
+            seed_id: Some(0),
+            origin: KeyOrigin::Derived,
+            purpose: None,
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
+        };
+        ks.insert("key:chosen", &record).await.unwrap();
+        // What a restore does with it.
+        let store = crate::test_support::open_test_store().await;
+        let contexts = store.contexts_ks.clone();
+        let ties = [vta_support::ties::KeyTie::from(&record)];
+        vta_support::key_counters::raise(&ks, &contexts, &Default::default(), &ties)
+            .await
+            .unwrap();
+        vta_support::key_counters::enter_branch(&ks, &contexts, vti_common::store::branch::FIRST)
+            .await
+            .unwrap();
+        ks.remove("key:chosen").await.unwrap();
+        ks.insert("ties:key:chosen", &ties[0]).await.unwrap();
+
+        for key in wanted {
+            let hashes = [Multibase::from(key.public_key.clone())];
+            let handle = load_active_update_key(&ks, &seed_store, base, "Q123", &hashes)
+                .await
+                .expect("found by its hash");
+            assert_eq!(handle.derivation_path, key.derivation_path);
+        }
     }
 
     #[tokio::test]
@@ -2216,7 +2310,7 @@ mod pre_rotation_e2e_tests {
             .base_path;
 
         // A caller peeks the counter, intending to derive a block starting there.
-        let pinned = crate::keys::paths::peek_path_counter(&ts.keys_ks, &base_path)
+        let pinned = crate::keys::paths::peek_pin(&ts.keys_ks, &base_path)
             .await
             .unwrap();
 
@@ -2229,7 +2323,7 @@ mod pre_rotation_e2e_tests {
         // The first caller now tries to derive against its stale pin. It must
         // refuse: deriving would install a key nobody predicted.
         let result =
-            derive_webvh_keys_block(&ts.keys_ks, &seed_store, &base_path, 2, Some(pinned)).await;
+            derive_webvh_keys_block(&ts.keys_ks, &seed_store, &base_path, 2, Some(&pinned)).await;
         match result {
             Err(e) => assert!(
                 format!("{e}").contains("moved"),
@@ -2239,15 +2333,18 @@ mod pre_rotation_e2e_tests {
         }
 
         // The refusal consumed nothing — re-pinning to the current value works.
-        let now = crate::keys::paths::peek_path_counter(&ts.keys_ks, &base_path)
+        let now = crate::keys::paths::peek_pin(&ts.keys_ks, &base_path)
             .await
             .unwrap();
         assert_eq!(
             now,
-            pinned + 1,
+            crate::keys::paths::PathPin {
+                counter: pinned.counter + 1,
+                ..pinned
+            },
             "only the concurrent allocation advanced it"
         );
-        derive_webvh_keys_block(&ts.keys_ks, &seed_store, &base_path, 2, Some(now))
+        derive_webvh_keys_block(&ts.keys_ks, &seed_store, &base_path, 2, Some(&now))
             .await
             .expect("re-pinned derivation succeeds");
     }

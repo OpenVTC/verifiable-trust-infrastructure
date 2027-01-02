@@ -285,8 +285,10 @@ pub(crate) async fn may_retire(
     })
 }
 
-/// `change` as the tasks answer it (`HeldChange`), each holder by its
-/// credential as it is now.
+/// `change` as the tasks answer it (`HeldKeyChange`), each holder by its
+/// credential as it is now. One that is `unanswered` has no name before
+/// `vta/dids/changes/list/0.3` and `advance/0.3`: an earlier version leaves it
+/// out.
 pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<Value, AppError> {
     let at = held_change::rfc3339;
     let mut holders = Vec::new();
@@ -336,7 +338,10 @@ pub(crate) async fn view(deps: &AppendDeps<'_>, change: &HeldChange) -> Result<V
         "contextId": change.context_id,
         "kind": if change.is_revocation() { "revocation" } else { "rotation" },
         "roles": roles,
-        "state": change.state,
+        "state": match change.is_unanswered() {
+            true => json!("unanswered"),
+            false => json!(change.state),
+        },
         "holders": holders,
         "startedBy": change.started_by,
         "startedAt": at(change.started_at),
@@ -427,6 +432,101 @@ pub(crate) async fn is_party(
         parties.extend(held_change::credential_of(deps.acl_ks, entry).await?);
     }
     Ok(parties.iter().any(|p| same_identity(p, caller)))
+}
+
+/// Why `caller` may not start a planned change to the `role` keys of `did`: it
+/// is a party to it (CONVENTIONS §22.8). `None` where it may, and for a role
+/// whose keys never leave this VTA.
+pub(crate) async fn refuse_party(
+    deps: &AppendDeps<'_>,
+    did: &str,
+    role: IdentityKeyRole,
+    caller: &str,
+) -> Result<Option<String>, AppError> {
+    let party =
+        super::holder_guard::holder_may_hold(role) && is_party(deps, did, None, caller).await?;
+    Ok(party.then(|| {
+        format!(
+            "you hold the `{role}` keys of {did}, or are {did}: an administrator who does not \
+             changes them"
+        )
+    }))
+}
+
+/// Whether the step-up of `plan` must show that a person was there (CONVENTIONS
+/// §22.8): it changes a role a service may hold, for a caller that was once
+/// given the identity's private keys.
+pub(crate) async fn needs_person(deps: &AppendDeps<'_>, plan: &Plan) -> Result<bool, AppError> {
+    let PlanSubject::Identity { did } = &plan.subject else {
+        return Ok(false);
+    };
+    let held = [IdentityKeyRole::Operational, IdentityKeyRole::Messaging]
+        .iter()
+        .any(|r| plan.roles.contains(&r.to_string()));
+    Ok(held && took_keys(deps, did, &plan.caller).await?)
+}
+
+/// The tasks that plan a change to the keys of the identity their `did` names.
+/// A revocation is none: nobody waits for an approval to withdraw a key.
+const KEY_CHANGES: [&str; 8] = [
+    "vta/dids/keys/add",
+    "vta/dids/keys/rotate",
+    "vta/dids/keys/retire",
+    "vta/dids/changes/advance",
+    "vta/dids/posture/set",
+    "vta/dids/upgrade",
+    "vta/webvh/dids/update",
+    "vta/webvh/dids/rotate-keys",
+];
+
+fn plans_a_key_change(type_uri: &str) -> bool {
+    type_uri
+        .strip_prefix("https://trusttasks.org/spec/")
+        .and_then(|task| task.rsplit_once('/'))
+        .is_some_and(|(task, _version)| KEY_CHANGES.contains(&task))
+}
+
+/// Those of `approvers` whose approval of this task counts for nothing: the
+/// parties to the key change it plans (CONVENTIONS §22.8).
+pub(crate) async fn parties_among(
+    state: &AppState,
+    type_uri: &str,
+    payload: &Value,
+    approvers: &[String],
+) -> Result<Vec<String>, AppError> {
+    let Some(did) = payload.get("did").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    if !plans_a_key_change(type_uri) {
+        return Ok(Vec::new());
+    }
+    let log_did = holder_record::log_did(&state.webvh_ks, did).await?;
+    if crate::webvh_store::get_did(&state.webvh_ks, &log_did)
+        .await?
+        .is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let resolver = state
+        .did_resolver
+        .as_ref()
+        .ok_or_else(|| AppError::Internal("DID resolver not available".into()))?;
+    let config = state.config.read().await.clone();
+    let deps = AppendDeps::from_app_state(state, &config, resolver);
+    let change = match payload.get("changeId").and_then(Value::as_str) {
+        Some(id) => held_change::changes(deps.webvh_ks, &log_did)
+            .await?
+            .into_iter()
+            .find(|c| c.change_id == id),
+        None => None,
+    };
+    let mut parties = Vec::new();
+    for approver in approvers {
+        if is_party(&deps, &log_did, change.as_ref(), approver).await? {
+            parties.push(approver.clone());
+        }
+    }
+    Ok(parties)
 }
 
 /// Whether `did` is the mediator this VTA connects through.
@@ -1021,6 +1121,7 @@ async fn publish(
                 // Given to the rotation, before its keys were delivered.
                 step_up: false,
                 authority: key_role_append::EntryAuthority::RoleKey,
+                holder_break: None,
             },
             |plan| {
                 Ok(EntryChange {

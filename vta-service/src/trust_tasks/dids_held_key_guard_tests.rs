@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::operations::did_webvh::holder_guard::{self, Evidence, GuardStores};
+use vta_sdk::protocols::audit_management::list::AuditLogEntry;
 
 const RETIRE: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.2";
 const REVOKE: &str = "https://trusttasks.org/spec/vta/dids/keys/revoke/1.2";
@@ -86,12 +87,30 @@ async fn transport(h: &H, did: &str) {
         Some(serde_json::from_value(json!({ "mediator_did": did })).unwrap());
 }
 
-async fn holder_breaks(h: &H) -> usize {
-    h.audit_text()
+/// The outcomes of the `did.keys.holder_break` rows, sorted: two rows of one
+/// second have no order.
+async fn holder_breaks(h: &H) -> Vec<String> {
+    let mut outcomes: Vec<String> = holder_break_rows(h)
         .await
-        .matches("did.keys.holder_break")
-        .count()
+        .into_iter()
+        .map(|row| row.outcome)
+        .collect();
+    outcomes.sort();
+    outcomes
 }
+
+async fn holder_break_rows(h: &H) -> Vec<AuditLogEntry> {
+    let rows = h.state.audit_ks.prefix_iter_raw("").await.unwrap();
+    rows.iter()
+        .filter_map(|(_, raw)| crate::operations::audit::read_row(raw))
+        .filter(|row| row.action == holder_guard::HOLDER_BREAK_ACTION)
+        .collect()
+}
+
+/// An applied change: about to be made, then made.
+const APPLIED: [&str; 2] = ["pending", "success"];
+/// A dry run or a refusal of the guard's: no row.
+const NONE: [&str; 0] = [];
 
 async fn call_as(h: &H, caller: &Caller, type_uri: &str, payload: Value) -> Value {
     let doc = doc_with(&caller.auth.did, type_uri, payload);
@@ -212,7 +231,7 @@ async fn vti_key_233_a_raise_of_a_held_did_needs_the_acknowledgement() {
     )
     .await;
     refused_with(&b, holder_guard::LAST_KEY_OF_ROLE);
-    assert_eq!(holder_breaks(&h).await, 0);
+    assert_eq!(holder_breaks(&h).await, NONE);
 
     // The apply is checked again: an acknowledged preview does not carry it.
     let b = call_as(&h, &sa, UPGRADE, acknowledged(raise.clone())).await;
@@ -229,10 +248,7 @@ async fn vti_key_233_a_raise_of_a_held_did_needs_the_acknowledgement() {
         })
         .await;
     assert_eq!(applied["outcome"], "applied");
-    assert!(
-        holder_breaks(&h).await >= 1,
-        "every acknowledged use is audited"
-    );
+    assert_eq!(holder_breaks(&h).await, APPLIED);
 
     let mediator = h.level_one().await;
     transport(&h, &mediator).await;
@@ -271,7 +287,7 @@ async fn vti_key_233_a_retirement_on_a_held_did_needs_the_acknowledgement() {
 
     let b = call_as(&h, &sa, RETIRE, acknowledged(dry(retire.clone()))).await;
     assert_eq!(b["payload"]["outcome"], "preview", "{b}");
-    assert_eq!(holder_breaks(&h).await, 1);
+    assert_eq!(holder_breaks(&h).await, NONE, "a dry run");
 
     transport(&h, &did).await;
     let b = call_as(&h, &sa, RETIRE, acknowledged(dry(retire))).await;
@@ -346,7 +362,7 @@ async fn vti_key_233_a_webvh_rotation_of_a_held_did_needs_the_acknowledgement() 
     let b = call_as(&h, &sa, ROTATE_KEYS, acknowledged(rotate.clone())).await;
     assert!(b["payload"]["code"].is_null(), "{b}");
     assert_ne!(h.head(&did).await.version_id, before, "rotated");
-    assert_eq!(holder_breaks(&h).await, 1);
+    assert_eq!(holder_breaks(&h).await, APPLIED);
 
     transport(&h, &did).await;
     let b = call_as(&h, &sa, ROTATE_KEYS, acknowledged(rotate)).await;
@@ -416,7 +432,7 @@ async fn vti_key_233_a_webvh_update_dropping_a_key_of_a_held_did_needs_the_ackno
 
     let b = call_as(&h, &sa, WEBVH_UPDATE, acknowledged(update)).await;
     assert!(b["payload"]["code"].is_null(), "{b}");
-    assert_eq!(holder_breaks(&h).await, 1);
+    assert_eq!(holder_breaks(&h).await, APPLIED);
 }
 
 /// `vta/dids/_shared/0.6` §22.5, VTI-KEY-233: at `vta/dids/upgrade/1.5` a
@@ -450,7 +466,7 @@ async fn section_22_a_raise_of_a_held_did_is_refused_with_the_declared_code() {
     let b = call_as(&h, &sa, UPGRADE_1_5, acknowledged(dry(raise.clone()))).await;
     assert_eq!(super::code(&b), "vta/dids:heldElsewhere", "{b}");
     declared(&b, "vta/dids:heldElsewhere");
-    assert_eq!(holder_breaks(&h).await, 0);
+    assert_eq!(holder_breaks(&h).await, NONE);
 
     let revoke = json!({
         "did": did, "toLevel": 2, "previousKeys": "revoke", "compromisedSince": SINCE,
@@ -464,17 +480,13 @@ async fn section_22_a_raise_of_a_held_did_is_refused_with_the_declared_code() {
     assert!(!message(&b).contains("To proceed anyway"), "{b}");
     assert_eq!(
         holder_breaks(&h).await,
-        0,
+        NONE,
         "never honoured where §22.4 applies"
     );
 
     let b = call_as(&h, &sa, UPGRADE_1_5, typed(dry(raise.clone()))).await;
     assert_eq!(b["payload"]["outcome"], "preview", "{b}");
-    assert_eq!(
-        holder_breaks(&h).await,
-        1,
-        "every acknowledged use is audited"
-    );
+    assert_eq!(holder_breaks(&h).await, NONE, "a dry run");
 
     transport(&h, &did).await;
     let b = call_as(&h, &sa, UPGRADE_1_5, typed(dry(raise))).await;
@@ -509,7 +521,7 @@ async fn vti_key_233_a_held_service_did_is_raised_with_a_hybrid_layout_when_ackn
 
     let b = call_as(&h, &sa, UPGRADE_1_5, dry(raise.clone())).await;
     declared(&b, "vta/dids:heldElsewhere");
-    assert_eq!(holder_breaks(&h).await, 0);
+    assert_eq!(holder_breaks(&h).await, NONE);
 
     let (preview, applied) = h
         .through(&sa, typed(raise), |p| call_as(&h, &sa, UPGRADE_1_5, p))
@@ -541,10 +553,7 @@ async fn vti_key_233_a_held_service_did_is_raised_with_a_hybrid_layout_when_ackn
             "{role} {key_type} not in the plan: {preview}"
         );
     }
-    assert!(
-        holder_breaks(&h).await >= 1,
-        "every acknowledged use is audited"
-    );
+    assert_eq!(holder_breaks(&h).await, APPLIED);
 }
 
 /// §22.5 at `vta/dids/keys/retire/1.5`: the declared code, the typed
@@ -565,7 +574,7 @@ async fn section_22_a_retirement_on_a_held_did_is_refused_with_the_declared_code
 
     let b = call_as(&h, &sa, RETIRE_1_5, typed(dry(retire.clone()))).await;
     assert_eq!(b["payload"]["outcome"], "preview", "{b}");
-    assert_eq!(holder_breaks(&h).await, 1);
+    assert_eq!(holder_breaks(&h).await, NONE, "a dry run");
 
     transport(&h, &did).await;
     let b = call_as(&h, &sa, RETIRE_1_5, typed(dry(retire))).await;
@@ -618,7 +627,7 @@ async fn section_22_webvh_changes_of_a_held_did_are_refused_with_the_declared_co
     let b = call_as(&h, &sa, ROTATE_KEYS_1_1, typed(rotate)).await;
     assert!(b["payload"]["code"].is_null(), "{b}");
     assert_ne!(h.head(&did).await.version_id, before, "rotated");
-    assert_eq!(holder_breaks(&h).await, 1);
+    assert_eq!(holder_breaks(&h).await, APPLIED);
 
     let current = h.head(&did).await.document;
     let mut dropped = current.clone();
@@ -683,7 +692,7 @@ async fn vti_key_233_an_update_that_adds_a_key_to_a_held_did_needs_the_acknowled
     let b = call_as(&h, &sa, WEBVH_UPDATE_1_4, list(&did)).await;
     refused_with(&b, holder_guard::Family::Webvh.held_elsewhere());
     assert_eq!(h.head(&did).await.version_id, before.version_id);
-    assert_eq!(holder_breaks(&h).await, 0);
+    assert_eq!(holder_breaks(&h).await, NONE);
 
     let b = call_as(&h, &sa, WEBVH_UPDATE_1_4, acknowledged(supplied)).await;
     assert!(b["payload"]["code"].is_null(), "{b}");
@@ -692,7 +701,10 @@ async fn vti_key_233_an_update_that_adds_a_key_to_a_held_did_needs_the_acknowled
     let (listed, ..) =
         crate::operations::did_webvh::ml_kem_1024_report(&h.head(&did).await.document, &did);
     assert!(listed);
-    assert_eq!(holder_breaks(&h).await, 2);
+    assert_eq!(
+        holder_breaks(&h).await,
+        ["pending", "pending", "success", "success"]
+    );
     // Listed already: nothing is added, so nothing is asked.
     let profile = json!({ "did": did, "mlKem1024KeyAgreement": true });
     let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, profile).await;
@@ -837,7 +849,7 @@ async fn an_unreadable_log_head_refuses_the_change() {
     let list = json!({ "did": did, "mlKem1024KeyAgreement": true });
     let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(list)).await;
     assert!(!b["payload"]["code"].is_null(), "{b}");
-    assert_eq!(holder_breaks(&h).await, 0);
+    assert_eq!(holder_breaks(&h).await, NONE);
 }
 
 /// A bundle holds keys in force alone; one the document lists while its entry waits for the host
@@ -1371,7 +1383,7 @@ mod holder_records {
             assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
             assert!(message(&b).contains(other), "{b}");
         }
-        assert_eq!(holder_breaks(&h).await, 0);
+        assert_eq!(holder_breaks(&h).await, NONE);
     }
 
     /// An imported log says that its owner is assumed, until an operator names
@@ -2171,5 +2183,219 @@ mod offline_profile {
         assert_eq!(h.head(&did).await.version_id, entry);
         assert!(advertises(&h, &did).await);
         assert!(!change.waits(&deps(&h, &config), &cli()).await.unwrap());
+    }
+}
+
+/// The `did.keys.holder_break` rows of a change that is applied, refused or
+/// interrupted.
+mod holder_break_rows {
+    use super::*;
+    use crate::operations::did_webvh::key_role_append::AppendDeps;
+    use crate::operations::did_webvh::key_role_reconcile::{Reconciled, reconcile_stalled};
+
+    /// The keyspace's audit trail, refusing holder-break rows of one outcome.
+    struct Refusing {
+        outcome: &'static str,
+        inner: vta_audit::KeyspaceAuditSink,
+    }
+
+    #[async_trait::async_trait]
+    impl vta_audit::AuditSink for Refusing {
+        async fn record(&self, entry: &AuditLogEntry) -> Result<(), AppError> {
+            if entry.action == holder_guard::HOLDER_BREAK_ACTION && entry.outcome == self.outcome {
+                return Err(AppError::Internal("audit down".into()));
+            }
+            self.inner.record(entry).await
+        }
+    }
+
+    fn refuse(h: &mut H, outcome: &'static str) {
+        let inner = vta_audit::KeyspaceAuditSink::new(h.state.audit_ks.clone());
+        h.state.audit_sink = std::sync::Arc::new(Refusing { outcome, inner });
+    }
+
+    fn write(h: &mut H) {
+        let sink = vta_audit::KeyspaceAuditSink::new(h.state.audit_ks.clone());
+        h.state.audit_sink = std::sync::Arc::new(sink);
+    }
+
+    /// A held level-2 identity and the approved, acknowledged retirement of its
+    /// second operational key, ready to be applied.
+    async fn approved_retirement(h: &H, sa: &Caller, hosted: bool) -> (String, Value) {
+        let did = match hosted {
+            true => super::super::retire::create_hosted(h, sa).await,
+            false => h.create(sa).await.0,
+        };
+        let added = added_operational(h, sa, &did).await;
+        provisioned(h, &did).await;
+        let mut apply = acknowledged(json!({
+            "did": did, "verificationMethod": added, "role": "operational",
+        }));
+        let b = call_as(h, sa, RETIRE, apply.clone()).await;
+        let id = b.pointer("/payload/expects/0/hint/preview/previewId");
+        apply["previewId"] = id.unwrap_or_else(|| panic!("{b}")).clone();
+        let held = call_as(h, sa, RETIRE, apply.clone()).await;
+        h.approve(sa, &held).await;
+        assert_eq!(holder_breaks(h).await, NONE, "nothing is applied yet");
+        (did, apply)
+    }
+
+    /// No break without its row: where it cannot be written nothing is signed or
+    /// committed, and the same request goes through once it can.
+    #[tokio::test]
+    async fn a_break_that_cannot_be_recorded_is_not_made() {
+        let mut h = H::new().await;
+        let sa = Caller::super_admin();
+        let (did, retire) = approved_retirement(&h, &sa, false).await;
+        let one = h.level_one().await;
+        provisioned(&h, &one).await;
+        let rotate = acknowledged(json!({ "did": one }));
+        let list = typed(json!({ "did": one, "mlKem1024KeyAgreement": true }));
+
+        refuse(&mut h, "pending");
+        let changes = [
+            (&did, RETIRE, retire),
+            (&one, ROTATE_KEYS, rotate),
+            (&one, WEBVH_UPDATE_1_5, list),
+        ];
+        for (did, task, payload) in &changes {
+            let before = h.head(did).await.version_id;
+            let b = call_as(&h, &sa, task, payload.clone()).await;
+            assert_eq!(super::super::code(&b), "taskFailed", "{task}: {b}");
+            let said = message(&b);
+            assert!(said.contains("nothing was changed"), "{task}: {b}");
+            assert!(said.contains("audit trail"), "{task}: {b}");
+            assert_eq!(h.head(did).await.version_id, before, "{task}");
+        }
+        assert!(!holder_breaks(&h).await.contains(&"success".to_string()));
+
+        write(&mut h);
+        for (did, task, payload) in &changes {
+            let before = h.head(did).await.version_id;
+            let b = call_as(&h, &sa, task, payload.clone()).await;
+            assert!(b["payload"]["code"].is_null(), "{task}: {b}");
+            assert_ne!(h.head(did).await.version_id, before, "{task}");
+        }
+    }
+
+    /// What has happened cannot be withheld: where only its outcome cannot be
+    /// written, the change is applied and the `pending` row stands.
+    #[tokio::test]
+    async fn an_outcome_that_cannot_be_recorded_leaves_the_pending_row() {
+        let mut h = H::new().await;
+        let sa = Caller::super_admin();
+        let (did, retire) = approved_retirement(&h, &sa, false).await;
+        let one = h.level_one().await;
+        provisioned(&h, &one).await;
+        refuse(&mut h, "success");
+        for (did, task, payload) in [
+            (&did, RETIRE, retire),
+            (&one, ROTATE_KEYS, acknowledged(json!({ "did": one }))),
+        ] {
+            let before = h.head(did).await.version_id;
+            let b = call_as(&h, &sa, task, payload).await;
+            assert!(b["payload"]["code"].is_null(), "{task}: {b}");
+            assert_ne!(h.head(did).await.version_id, before, "{task}");
+        }
+        assert_eq!(holder_breaks(&h).await, ["pending", "pending"]);
+    }
+
+    /// An acknowledged request that is refused is a failure, not a break: a
+    /// plan the identity moved past, and an update for another version.
+    #[tokio::test]
+    async fn a_refused_attempt_is_recorded_as_one() {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let (did, retire) = approved_retirement(&h, &sa, false).await;
+        h.add(
+            &sa,
+            acknowledged(json!({ "did": did, "role": "messaging", "keyType": "x25519" })),
+        )
+        .await;
+        assert_eq!(holder_breaks(&h).await, APPLIED);
+        let before = h.head(&did).await.version_id;
+        let b = call_as(&h, &sa, RETIRE, retire).await;
+        assert!(!b["payload"]["code"].is_null(), "{b}");
+        assert_eq!(h.head(&did).await.version_id, before);
+        assert_eq!(
+            holder_breaks(&h).await,
+            ["failure", "pending", "success"],
+            "{b}"
+        );
+
+        let h = H::new().await;
+        let one = h.level_one().await;
+        provisioned(&h, &one).await;
+        let list = typed(json!({
+            "did": one, "mlKem1024KeyAgreement": true, "expectedVersionId": "9-QmElsewhere",
+        }));
+        let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, list).await;
+        assert!(!b["payload"]["code"].is_null(), "{b}");
+        assert_eq!(holder_breaks(&h).await, ["failure"]);
+        let rows = holder_break_rows(&h).await;
+        assert!(
+            rows[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("not applied: ")),
+            "{rows:?}"
+        );
+    }
+
+    /// Where the host cannot be reached nobody knows yet: the outcome is
+    /// recorded by the reconciler that finishes the change.
+    #[tokio::test]
+    async fn the_reconciler_records_the_outcome_of_a_change_it_finishes() {
+        let mut h = H::new().await;
+        let host = super::super::retire::hosted(&mut h).await;
+        let sa = Caller::super_admin();
+        let (did, retire) = approved_retirement(&h, &sa, true).await;
+        let before = h.head(&did).await.version_id;
+        host.fail_next_publishes(1);
+        let b = call_as(&h, &sa, RETIRE, retire).await;
+        assert!(!b["payload"]["code"].is_null(), "{b}");
+        assert_eq!(h.head(&did).await.version_id, before);
+        assert_eq!(holder_breaks(&h).await, ["pending"], "{b}");
+
+        let config = h.state.config.read().await.clone();
+        let resolver = h.state.did_resolver.as_ref().unwrap();
+        let deps = AppendDeps::from_app_state(&h.state, &config, resolver);
+        let later = || affinidi_time::unix_seconds(crate::clock::now()) + 600;
+        let done = reconcile_stalled(&deps, &later).await.unwrap();
+        assert!(
+            matches!(done.first(), Some((_, Reconciled::Completed { .. }))),
+            "{done:?}"
+        );
+        assert_ne!(h.head(&did).await.version_id, before);
+        assert_eq!(holder_breaks(&h).await, APPLIED);
+        let kept = h.state.dids_plans_ks.prefix_keys(b"hbrk:".to_vec()).await;
+        assert!(kept.unwrap().is_empty(), "its outcome is recorded");
+    }
+}
+
+/// A key added to a held identity waits for a present person like any other: until
+/// one has approved it nothing is broken, however often it is sent, so no row
+/// says so.
+#[tokio::test]
+async fn an_acknowledged_addition_nobody_approved_is_no_break() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, at) = h.create(&sa).await;
+    provisioned(&h, &did).await;
+    let mut add = acknowledged(json!({
+        "did": did, "role": "operational", "keyType": "ed25519",
+    }));
+    let send = async |payload: Value| {
+        let doc = doc_with(&sa.auth.did, ADD, payload);
+        body(&crate::trust_tasks::dids_keys_add::handle_keys_add(&h.state, &sa.auth, doc).await)
+    };
+    let b = send(add.clone()).await;
+    let id = b.pointer("/payload/expects/0/hint/preview/previewId");
+    add["previewId"] = id.unwrap_or_else(|| panic!("{b}")).clone();
+    for _ in 0..2 {
+        let b = send(add.clone()).await;
+        assert!(b["payload"]["expects"].is_array(), "it waits: {b}");
+        assert_eq!(h.head(&did).await.version_id, at);
+        assert_eq!(holder_breaks(&h).await, NONE, "{b}");
     }
 }

@@ -119,8 +119,11 @@ async fn a_key_is_added_to_a_role_and_the_old_one_retired() {
         )
         .await
         .expect("the DID is the context's");
-    // A service takes the keys, and is their holder from now on.
-    client
+    // A service takes the keys, and is their holder from now on. It has a
+    // credential of its own: who was given the keys needs a passkey to approve
+    // a change to them.
+    let service = vta.signing_client(0x33, "admin", vec![]).await;
+    service
         .fetch_context_secrets_sealed("community", Some(&did))
         .await
         .expect("the keys are handed over");

@@ -2,6 +2,382 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.118.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.117.0...vta-service-v0.118.0) — 2027-01-02
+
+
+### Added
+
+- **vta**: Serve vta/pcs/vote 0.7 and vta/pcs/voter/register 0.7 ([#3691](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3691))
+
+* feat(vta-service): read an election at vta/pcs/voter/read/0.9, and keep what the member was shown
+
+  - `voter/read/0.9` signs `vtc/elections/show/0.9`, the first version that can
+    say a vote is a small group vote and not secret (VTI-VOT-067). Every earlier
+    version is served as before.
+  - `voter/register/0.6`, `vote/0.6` and `vote-encrypted/0.6` refuse a manifest
+    with a digest in place of a text: it has the digest of the whole one, and
+    only the whole one says what the member votes on (VTI-VOT-014).
+  - Registering keeps the crowd floor the member was shown, where the client says
+    it, and refuses another later. `voter/receipts/list` answers the digest and
+    the floor the ticket was taken for (VTI-VOT-011, VTI-VOT-066).
+
+- **vtc**: Count a witness credential about a relationship DID, where the member proves it controls it ([#3689](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3689))
+
+* feat(vtc): count a witness credential about a relationship DID with its proof of control
+
+  Serve vtc/members/personhood/assert 0.3 beside 0.2. Its relationshipProofs let a witness credential about a relationship DID count where that DID signed for this community, member, challenge and credential. Neither the entry nor the link between the two DIDs is kept, and the shipped personhood policy says so.
+
+  A missing or different challenge is answered with presentationInvalid, a challenge opened for another member with challengeExpired, and a refusal by the policy names the witness credentials that did not count and why.
+
+- **vta-service**: A list of did:webvh witnesses ([#3679](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3679))
+- **vta**: Serve vta/pcs/vote-encrypted 0.7 ([#3677](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3677))
+- **vta-service**: Read an election at vta/pcs/voter/read/0.9, and keep what the member was shown ([#3659](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3659))
+
+* feat(vta-service): read an election at vta/pcs/voter/read/0.9, and keep what the member was shown
+
+  - `voter/read/0.9` signs `vtc/elections/show/0.9`, the first version that can
+    say a vote is a small group vote and not secret (VTI-VOT-067). Every earlier
+    version is served as before.
+  - `voter/register/0.6`, `vote/0.6` and `vote-encrypted/0.6` refuse a manifest
+    with a digest in place of a text: it has the digest of the whole one, and
+    only the whole one says what the member votes on (VTI-VOT-014).
+  - Registering keeps the crowd floor the member was shown, where the client says
+    it, and refuses another later. `voter/receipts/list` answers the digest and
+    the floor the ticket was taken for (VTI-VOT-011, VTI-VOT-066).
+
+- **vta-service**: Serve vta/dids/attest/0.2 ([#3647](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3647))
+
+* feat(vta-service): serve vta/dids/attest/0.2
+
+  Version 0.2 of the task takes DIDs longer than 4,096 characters. The VTA
+  serves it beside 0.1 and checks each request against the limits of the version
+  it names. The SDK's client still sends 0.1.
+
+- Stop a VTA or VTC whose store refuses every write ([#3648](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3648))
+
+* feat: stop a VTA or VTC whose store refuses every write
+
+  After a failed flush or journal write fjall refuses every write until the
+  database is reopened, which only a new process does. /livez reports it, but
+  systemd, launchd and plain Docker call no probe, so the service stayed up,
+  unable to write, until someone restarted it.
+
+  The VTA and the VTC now look at their own store every 5 seconds. Once it has
+  been poisoned for 30 seconds they log what happened and what to do, shut down
+  as on SIGTERM, and exit with code 1; a shutdown that takes over 60 seconds is
+  cut short. No other storage failure stops them. A VTA in an enclave or
+  embedded in another application is left running: nothing would restart it.
+
+  The watch has a thread of its own and never waits for the log, so a log held
+  up by the same disk cannot keep the process running.
+
+- **vtc**: Ask administrators to acknowledge a backup imported on the host ([#3641](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3641))
+
+vtc admin import-backup replaces the whole access list with nobody's approval,
+  and until now only the audit log said so. The import now raises an acknowledge
+  item in the community it leaves behind, before it counts as complete, and every
+  administrator of that community is asked (VTI-VTC-023).
+
+  The record is vtc/operator/offline-write/0.3, which has a value for the command.
+  All offline commands are recorded under it; an item stored under 0.1 or 0.2 is
+  shown as 0.3.
+
+- **vta**: Tell the services that hold a revoked key ([#3632](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3632))
+
+* fix(vta): do not audit a delivered key as destroyed with a plan that names it
+
+  The entry that publishes a key delivered to a holder has a plan of its own,
+  which names that key. When such a plan lapsed or was replaced, the sweep wrote
+  a `did.keys.pendingDestroyed` row with outcome `success` for the key, although
+  the key was untouched and could be in use.
+
+  Each pending key is now looked up by its key id. One that is recorded as a key
+  of the identity, by whichever plan, is left alone and gets no such row. A key
+  that only the plan had is destroyed and audited as before, and a plan whose own
+  keys were applied is still kept with a security alert.
+
+
+
+### Build & CI
+
+- Run single tests on a runner, and compile the narrow builds as they are named ([#3661](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3661))
+
+* ci: run single tests on a runner, and lint the narrow builds as they are named
+
+  test-one.yml runs the tests of one crate that match a name, on the branch it is
+  started for. A script checks the four inputs and passes them to nextest as
+  separate arguments. The job has a read-only token and no secret.
+
+  Three narrow vta-service builds were linted only with --all-targets, which
+  turns features on again through the dev-dependency on the crate itself. They
+  are now linted without it too.
+
+
+
+### Changed
+
+- **vta**: Remove the step-up that any of several approvers could answer ([#3643](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3643))
+
+* refactor(vta)!: remove the step-up that any of several approvers could answer
+
+  Nothing has created such a step-up since the step-up floors were retired:
+  both places that create one name a single approver. The flag on the stored
+  record, the parameter that set it and the check behind it are removed.
+
+  A step-up is answered only by the approver it was sent to. A stored record
+  that names no approver is answered by nobody.
+
+
+
+### Fixed
+
+- Take the new messaging release, hold approval rules for every version of a task, and bound what a service reads ([#3710](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3710))
+
+* fix!: take the new messaging release, hold approval rules for every version of a task, and bound what a service reads
+
+  This change moves `main` to `affinidi-messaging-sdk` 0.63, `affinidi-tdk` 0.65 and the mediator crates of 0.74.1. With it come clearer limits on what a VTA and a VTC read and keep, approval rules that hold a task in all its versions, and fixes to backups, elections, rooms and key changes.
+
+  The release notes have the steps for operators.
+
+  ## What and why
+
+  **Messaging and documents**
+  - Senders that a service knows have places of their own among the messages it handles. When there is no room, a message stays at the mediator and is fetched later.
+  - Ids, encoded keys, signatures, lists of keys and sign-in documents have a stated maximum length. The same size applies to a sign-in document on every transport.
+  - At most 8 proofs are read on one document, and all of them have to name one signer.
+  - A service waits at most 5 seconds when it reads a partner's DID document again. A refusal says that a DID could not be looked up, and the log has the reason.
+  - A sender with a `did:scid` is recognised with and without its source.
+
+  **Approval rules**
+  - A rule for one version of a task holds every version, and the tasks that do the same. If several rules hold a task, the strictest applies.
+  - The passkey routes that the browser uses follow the rules of their tasks.
+  - `pnm approvals explain` shows every rule that holds a task.
+
+  **Credentials that others send**
+  - A credential counts as a relationship when the holder accepted it: deposited by a client, fetched by the VTA, or issued by a community that the VTA asked to join.
+
+  **Backups and keys**
+  - A restored VTA never gives out a key path again. A damaged backup restores as far as it can, and says what is damaged.
+  - `keys rotate-seed` and the task `vta/seeds/rotate` are switched off, because a VTA may not start again after a rotation. Imported keys work again in a VTA whose seed was rotated before.
+
+  **Elections**
+  - `pnm elections verify` compares the election with the ticket, and says what the board shows of a vote whatever its receipt is worth.
+  - The VTA reads the DID documents of the ballot box and the trustees when it takes the ticket.
+  - If a vote was sent and its receipt could not be checked yet, the VTA and `pnm` say so.
+
+  **Rooms**
+  - A room's profile whose author cannot be looked up is shown as not known yet.
+
+  **Hosted Contexts (`hcp`, off by default)**
+  - `hcp/management-client/get`, `set` and `removal-notice` are served in version 0.3, which takes long DIDs.
+  - A withdrawn entry is `deleted` in every status. Earlier withdrawals are corrected once.
+
+  **Logs and metrics**
+  - Requests are logged and counted under their route. `http_requests_total` now counts.
+
+  **Dependencies**
+  - `curve25519-dalek` 4.1.4, the fixed version of the 4.x line (RUSTSEC-2026-0620). The exception for it in `deny.toml` is gone.
+
+  ## Upgrade
+
+  - **Did you ever rotate the seed of this VTA, and has it run without a stop since then?** Do not stop it, not even for this update. Export a backup first (`pnm backup export`), import it into a new VTA (`pnm backup import --move`), and then stop the old one for good.
+  - **Backup first.** After you have restored a backup with this version, do not go back to an older one.
+  - **Order:** the mediator, the VTA, the VTC, then `pnm`, `cnm` and other clients.
+  - **Elections:** update the VTA and the clients that vote together. In an election with trustees, the first vote can be refused once. The VTA says when to try again.
+  - **DID documents:** one with more than 64 keys in a list, or more than 8 long ones such as post-quantum keys, is refused. Take old keys out before you update, and do not list more than that afterwards: this version does not stop you.
+  - **Approval rules:** if `policy.enforcement` is on, read the section on them in the release notes before you update. A rule may now ask for an approval where it did not before.
+  - **Logs and dashboards:** the field `uri=` of the request log is now `route=`, and the label `path` of the VTA's metrics holds the route. Change saved searches, alerts and dashboards.
+  - **Communities, groups and contacts** whose credentials nobody deposited in the VTA: deposit the credential once, or add the party to `[notifications] accept_from`.
+  - **Code that uses the crates:** raise `affinidi-tdk` and `affinidi-messaging-sdk` in the same step as `vta-sdk`. `CompiledPolicy` of `vta-policy` is a type of its own. `StoredCredential` of `vta-vault` has a new field, `accepted`.
+
+  ## Requirements
+
+  VTI-APV-001, VTI-APV-010, VTI-CTX-036, VTI-CTX-037, VTI-NTF-030, VTI-VOT-011, VTI-VOT-053
+
+  ## Backport
+
+  None from this pull request. `release/fig` gets its own, because the code differs.
+
+  ## Checklist
+
+  - [x] Targets `main` (or is a backport / `release-direct` PR into `release/<name>`)
+  - [x] No `version =` edits in any `Cargo.toml`
+  - [x] Tests cover the change; `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean
+
+- **hcp**: The Management Client list follows a listed key's rotation ([#3695](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3695))
+
+A phone named as the person's Management Client by the owner code it first
+  shows stopped being it as soon as it connected: the wallet swaps that
+  temporary did:key for a key it keeps, `acl/swap-key` moved the ACL entry,
+  and the list went on naming a DID that was no longer an administrator. The
+  next grant request dropped it and, with two unrestricted admins, was
+  refused as `subject-unavailable`.
+
+  A rotation is a change of name, not of authority (VTI-CLT-025), so the
+  list now follows it. The new DID takes the old one's place, and is the
+  primary where the old one was. The old key could already do as much by
+  itself at once, by adding the new key and removing its own.
+
+  - Only a rotation counts, read from the ACL's own `moved-to` row, which now
+    says whether it is one. An entry that replaces another
+    (`record_replacement`) and a DID granted afresh are not followed, nor is
+    a move recorded before this change.
+  - A pending removal of the old key stays pending against the new one with
+    its times, and a pending compromise mark reaches both (VTI-HCP-022, 024).
+    A key marked compromised, or that is no unrestricted admin, gains nothing.
+  - Under `[hcp] management_client` nothing changes (VTI-HCP-023); a
+    configured DID that rotates is logged as a warning.
+  - The change is audited first, `rotated`, or not made (VTI-HCP-026).
+
+  The ACL and the list are separate keyspaces, so every path that writes the
+  list has it follow first: the swap, a grant request, governance, `set`, and
+  the sweep with its pass at boot. A process that ends between the two
+  finishes there, and no writer drops a key for having moved.
+
+  A list that lost its key to a swap before this change is not repaired: name
+  the Management Client once more.
+
+- **vta**: Ask before a key is added to a DID whose keys a service holds ([#3680](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3680))
+
+* fix(vta): ask before a key is added to a DID whose keys a service holds
+
+  vta/dids/keys/add publishes a key at once, and a service that holds the
+  identity's keys does not have it (VTI-KEY-228). An operational or messaging key
+  for such a DID is refused at the preview and at the apply unless the request
+  acknowledges it, as a raise of its posture is (VTI-KEY-233). An apply whose
+  entry is already signed is finished as before.
+
+- **vta**: Answer find-a-time and event tasks before telling the invitees ([#3693](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3693))
+
+The VTA stores the change and answers, then sends the notifications in the
+  background and without holding the store lock. What was not sent is still sent
+  by the sweeper, also after a restart. A deleted request leaves only the
+  withdrawals it owes, for at most seven days, and an invitation keeps the
+  withdrawals of earlier notifications until they are sent.
+
+- **vta-service**: Answer a settings change made by a client with a long DID ([#3696](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3696))
+
+The calendar and collection settings say who last changed them. The served
+  versions admit 2,048 characters for that DID, and the did:peer:2 of a
+  post-quantum client is longer. Its change was stored and audited, and the
+  answer, and every later read, was then `internalError`.
+
+  `vta/calendar/settings/{show,update}/0.1` now leave out `updatedBy`, and
+  `vta/collection/settings/{show,set}/0.1` leave out `changedBy` and
+  `changedAt`, where the version cannot carry the DID. All three are optional.
+
+- **vta**: Refuse a raise that leaves a service without a key ([#3697](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3697))
+
+* test(vta): a raise whose layout leaves a service without a key
+
+- **vta**: No release without a key that an unfinished change holds back ([#3703](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3703))
+
+* test(vta): a release during a change to one of several keys
+
+- **vta-sdk**: Wait over REST as long as the call allows itself ([#3673](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3673))
+
+* fix(vta-sdk): wait over REST as long as the call allows itself
+
+  A Trust Task sent over REST always waited the HTTP client's 30 seconds, whatever
+  time the call set. Deleting a context sets 60, because the VTA asks the hosting
+  servers of its DIDs first: with slow hosts that can take longer than 30 seconds.
+  A call that sets less than 30 seconds still waits 30.
+  `VTA_REST_TIMEOUT_SECS`, when set, still holds for every call.
+
+- **vta-service**: Judge a service's creation on one look at its context ([#3656](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3656))
+
+A service that holds context-did-create creates a level-2 identity without a
+  step-up only where its context has no primary DID. Where the context has one,
+  the creation names nothing and waits for a step-up as any other (VTI-CTX-043,
+  VTI-KEY-180). The judgement read the context twice, so a DID set between the two
+  reads turned that into a refusal, with a denied audit row and a security alert.
+
+  The context is read once now. A context that got its DID after that is still
+  found under the lock, before the creation begins.
+
+  vta/webvh/dids/create is unchanged: it would replace the primary DID, so it is
+  refused there.
+
+- **vta**: Act only on an error its sender signed ([#3658](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3658))
+
+* fix(vta): act only on an error its sender signed
+
+  An error from a peer ended a pushed grant, a revocation notice, a removal
+  notice or a mediator's wake requests once the transport had proved who
+  delivered it. It now needs its sender's proof as well, as an acknowledgement
+  does. An error without one is logged and changes nothing: what it answers
+  stays open and ends by its own time limit.
+
+  A pushed grant is revoked only by the refusal that ended its push.
+
+- **vta**: Remove a calendar connector as it is now, not as it was first read ([#3655](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3655))
+
+A removal read the connector, erased its pending grants, and wrote back the
+  record it had read first. A change made in between was lost, and a connector
+  removed in between came back as `removing`. The removal now reads the connector
+  again under the lock that every other change to it takes.
+
+  `vti_cal_108_what_is_done_to_a_connector_meanwhile_stands` failed now and then by
+  its own fault: it changed the record without that lock while the read that the
+  connector's creation starts was still at work, which could write the old label
+  back. The test now finishes that read first and takes the lock.
+
+  VTI-CAL-108, VTI-CAL-116.
+
+- **vta**: Read a verification method's key type in one place ([#3645](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3645))
+
+* fix(vta): read a verification method's key type in one place
+
+  A key in a DID document is published as a Multikey or as a JWK. One function
+  in vta-sdk now reads either and says which key it is, that it is of a type
+  this build does not implement, or that it cannot be read.
+
+  - A VTA whose own document lists its keys as JWKs signs its replies with both
+    proofs and finds its TSP keys, as with Multikeys.
+  - `read_published_key_types` reports a method that cannot be read instead of
+    leaving it out. Keys of a type this build does not implement are left out
+    and logged, as before. `published_key_types` is deprecated.
+  - The check for a post-quantum proof looks at the proof's cryptosuite as well
+    as at the method it names.
+
+- **vta-service**: A valid next fragment number for level 2 identities, and the reason of a retired key in the audit trail ([#3642](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3642))
+
+* fix(vta-service): give a key-role DID a next fragment number its answer allows
+
+  The record of a level-2 did:webvh was stored with nextFragmentId 0, while the answer of vta/webvh/dids/get/1.0 is at least 1. It is stored as 1 now, and a stored 0 is read as 1. The number names no key: a key-role identity names its keys after the keys, and a rotation keeps the method ids it finds.
+
+- **vta**: Answer parametersInvalid for a sealed vote's bad voting parameters ([#3640](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3640))
+
+vta/pcs/vote-encrypted 0.6 now declares the code, as vta/pcs/vote does. Such a
+  vote was refused with the framework's taskFailed, which does not tell a client
+  what to correct. Versions 0.3 to 0.5 declare no such code and answer as before.
+
+  The pinned bundles of the task take the registry's current text, which also
+  marks 0.6 as superseded by 0.7.
+
+- Make the documented narrow builds compile again, and keep vtc-service inside the crates.io size limit ([#3633](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3633))
+
+* fix(vta-service): build without REST again
+
+  A DIDComm-only build, which docs/01-concepts/architecture.md shows, did not
+  compile: the `restore` and `metrics` modules existed only with `rest`, while
+  backup and vta/metrics/show are served on every transport. CI built no
+  combination without `rest`, and `--all-targets` hides it, because the test
+  targets' dev-dependencies turn `rest` on. It now checks two.
+
+- Refuse a setup key without a claim window, and restore or delete a suspended entry ([#3631](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3631))
+
+* fix: tell the operator to grant a new setup key, not the deleted one
+
+  A DID whose entry was deleted cannot be granted again in the same scope
+  (VTI-ACL-086). Three refusals during setup still advised `pnm acl delete`
+  followed by `pnm acl create` for the same DID, which is refused. They now
+  say to start the setup again with a new key and grant that one. A context
+  reprovision to a request key that already has an entry no longer offers to
+  reuse that key either.
+
+
+
 ## [0.117.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.116.0...vta-service-v0.117.0) — 2026-12-31
 
 

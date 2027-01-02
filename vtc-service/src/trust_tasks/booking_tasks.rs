@@ -50,7 +50,9 @@ use vti_specs::vtc::booking::{
 
 // A not-found answers the task's declared `notFound` where its specification
 // declares one (trustoverip/dtgwg-trust-tasks-tf#1433), on every path.
-use super::super::helpers::{reject_declaring_not_found as app_error_to_reject, reject_with_code};
+use super::super::helpers::{
+    PRESENTATION_NOT_CHECKED, indeterminate, reject_declaring_not_found as app_error_to_reject,
+};
 use super::super::routing::{Routes, on};
 use super::super::{JoinAuthCtx, parse_spec_payload};
 use super::{
@@ -266,15 +268,9 @@ pub(super) async fn booker(
             presentation_invalid,
             "The presentation does not verify; it is never used to see a page.",
         )),
-        Outcome::Indeterminate { reference } => Err(reject_with_code(
-            doc,
-            "indeterminate"
-                .parse()
-                .expect("indeterminate is a standard code"),
-            "the presented credential could not be checked now; send the same document again \
-             later",
-            Some(json!({ "reference": reference })),
-        )),
+        Outcome::Indeterminate { reference } => {
+            Err(indeterminate(doc, reference, PRESENTATION_NOT_CHECKED))
+        }
     }
 }
 

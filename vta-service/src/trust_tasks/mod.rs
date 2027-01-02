@@ -195,6 +195,11 @@ mod room_owner_revoke;
 mod room_profile;
 mod room_read;
 mod room_read_marker;
+pub(crate) mod same_act;
+#[cfg(test)]
+mod same_act_census;
+#[cfg(test)]
+mod same_act_tests;
 mod seeds;
 // The source censuses' lexer (production text = the file less its test
 // modules), one implementation shared by path with the `tests/it` censuses.
@@ -235,16 +240,16 @@ pub(crate) mod hosting_account;
 mod invited_events;
 pub(crate) mod notifications;
 pub(crate) mod step_up;
+pub(crate) use policy_gate::version_warnings;
 #[cfg(test)]
 mod told_invitees;
 pub(crate) use step_up::wake_devices_in_context;
+/// Where a REST route that does a Trust Task's work asks that task's gate.
+#[cfg(feature = "webvh")]
+pub(crate) mod rest_gate;
 // The pre-dispatch gate's decision for a request the VTA makes itself on
 // another's authority (`key_roles_auto_retire`, #3275 review M1).
 // Used only by the auto-retire sweep, which is behind `webvh`.
-/// An entry's own step-up requirement, for the REST routes kept as declared
-/// exceptions (VTI-ACL-002, VTI-CTX-036).
-#[cfg(any(feature = "rest", feature = "webvh"))]
-pub(crate) use entry_step_up::require_for_rest as require_entry_step_up_for_rest;
 #[cfg(feature = "webvh")]
 pub(crate) use policy_gate::{ScheduledRefusal, decide_scheduled};
 mod vault;
@@ -265,11 +270,11 @@ pub(crate) use helpers::TrustTaskOutcome;
 /// transport tests that assert a refusal is one (Keyring VTI-27).
 #[cfg(test)]
 pub(crate) use helpers::framework_error_type_uri;
-/// Only the TSP binding refuses a payload whose *carriage* is wrong while its
-/// document would have parsed — so this is gated with its one consumer. Without
-/// the gate the default build re-exports something nothing uses, which is a
-/// `-D warnings` failure rather than a lint nobody sees.
-#[cfg(feature = "tsp")]
+/// Used by the TSP binding, for a payload whose *carriage* is wrong while its
+/// document would have parsed, and by [`dispatch_auth_family_from_peer`]. Gated
+/// with these: without the gate a build with neither transport re-exports
+/// something nothing uses, which is a `-D warnings` failure.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
 pub(crate) use helpers::malformed_request_response;
 use helpers::{body_parse_error_response, method_not_found, reject_with};
 // Used unconditionally by the replay-dedup reject + `reject_trust_task`, not just
@@ -422,6 +427,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // acknowledgement (`hcp::handle_notice_answer`).
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2,
@@ -430,8 +436,10 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_3,
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_3,
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_RULES_LIST_0_1,
@@ -2586,6 +2594,14 @@ pub(crate) async fn dispatch_auth_family_from_peer(
         .operation_budget
         .charge(operation_budget::Caller::Unauthenticated, &type_uri)
     {
+        // The size an unauthenticated caller is held to over HTTPS, decided
+        // before the document's proof is read.
+        Ok(()) if body.len() > PUBLIC_TASK_BODY_LIMIT => {
+            let refusal = malformed_request_response(format!(
+                "a sign-in document is limited to {PUBLIC_TASK_BODY_LIMIT} bytes"
+            ));
+            sign_response(state, refusal).await
+        }
         Ok(()) => dispatch_auth_family(state, body).await,
         Err(refused) => over_budget(state, body, refused).await,
     }
@@ -3398,6 +3414,12 @@ async fn dispatch_claimed(
         return boxed_task(move || hcp::handle_notice_answer(state, auth, doc)).await;
     }
 
+    // Refused whoever asks, so it asks for no approval and uses none up: the
+    // gate below would do so before the handler refuses.
+    if type_uri == vta_sdk::trust_tasks::TASK_SEEDS_ROTATE_1_0 {
+        return boxed_task(move || seeds::handle_rotate(state, auth, doc)).await;
+    }
+
     // Idempotency claim. Only bites when the document carries an
     // `idempotencyKey` *and* the task is one where a second execution leaves a
     // second durable artefact (`vta_sdk::retry_safety`) — everything else
@@ -3432,9 +3454,13 @@ async fn dispatch_claimed(
     // unprivileged requester execute a task an approver blessed; the widening is
     // never written back to the session.
     let mut delegated_contexts: Vec<String> = Vec::new();
+    let note = same_act::Note::default();
     // The gate's future, the largest this one awaits, on the heap (VTI-08).
     let gate = boxed_task(|| {
-        policy_gate::policy_gate(state, auth, &type_uri, &doc, &mut delegated_contexts)
+        same_act::NOTE.scope(
+            std::sync::Arc::clone(&note),
+            policy_gate::policy_gate(state, auth, &type_uri, &doc, &mut delegated_contexts),
+        )
     })
     .await;
     let outcome = match gate {
@@ -3445,7 +3471,7 @@ async fn dispatch_claimed(
             Err(e) => no_longer_admitted(&doc, e),
             Ok(now) => {
                 let auth = &now.with_delegated_authority(&delegated_contexts);
-                standing::with_dispatch(state, source, auth, delegated_contexts, async {
+                let run = async {
                     let mut doc = doc;
                     let head = head_of(&mut doc);
                     let outcome = if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
@@ -3456,8 +3482,12 @@ async fn dispatch_claimed(
                         dispatch_typed(state, auth, doc).await
                     };
                     answer_for(auth, &head, &type_uri, outcome).await
-                })
-                .await
+                };
+                same_act::NOTE
+                    .sync_scope(note, || {
+                        standing::with_dispatch(state, source, auth, delegated_contexts, run)
+                    })
+                    .await
             }
         },
     };
@@ -5318,7 +5348,13 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1 => dids_changes::handle_list
         [ None Metadata false ],
     #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_3 => dids_changes::handle_list
+        [ None Metadata false ],
+    #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1 => dids_changes::handle_advance
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_3 => dids_changes::handle_advance
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1 => dids_changes::handle_abort
@@ -5334,7 +5370,7 @@ dispatch_table! {
     // `vta/dids/_shared/0.6` §22 (keys held outside the VTA): each the
     // version before with `acknowledgeHolderBreak` (none on revoke: a held
     // last key is revoked offline only) and the declared held-key codes; the
-    // same handlers, class and — through `gated_as` — approval rules.
+    // same handlers and class.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5 => dids_upgrade::handle_upgrade
         [ Destructive None false ],
@@ -5367,8 +5403,8 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0 => webvh::handle_dids_update
         [ Destructive None false ],
-    // 1.1 extends 1.0 (`scidAlsoKnownAs`) and is the same handler, the same
-    // class and — through `gated_as` — the same approval rules. Listing or
+    // 1.1 extends 1.0 (`scidAlsoKnownAs`) and is the same handler and the same
+    // class. Listing or
     // removing the did:scid alias is a document change, so it rotates the
     // update key exactly as 1.0's `document` does.
     #[cfg(feature = "webvh")]
@@ -5376,8 +5412,7 @@ dispatch_table! {
         [ Destructive None false ],
     // 1.4 (`mlKem1024KeyAgreement`, `pqHybridDidcomm`, and
     // `xwingKeyAgreement`, whose `true` this VTA refuses): the same
-    // handler, class and — down the `gated_as` chain, through the 1.2 and 1.3
-    // it replaces — approval rules. Each member is a document change and
+    // handler and class. Each member is a document change and
     // rotates the update key. 1.2 and 1.3 are not served: their X-Wing key is
     // derived from the DID's X25519 secret, which protects nothing against a
     // quantum adversary.
@@ -5389,8 +5424,8 @@ dispatch_table! {
         [ Destructive None false ],
     // `vta/dids/_shared/0.6` §22 (keys held outside the VTA): 1.5 and 1.1
     // are 1.4 and 1.0 with `acknowledgeHolderBreak` and the declared
-    // `vta/webvh:heldElsewhere` / `wouldStrandTransport`; the same handlers,
-    // class and — through `gated_as` — approval rules.
+    // `vta/webvh:heldElsewhere` / `wouldStrandTransport`; the same handlers and
+    // class.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5 => webvh::handle_dids_update
         [ Destructive None false ],
@@ -5536,6 +5571,10 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2 => hcp::handle_management_client_get
         [ None Metadata false ],
+    // 0.3: 0.2 with its DIDs bounded at 8,192 characters (trust-tasks-tf #1648).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_3 => hcp::handle_management_client_get
+        [ None Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1 => hcp::handle_management_client_set
         [ Mutating None false ],
@@ -5543,6 +5582,10 @@ dispatch_table! {
     // #1543); 0.1 is still answered, and never with a DID it cannot carry.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2 => hcp::handle_management_client_set
+        [ Mutating None false ],
+    // 0.3: 0.2 with its DIDs bounded at 8,192 characters (trust-tasks-tf #1648).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_3 => hcp::handle_management_client_set
         [ Mutating None false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1 => hcp::handle_directives_set

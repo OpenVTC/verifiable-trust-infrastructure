@@ -1078,6 +1078,7 @@ pub async fn run_edit_did(
         pq_hybrid_didcomm: body.pq_hybrid_didcomm,
         own_pq_hybrid,
         refuse_unasked_xwing: false,
+        holder_break: None,
     };
 
     let auth = cli_super_admin();

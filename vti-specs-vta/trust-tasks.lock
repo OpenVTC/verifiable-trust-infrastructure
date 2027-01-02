@@ -654,13 +654,25 @@ digest = "sha256:13c0d8ea34310e634c960a0669d7e7805c2fe7802e5b184457e64ce9185768a
 slug = "vta/dids/changes/advance"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/changes/advance/0.1"
-digest = "sha256:d12ca5287ca0f24181c39b62c48fea75e28ff1dcf1642032ba4aa6c8a1f9960b"
+digest = "sha256:8dda11db53ec8cc2721f162bdea012314a81305f0555ab185c6187a144909085"
+
+[[task]]
+slug = "vta/dids/changes/advance"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/vta/dids/changes/advance/0.3"
+digest = "sha256:def7e49843354f811c2c058204a524c58a1f1ba006f82139040092a4922737b5"
 
 [[task]]
 slug = "vta/dids/changes/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/changes/list/0.1"
-digest = "sha256:52a67c42ca277d1fcbe7895d0869dec0cd7c88070bf13b4ed9a7b636ef957f80"
+digest = "sha256:b73344c39ae6543997a32a0eec43e891b0d4fc392a4d1d3dd03fb2c47ab38f9f"
+
+[[task]]
+slug = "vta/dids/changes/list"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/vta/dids/changes/list/0.3"
+digest = "sha256:f3bc7cc5f89c35726aca55362d38dc2dea97298fcb8e9481e54213f214bcb228"
 
 [[task]]
 slug = "vta/dids/create"

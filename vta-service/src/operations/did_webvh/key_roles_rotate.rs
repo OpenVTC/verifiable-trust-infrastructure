@@ -1071,6 +1071,7 @@ async fn deliver(
         head_version_id: &head.version_id,
         step_up: requires_bound_step_up(KeyChange::AddRotateRetire(request.role), level),
         authority: key_role_append::EntryAuthority::RoleKey,
+        holder_break: None,
     };
     let claimed = match key_role_append::claim(deps, auth, args).await {
         Ok(Claim::Claimed(claimed)) => *claimed,
@@ -1196,6 +1197,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: requires_bound_step_up(KeyChange::AddRotateRetire(request.role), level),
         authority: key_role_append::EntryAuthority::RoleKey,
+        holder_break: None,
     };
     let update_only = request.role == IdentityKeyRole::Update;
     let change = |plan: &Plan| {

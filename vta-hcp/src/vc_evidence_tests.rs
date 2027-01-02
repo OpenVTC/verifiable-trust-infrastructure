@@ -1519,6 +1519,123 @@ async fn hcp_14_7_a_suspension_is_reversible() {
     );
 }
 
+/// Who withdraws: the client, by `ref`, or the person's Management Client, by `entryId`.
+#[derive(Clone, Copy, Debug)]
+enum By {
+    Client,
+    Management,
+}
+
+/// Withdraw the harness's one entry, and check the answer.
+async fn withdraw(
+    h: &Harness,
+    by: By,
+    issued: &crate::provider::IssuedGrant,
+    r#ref: &Value,
+    now: SystemTime,
+) {
+    let answer = match by {
+        By::Client => {
+            let origin = agent_origin("t-st");
+            let ctx = h.ctx(&origin, now);
+            let grant = verify_grant(&ctx, &issued.token, &Demand::write_any())
+                .await
+                .unwrap();
+            let p: crate::wire::entries_withdraw::Payload = serde_json::from_value(json!({
+                "accessToken": issued.token.expose(), "ref": r#ref, "reason": "forget it",
+            }))
+            .unwrap();
+            serde_json::to_value(VtaHcp.withdraw_entry(&ctx, &grant, &p).await.unwrap())
+        }
+        By::Management => {
+            let origin = crate::tests::admin_origin();
+            let ctx = h.ctx(&origin, now);
+            let by = ManagementAuthority::from_enrolled_admin(&origin, &Vid::new(ADMIN)).unwrap();
+            let id = h.stores.entries().await.unwrap()[0].id.clone();
+            let p: crate::wire::entries_withdraw_0_2::Payload = serde_json::from_value(json!({
+                "entryId": id.as_str(), "reason": "forget it",
+            }))
+            .unwrap();
+            serde_json::to_value(VtaHcp.withdraw_entry_managed(&ctx, &by, &p).await.unwrap())
+        }
+    };
+    assert_eq!(answer.unwrap()["status"], "deleted", "{by:?}");
+}
+
+/// HCP 5.2.5: a withdrawal while the content credential is suspended stands
+/// once the suspension is lifted.
+#[tokio::test]
+async fn hcp_5_2_5_a_suspended_entry_is_withdrawn_for_good() {
+    for by in [By::Client, By::Management] {
+        let h = Harness::new();
+        let now = crate::clock::now();
+        let lists = Switch::new("suspension");
+        let cache = Arc::new(StatusCache::new());
+        let src = || cached_sources(&lists, &cache);
+        let (issued, r#ref) = create_with_status(&h, "suspension", src(), now).await;
+        lists.set(Some(7));
+        let t1 = now + Duration::from_mins(31);
+        assert_eq!(sweep(&h, src(), t1).await.changed, 1);
+
+        withdraw(&h, by, &issued, &r#ref, t1).await;
+
+        lists.set(None);
+        let t2 = t1 + Duration::from_mins(31);
+        sweep(&h, src(), t2).await;
+        assert_eq!(disclosed(&h, &issued, src(), t2).await, 0, "{by:?}");
+        assert!(get(&h, &issued, &r#ref, src(), t2).await.is_err(), "{by:?}");
+        assert_eq!(
+            h.stores.entries().await.unwrap()[0].status,
+            EntryStatus::Deleted,
+            "{by:?}"
+        );
+    }
+}
+
+/// HCP 5.2.5: a withdrawn entry takes no revision, also when its credential
+/// was revoked before the withdrawal and the revision brings a valid one.
+#[tokio::test]
+async fn hcp_5_2_5_a_revoked_entry_is_withdrawn_for_good() {
+    for by in [By::Client, By::Management] {
+        let h = Harness::new();
+        let now = crate::clock::now();
+        let lists = Switch::new("revocation");
+        let cache = Arc::new(StatusCache::new());
+        let src = || cached_sources(&lists, &cache);
+        let (issued, r#ref) = create_with_status(&h, "revocation", src(), now).await;
+        lists.set(Some(7));
+        let t = now + Duration::from_mins(31);
+        assert_eq!(sweep(&h, src(), t).await.changed, 1);
+
+        withdraw(&h, by, &issued, &r#ref, t).await;
+
+        let subject = issued.grant.subject.id.as_str().to_owned();
+        let fresh = signed(credential(&subject, now), now).await;
+        let origin = agent_origin("t-st");
+        let ctx = h.ctx(&origin, t).with_credentials(src());
+        let grant = verify_grant(&ctx, &issued.token, &Demand::write_any())
+            .await
+            .unwrap();
+        let revision: crate::wire::entries_revise::Payload = serde_json::from_value(json!({
+            "accessToken": issued.token.expose(),
+            "ref": r#ref,
+            "expectedVersion": 1,
+            "reason": "reissued",
+            "content": { "profile": VC_EVIDENCE_PROFILE, "evidence": 0 },
+            "evidence": [content_item(fresh)],
+        }))
+        .unwrap();
+        let revised = VtaHcp.revise_entry(&ctx, &grant, &revision).await;
+        assert!(revised.is_err(), "{by:?}");
+        assert_eq!(disclosed(&h, &issued, src(), t).await, 0, "{by:?}");
+        assert_eq!(
+            h.stores.entries().await.unwrap()[0].status,
+            EntryStatus::Deleted,
+            "{by:?}"
+        );
+    }
+}
+
 /// HCP 14.6: an entry whose content credential has expired reads as
 /// `expired` to the Management Client and is disclosed by neither query nor
 /// get.

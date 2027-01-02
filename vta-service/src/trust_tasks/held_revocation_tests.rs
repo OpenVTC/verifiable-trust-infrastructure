@@ -580,7 +580,46 @@ async fn an_unanswered_revocation_is_audited_when_it_ends() {
     for _ in 0..2 {
         crate::messaging::push::tidy_held_changes(s.state()).await;
     }
-    assert!(!s.revocations().await[0].state.is_open());
+    let ended = s.revocations().await.remove(0);
+    assert!(ended.is_unanswered());
+
+    // 0.3 says how it ended, and that nobody is waited for; 0.1 cannot, so it
+    // never shows it, as `aborted` least of all.
+    let id = ended.change_id.as_str();
+    let shown = s.ask(&s.admin, LIST_0_3, json!({ "changeId": id })).await;
+    let change = &shown["payload"]["changes"][0];
+    assert_eq!(change["state"], "unanswered", "{shown}");
+    assert_eq!(change["kind"], "revocation", "{shown}");
+    assert!(change["waitingFor"].is_null(), "{shown}");
+    let open = s.ask(&s.admin, LIST_0_3, json!({})).await;
+    assert_eq!(open["payload"]["changes"], json!([]), "{open}");
+    for asked in [json!({ "changeId": id }), json!({ "includeEnded": true })] {
+        let b = s.ask(&s.admin, LIST, asked).await;
+        assert_eq!(b["payload"]["changes"], json!([]), "{b}");
+    }
+    let word = |gate: &str| {
+        json!({
+            "did": s.held.did, "changeId": id, "holder": s.held.auth.did,
+            "gate": gate, "reason": "asked its operator",
+        })
+    };
+    let b = s.ask(&s.admin, ADVANCE, word("retired")).await;
+    assert_eq!(code(&b), "vta/dids/changes:unknownChange", "{b}");
+    assert!(b["payload"]["message"].as_str().unwrap().contains("0.3"));
+    for gate in ["retired", "removed"] {
+        let b = s.ask(&s.admin, ADVANCE_0_3, word(gate)).await;
+        assert_eq!(code(&b), "vta/dids/changes/advance:notWaiting", "{b}");
+    }
+    let b = s
+        .ask(
+            &s.admin,
+            ABORT,
+            json!({ "did": s.held.did, "changeId": id }),
+        )
+        .await;
+    assert_eq!(code(&b), "vta/dids/changes/abort:alreadyPublished", "{b}");
+    assert!(b["payload"]["details"]["state"].is_null(), "{b}");
+
     let rows = s.held.rows.0.lock().await;
     let mut unanswered = rows
         .iter()

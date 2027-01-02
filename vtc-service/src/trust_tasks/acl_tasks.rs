@@ -615,6 +615,15 @@ pub(super) async fn handle_swap_key(
                 Some(json!({ "reason": reason })),
             );
         }
+        Err(ops::SwapError::NotFetched(why)) => {
+            tracing::warn!("acl/swap-key: the new subject's DID could not be fetched: {why}");
+            return super::helpers::indeterminate(
+                &doc,
+                "didDocument",
+                "the DID document of newSubject could not be read now; nothing was changed, \
+                 and the swap can be tried again",
+            );
+        }
         Err(ops::SwapError::App(e)) => return app_error_to_reject(&doc, &e),
     };
     let previous = checked.current_subject.to_string();

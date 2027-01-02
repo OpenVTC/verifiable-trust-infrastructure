@@ -864,9 +864,19 @@ async fn the_election_a_ticket_was_taken_for_is_kept_with_its_floor() {
     let kept = ok(&vta
         .send(uris::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1, list)
         .await);
+    let ext = kept["ext"]["org.openvtc.elections"].as_object().unwrap();
+    assert_eq!(ext["manifestDigest"], digest_multibase(&v.digest));
+    assert_eq!(ext["crowdFloor"], 25);
+    // With them only what a check needs to know of the close (VTI-VOT-053).
+    let named: Vec<_> = ext.keys().map(String::as_str).collect();
     assert_eq!(
-        kept["ext"]["org.openvtc.elections"],
-        json!({ "manifestDigest": digest_multibase(&v.digest), "crowdFloor": 25 })
+        named,
+        [
+            "allowEarlyClose",
+            "crowdFloor",
+            "manifestDigest",
+            "votingClosesAt"
+        ]
     );
 }
 
@@ -1072,8 +1082,10 @@ async fn a_voters_records_from_before_0_5_still_serve() {
         .send(uris::TASK_VTA_PCS_VOTER_REGISTER_0_5, v.register(json!({})))
         .await);
     v.ticket(&vta, &registered).await;
-    // The row the older build wrote, spelled out: this build writes the same.
-    let (key, now) = vta.stored("voter:").await;
+    // The row the older build wrote, spelled out: this build writes the same and one member more.
+    let (key, mut now) = vta.stored("voter:").await;
+    let added = now.as_object_mut().unwrap().remove("allowEarlyClose");
+    assert_eq!(added, Some(json!(true)));
     let old: Value = serde_json::from_str(&format!(
         r#"{{"contextId":"member","community":"{}","electionId":"agm-2027","manifestDigest":"{}",
             "votingKey":"{}","ballotBox":"{}","votingCloses":{},"suite":"ps-ddh-bls12381",

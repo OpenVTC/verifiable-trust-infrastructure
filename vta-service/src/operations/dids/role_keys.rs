@@ -2654,7 +2654,7 @@ impl RemovalScope {
 /// spellings of one key — `z6Mk…` and a `u7QH…` re-encoding — are one
 /// material (#3244 fourth review).
 pub(crate) fn material(multibase_key: &str) -> Option<Vec<u8>> {
-    multibase::decode(multibase_key)
+    vta_sdk::bounded_multibase::decode(multibase_key)
         .ok()
         .map(|(_, bytes)| bytes)
         .filter(|b| !b.is_empty())

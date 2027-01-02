@@ -518,7 +518,7 @@ impl VtaClient {
     ///
     /// Where a service holds the role's keys, the applied answer is
     /// `waitingForHolder`: the service is given the new key first, and `change`
-    /// is what [`Self::list_key_changes`] follows.
+    /// is what [`Self::list_key_changes_v0_3`] follows.
     pub async fn rotate_role_key(&self, request: &RotateRoleRequest) -> Result<Value, VtaError> {
         let uri = trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6;
         let answer = self
@@ -532,7 +532,9 @@ impl VtaClient {
     }
 
     /// `vta/dids/changes/list/0.1`, one page: the key changes that wait for a
-    /// service, in the contexts the caller administers.
+    /// service, in the contexts the caller administers. Without a revocation
+    /// that nobody answered, which [`Self::list_key_changes_v0_3`] has.
+    #[allow(deprecated)] // What a VTA before 0.3 serves, and callers use.
     pub async fn list_key_changes(
         &self,
         request: &dids::changes::list::v0_1::Payload,
@@ -547,12 +549,49 @@ impl VtaClient {
     /// `vta/dids/changes/advance/0.1`: the caller's word, in place of a
     /// service's answer, that it did what the change waits for. Always held
     /// for a step-up bound to `request` itself.
+    #[allow(deprecated)] // What a VTA before 0.3 serves, and callers use.
     pub async fn advance_key_change(
         &self,
         request: &dids::changes::advance::v0_1::Payload,
     ) -> Result<dids::changes::advance::v0_1::Response, VtaError> {
         self.dids_call(
             trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+            serde_json::to_value(request)?,
+        )
+        .await
+    }
+
+    /// `vta/dids/changes/list/0.3`, or 0.1 of a VTA without it, one page: the
+    /// key changes that wait for a service, in the contexts the caller
+    /// administers. 0.1 leaves out a revocation that nobody answered.
+    #[allow(deprecated)] // 0.4 adds what a holder declined, which no VTA records yet.
+    pub async fn list_key_changes_v0_3(
+        &self,
+        request: &dids::changes::list::v0_3::Payload,
+    ) -> Result<dids::changes::list::v0_3::Response, VtaError> {
+        self.dids_call_newest(
+            &[
+                trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_3,
+                trust_tasks::TASK_VTA_DIDS_CHANGES_LIST_0_1,
+            ],
+            serde_json::to_value(request)?,
+        )
+        .await
+    }
+
+    /// `vta/dids/changes/advance/0.3`, or 0.1 of a VTA without it: the
+    /// caller's word, in place of a service's answer, that it did what the
+    /// change waits for. Always held for a step-up bound to `request` itself and
+    /// to the version the VTA serves.
+    pub async fn advance_key_change_v0_3(
+        &self,
+        request: &dids::changes::advance::v0_3::Payload,
+    ) -> Result<dids::changes::advance::v0_3::Response, VtaError> {
+        self.dids_call_newest(
+            &[
+                trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_3,
+                trust_tasks::TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+            ],
             serde_json::to_value(request)?,
         )
         .await

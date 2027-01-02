@@ -137,6 +137,7 @@ use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 use vta_sdk::webvh::WebvhDidRecord;
 
 use super::concurrency::DID_UPDATE_LOCKS;
+use super::holder_guard::{self, AcknowledgedBreak};
 use super::update::state_from_jsonl_pub;
 use super::webvh_keys;
 use crate::auth::AuthClaims;
@@ -520,6 +521,16 @@ pub enum AppendError {
     /// Anything else. A failure before the publish released the plan; one
     /// after it left the plan claimed for a resume.
     App(AppError),
+}
+
+impl AppendError {
+    fn why(&self) -> String {
+        match self {
+            Self::VersionMovedPast => "the identity moved past the previewed version".into(),
+            Self::OtherChangeInFlight(why) | Self::PreviewMismatch(why) => why.clone(),
+            Self::PublishUnconfirmed(e) | Self::App(e) => e.to_string(),
+        }
+    }
 }
 
 impl From<AppError> for AppendError {
@@ -998,6 +1009,15 @@ async fn out_of_force(
     Ok(None)
 }
 
+/// An acknowledged break of the DID's holder on its way through
+/// [`apply_for`]: recorded as `pending` before the entry is signed.
+struct Breaking<'a> {
+    brk: Option<&'a AcknowledgedBreak>,
+    /// Begun, and its entry not held: a failure now means it did not happen.
+    /// Once the entry is held the outcome is the plan's, whoever finishes it.
+    unheld: bool,
+}
+
 /// Apply a claimed plan's entry: sign it (unless an interrupted apply already
 /// did), publish it, commit it, and spend the plan. See the module docs for
 /// the order and what each step leaves if the process dies after it.
@@ -1016,6 +1036,7 @@ pub async fn apply(
         change,
         authority,
         ChangePurpose::Routine,
+        None,
         channel,
     )
     .await
@@ -1023,7 +1044,11 @@ pub async fn apply(
 
 /// [`apply`] for a change made for `purpose`: a revocation for compromise
 /// first sets aside every other plan in flight for the identity, under its
-/// update lock ([`ChangePurpose::CompromiseRevocation`]).
+/// update lock ([`ChangePurpose::CompromiseRevocation`]). `holder_break` is
+/// what the change breaks and its caller acknowledged: without its `pending`
+/// audit row nothing is signed, and its outcome is recorded once the entry is
+/// committed, or here where the entry was never held.
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_for(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
@@ -1031,6 +1056,61 @@ pub async fn apply_for(
     change: &EntryChange,
     authority: EntryAuthority,
     purpose: ChangePurpose,
+    holder_break: Option<&AcknowledgedBreak>,
+    channel: &str,
+) -> Result<Appended, AppendError> {
+    let plans = PlanStore::new(deps.plans_ks);
+    let plan = claimed.plan().clone();
+    let PlanSubject::Identity { did } = &plan.subject else {
+        plans.release(claimed).await?;
+        return Err(AppError::Internal("a creation plan given to the log append".into()).into());
+    };
+
+    // One append at a time per identity, through publish and commit: the
+    // level-1 update paths take the same lock.
+    let _guard = DID_UPDATE_LOCKS.acquire(did).await;
+
+    let mut breaking = Breaking {
+        brk: holder_break,
+        unheld: false,
+    };
+    let applied = apply_locked(
+        deps,
+        auth,
+        claimed,
+        change,
+        authority,
+        purpose,
+        &mut breaking,
+        channel,
+    )
+    .await;
+    if let Err(e) = &applied
+        && breaking.unheld
+    {
+        let why = e.why();
+        holder_guard::planned_break_not_applied(
+            &plans,
+            deps.audit,
+            &plan.preview_id,
+            &why,
+            channel,
+        )
+        .await;
+    }
+    applied
+}
+
+/// [`apply_for`], under the identity's update lock.
+#[allow(clippy::too_many_arguments)]
+async fn apply_locked(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    claimed: ClaimedPlan,
+    change: &EntryChange,
+    authority: EntryAuthority,
+    purpose: ChangePurpose,
+    breaking: &mut Breaking<'_>,
     channel: &str,
 ) -> Result<Appended, AppendError> {
     let plans = PlanStore::new(deps.plans_ks);
@@ -1040,10 +1120,6 @@ pub async fn apply_for(
         return Err(AppError::Internal("a creation plan given to the log append".into()).into());
     };
     let base = plan.base_version_id.clone().unwrap_or_default();
-
-    // One append at a time per identity, through publish and commit: the
-    // level-1 update paths take the same lock.
-    let _guard = DID_UPDATE_LOCKS.acquire(did).await;
 
     if let Err(why) =
         refuse_in_flight_for(&plans, did, &auth.did, Some(&plan.preview_id), purpose).await
@@ -1097,6 +1173,19 @@ pub async fn apply_for(
                     head.version_id
                 ))
                 .into());
+            }
+            // The attempt that signed this entry wrote the row. One made
+            // before breaks were kept did not: it is written now, while the
+            // entry may still be unpublished.
+            if let Some(brk) = breaking.brk {
+                if head.version_id == entry.version_id
+                    || plans.holder_break(&plan.preview_id).await?.is_some()
+                {
+                    brk.begun_before();
+                } else {
+                    let id = &plan.preview_id;
+                    holder_guard::begin_planned_break(&plans, deps.audit, id, brk, channel).await?;
+                }
             }
             // A resumed revocation: the plans in flight were set aside when
             // it first signed, and none can have been claimed since (this one
@@ -1159,6 +1248,16 @@ pub async fn apply_for(
             } else {
                 None
             };
+            if let Some(brk) = breaking.brk {
+                let id = &plan.preview_id;
+                if let Err(e) =
+                    holder_guard::begin_planned_break(&plans, deps.audit, id, brk, channel).await
+                {
+                    plans.release(claimed).await?;
+                    return Err(e.into());
+                }
+                breaking.unheld = true;
+            }
             let signed = async {
                 let successor = successor_of(&plan)?;
                 let signing = match authority {
@@ -1427,6 +1526,7 @@ pub async fn apply_for(
                         Err(_) => true,
                     };
                     if held_elsewhere {
+                        breaking.unheld = false;
                         tracing::warn!(preview_id = %plan.preview_id,
                             "an apply that did not hold its entry leaves the pending retirements \
                              to the attempt that did");
@@ -1462,6 +1562,7 @@ pub async fn apply_for(
                     return Err(e.into());
                 }
             };
+            breaking.unheld = false;
             (claimed, entry)
         }
     };
@@ -1534,6 +1635,14 @@ pub async fn apply_for(
 
     // The entry is durable where it is published: commit it locally.
     commit_local(deps, &head, &entry, &full_log, hosted).await?;
+    holder_guard::planned_break_applied(
+        &plans,
+        deps.audit,
+        &plan.preview_id,
+        &entry.version_id,
+        channel,
+    )
+    .await;
     match crate::operations::dids::role_keys::activate_and_complete_reporting(
         &plans,
         deps.keys_ks,
@@ -1587,6 +1696,8 @@ pub struct ApplyArgs<'a> {
     pub step_up: bool,
     /// Which key signs the entry.
     pub authority: EntryAuthority,
+    /// What the change breaks for the DID's holder, acknowledged by its caller.
+    pub holder_break: Option<&'a AcknowledgedBreak>,
 }
 
 /// What an apply request came to.
@@ -1621,6 +1732,20 @@ pub enum ApplyError {
     PreviewMismatch(String),
     /// Anything else.
     App(AppError),
+}
+
+impl ApplyError {
+    /// Why the request applied nothing, where that is decided: not while
+    /// another attempt of it, or its unconfirmed publish, may still apply it.
+    fn refused(&self) -> Option<String> {
+        match self {
+            Self::BeingApplied | Self::Unconfirmed(_) => None,
+            Self::Stale(reason) => Some(format!("the preview is stale ({reason:?})")),
+            Self::Declined => Some("its step-up was declined".into()),
+            Self::InFlight(why) | Self::PreviewMismatch(why) => Some(why.clone()),
+            Self::App(e) => Some(e.to_string()),
+        }
+    }
 }
 
 impl From<AppError> for ApplyError {
@@ -1753,6 +1878,28 @@ pub async fn claim_and_append_for<F>(
 where
     F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
 {
+    let out = claim_and_append_inner(deps, auth, args, purpose, change, channel).await;
+    if let Some(brk) = args.holder_break
+        && let Err(e) = &out
+        && let Some(why) = e.refused()
+    {
+        brk.refused(deps.audit, args.preview_id, &why, channel)
+            .await;
+    }
+    out
+}
+
+async fn claim_and_append_inner<F>(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    args: ApplyArgs<'_>,
+    purpose: ChangePurpose,
+    change: F,
+    channel: &str,
+) -> Result<ApplyOutcome, ApplyError>
+where
+    F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
+{
     let claimed = match claim(deps, auth, args).await? {
         Claim::Claimed(claimed) => *claimed,
         Claim::AwaitingStepUp(plan) => return Ok(ApplyOutcome::AwaitingStepUp(plan)),
@@ -1773,6 +1920,7 @@ where
         &change,
         args.authority,
         purpose,
+        args.holder_break,
         channel,
     )
     .await

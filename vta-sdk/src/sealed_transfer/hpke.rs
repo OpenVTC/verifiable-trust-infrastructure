@@ -444,7 +444,7 @@ impl MlKem1024PublicKey {
                 "an ML-KEM-1024 key must be base58btc multibase (begin with `z`)".into(),
             ));
         }
-        let (_, bytes) = multibase::decode(text)
+        let (_, bytes) = crate::bounded_multibase::decode(text)
             .map_err(|e| SealedTransferError::Wire(format!("ML-KEM-1024 key: {e}")))?;
         Self::from_bytes(&bytes)
     }

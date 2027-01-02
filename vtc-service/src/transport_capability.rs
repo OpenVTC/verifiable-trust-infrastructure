@@ -266,6 +266,12 @@ pub enum FindingCode {
     /// The document does not list the key this VTC decrypts with, so it cannot
     /// read what is sent to it.
     MessagingKeyNotListed,
+    /// The DID has ended, so this VTC signs and sends nothing any more
+    /// (`did_ended`).
+    IdentityEnded,
+    /// Whether the DID has ended could not be read at the start, so this VTC signs
+    /// nothing until it can (`did_ended`).
+    IdentityUnclear,
 }
 
 /// One observation about the document-versus-binary relationship.

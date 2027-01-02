@@ -107,7 +107,7 @@ vta keys <SUBCOMMAND>
 | `list [--context <CTX>] [--status <STATUS>]` | List keys (filter by context or status: `active`/`revoked`) |
 | `secrets [KEY_IDS...] [--context <CTX>]` | Export secret key material for specified keys or all active keys in a context |
 | `seeds` | List seed generations and their status |
-| `rotate-seed [--mnemonic <WORDS>]` | Rotate to a new master seed (generates random if mnemonic omitted) |
+| `rotate-seed` | Refused: after a seed rotation the VTA cannot open its store when it starts again |
 
 ## HTTP API
 
@@ -146,7 +146,6 @@ Tasks; the ephemeral key-import wrapping key is `keys/import-wrapping-key/0.1`.
 | `DELETE` | `/keys/{key_id}` | Invalidate (revoke) a key |
 | `GET` | `/keys/{key_id}/secret` | Export secret key material |
 | `GET` | `/keys/seeds` | List seed generations |
-| `POST` | `/keys/seeds/rotate` | Rotate to a new master seed |
 
 ### Contexts
 

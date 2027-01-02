@@ -607,7 +607,7 @@ enum PublishedKey {
 
 impl PublishedKey {
     fn of_multibase(encoded: &str) -> Option<Self> {
-        let (_, bytes) = multibase::decode(encoded).ok()?;
+        let (_, bytes) = vta_sdk::bounded_multibase::decode(encoded).ok()?;
         Some(Self::Multikey(bytes))
     }
 

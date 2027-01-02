@@ -81,6 +81,8 @@ pub struct Accepted {
     pub entry_count: usize,
     /// The first entry's `versionTime` — when the DID was created.
     pub created: Option<String>,
+    /// Whether the last entry deactivates the DID.
+    pub deactivated: bool,
 }
 
 /// The lines of a served or supplied log: one entry per line, a final newline
@@ -202,6 +204,7 @@ pub fn check(did: &str, served: &str, supplied: &str) -> Result<Accepted, Instal
         entries_added: supplied_lines.len() - served_lines.len(),
         entry_count: supplied_lines.len(),
         created,
+        deactivated: state.deactivated(),
     })
 }
 

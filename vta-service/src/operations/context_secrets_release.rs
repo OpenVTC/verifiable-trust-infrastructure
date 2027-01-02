@@ -882,7 +882,7 @@ impl KeyMaterial {
 
     fn of_key(public_key: &str, key_type: Option<&vta_sdk::keys::KeyType>) -> Option<Self> {
         use vta_sdk::keys::KeyType;
-        let (_, bytes) = multibase::decode(public_key).ok()?;
+        let (_, bytes) = vta_sdk::bounded_multibase::decode(public_key).ok()?;
         // An earlier version stored these two types without their header, as
         // the key's 32 bytes alone.
         let bare = bytes.len() == 32
@@ -944,7 +944,7 @@ pub fn key_identifiers(record: &vta_sdk::keys::KeyRecord) -> Option<Vec<String>>
 pub(super) fn key_identifiers_of(tie: &vta_support::ties::KeyTie) -> Option<Vec<String>> {
     use vta_sdk::keys::KeyType;
     let mb = tie.public_key.as_str();
-    let (_, bytes) = multibase::decode(mb).ok()?;
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(mb).ok()?;
     let mut encodings: Vec<Vec<u8>> = vec![match (bytes.len(), &tie.key_type) {
         (32, Some(KeyType::Ed25519)) => [&[0xed, 0x01], bytes.as_slice()].concat(),
         (32, Some(KeyType::X25519)) => [&[0xec, 0x01], bytes.as_slice()].concat(),
@@ -1002,7 +1002,7 @@ pub(super) fn key_bytes(key: &serde_json::Value) -> Option<Vec<u8>> {
     use base64::Engine as _;
     match key.as_str() {
         Some(multikey) => {
-            let (_, bytes) = multibase::decode(multikey).ok()?;
+            let (_, bytes) = vta_sdk::bounded_multibase::decode(multikey).ok()?;
             strip_multicodec(&bytes).map(<[u8]>::to_vec)
         }
         None if key.get("y").is_some() => None,
@@ -1062,7 +1062,7 @@ fn bare(s: &str) -> &str {
 
 /// A multibase multicodec key (`z6Mk…`): `Some(true)` when it is the key.
 pub(super) fn multikey_is(encoded: &str, material: &KeyMaterial) -> Option<bool> {
-    let (_, bytes) = multibase::decode(bare(encoded)).ok()?;
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(bare(encoded)).ok()?;
     Some(material.is(strip_multicodec(&bytes)?))
 }
 
@@ -1088,7 +1088,7 @@ fn peer2_names(body: &str, material: &KeyMaterial) -> Option<bool> {
 /// keys; the short form is a hash, which cannot be decoded.
 fn peer4_names(body: &str, material: &KeyMaterial) -> Option<bool> {
     let (_, document) = bare(body).split_once(':')?;
-    let (_, bytes) = multibase::decode(document).ok()?;
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(document).ok()?;
     let doc: serde_json::Value = serde_json::from_slice(strip_multicodec(&bytes)?).ok()?;
     let mut keys = Vec::new();
     collect_key_material(&doc, &mut keys);
@@ -2430,18 +2430,29 @@ async fn plan_held_log(
         else {
             return Err(refusal.deny("context-base-unreadable", Some(key_id)).await);
         };
+        //
+        // Below a branch a restore drew (`vti_common::store::branch`) this
+        // context's own keys sit exactly one index deeper, so anything deeper
+        // still is a child's: refused without asking a counter.
         let below = &path.path()[own_base.path().len()..];
         if below.len() >= 2 && below[0].is_hardened() {
-            let next_child = match vti_common::store::counter::peek_u32(
-                deps.contexts_ks,
-                &format!("ctx_counter:{context_id}"),
-            )
-            .await
-            {
-                Ok(n) => n,
-                Err(_) => return Err(refusal.deny("contexts-unreadable", Some(key_id)).await),
+            let first = below[0].to_u32();
+            let childs = if vti_common::store::branch::is_branch(first) {
+                below.len() > 2
+            } else {
+                match vti_common::store::counter::peek_u32(
+                    deps.contexts_ks,
+                    &format!("ctx_counter:{context_id}"),
+                )
+                .await
+                {
+                    Ok(next_child) => first < next_child,
+                    Err(_) => {
+                        return Err(refusal.deny("contexts-unreadable", Some(key_id)).await);
+                    }
+                }
             };
-            if below[0].to_u32() < next_child {
+            if childs {
                 return Err(refusal.deny("path-under-child-base", Some(key_id)).await);
             }
         }

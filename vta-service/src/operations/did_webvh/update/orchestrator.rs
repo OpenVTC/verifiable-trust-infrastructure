@@ -25,7 +25,6 @@ use super::validate::{
 };
 use crate::audit;
 use crate::auth::AuthClaims;
-use crate::keys::paths::peek_path_counter;
 use crate::operations::did_webvh::concurrency::{DID_UPDATE_LOCKS, RecordSnapshot};
 use crate::operations::did_webvh::webvh_keys::{self, WebvhKeyHandle, WebvhKeyRole};
 use crate::operations::key_authority::{self, Change, Needs};
@@ -1588,9 +1587,12 @@ async fn run_update(
     //    the plan reported, since it would allocate the *next* index. The
     //    peeked counter is pinned into the plan so the caller can detect a
     //    concurrent allocation before acting on it.
-    let path_counter_pin = peek_path_counter(keys_ks, &context.base_path)
+    //
+    //    So is the base in force: after a restore the same count names other
+    //    keys, below another branch.
+    let path_pin = crate::keys::paths::peek_pin(keys_ks, &context.base_path)
         .await
-        .map_err(|e| UpdateDidWebvhError::Persistence(format!("peek_path_counter: {e}")))?;
+        .map_err(|e| UpdateDidWebvhError::Persistence(format!("peek_pin: {e}")))?;
     let auth_count: u32 =
         u32::from(new_doc.is_some() && !pre_rotation_active && !activates_pre_rotation);
     // Checked: the requested count is bounded above, but a stored record's
@@ -1627,7 +1629,7 @@ async fn run_update(
                 key_engine,
                 &context.base_path,
                 block,
-                Some(path_counter_pin),
+                Some(&path_pin),
             )
             .await?
         }
@@ -1869,8 +1871,8 @@ async fn run_update(
                 .iter()
                 .map(|k| k.hash.clone())
                 .collect(),
-            base_path: context.base_path.clone(),
-            path_counter_pin,
+            base_path: path_pin.base,
+            path_counter_pin: path_pin.counter,
             subject_context: record.context_id.clone(),
             requester_authorized,
             needs,
@@ -1919,15 +1921,39 @@ async fn run_update(
         let webvh_ks = webvh_ks.clone();
         let did = record.did.clone();
         let log = new_log_jsonl.clone();
+        let holder_break = opts.holder_break.clone();
+        let (audit, version, channel) =
+            (audit.clone(), new_version_id.clone(), channel.to_string());
         tokio::spawn(async move {
-            webvh_store::store_did_log(&webvh_ks, &did, &log)
-                .await
-                .map_err(|e| {
-                    (
-                        UpdateDidWebvhError::Persistence(format!("store_did_log: {e}")),
-                        Commit::NotCommitted,
-                    )
-                })?;
+            // An acknowledged break of the DID's holder: no commit without
+            // its row, and its outcome with the commit, whoever still waits.
+            if let Some(brk) = &holder_break
+                && brk.begin(&audit, &version, &channel).await.is_err()
+            {
+                return Err((
+                    UpdateDidWebvhError::HolderBreakUnrecorded,
+                    Commit::NotCommitted,
+                ));
+            }
+            let stored = webvh_store::store_did_log(&webvh_ks, &did, &log).await;
+            if let Some(brk) = &holder_break {
+                match &stored {
+                    Ok(()) => {
+                        let how = "committed here, and published next where the DID is hosted";
+                        brk.applied(&audit, &version, how, &channel).await;
+                    }
+                    Err(e) => {
+                        let why = e.to_string();
+                        brk.not_applied(&audit, &version, &why, &channel).await;
+                    }
+                }
+            }
+            stored.map_err(|e| {
+                (
+                    UpdateDidWebvhError::Persistence(format!("store_did_log: {e}")),
+                    Commit::NotCommitted,
+                )
+            })?;
             if let Some(on_commit) = on_commit {
                 on_commit().await.map_err(|e| (e, Commit::Committed))?;
             }

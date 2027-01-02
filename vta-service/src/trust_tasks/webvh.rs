@@ -59,6 +59,7 @@ use vta_sdk::protocols::did_management::{
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations;
+use crate::operations::did_webvh::holder_guard::AcknowledgedBreak;
 use crate::operations::did_webvh::{
     AgentNameVerb, RegisterDidWithServerError, RegisterDidWithServerParams,
     RotateDidWebvhKeysOptions, UpdateDidWebvhOptions, register_did_with_server,
@@ -179,22 +180,23 @@ enum HeldKeyChange {
 /// caller with standing over the DID — any other is refused by the operation
 /// itself, and must not learn from this refusal what holds the DID — and never
 /// for the VTA's own identity, which is its own holder. A store error, or a log
-/// whose last entry cannot be read, refuses (fail closed).
+/// whose last entry cannot be read, refuses (fail closed). An acknowledged
+/// break is the caller's to record with the change.
 async fn refuse_held_key_change(
     state: &AppState,
     auth: &AuthClaims,
     doc: &TrustTask<Value>,
     log_did: &str,
     change: impl FnOnce(&Value) -> HeldKeyChange,
-) -> Option<TrustTaskOutcome> {
+) -> Result<Option<AcknowledgedBreak>, TrustTaskOutcome> {
     use operations::did_webvh::holder_guard::{self, Family, GuardStores};
     let record = match vta_webvh::webvh_store::get_did(&state.webvh_ks, log_did).await {
         Ok(Some(r)) => r,
-        Ok(None) => return None,
-        Err(e) => return Some(app_error_to_reject(doc, e)),
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(app_error_to_reject(doc, e)),
     };
     if auth.require_admin().is_err() || !auth.has_context_access(&record.context_id) {
-        return None;
+        return Ok(None);
     }
     let (vta_did, mediator_did) = {
         let config = state.config.read().await;
@@ -207,9 +209,9 @@ async fn refuse_held_key_change(
     // so another log of the same identity is no match.
     if let Some(own) = &vta_did {
         match vta_webvh::webvh_store::log_did_for(&state.webvh_ks, own).await {
-            Ok(own_log) if own_log.as_deref() == Some(log_did) => return None,
+            Ok(own_log) if own_log.as_deref() == Some(log_did) => return Ok(None),
             Ok(_) => {}
-            Err(e) => return Some(app_error_to_reject(doc, e)),
+            Err(e) => return Err(app_error_to_reject(doc, e)),
         }
     }
     // Before what holds it: an acknowledgement must not be asked for, or
@@ -217,15 +219,15 @@ async fn refuse_held_key_change(
     if let Err(e) =
         operations::dids::holder_record::refuse_other_owner(&state.webvh_ks, &record.did).await
     {
-        return Some(app_error_to_reject(doc, e));
+        return Err(app_error_to_reject(doc, e));
     }
     let log = match vta_webvh::webvh_store::get_did_log(&state.webvh_ks, &record.did).await {
         Ok(Some(log)) => log,
-        Ok(None) => return None,
-        Err(e) => return Some(app_error_to_reject(doc, e)),
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(app_error_to_reject(doc, e)),
     };
     let Some(document) = current_document(&log) else {
-        return Some(app_error_to_reject(
+        return Err(app_error_to_reject(
             doc,
             AppError::Internal(format!(
                 "the last entry of {}'s stored log cannot be read, so it cannot be told what \
@@ -239,9 +241,12 @@ async fn refuse_held_key_change(
         HeldKeyChange::Update(change) => {
             let own = match holder_guard::not_held_here(&state.keys_ks, &change.added).await {
                 Ok(own) => own,
-                Err(e) => return Some(app_error_to_reject(doc, e)),
+                Err(e) => return Err(app_error_to_reject(doc, e)),
             };
-            change.into_break(&own)?
+            match change.into_break(&own) {
+                Some(brk) => brk,
+                None => return Ok(None),
+            }
         }
     };
     holder_guard::check(
@@ -255,8 +260,7 @@ async fn refuse_held_key_change(
         brk,
     )
     .await
-    .err()
-    .map(|e| match e {
+    .map_err(|e| match e {
         // A §22 version (`update/1.5`, `rotate-keys/1.1`) declares the code.
         holder_guard::CheckError::Refused(r) if r.declared => {
             let (slug, local) = r.code.split_once(':').unwrap_or((r.code, ""));
@@ -272,6 +276,20 @@ async fn refuse_held_key_change(
         }
         e => app_error_to_reject(doc, e.into()),
     })
+}
+
+/// Record that an acknowledged change was refused before anything was
+/// committed; once it began, the update itself records its outcome.
+async fn note_refused_break(
+    state: &AppState,
+    holder_break: &Option<AcknowledgedBreak>,
+    why: &operations::did_webvh::UpdateDidWebvhError,
+) {
+    if let Some(brk) = holder_break {
+        let audit = &state.audit_sink;
+        brk.refused(audit, "none", &why.to_string(), TRANSPORT_TRUST_TASK)
+            .await;
+    }
 }
 
 /// The document of a did:webvh log's last entry (`state`).
@@ -625,7 +643,7 @@ pub(super) async fn handle_dids_update(
         options.xwing_key_agreement == Some(false),
         options.pq_hybrid_didcomm,
     );
-    if let Some(reject) = refuse_held_key_change(state, auth, &doc, &did, |current| {
+    let holder_break = match refuse_held_key_change(state, auth, &doc, &did, |current| {
         use operations::did_webvh::holder_guard::{KeyChange, advertises_pq_hybrid};
         let next = replacement.as_ref().unwrap_or(current);
         let mut change = KeyChange::between(current, next, &did);
@@ -647,8 +665,10 @@ pub(super) async fn handle_dids_update(
     })
     .await
     {
-        return reject;
-    }
+        Ok(holder_break) => holder_break,
+        Err(reject) => return reject,
+    };
+    options.holder_break = holder_break.clone();
     options.own_pq_hybrid = own_pq_hybrid(state).await;
     options.refuse_unasked_xwing = v1_4;
     let did_resolver = match state.did_resolver.as_ref() {
@@ -662,7 +682,7 @@ pub(super) async fn handle_dids_update(
     };
     let vta_did = state.config.read().await.vta_did.clone();
     let deps = operations::did_webvh::WebvhDeps::from_app_state(state, did_resolver);
-    match operations::did_webvh::update_did_webvh(
+    let updated = operations::did_webvh::update_did_webvh(
         &deps,
         auth,
         &did,
@@ -670,8 +690,11 @@ pub(super) async fn handle_dids_update(
         vta_did.as_deref(),
         TRANSPORT_TRUST_TASK,
     )
-    .await
-    {
+    .await;
+    if let Err(e) = &updated {
+        note_refused_break(state, &holder_break, e).await;
+    }
+    match updated {
         Ok(body) if v1_1 => match with_scid_alias_report(body, v1_4) {
             Ok(body) => success_response(&doc, body),
             Err(e) => app_error_to_reject(&doc, e),
@@ -957,7 +980,7 @@ pub(super) async fn handle_dids_rotate_keys(
     }
     // A rotation replaces the DID's keys under the same ids in one entry
     // (VTI-KEY-233, VTI-KEY-231).
-    if let Some(reject) = refuse_held_key_change(state, auth, &doc, &log_did, |_| {
+    let holder_break = match refuse_held_key_change(state, auth, &doc, &log_did, |_| {
         HeldKeyChange::Every(operations::did_webvh::holder_guard::Break::Planned {
             what: "a rotation replaces every key under the same ids in one entry".into(),
             safe: operations::did_webvh::holder_guard::redeliver_after("a rotation"),
@@ -965,8 +988,9 @@ pub(super) async fn handle_dids_rotate_keys(
     })
     .await
     {
-        return reject;
-    }
+        Ok(holder_break) => holder_break,
+        Err(reject) => return reject,
+    };
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
         None => {
@@ -997,7 +1021,7 @@ pub(super) async fn handle_dids_rotate_keys(
                 return Err(AppError::Internal("DID resolver not available".into()));
             };
             let deps = operations::did_webvh::WebvhDeps::from_app_state(&state, resolver);
-            operations::did_webvh::rotate_did_webvh_keys(
+            let rotated = operations::did_webvh::rotate_did_webvh_keys_breaking(
                 &deps,
                 &auth,
                 &log_did,
@@ -1010,10 +1034,14 @@ pub(super) async fn handle_dids_rotate_keys(
                     as std::sync::Arc<
                         dyn operations::own_identity::OwnSecretHolders,
                     >),
+                holder_break.clone(),
                 TRANSPORT_TRUST_TASK,
             )
-            .await
-            .map_err(AppError::from)
+            .await;
+            if let Err(e) = &rotated {
+                note_refused_break(&state, &holder_break, e).await;
+            }
+            rotated.map_err(AppError::from)
         }))
     };
     match rotation.await {
@@ -1190,6 +1218,7 @@ pub(crate) fn update_body_to_options(
         pq_hybrid_didcomm: body.pq_hybrid_didcomm,
         own_pq_hybrid: None,
         refuse_unasked_xwing: false,
+        holder_break: None,
     })
 }
 

@@ -1699,7 +1699,22 @@ async fn handle_update(
             return app_error_to_reject(&doc, &e);
         }
     } else {
-        // Item 4: nothing is written, and the answer is the room as it stands.
+        // Item 4: nothing is written, and the answer is the room as it stands. A set given
+        // while a profile write is owed is what that write lists, though the last one listed
+        // the same: it needs nothing read then (`community_profile::write_at_vta`).
+        if let Some(m) = &new_members {
+            use crate::rooms::community_profile::{record, request_record_members};
+            let kept = match record(&state.community_rooms, &room_id).await {
+                Ok(Some(rec)) if rec.pending => {
+                    request_record_members(state, &room_id, m.clone()).await
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = kept {
+                return app_error_to_reject(&doc, &e);
+            }
+        }
         room = before;
     }
     drop(guard);
@@ -2076,6 +2091,14 @@ async fn handle_members_remove(
             Ok(r) => {
                 epoch = r.epoch;
                 revocation = r.revocation;
+                if let Some(answer) = &r.answer {
+                    crate::rooms::community_profile::after_advance(
+                        &state.community_rooms,
+                        &room_id,
+                        answer,
+                    )
+                    .await;
+                }
             }
             // Not answered, or the host — this community — did not answer the VTA: the
             // outcome is unknown, and the VTA settles it on the next request.
@@ -2677,25 +2700,33 @@ async fn handle_offers_accept(
         // A repeat of an admission whose reply was lost is answered with its Welcome
         // (item 8).
         match ask(&holder, OWNER_GROUP_ADD, request, ADVANCE_TIMEOUT).await {
-            Ok(answer) => match read::<owner_add::Response>("rooms/owner/group/add", answer) {
-                Ok(r) => {
-                    let epoch = u64::try_from(r.epoch).unwrap_or(1);
-                    welcome = Some(KeptWelcome {
-                        key_package_digest: key_package_digest(kp),
-                        welcome: r.welcome.to_string(),
-                        ratchet_tree: r.ratchet_tree.map(|t| t.to_string()),
-                        epoch,
-                    });
-                    epoch
+            Ok(answer) => {
+                match read::<owner_add::Response>("rooms/owner/group/add", answer.clone()) {
+                    Ok(r) => {
+                        crate::rooms::community_profile::after_advance(
+                            &state.community_rooms,
+                            &room_id,
+                            &answer,
+                        )
+                        .await;
+                        let epoch = u64::try_from(r.epoch).unwrap_or(1);
+                        welcome = Some(KeptWelcome {
+                            key_package_digest: key_package_digest(kp),
+                            welcome: r.welcome.to_string(),
+                            ratchet_tree: r.ratchet_tree.map(|t| t.to_string()),
+                            epoch,
+                        });
+                        epoch
+                    }
+                    Err(
+                        HolderError::Unavailable(why)
+                        | HolderError::NoAnswer(why)
+                        | HolderError::Refused { message: why, .. },
+                    ) => {
+                        return refuse(&doc, c::ACCEPT_ADMISSION_PENDING, why, None);
+                    }
                 }
-                Err(
-                    HolderError::Unavailable(why)
-                    | HolderError::NoAnswer(why)
-                    | HolderError::Refused { message: why, .. },
-                ) => {
-                    return refuse(&doc, c::ACCEPT_ADMISSION_PENDING, why, None);
-                }
-            },
+            }
             Err(HolderError::Unavailable(why) | HolderError::NoAnswer(why)) => {
                 return refuse(&doc, c::ACCEPT_ADMISSION_PENDING, why, None);
             }

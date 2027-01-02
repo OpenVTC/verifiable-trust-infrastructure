@@ -579,6 +579,15 @@ impl HeldChange {
         lost
     }
 
+    /// A revocation that ended because a holder never answered ([`prune`]).
+    /// Stored as [`State::Aborted`], which a revocation reaches in no other way:
+    /// so the records of earlier versions are read alike, and an older version
+    /// reads this one's. It is never shown as aborted, which says that nothing
+    /// was published (CONVENTIONS §22.8).
+    pub fn is_unanswered(&self) -> bool {
+        self.is_revocation() && self.state == State::Aborted
+    }
+
     /// Decided on for publishing, and not known to be published: whether an
     /// entry was signed is for its plan to say.
     pub fn may_be_unsigned(&self) -> bool {

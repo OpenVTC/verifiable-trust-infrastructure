@@ -159,6 +159,10 @@ pub(super) fn parse_payload<T: serde::de::DeserializeOwned>(
 ///   class of detail the opaque `internalError` keeps off it — so the fixed
 ///   text and `details.reason` say the *kind* of failure, and the operator's
 ///   log says which peer and how.
+/// - an acknowledged break of a DID's holder that the audit trail could not
+///   record → `taskFailed` with [`BREAK_UNRECORDED_MESSAGE`]. The caller is
+///   told that nothing was changed, which `internalError` leaves open, and
+///   `unavailable` cannot say: its text is fixed. The cause stays in the log.
 pub(super) fn app_error_to_reject(doc: &TrustTask<Value>, err: AppError) -> TrustTaskOutcome {
     match &err {
         AppError::ServiceError { status, message }
@@ -173,9 +177,23 @@ pub(super) fn app_error_to_reject(doc: &TrustTask<Value>, err: AppError) -> Trus
                 },
             )
         }
+        #[cfg(feature = "webvh")]
+        _ if crate::operations::did_webvh::holder_guard::is_unrecorded(&err) => reject_with(
+            doc,
+            RejectReason::TaskFailed {
+                reason: BREAK_UNRECORDED_MESSAGE.to_string(),
+                details: None,
+            },
+        ),
         _ => shared::app_error_to_reject(doc, &err).into(),
     }
 }
+
+/// What a change that breaks a DID's holder says when the audit trail could not
+/// take its row ([`app_error_to_reject`]): fixed text, without the cause.
+#[cfg(feature = "webvh")]
+pub(super) const BREAK_UNRECORDED_MESSAGE: &str = "nothing was changed: the audit trail could not record that this change cuts off a holder of \
+     the DID's keys, and this VTA does not make it unrecorded; try again later";
 
 /// What an upstream failure says on the wire. Fixed for the same reason as
 /// [`OPAQUE_INTERNAL_ERROR`](shared::OPAQUE_INTERNAL_ERROR); see [`app_error_to_reject`].

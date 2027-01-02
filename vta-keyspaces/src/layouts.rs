@@ -635,6 +635,12 @@ pub const VAULT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
                 Segment::hidden_rest(),
             ],
         },
+        // `joined:<community DID>\0<applicant DID>`, only ever read whole.
+        Family {
+            name: "joined",
+            head: b"joined:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
         Family {
             name: "consent",
             head: b"consent:",
@@ -1841,6 +1847,14 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"absent:",
             segments: &[Segment::hidden_rest()],
         },
+        // `hbrk:<previewId>`: the acknowledged break of its identity's holder
+        // that a plan is applying, until its outcome is recorded
+        // (`dids::plans::PlanStore::keep_holder_break`).
+        Family {
+            name: "hbrk",
+            head: b"hbrk:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `rollover:<holder>\0<request id>`: a key-role provisioning's admin
         // rollover owed once its answer is recorded
         // (`provision_integration::rollover`).
@@ -2266,6 +2280,12 @@ pub const HCP_ENTRIES_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "erased",
             head: b"erased:",
             segments: &[Segment::hidden_rest()],
+        },
+        // Set once the withdrawals recorded before were carried through.
+        Family {
+            name: "withdrawals_done",
+            head: b"done:withdrawals",
+            segments: &[],
         },
     ],
 };

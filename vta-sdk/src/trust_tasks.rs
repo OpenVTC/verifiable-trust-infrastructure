@@ -808,6 +808,7 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_6: &str = spec_uri!(
 
 /// `spec/vta/dids/changes/list/0.1` — the changes to keys that services hold,
 /// and what each waits for, in the contexts the caller administers.
+#[allow(deprecated)] // 0.1 is superseded and still served beside 0.3.
 pub const TASK_VTA_DIDS_CHANGES_LIST_0_1: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::changes::list::v0_1::Payload,
@@ -816,10 +817,29 @@ pub const TASK_VTA_DIDS_CHANGES_LIST_0_1: &str = spec_uri!(
 
 /// `spec/vta/dids/changes/advance/0.1` — an administrator's word, in place of a
 /// service's answer, that it has done what a change waits for.
+#[allow(deprecated)] // 0.1 is superseded by 0.3 and still served beside it.
 pub const TASK_VTA_DIDS_CHANGES_ADVANCE_0_1: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::changes::advance::v0_1::Payload,
     "https://trusttasks.org/spec/vta/dids/changes/advance/0.1"
+);
+
+/// `spec/vta/dids/changes/list/0.3` — [`TASK_VTA_DIDS_CHANGES_LIST_0_1`], with
+/// a revocation that nobody answered shown as `unanswered`, which 0.1 leaves out.
+#[allow(deprecated)] // 0.4 adds what a holder declined, which the VTA cannot record yet.
+pub const TASK_VTA_DIDS_CHANGES_LIST_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::changes::list::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/changes/list/0.3"
+);
+
+/// `spec/vta/dids/changes/advance/0.3` —
+/// [`TASK_VTA_DIDS_CHANGES_ADVANCE_0_1`], for the changes
+/// [`TASK_VTA_DIDS_CHANGES_LIST_0_3`] shows.
+pub const TASK_VTA_DIDS_CHANGES_ADVANCE_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::changes::advance::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/changes/advance/0.3"
 );
 
 /// `spec/vta/dids/changes/abort/0.1` — end a change before anything of it is
@@ -5411,10 +5431,20 @@ pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_1: &str = spec_uri!(
 /// `hcp/management-client/get/0.2` — 0.1 with every DID it answers bounded at 4,096
 /// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
 /// (trust-tasks-tf #1543, under #1541).
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_2: &str = spec_uri!(
     hcp,
     vti_specs::hcp::management_client::get::v0_2::Payload,
     "https://trusttasks.org/spec/hcp/management-client/get/0.2"
+);
+
+/// `hcp/management-client/get/0.3` — 0.2 with every DID it answers bounded at 8,192
+/// characters rather than 4,096, so a post-quantum client's `did:peer:2` fits
+/// (trust-tasks-tf #1648).
+pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_3: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::get::v0_3::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/get/0.3"
 );
 
 /// `hcp/management-client/set/0.1` — an administrator unrestricted in scope
@@ -5430,10 +5460,20 @@ pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_1: &str = spec_uri!(
 /// `hcp/management-client/set/0.2` — 0.1 with `did` and every DID it answers bounded at 4,096
 /// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
 /// (trust-tasks-tf #1543, under #1541).
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_2: &str = spec_uri!(
     hcp,
     vti_specs::hcp::management_client::set::v0_2::Payload,
     "https://trusttasks.org/spec/hcp/management-client/set/0.2"
+);
+
+/// `hcp/management-client/set/0.3` — 0.2 with `did` and every DID it answers bounded at 8,192
+/// characters rather than 4,096, so a post-quantum client's `did:peer:2` fits
+/// (trust-tasks-tf #1648).
+pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_3: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::set::v0_3::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/set/0.3"
 );
 
 /// `hcp/grants/elect/0.1` — the person's Management Client sends their
@@ -5485,10 +5525,20 @@ pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1: &str = spec_uri!(
 /// `hcp/management-client/removal-notice/0.2` — 0.1 with every DID it names bounded at 4,096
 /// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
 /// (trust-tasks-tf #1543, under #1541).
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2: &str = spec_uri!(
     hcp,
     vti_specs::hcp::management_client::removal_notice::v0_2::Payload,
     "https://trusttasks.org/spec/hcp/management-client/removal-notice/0.2"
+);
+
+/// `hcp/management-client/removal-notice/0.3` — 0.2 with every DID it names bounded at 8,192
+/// characters rather than 4,096, so a post-quantum client's `did:peer:2` fits
+/// (trust-tasks-tf #1648).
+pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::removal_notice::v0_3::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/removal-notice/0.3"
 );
 
 /// `hcp/grants/fetch-request/0.1` — the person's Management Client asks the
@@ -5868,10 +5918,13 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+    TASK_HCP_MANAGEMENT_CLIENT_GET_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+    TASK_HCP_MANAGEMENT_CLIENT_SET_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
     TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
+    TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
@@ -6026,7 +6079,9 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_KEYS_ROTATE_1_3,
     TASK_VTA_DIDS_KEYS_ROTATE_1_6,
     TASK_VTA_DIDS_CHANGES_LIST_0_1,
+    TASK_VTA_DIDS_CHANGES_LIST_0_3,
     TASK_VTA_DIDS_CHANGES_ADVANCE_0_1,
+    TASK_VTA_DIDS_CHANGES_ADVANCE_0_3,
     TASK_VTA_DIDS_CHANGES_ABORT_0_1,
     TASK_VTA_DIDS_KEYS_RETIRE_1_3,
     TASK_VTA_DIDS_KEYS_REVOKE_1_3,
@@ -6572,10 +6627,13 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+    TASK_HCP_MANAGEMENT_CLIENT_GET_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+    TASK_HCP_MANAGEMENT_CLIENT_SET_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
     TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
+    TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
@@ -6693,7 +6751,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 56);
+        assert_eq!(HCP_URIS.len(), 59);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

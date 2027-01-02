@@ -75,20 +75,78 @@ pub fn point_text(p: &Point) -> String {
     multibase::encode(multibase::Base::Base58Btc, p.compress().as_bytes())
 }
 
+/// The longest text [`b58_decode`] reads: the longest `SealedPayload` body of `voting/_shared`.
+const MAX_BODY_LEN: usize = 131_072;
+
+/// The bytes of base58btc `digits`, without the multibase prefix; `None` if one is not a digit.
+fn b58_long(digits: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let digits = digits.as_bytes();
+    // Each leading `1` is a zero byte.
+    let zeros = digits.iter().take_while(|d| **d == b'1').count();
+    // The number, least significant limb first.
+    let mut limbs: Vec<u64> = Vec::new();
+    for chunk in digits[zeros..].chunks(10) {
+        // 58^10 is less than 2^59, so neither overflows.
+        let (mut factor, mut add) = (1u64, 0u64);
+        for digit in chunk {
+            let value = ALPHABET.iter().position(|a| a == digit)?;
+            factor *= 58;
+            add = add * 58 + value as u64;
+        }
+        let mut carry = u128::from(add);
+        for limb in &mut limbs {
+            let v = u128::from(*limb) * u128::from(factor) + carry;
+            *limb = v as u64;
+            carry = v >> 64;
+        }
+        if carry > 0 {
+            limbs.push(carry as u64);
+        }
+    }
+    let mut out = vec![0; zeros];
+    out.extend(
+        limbs
+            .iter()
+            .rev()
+            .flat_map(|l| l.to_be_bytes())
+            .skip_while(|b| *b == 0),
+    );
+    Some(out)
+}
+
 /// Multibase text in base58btc — the one base CONVENTIONS §9.1 allows. Any other base would
 /// give one element several texts, and a cast several digests.
 ///
 /// # Errors
 /// [`TrusteeError::Encoding`].
 pub fn b58_decode(text: &str) -> Result<Vec<u8>> {
-    let (base, bytes) =
-        multibase::decode(text).map_err(|e| TrusteeError::Encoding(e.to_string()))?;
-    if base != multibase::Base::Base58Btc {
+    // Base58 takes time in the square of the length. A sealed body may be long, so a long text is
+    // decoded ten digits at a time.
+    if text.len() > MAX_BODY_LEN {
+        return Err(TrusteeError::Encoding("the text is too long".into()));
+    }
+    let Some(digits) = text.strip_prefix('z') else {
         return Err(TrusteeError::Encoding(
             "an element is multibase base58btc".into(),
         ));
+    };
+    if text.len() > 1_024 {
+        return b58_long(digits).ok_or_else(|| TrusteeError::Encoding("not base58btc text".into()));
     }
+    let (_, bytes) = multibase::decode(text).map_err(|e| TrusteeError::Encoding(e.to_string()))?;
     Ok(bytes)
+}
+
+/// [`b58_decode`] for one element, 32 bytes: at most 45 characters. A ballot carries many of them,
+/// so each is held to its own length.
+fn b58_element(text: &str) -> Result<Vec<u8>> {
+    if text.len() > 64 {
+        return Err(TrusteeError::Encoding(
+            "an element is 32 bytes, at most 45 characters".into(),
+        ));
+    }
+    b58_decode(text)
 }
 
 /// The point [`point_text`] wrote; never the identity, never a non-canonical encoding.
@@ -96,7 +154,7 @@ pub fn b58_decode(text: &str) -> Result<Vec<u8>> {
 /// # Errors
 /// [`TrusteeError::Encoding`].
 pub fn point_from_text(text: &str) -> Result<Point> {
-    let bytes = b58_decode(text)?;
+    let bytes = b58_element(text)?;
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| TrusteeError::Encoding("a point is 32 bytes".into()))?;
@@ -121,7 +179,7 @@ pub fn scalar_text(s: &Scalar) -> String {
 /// # Errors
 /// [`TrusteeError::Encoding`].
 pub fn scalar_from_text(text: &str) -> Result<Scalar> {
-    let bytes = b58_decode(text)?;
+    let bytes = b58_element(text)?;
     let arr: [u8; 32] = bytes
         .try_into()
         .map_err(|_| TrusteeError::Encoding("a scalar is 32 bytes".into()))?;
@@ -1169,6 +1227,48 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     const CTX: &[u8] = b"did:webvh:QmCommunity:vtc.example.org\0agm-2027\0digest";
+
+    /// Long texts take another path than short ones; both read what `multibase` wrote, and refuse
+    /// what is no base58btc.
+    #[test]
+    fn a_long_body_decodes_to_what_was_encoded() {
+        let b58 = |b: &[u8]| multibase::encode(multibase::Base::Base58Btc, b);
+        for len in [700, 760, 1_000, 1_001, 4_096, 12_345] {
+            for zeros in [0, 1, 9] {
+                let mut bytes: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+                bytes[..zeros].fill(0);
+                assert_eq!(b58_decode(&b58(&bytes)).unwrap(), bytes, "{len} {zeros}");
+            }
+        }
+        assert_eq!(b58_decode(&b58(&[0; 2_000])).unwrap(), [0; 2_000]);
+        assert_eq!(b58_decode(&b58(&[255; 2_000])).unwrap(), [255; 2_000]);
+        for bad in ["0", "O", "l", "+", "\u{e9}"] {
+            let text = format!("z{}{bad}", "2".repeat(2_000));
+            assert!(b58_decode(&text).is_err(), "{bad}");
+        }
+        let hex = multibase::encode(multibase::Base::Base16Lower, vec![1; 2_000]);
+        assert!(b58_decode(&hex).is_err());
+        // Another base is refused for its prefix, before it is decoded.
+        for other in ["Z2222", "Z0", "f00", ""] {
+            let err = b58_decode(other).unwrap_err().to_string();
+            assert!(err.contains("is multibase base58btc"), "{other}: {err}");
+        }
+    }
+
+    /// The longest body the specification admits is read; a longer one, and an element longer than
+    /// 32 bytes, are refused before they are decoded.
+    #[test]
+    fn texts_are_held_to_what_the_specification_admits() {
+        let of = |len: usize| format!("z{}", "2".repeat(len - 1));
+        assert!(b58_decode(&of(MAX_BODY_LEN)).is_ok());
+        assert!(b58_decode(&of(MAX_BODY_LEN + 1)).is_err());
+        for err in [
+            point_from_text(&of(65)).unwrap_err(),
+            scalar_from_text(&of(65)).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("at most 45"), "{err}");
+        }
+    }
 
     /// A 3-of-5 key generated jointly, every trustee's key, and the dealings.
     fn ceremony(rng: &mut StdRng) -> (ElectionKey, Vec<TrusteeKey>, Vec<Dealing>) {

@@ -21,6 +21,7 @@
 //! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`], the current version |
 //! | `hcp_entries` | `version:<entryId>\0<version, 20 digits>` | [`EntryRecord`], a version a revision replaced |
 //! | `hcp_entries` | `erased:<entryId>` | the entry id, and when a hard delete erased it (HCP 5.4.2); no content |
+//! | `hcp_entries` | `done:withdrawals` | when [`crate::withdrawals::carry_through`] finished |
 //! | `hcp_directives` | `directive:<directiveId>` | [`DirectiveRecord`] |
 //! | `hcp_directives` | `rule:<ruleId>` | [`RuleRecord`] |
 //! | `hcp_directives` | `ctxsrc:setting` | [`ContextSourcesRecord`], the person's HCP context sources |
@@ -112,6 +113,11 @@ pub const ERASED_PREFIX: &str = "erased:";
 fn erased_key(id: &EntryId) -> String {
     format!("{ERASED_PREFIX}{id}")
 }
+
+/// Set once every withdrawal recorded before is carried through
+/// ([`crate::withdrawals::carry_through`]). Beside the entries, so a restore
+/// brings it back only with the state it describes.
+const WITHDRAWALS_DONE: &str = "done:withdrawals";
 
 /// An `erased:` marker's value: the erased entry's id and when it was erased;
 /// never content. A marker written before the id was recorded is a bare
@@ -1080,6 +1086,24 @@ impl HcpStores {
             return b.entries(true).await;
         }
         self.legacy_entries().await
+    }
+
+    /// Whether every withdrawal recorded before was carried through.
+    pub(crate) async fn withdrawals_done(&self) -> Result<bool, HcpError> {
+        Ok(self.entries.get_raw(WITHDRAWALS_DONE).await?.is_some())
+    }
+
+    /// Record that every withdrawal recorded before was carried through.
+    pub(crate) async fn set_withdrawals_done(&self, at: SystemTime) -> Result<(), HcpError> {
+        Ok(self
+            .entries
+            .insert(WITHDRAWALS_DONE, &crate::clock::secs(at))
+            .await?)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn clear_withdrawals_done(&self) {
+        self.entries.remove(WITHDRAWALS_DONE).await.unwrap();
     }
 
     async fn legacy_entries(&self) -> Result<Vec<EntryRecord>, HcpError> {

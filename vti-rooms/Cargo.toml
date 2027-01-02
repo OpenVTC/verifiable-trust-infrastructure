@@ -1,7 +1,7 @@
 [package]
 name = "vti-rooms"
 description = "Data-room storage, wire types, and authorization — the parts of a room that are not a service"
-version = "0.71.0"
+version = "0.72.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -37,7 +37,6 @@ mls = [
   "dep:openmls_basic_credential",
   "dep:openmls_traits",
   "dep:tls_codec",
-  "dep:getrandom_02",
 ]
 # A file's key and its STREAM sealing (`files`), without the group layer. For a
 # party that is handed one file's key — a CLI or the wallet extension, which get
@@ -73,7 +72,7 @@ vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.18" }
 # Optional, and load-bearing that it is: `vti-common` is server-side by its own
 # description and pulls axum, fjall and tokio, none of which build for wasm. It
 # is the `host` feature's whole content.
-vti-common = { path = "../vti-common", version = "0.100", optional = true }
+vti-common = { path = "../vti-common", version = "0.101.0", optional = true }
 # Room files (`blobs`), also host-only: the host lock over reservations and
 # reference counts, per-room record locks, minted transfer handles, and the
 # collection log line. `rt` for `spawn_blocking`: a room's commitment is hashed
@@ -103,10 +102,10 @@ multibase = { workspace = true }
 # MLS (RFC 9420) for room group keys, behind the `mls` feature. The design note
 # adopts MLS rather than a hand-rolled epoch scheme: post-compromise security and
 # O(log n) membership change are not things to reimplement.
-openmls = { version = "0.9", optional = true }
+openmls = { version = "0.10", optional = true }
 openmls_rust_crypto = { workspace = true, optional = true }
-openmls_basic_credential = { version = "0.6", optional = true }
-openmls_traits = { version = "0.6", optional = true }
+openmls_basic_credential = { version = "0.7", optional = true }
+openmls_traits = { version = "0.7", optional = true }
 tls_codec = { version = "0.5", optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
 # `files` encodes a `fileId` on both halves, so this is not behind `mls`.
@@ -125,25 +124,11 @@ tempfile = { workspace = true, optional = true }
 # of this crate so that building for wasm simply works, with nothing for a
 # consumer to remember — cargo unions these onto the general declaration above.
 #
-# **This is not sufficient on its own.** Two things the artifact crate must also
-# do, because neither can be set from here:
-#
-# `getrandom_02` is a **feature shim, not a dependency this crate calls**. There
-# are two getrandom majors in the graph: the 0.4 above, which `mls` uses
-# directly, and an 0.2 that RustCrypto's elliptic-curve stack pulls in under
-# `openmls_rust_crypto`. The second is transitive, so no feature declared for the
-# first can reach it — and without `js` it fails with a `compile_error!` saying
-# wasm "is not supported by default", which reads like an unsupported target and
-# is not. Naming it here turns the feature on for the whole graph.
-#
-# Doing it in this crate rather than leaving it to each artifact crate is
-# deliberate. The choice is target-specific and, on wasm32, there is only one
-# correct answer; the `cfg` means no native build can see it. The alternative is
-# a footgun in a doc comment, paid for once per consumer.
+# One getrandom major is enough: since OpenMLS 0.10 its crypto provider draws
+# from the same 0.4 as `mls`, so turning on `wasm_js` here covers both.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-openmls = { version = "0.9", features = ["js"], optional = true }
+openmls = { version = "0.10", features = ["js"], optional = true }
 getrandom = { workspace = true, features = ["wasm_js"], optional = true }
-getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"], optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -8,9 +8,10 @@
 //! - `DELETE /did/verification-methods/passkey/{fragment}?did=…`
 //!
 //! All gated by [`AdminAuth`]. Per-DID context membership is asserted
-//! inside the operations layer. None of them reaches the Trust Task gate, so
-//! each applies the caller's entry's own step-up requirement itself
-//! (VTI-ACL-002, VTI-CTX-036; `trust_tasks::entry_step_up`).
+//! inside the operations layer. None of them reaches the Trust Task dispatcher,
+//! so each asks its task's gate through `trust_tasks::rest_gate`: the approval
+//! rules for the task, and the caller's entry's own step-up requirement
+//! (VTI-ACL-002, VTI-CTX-036), hold the route as they hold the task.
 //!
 //! **REST by design — the WebAuthn exception.** Every other remote operation
 //! is a Trust Task over TSP, DIDComm or HTTPS; the only transport restriction
@@ -29,14 +30,18 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use vta_sdk::protocols::did_management::passkey_vms::{
     EnrollPasskeyChallengeBody, EnrollPasskeyChallengeResponse, EnrollPasskeySubmitBody,
-    EnrollPasskeySubmitResponse, ListPasskeyVmsResponse,
+    EnrollPasskeySubmitResponse, ListPasskeyVmsBody, ListPasskeyVmsResponse, RevokePasskeyVmBody,
+};
+use vta_sdk::trust_tasks::{
+    TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2, TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2,
+    TASK_PASSKEY_VMS_LIST_0_1, TASK_PASSKEY_VMS_REVOKE_0_1,
 };
 
-use crate::auth::standing::{self, ClaimsSource};
-use crate::auth::{AdminAuth, AuthClaims};
+use crate::auth::AdminAuth;
 use crate::error::AppError;
 use crate::operations;
 use crate::server::AppState;
+use crate::trust_tasks::rest_gate;
 
 /// Runtime gate: refuse every passkey-VM management call when the
 /// WebAuthn-RP service is disabled. Without the service entry
@@ -56,14 +61,6 @@ async fn ensure_webauthn_enabled(state: &AppState) -> Result<(), AppError> {
     Ok(())
 }
 
-/// The administrator as it stands once the whole request is in: the extractor
-/// judged it on the headers, before the body arrived.
-async fn admin_now(state: &AppState, auth: AdminAuth) -> Result<AuthClaims, AppError> {
-    let auth = standing::reread(state, ClaimsSource::Bearer, &auth.0).await?;
-    auth.require_admin()?;
-    Ok(auth)
-}
-
 #[derive(Debug, Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct PasskeyVmDidQuery {
@@ -78,7 +75,7 @@ pub struct PasskeyVmDidQuery {
     responses(
         (status = 200, description = "Enrolment challenge", body = EnrollPasskeyChallengeResponse),
         (status = 401, description = "Missing or invalid bearer token"),
-        (status = 403, description = "Caller is not an admin, or WebAuthn is disabled"),
+        (status = 403, description = "Caller is not an admin, WebAuthn is disabled, or an approval rule for the task refuses the call or asks for an approval"),
     ),
 )]
 pub async fn enroll_challenge_handler(
@@ -86,9 +83,9 @@ pub async fn enroll_challenge_handler(
     State(state): State<AppState>,
     Json(body): Json<EnrollPasskeyChallengeBody>,
 ) -> Result<Json<EnrollPasskeyChallengeResponse>, AppError> {
-    let auth = admin_now(&state, auth).await?;
-    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
     ensure_webauthn_enabled(&state).await?;
+    let admitted =
+        rest_gate::admit(&state, auth, TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2, &body).await?;
     let config = state.config.read().await.clone();
     let start = operations::passkey_vms::start_enrollment(
         &state.webvh_ks,
@@ -96,13 +93,12 @@ pub async fn enroll_challenge_handler(
         operations::subject_authority::Subjects::from_state(&state),
         &state.audit_sink,
         &config,
-        &auth,
+        &admitted.auth,
         &body.did,
         body.label,
         "rest",
     );
-    let result =
-        standing::with_dispatch(&state, ClaimsSource::Bearer, &auth, Vec::new(), start).await?;
+    let result = admitted.run(&state, start).await?;
     Ok(Json(result))
 }
 
@@ -114,7 +110,7 @@ pub async fn enroll_challenge_handler(
     responses(
         (status = 200, description = "Passkey enrolled", body = EnrollPasskeySubmitResponse),
         (status = 401, description = "Missing or invalid bearer token"),
-        (status = 403, description = "Caller is not an admin, or WebAuthn is disabled"),
+        (status = 403, description = "Caller is not an admin, WebAuthn is disabled, or an approval rule for the task refuses the call or asks for an approval"),
     ),
 )]
 pub async fn enroll_submit_handler(
@@ -122,9 +118,9 @@ pub async fn enroll_submit_handler(
     State(state): State<AppState>,
     Json(body): Json<EnrollPasskeySubmitBody>,
 ) -> Result<Json<EnrollPasskeySubmitResponse>, AppError> {
-    let auth = admin_now(&state, auth).await?;
-    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
     ensure_webauthn_enabled(&state).await?;
+    let admitted =
+        rest_gate::admit(&state, auth, TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2, &body).await?;
     let did_resolver = state
         .did_resolver
         .as_ref()
@@ -136,15 +132,14 @@ pub async fn enroll_submit_handler(
         &deps,
         &state.passkey_vms_ks,
         &state.sessions_ks,
-        &auth,
+        &admitted.auth,
         body,
         vta_did.as_deref(),
         &config,
         Some(state.attestation_trust.clone()),
         "rest",
     );
-    let result =
-        standing::with_dispatch(&state, ClaimsSource::Bearer, &auth, Vec::new(), enrol).await?;
+    let result = admitted.run(&state, enrol).await?;
     Ok(Json(result))
 }
 
@@ -156,7 +151,7 @@ pub async fn enroll_submit_handler(
     responses(
         (status = 200, description = "Passkey verification methods", body = ListPasskeyVmsResponse),
         (status = 401, description = "Missing or invalid bearer token"),
-        (status = 403, description = "Caller is not an admin"),
+        (status = 403, description = "Caller is not an admin, or an approval rule for the task refuses the call or asks for an approval"),
     ),
 )]
 pub async fn list_passkeys_handler(
@@ -164,16 +159,15 @@ pub async fn list_passkeys_handler(
     State(state): State<AppState>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<Json<ListPasskeyVmsResponse>, AppError> {
-    let auth = admin_now(&state, auth).await?;
-    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
-    let result = operations::passkey_vms::list_passkeys(
+    let body = ListPasskeyVmsBody { did: q.did };
+    let admitted = rest_gate::admit(&state, auth, TASK_PASSKEY_VMS_LIST_0_1, &body).await?;
+    let list = operations::passkey_vms::list_passkeys(
         &state.webvh_ks,
         &state.passkey_vms_ks,
-        &auth,
-        &q.did,
-    )
-    .await?;
-    Ok(Json(result))
+        &admitted.auth,
+        &body.did,
+    );
+    Ok(Json(admitted.run(&state, list).await?))
 }
 
 /// DELETE /did/verification-methods/passkey/{fragment} — revoke a passkey VM. Auth: admin.
@@ -187,7 +181,7 @@ pub async fn list_passkeys_handler(
     responses(
         (status = 204, description = "Passkey revoked"),
         (status = 401, description = "Missing or invalid bearer token"),
-        (status = 403, description = "Caller is not an admin"),
+        (status = 403, description = "Caller is not an admin, or an approval rule for the task refuses the call or asks for an approval"),
         (status = 404, description = "Passkey VM not found"),
     ),
 )]
@@ -197,8 +191,11 @@ pub async fn revoke_passkey_handler(
     Path(fragment): Path<String>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<StatusCode, AppError> {
-    let auth = admin_now(&state, auth).await?;
-    crate::trust_tasks::require_entry_step_up_for_rest(&state, &auth).await?;
+    let body = RevokePasskeyVmBody {
+        did: q.did,
+        fragment,
+    };
+    let admitted = rest_gate::admit(&state, auth, TASK_PASSKEY_VMS_REVOKE_0_1, &body).await?;
     let did_resolver = state
         .did_resolver
         .as_ref()
@@ -208,12 +205,12 @@ pub async fn revoke_passkey_handler(
     let revoke = operations::passkey_vms::revoke_passkey(
         &deps,
         &state.passkey_vms_ks,
-        &auth,
-        &q.did,
-        &fragment,
+        &admitted.auth,
+        &body.did,
+        &body.fragment,
         vta_did.as_deref(),
         "rest",
     );
-    standing::with_dispatch(&state, ClaimsSource::Bearer, &auth, Vec::new(), revoke).await?;
+    admitted.run(&state, revoke).await?;
     Ok(StatusCode::NO_CONTENT)
 }

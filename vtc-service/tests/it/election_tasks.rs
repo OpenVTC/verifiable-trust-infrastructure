@@ -2513,6 +2513,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
         Arc::new(Shared {
             did_resolver,
             resolver_url: None,
+            held: Default::default(),
         }),
         stopped,
     ));
@@ -2747,6 +2748,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         Arc::new(Shared {
             did_resolver,
             resolver_url: None,
+            held: Default::default(),
         }),
         stopped,
     ));

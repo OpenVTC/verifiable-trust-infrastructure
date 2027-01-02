@@ -114,6 +114,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let shared = Arc::new(Shared {
         did_resolver: did_resolver.clone(),
         resolver_url: config.resolver_url.clone(),
+        held: Default::default(),
     });
 
     let (stop, stopped) = watch::channel(false);

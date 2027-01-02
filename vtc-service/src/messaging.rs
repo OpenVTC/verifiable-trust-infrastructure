@@ -14,13 +14,16 @@ use affinidi_tdk::messaging::{ATM, DidCommTransport};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
 use futures_util::StreamExt;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{RwLock, broadcast, watch};
 use tracing::{debug, error, info, warn};
 
 use serde_json::json;
+use vti_common::inbound_places::InboundPlaces;
 use vti_common::outbox_store::VtiOutboxStore;
+use vti_common::placed_inbox::{Known, PlacedInbox};
 use vti_common::sender_order::{FrameOrder, SenderOrder};
 
+use vta_sdk::did_scid::identity;
 use vta_sdk::protocols::{PROBLEM_REPORT_TYPE, problem_report_codes as codes};
 
 use crate::config::AppConfig;
@@ -98,9 +101,29 @@ pub struct VtcMessaging {
     /// Recipients the mediator refused `limits.queue.peer` for: reported once
     /// each rather than once per reply, and spared optional sends.
     pub uncollected: Arc<vti_common::inbox::UncollectedPeers>,
+    /// The ids of the keys it was given.
+    pub(crate) key_ids: Vec<String>,
+    /// Read-locked by each request while it is handled.
+    pub(crate) answering: Arc<RwLock<()>>,
 }
 
 impl VtcMessaging {
+    /// Wait until the requests being handled are answered, at most [`LAST_ANSWERS`].
+    /// For when nothing reads new ones any more.
+    pub(crate) async fn finish_answers(&self) {
+        let all = self.answering.write();
+        if tokio::time::timeout(LAST_ANSWERS, all).await.is_err() {
+            warn!("messaging stops before every request was answered");
+        }
+    }
+
+    /// Pack and decrypt nothing more: this VTC's DID has ended.
+    pub(crate) async fn forget_own_keys(&self) {
+        for id in &self.key_ids {
+            self.forget_key(id).await;
+        }
+    }
+
     /// Decrypt no more with the key `id`.
     pub(crate) async fn forget_key(&self, id: &str) {
         self.atm
@@ -243,6 +266,7 @@ async fn build_messaging(
     did_resolver: Option<DIDCacheClient>,
     did_cache: &vti_common::config::DidCacheConfig,
     receipt_policy: Arc<dyn affinidi_messaging_delivery::ReceiptPolicy>,
+    placed: Arc<PlacedInbox>,
 ) -> Result<
     (
         Arc<MessagingService>,
@@ -365,7 +389,8 @@ async fn build_messaging(
                 profile.clone(),
             )),
         )
-        .with_receipt_policy(receipt_policy),
+        .with_receipt_policy(receipt_policy)
+        .with_inbox(placed),
     );
     // Durable outbox: drain sends due entries + retries; outbox-drain confirms
     // Delivered on recipient pickup; confirmation sweep settles expired entries.
@@ -613,7 +638,17 @@ pub async fn run_didcomm_service(
     // delivery), and `build_messaging` tears its socket down on every failure,
     // so a retry never leaves a second one duelling for the mediator's slot.
     let mut attempt: u32 = 0;
-    let (service, atm, profile, unprocessable, given) = loop {
+    let known: Known = {
+        let state = state.clone();
+        let invited = Arc::new(Invited::default());
+        Arc::new(move |sender| {
+            let (state, invited) = (state.clone(), invited.clone());
+            Box::pin(async move { is_known(&state, &invited, &sender).await })
+        })
+    };
+    let ((service, atm, profile, unprocessable), placed, given) = loop {
+        // Afresh for each attempt, as each has its own service.
+        let placed = PlacedInbox::new(InboundPlaces::default(), known.clone());
         // With the messaging key a refresh replaced, while it is still usable.
         let retiring = retiring_ids(&state).await;
         let mut held = secrets.clone();
@@ -629,10 +664,11 @@ pub async fn run_didcomm_service(
             state.did_resolver.clone(),
             &config.did_cache,
             crate::notifications::inbox::VtcReceiptPolicy::shared(&state),
+            placed.clone(),
         )
         .await
         {
-            Ok(v) => break (v.0, v.1, v.2, v.3, retiring),
+            Ok(v) => break (v, placed, retiring),
             Err(e) => {
                 let wait = connect_backoff(attempt);
                 warn!(
@@ -675,7 +711,14 @@ pub async fn run_didcomm_service(
         mediator_did: mediator_did.clone(),
         inbox: inbox.clone(),
         uncollected: uncollected.clone(),
+        key_ids: secrets
+            .iter()
+            .map(|s| s.id.clone())
+            .chain(given.iter().cloned())
+            .collect(),
+        answering: Arc::default(),
     });
+    let answering = messaging.answering.clone();
     #[cfg(feature = "tsp")]
     let tsp_messaging = messaging.clone();
     if state.didcomm.set(messaging).is_err() {
@@ -824,7 +867,13 @@ pub async fn run_didcomm_service(
     // having no waiter.
     //
     // Bounded, and ordered where TSP needs it: see `run_inbound_loop`.
-    run_inbound_loop(stream, shutdown_rx, move |inbound| {
+    let ask_for_left = tokio::spawn(vti_common::inbox::ask_for_left(
+        atm.clone(),
+        profile.clone(),
+        placed.places(),
+        inbox.clone(),
+    ));
+    run_inbound_loop(stream, shutdown_rx, placed, answering, move |inbound| {
         let state = state.clone();
         let atm = atm.clone();
         let service = service.clone();
@@ -845,6 +894,7 @@ pub async fn run_didcomm_service(
     .await;
 
     catch_up.abort();
+    ask_for_left.abort();
     if let Some(account) = account {
         account.abort();
     }
@@ -854,28 +904,103 @@ pub async fn run_didcomm_service(
     info!("VTC messaging stopped");
 }
 
-/// The most inbound handlers in flight at once.
-const MAX_INFLIGHT_INBOUND: usize = 32;
+/// Whether `sender`, a DID the transport proved, is one this community deals
+/// with: it holds a live access-control entry or an invitation, is the
+/// community's VTA or mediator, or owes this service a reply. A failed read is
+/// a no, which costs the sender only its place among the known
+/// ([`InboundPlaces`]).
+///
+/// An applicant nobody invited is not known, whatever it has sent.
+async fn is_known(state: &AppState, invited: &Invited, sender: &str) -> bool {
+    let party = identity(sender);
+    if state.pending_replies.awaits(sender) || state.pending_replies.awaits(&party) {
+        return true;
+    }
+    {
+        let config = state.config.read().await;
+        let mediator = config.messaging.as_ref().map(|m| m.mediator_did.as_str());
+        if [config.vta_did.as_deref(), mediator]
+            .into_iter()
+            .flatten()
+            .any(|did| identity(did) == party)
+        {
+            return true;
+        }
+    }
+    let now = vti_common::auth::session::now_epoch();
+    let has_entry = crate::acl::get_acl_entry(&state.acl_ks, &party)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|entry| !entry.is_expired(now));
+    has_entry || invited.names(&state.invitations_ks, &party).await
+}
+
+/// How long [`Invited`] answers from one read.
+const INVITED_FOR: Duration = Duration::from_secs(30);
+
+/// The DIDs holding an invitation that is neither revoked nor past its end,
+/// read at most once per [`INVITED_FOR`].
+#[derive(Default)]
+struct Invited(
+    tokio::sync::Mutex<Option<(tokio::time::Instant, std::collections::HashSet<String>)>>,
+);
+
+impl Invited {
+    async fn names(&self, invitations: &KeyspaceHandle, did: &str) -> bool {
+        let mut read = self.0.lock().await;
+        if let Some((at, dids)) = read.as_ref()
+            && at.elapsed() < INVITED_FOR
+        {
+            return dids.contains(did);
+        }
+        let dids: std::collections::HashSet<String> =
+            match crate::credentials::invitation_registry::list_invitations(invitations).await {
+                Ok(records) => records
+                    .into_iter()
+                    .filter(|r| !r.is_revoked() && !is_past(r.valid_until.as_deref()))
+                    .map(|r| identity(&r.subject_did))
+                    .collect(),
+                Err(e) => {
+                    warn!(error = %e, "could not read the invitations for the inbound places");
+                    // What was read last stands until the next read.
+                    read.take().map(|(_, dids)| dids).unwrap_or_default()
+                }
+            };
+        let named = dids.contains(did);
+        *read = Some((tokio::time::Instant::now(), dids));
+        named
+    }
+}
+
+/// Whether `until` (RFC 3339) has passed; one that does not parse has.
+fn is_past(until: Option<&str>) -> bool {
+    until.is_some_and(|until| crate::clock::parse(until).is_none_or(|t| t <= crate::clock::now()))
+}
+
+/// How long requests may still take once messaging stops because the DID has ended.
+const LAST_ANSWERS: Duration = Duration::from_secs(5);
 
 /// Read `stream` in arrival order and run `handle` for each frame on its own
-/// task, at most [`MAX_INFLIGHT_INBOUND`] at a time, until the stream ends or
-/// `shutdown_rx` fires.
+/// task until the stream ends or `shutdown_rx` fires, as many at a time as
+/// [`InboundPlaces`] allows, by what `placed` decides on it.
 ///
 /// Concurrent so a handler that waits on a later frame — a reply to a job it
 /// sent — is not waiting on itself. Bounded so a burst cannot grow tasks
-/// without limit: at the cap the reader waits for a permit. Ordered where TSP
-/// needs it: each frame's [`SenderOrder`] ticket is taken here, on the reader,
-/// where arrival order is known, and the task waits on it before handling.
+/// without limit. Ordered where TSP needs it: each frame's [`SenderOrder`] ticket
+/// is taken here, on the reader, where arrival order is known, and the task
+/// waits on it before handling.
 async fn run_inbound_loop<S, H, Fut>(
     mut stream: S,
     shutdown_rx: &mut watch::Receiver<bool>,
+    placed: Arc<PlacedInbox>,
+    answering: Arc<RwLock<()>>,
     handle: H,
 ) where
     S: futures_util::Stream<Item = Inbound> + Unpin,
     H: Fn(Inbound) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_INBOUND));
     let sender_order = SenderOrder::new();
     loop {
         tokio::select! {
@@ -884,24 +1009,28 @@ async fn run_inbound_loop<S, H, Fut>(
                     warn!("VTC inbound stream ended — messaging dispatcher stopping");
                     break;
                 };
-                // Acquire before spawning so the cap bounds in-flight work; the
-                // permit is released when the handler task ends.
-                let permit = match Arc::clone(&inflight).acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => {
-                        warn!("inbound concurrency semaphore closed — stopping");
-                        break;
-                    }
+                // Admitted before spawning, so the caps bound the tasks too.
+                let Some(admission) = placed.admit(&inbound).await else {
+                    continue;
                 };
+
                 let ticket = sender_order
                     .admit(inbound.message.sender.as_deref(), frame_order(&inbound));
                 let work = handle(inbound);
-                spawn_holding(permit, async move {
+                let answering = Arc::clone(&answering).read_owned().await;
+                tokio::spawn(async move {
+                    let _answering = answering;
                     // Held to the end of the handler: dropping a barrier's
                     // ticket releases the frames queued behind it.
                     ticket.ready().await;
                     let _ticket = ticket;
-                    work.await;
+                    // The place is held to the end too, or until the handler
+                    // gives it back before a deliberate wait
+                    // (`vti_common::inbound_slot::release`): `auth/oob/prove`
+                    // holds a refusal to a time floor (T15), and a wait keeps
+                    // no place from other frames.
+                    let place = admission.place().await;
+                    vti_common::inbound_slot::hold(place, work).await;
                 });
             }
             _ = shutdown_rx.changed() => {
@@ -910,18 +1039,6 @@ async fn run_inbound_loop<S, H, Fut>(
             }
         }
     }
-}
-
-/// Run one frame's handler on its own task, holding `permit` until it ends —
-/// or until it gives the permit back before a deliberate wait
-/// ([`vti_common::inbound_slot::release`]): `auth/oob/prove` holds a refusal
-/// to a time floor (T15), and a burst of those must not pin the pool every
-/// other frame needs.
-fn spawn_holding<F>(permit: tokio::sync::OwnedSemaphorePermit, handler: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    tokio::spawn(vti_common::inbound_slot::hold(permit, handler));
 }
 
 /// How one inbound frame takes part in per-sender ordering: a TSP
@@ -1940,6 +2057,11 @@ mod tests {
 
     // ── run_inbound_loop ────────────────────────────────────────────
 
+    fn placed(known: impl Fn(&str) -> bool + Send + Sync + 'static) -> Arc<PlacedInbox> {
+        let known: Known = Arc::new(move |did| Box::pin(std::future::ready(known(&did))));
+        PlacedInbox::new(InboundPlaces::default(), known)
+    }
+
     fn frame(id: &str, sender: &str, protocol: Protocol) -> Inbound {
         Inbound::new(
             affinidi_messaging_core::ReceivedMessage {
@@ -1956,14 +2078,13 @@ mod tests {
         )
     }
 
-    /// T15's floor must not pin the inbound pool (MAX_INFLIGHT_INBOUND): a
-    /// burst of held refusals — handlers that, as a refused `auth/oob/prove`
+    /// A burst of held refusals — handlers that, as a refused `auth/oob/prove`
     /// does, give their permit back (`inbound_slot::release`) and then hold
     /// their answer — does not stall the frames after them. DIDComm, so no
     /// per-sender ordering is involved.
     #[tokio::test]
     async fn held_refusals_do_not_block_other_inbound_frames() {
-        let burst = MAX_INFLIGHT_INBOUND * 4;
+        let burst = vti_common::inbound_places::KNOWN.places + 8;
         let mut frames: Vec<Inbound> = (0..burst)
             .map(|i| {
                 frame(
@@ -1981,18 +2102,24 @@ mod tests {
         let done_tx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
 
         let loop_task = tokio::spawn(async move {
-            run_inbound_loop(Box::pin(stream), &mut shutdown_rx, move |inbound| {
-                let mut held = held.clone();
-                let done_tx = done_tx.clone();
-                async move {
-                    if inbound.message.id == "ordinary" {
-                        let _ = done_tx.lock().unwrap().take().unwrap().send(());
-                    } else {
-                        assert!(vti_common::inbound_slot::release());
-                        let _ = held.changed().await;
+            run_inbound_loop(
+                Box::pin(stream),
+                &mut shutdown_rx,
+                placed(|_| true),
+                Arc::default(),
+                move |inbound| {
+                    let mut held = held.clone();
+                    let done_tx = done_tx.clone();
+                    async move {
+                        if inbound.message.id == "ordinary" {
+                            let _ = done_tx.lock().unwrap().take().unwrap().send(());
+                        } else {
+                            vti_common::inbound_slot::release();
+                            let _ = held.changed().await;
+                        }
                     }
-                }
-            })
+                },
+            )
             .await;
         });
 
@@ -2002,6 +2129,225 @@ mod tests {
             .unwrap();
         let _ = release_held.send(true);
         loop_task.abort();
+    }
+
+    /// A host whose answers are pending; `did(i)` names a different document on
+    /// it each time. Counts the connections it took.
+    struct PendingHost {
+        port: u16,
+        taken: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PendingHost {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = taken.clone();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    held.push(socket);
+                }
+            });
+            Self { port, taken }
+        }
+
+        fn did(&self, i: usize) -> String {
+            format!("did:web:localhost%3A{}:d{i}", self.port)
+        }
+
+        fn taken(&self) -> usize {
+            self.taken.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A community whose resolver may reach [`PendingHost`].
+    async fn community_reaching_localhost() -> crate::test_support::TestVtc {
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+        use affinidi_did_resolver_cache_sdk::network_resolvers::HostPolicy;
+        let mut vtc = crate::test_support::TestVtc::builder()
+            .vtc_did("did:example:vtc")
+            .build()
+            .await;
+        vtc.state.did_resolver = Some(
+            DIDCacheClient::new(
+                DIDCacheConfigBuilder::default()
+                    .with_host_policy(HostPolicy::AllowPrivate)
+                    .build(),
+            )
+            .await
+            .unwrap(),
+        );
+        vtc
+    }
+
+    /// `body` as the DIDComm message `typ` from `sender`.
+    fn didcomm_frame(sender: &str, typ: &str, body: serde_json::Value) -> Inbound {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut frame = frame(&id, sender, Protocol::DIDComm);
+        frame.message.payload = serde_json::to_vec(
+            &Message::build(id, typ.to_string(), body)
+                .from(sender.to_string())
+                .to("did:example:vtc".to_string())
+                .finalize(),
+        )
+        .unwrap();
+        frame
+    }
+
+    /// A document whose proof names a key of `signer`.
+    fn document_signed_by(signer: &str) -> serde_json::Value {
+        let now = clock::secs(SystemTime::now());
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": "https://trusttasks.org/spec/vtc/auth/recognise/0.3",
+            "issuer": signer,
+            "recipient": "did:example:vtc",
+            "issuedAt": now,
+            "payload": { "presentation": {} },
+            "proof": {
+                "type": "DataIntegrityProof",
+                "cryptosuite": "eddsa-jcs-2022",
+                "created": now,
+                "verificationMethod": format!("{signer}#key-0"),
+                "proofPurpose": "assertionMethod",
+                "proofValue": format!("z{}", "1".repeat(64)),
+            },
+        })
+    }
+
+    /// A member's message is handled while documents of senders the community
+    /// does not know are being verified.
+    #[tokio::test]
+    async fn inbound_documents_being_verified_leave_room_for_a_member() {
+        const DOCUMENTS: usize = vti_common::inbound_places::KNOWN.places;
+        let vtc = community_reaching_localhost().await;
+        let member = "did:key:zMember";
+        crate::test_support::seed_acl(&vtc.state.acl_ks, member, crate::acl::VtcRole::Member).await;
+        let host = PendingHost::start().await;
+
+        let (frames_tx, mut frames) = tokio::sync::mpsc::unbounded_channel::<Inbound>();
+        for i in 0..DOCUMENTS {
+            let document = didcomm_frame(
+                &format!("did:key:zUnknown{i}"),
+                vti_common::capability_client::TRUST_TASK_ENVELOPE_TYPE,
+                document_signed_by(&host.did(i)),
+            );
+            frames_tx.send(document).unwrap();
+        }
+
+        let state = vtc.state.clone();
+        let (answered_tx, mut answered) = tokio::sync::mpsc::unbounded_channel();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let stream = futures_util::stream::poll_fn(move |cx| frames.poll_recv(cx));
+        let loop_task = tokio::spawn(async move {
+            let asked = state.clone();
+            let known: Known = Arc::new(move |sender| {
+                let state = asked.clone();
+                Box::pin(async move { is_known(&state, &Invited::default(), &sender).await })
+            });
+            let placed = PlacedInbox::new(InboundPlaces::default(), known);
+            run_inbound_loop(
+                Box::pin(stream),
+                &mut shutdown_rx,
+                placed,
+                Arc::default(),
+                move |inbound| {
+                    let state = state.clone();
+                    let answered_tx = answered_tx.clone();
+                    async move {
+                        let member_frame = inbound.message.sender.as_deref() == Some(member);
+                        let _ = dispatch(inbound, &state).await;
+                        if member_frame {
+                            let _ = answered_tx.send(());
+                        }
+                    }
+                },
+            )
+            .await;
+        });
+
+        // The member writes once a document is being looked up. Sent together
+        // with the documents, its message can be answered before that.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while host.taken() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the documents reached a look-up");
+        let started = std::time::Instant::now();
+        frames_tx
+            .send(didcomm_frame(member, TRUST_PING_TYPE, json!({})))
+            .unwrap();
+
+        // Longer than any of this takes, far shorter than one look-up's 20 s.
+        let answer = tokio::time::timeout(Duration::from_secs(60), answered.recv()).await;
+        println!(
+            "member answered after {:?}; the host took {} connections",
+            started.elapsed(),
+            host.taken()
+        );
+        let in_time = started.elapsed() < Duration::from_secs(8);
+        loop_task.abort();
+        assert!(answer.is_ok() && in_time, "the member waited");
+    }
+
+    /// Who takes a place among the known: a member, someone invited, a peer
+    /// that owes a reply and the community's VTA — and nobody by applying.
+    #[tokio::test]
+    async fn members_and_the_invited_are_known() {
+        use crate::credentials::invitation_registry::{InvitationRecord, store_invitation};
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        let state = &vtc.state;
+        crate::test_support::seed_acl(
+            &state.acl_ks,
+            "did:key:zMember",
+            crate::acl::VtcRole::Member,
+        )
+        .await;
+        let scid = format!("did:scid:vh:1:{}", "Q".repeat(46));
+        crate::test_support::seed_acl(&state.acl_ks, &scid, crate::acl::VtcRole::Member).await;
+        state.config.write().await.vta_did = Some("did:key:zVta".into());
+        let _reply = state.pending_replies.register("r-1", "did:key:zRegistry");
+        for (slot, who, until, revoked) in [
+            (1, "did:key:zInvited", "2999-01-01T00:00:00Z", false),
+            (2, "did:key:zRevoked", "2999-01-01T00:00:00Z", true),
+            (3, "did:key:zLate", "2001-01-01T00:00:00Z", false),
+        ] {
+            let record = InvitationRecord {
+                id: format!("urn:uuid:{slot}"),
+                subject_did: who.into(),
+                slot,
+                role: None,
+                issued_by: "did:key:zMember".into(),
+                issued_at: SystemTime::now(),
+                valid_until: Some(until.into()),
+                revoked_at: revoked.then(SystemTime::now),
+                credential: None,
+                offer_code: None,
+            };
+            store_invitation(&state.invitations_ks, &record)
+                .await
+                .unwrap();
+        }
+
+        let invited = Invited::default();
+        for (who, expected) in [
+            ("did:key:zMember", true),
+            ("did:key:zMember#zMember", true),
+            (&format!("{scid}?src=example.com"), true),
+            ("did:key:zVta", true),
+            ("did:key:zRegistry", true),
+            ("did:key:zInvited", true),
+            ("did:key:zRevoked", false),
+            ("did:key:zLate", false),
+            ("did:key:zUnknown", false),
+        ] {
+            assert_eq!(is_known(state, &invited, who).await, expected, "{who}");
+        }
     }
 
     /// The deadlock this loop had: a handler that waits on a frame arriving
@@ -2027,20 +2373,26 @@ mod tests {
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let loop_task = tokio::spawn(async move {
-            run_inbound_loop(Box::pin(stream), &mut shutdown_rx, move |inbound| {
-                let answered_tx = answered_tx.clone();
-                let answered_rx = answered_rx.clone();
-                let done_tx = done_tx.clone();
-                async move {
-                    if inbound.message.id == "request" {
-                        let rx = answered_rx.lock().unwrap().take().unwrap();
-                        rx.await.unwrap();
-                        let _ = done_tx.lock().unwrap().take().unwrap().send(());
-                    } else {
-                        let _ = answered_tx.lock().unwrap().take().unwrap().send(());
+            run_inbound_loop(
+                Box::pin(stream),
+                &mut shutdown_rx,
+                placed(|_| true),
+                Arc::default(),
+                move |inbound| {
+                    let answered_tx = answered_tx.clone();
+                    let answered_rx = answered_rx.clone();
+                    let done_tx = done_tx.clone();
+                    async move {
+                        if inbound.message.id == "request" {
+                            let rx = answered_rx.lock().unwrap().take().unwrap();
+                            rx.await.unwrap();
+                            let _ = done_tx.lock().unwrap().take().unwrap().send(());
+                        } else {
+                            let _ = answered_tx.lock().unwrap().take().unwrap().send(());
+                        }
                     }
-                }
-            })
+                },
+            )
             .await;
         });
 
@@ -2074,18 +2426,24 @@ mod tests {
 
         let seen = order.clone();
         let loop_task = tokio::spawn(async move {
-            run_inbound_loop(Box::pin(stream), &mut shutdown_rx, move |inbound| {
-                let seen = seen.clone();
-                let done_tx = done_tx.clone();
-                async move {
-                    if inbound.message.id == "invite" {
-                        // The accept resolves and POSTs before it is done.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+            run_inbound_loop(
+                Box::pin(stream),
+                &mut shutdown_rx,
+                placed(|_| true),
+                Arc::default(),
+                move |inbound| {
+                    let seen = seen.clone();
+                    let done_tx = done_tx.clone();
+                    async move {
+                        if inbound.message.id == "invite" {
+                            // The accept resolves and POSTs before it is done.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        seen.lock().unwrap().push(inbound.message.id.clone());
+                        let _ = done_tx.send(()).await;
                     }
-                    seen.lock().unwrap().push(inbound.message.id.clone());
-                    let _ = done_tx.send(()).await;
-                }
-            })
+                },
+            )
             .await;
         });
 

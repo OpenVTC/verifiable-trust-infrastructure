@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::SystemTime;
 use trust_tasks_rs::Payload;
+use vta_sdk::protocols::trust_task_reject_details as reject_details;
 use vti_common::error::AppError;
 use vti_specs::rooms::keys::profile::{read::v0_1 as profile_read, write::v0_1 as profile_write};
 
@@ -77,6 +78,10 @@ const PROFILE_WRITE: &str = <profile_write::Payload as Payload>::TYPE_URI;
 /// The `ext` namespace in which a request to the VTA names the member it acts as — the
 /// community's own DID, whatever else the VTA holds for the caller in the room.
 const MEMBER_EXT: &str = "org.openvtc.rooms";
+
+/// Held while a [`ProfileRecord`] or the members' record is read, changed and stored, so that no
+/// change is lost to another. Never held while the VTA is asked.
+static RECORDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn record_key(room_id: &str) -> Vec<u8> {
     format!("room-profile:{room_id}").into_bytes()
@@ -161,6 +166,10 @@ pub struct ProfileRecord {
     /// Whether the room's current label and description still have to be written.
     #[serde(default)]
     pub pending: bool,
+    /// How many advances have left the room owing a write ([`after_advance`]). An attempt that
+    /// finds it raised at its end wrote before that advance, so another write is still owed.
+    #[serde(default)]
+    pub not_carried: u64,
     /// The name and description the VTA last answered `written` for, and when. Absent: the
     /// community has never written the room's profile (a room made before create 0.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,6 +277,7 @@ pub async fn request_record_members(
     room_id: &str,
     members: Vec<String>,
 ) -> Result<(), AppError> {
+    let _records = RECORDS.lock().await;
     let mut members_rec = members_record(&state.community_rooms, room_id).await?;
     members_rec.requested = Some(members);
     put_members_record(&state.community_rooms, room_id, &members_rec).await?;
@@ -324,26 +334,30 @@ async fn attempt(
     room: &OwnedRoom,
     now: SystemTime,
 ) -> Result<ProfileOutcome, AppError> {
+    let records = RECORDS.lock().await;
     let mut rec = record(&state.community_rooms, &room.room_id)
         .await?
         .unwrap_or_else(|| ProfileRecord::new(&room.room_id));
     rec.pending = true;
     rec.last_attempt_at = Some(rfc3339(now));
     put_record(&state.community_rooms, &rec).await?;
+    drop(records);
+    let not_carried = rec.not_carried;
 
-    let requested = members_record(&state.community_rooms, &room.room_id)
-        .await?
-        .requested;
+    let RecordMembersRecord { requested, written } =
+        members_record(&state.community_rooms, &room.room_id).await?;
 
     let vtc_did = state.config.read().await.vtc_did.clone();
     let result = match (state.community_rooms.key_holder(), vtc_did) {
         (Some(holder), Some(vtc_did)) => {
-            write_at_vta(&holder, &vtc_did, room, requested.as_deref()).await
+            write_at_vta(&holder, &vtc_did, room, requested.as_deref(), written).await
         }
         (None, _) => Err("this community has no VTA link to write the profile with".to_string()),
         (_, None) => Err("this community has no DID".to_string()),
     };
-    // Read again: an update may have requested other record members while the VTA wrote.
+    // Read again: an update may have requested other record members while the VTA wrote, or an
+    // advance not carried the profile on.
+    let _records = RECORDS.lock().await;
     let mut rec = record(&state.community_rooms, &room.room_id)
         .await?
         .unwrap_or(rec);
@@ -354,13 +368,17 @@ async fn attempt(
             rec.written_at = Some(rfc3339(now));
             rec.attempts = 0;
             rec.next_attempt_at = None;
-            rec.last_error = None;
-            // A request that arrived meanwhile is still owed a write.
+            // What arrived meanwhile, a request or an advance, is still owed a write.
+            let advanced = rec.not_carried != not_carried;
+            if !advanced {
+                rec.last_error = None;
+            }
             let mut members_rec = members_record(&state.community_rooms, &room.room_id).await?;
-            let superseded = members_rec.requested != requested;
-            if !superseded {
+            let requested_since = members_rec.requested != requested;
+            if !requested_since {
                 members_rec.requested = None;
             }
+            let superseded = requested_since || advanced;
             members_rec.written = listed;
             put_members_record(&state.community_rooms, &room.room_id, &members_rec).await?;
             rec.pending = superseded;
@@ -384,20 +402,91 @@ async fn attempt(
     }
 }
 
+/// What a VTA adds in `ext[`[`MEMBER_EXT`]`]` of an advance's answer when it did not write the
+/// room's profile again under the new epoch: why.
+fn not_carried(answer: &Value) -> Option<&str> {
+    answer
+        .pointer(&format!("/ext/{MEMBER_EXT}/profileNotCarried"))?
+        .as_str()
+}
+
+/// After an advance the community's VTA answered with `answer`: where the room's profile was not
+/// carried on, it is owed a write, which the sweeper makes. A write that is already owed keeps
+/// its schedule, and one under way does not settle this. Never the advance's to fail.
+pub async fn after_advance(rooms: &CommunityRooms, room_id: &str, answer: &Value) {
+    let Some(why) = not_carried(answer) else {
+        return;
+    };
+    let owe = async {
+        let _records = RECORDS.lock().await;
+        let mut rec = record(rooms, room_id)
+            .await?
+            .unwrap_or_else(|| ProfileRecord::new(room_id));
+        if !rec.pending {
+            rec.pending = true;
+            rec.attempts = 0;
+            rec.next_attempt_at = None;
+        }
+        rec.not_carried = rec.not_carried.wrapping_add(1);
+        rec.last_error = Some(why.to_string());
+        put_record(rooms, &rec).await
+    };
+    match owe.await {
+        Ok(()) => tracing::warn!(
+            room = room_id,
+            why,
+            "a community room's profile was not carried on; it is written again shortly"
+        ),
+        Err(e) => tracing::warn!(room = room_id, error = %e, why,
+            "a community room's profile was not carried on, and that could not be recorded"),
+    }
+}
+
 /// The profile write at the community's VTA, as the community: read the current profile,
 /// carry over what the community does not manage, write the label and description — and
 /// the record members `requested` sets, when it sets them (empty: none). Answers the
 /// record members the written profile lists.
+///
+/// Where the current profile is not known ([`Current::InDoubt`], [`Current::Unread`]) nothing is
+/// carried over: with a request the write is complete without it, and where a record in doubt names the
+/// community itself, whose own word this write is, the record members are `written`, those the
+/// community last wrote. What a record in doubt says is not proven, so nothing in it is used.
 #[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 async fn write_at_vta(
     holder: &KeyHolder,
     vtc_did: &str,
     room: &OwnedRoom,
     requested: Option<&[String]>,
+    written: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>, String> {
     let as_community = json!({ MEMBER_EXT: { "member": vtc_did } });
 
-    let mut profile = carried_members(holder, vtc_did, room, &as_community).await?;
+    let mut profile = match carried_members(holder, vtc_did, room, &as_community).await? {
+        Current::Members(members) => members,
+        Current::InDoubt { .. } | Current::Unread { .. } if requested.is_some() => {
+            serde_json::Map::new()
+        }
+        Current::InDoubt { names } if names.as_deref() == Some(vtc_did) => written
+            .filter(|w| !w.is_empty())
+            .map(|w| ("recordMembers".to_string(), json!(w)))
+            .into_iter()
+            .collect(),
+        Current::InDoubt { names } => {
+            let why = format!(
+                "a newer record in the room, which names {} as its author, may be its current \
+                 profile, and a signature on it does not hold by the keys now, so nothing is \
+                 carried over from the one before it",
+                names.as_deref().unwrap_or("somebody")
+            );
+            return Err(waits(&room.room_id, vtc_did, &why));
+        }
+        Current::Unread { why } => {
+            let why = format!(
+                "could not read the room's current profile, which is tried again by itself: {why}"
+            );
+            return Err(waits(&room.room_id, vtc_did, &why));
+        }
+    };
     profile.insert("name".into(), json!(room.label));
     if let Some(d) = &room.description {
         profile.insert("description".into(), json!(d));
@@ -439,33 +528,82 @@ async fn write_at_vta(
     }
 }
 
+/// `why` a write waits for the current profile, and what settles it.
+fn waits(room_id: &str, vtc_did: &str, why: &str) -> String {
+    format!(
+        "{why}. To settle it, set the room's record members: in the console, edit \
+         the room's details and change \"Replies and reactions\" or \"Members' names\", and \
+         change it back once the profile is written; or run `cnm rooms update {room_id} \
+         --record-member …` with the whole set wanted. The label, the description and that set \
+         are then written, and nothing else is kept. Or set the whole profile with pnm \
+         connected to the community's own VTA, writing as the community: `pnm rooms profile set \
+         --replace --room {room_id} --host-did {vtc_did} --member {vtc_did} --name … \
+         --record-members …`. Give --record-members: without it replies, reactions and names are \
+         switched off in the room"
+    )
+}
+
+/// What a read of the room's current profile came to.
+enum Current {
+    /// What it says beside `name` and `description`.
+    Members(serde_json::Map<String, Value>),
+    /// A newer record may be the current profile, and could not be checked. `names`: whom it
+    /// names as its author, which nothing has shown.
+    InDoubt { names: Option<String> },
+    /// The keys to check it by could not be read now: its author's DID does not answer.
+    Unread { why: String },
+}
+
 /// The members of the room's current profile the community does not manage — every member
 /// but `name` and `description` (update item 10) — or none when the room has no profile.
 ///
 /// A list of what to keep would drop each member a later profile adds, as one of `tags`,
 /// `emoji` and `ext` dropped `recordMembers`. A read that fails is an error, not an empty
 /// profile: written blind, the profile would lose the `recordMembers` that let the room's
-/// writers reply and react, so the write stays pending and is retried.
+/// writers reply and react, so the write stays pending and is retried. Where the VTA answers
+/// with a newer record in doubt, what it found may not be the room's present profile, and
+/// written again it would stand as the community's own word: [`Current::InDoubt`].
 #[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 async fn carried_members(
     holder: &KeyHolder,
     vtc_did: &str,
     room: &OwnedRoom,
     as_community: &Value,
-) -> Result<serde_json::Map<String, Value>, String> {
-    let answer = holder
-        .ask(
+) -> Result<Current, String> {
+    let failed = |e: HolderError| {
+        format!(
+            "could not read the room's current profile: {}",
+            holder_error(&e)
+        )
+    };
+    let answered = holder
+        .ask_answered(
             PROFILE_READ,
             json!({ "roomId": room.room_id, "host": vtc_did, "ext": as_community }),
             PROFILE_TIMEOUT,
         )
         .await
-        .map_err(|e| {
-            format!(
-                "could not read the room's current profile: {}",
-                holder_error(&e)
-            )
-        })?;
+        .map_err(failed)?;
+    let answer = match answered {
+        Ok(answer) => answer,
+        Err(error) => {
+            let said = |member: &str| error[member].as_str().unwrap_or_default().to_string();
+            if error["details"][reject_details::REASON] == reject_details::NOT_KNOWN_YET {
+                return Ok(Current::Unread {
+                    why: said("message"),
+                });
+            }
+            return Err(failed(HolderError::Refused {
+                code: said("code"),
+                message: said("message"),
+            }));
+        }
+    };
+    let ext = &answer["ext"][MEMBER_EXT];
+    if ext["newerInDoubt"] == true {
+        let names = ext["newerNamesAuthor"].as_str().map(str::to_string);
+        return Ok(Current::InDoubt { names });
+    }
     let answer: profile_read::Response = serde_json::from_value(answer).map_err(|e| {
         format!("the community's VTA answered rooms/keys/profile/read in a shape its specification does not define: {e}")
     })?;
@@ -479,7 +617,7 @@ async fn carried_members(
         }
         // Never written, or removed on purpose by a curator: nothing to carry.
         (profile_read::ResponseStatus::Absent | profile_read::ResponseStatus::Cleared, _) => {
-            return Ok(serde_json::Map::new());
+            return Ok(Current::Members(serde_json::Map::new()));
         }
         (other, _) => {
             return Err(format!(
@@ -493,7 +631,7 @@ async fn carried_members(
     };
     members.remove("name");
     members.remove("description");
-    Ok(members)
+    Ok(Current::Members(members))
 }
 
 /// The record members a profile lists, as strings; none when it lists none.

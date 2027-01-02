@@ -187,7 +187,7 @@ fn of_multibase(value: &Value) -> Result<MethodKeyType, UnreadableMethodKey> {
     let text = value
         .as_str()
         .ok_or_else(|| unreadable("the verificationMethod's publicKeyMultibase is not text"))?;
-    let (_base, bytes) = multibase::decode(text).map_err(|e| {
+    let (_base, bytes) = crate::bounded_multibase::decode(text).map_err(|e| {
         unreadable(format!(
             "the verificationMethod's public key is not valid multibase: {e}"
         ))

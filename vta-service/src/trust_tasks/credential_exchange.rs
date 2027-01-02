@@ -18,9 +18,9 @@
 //!   key-binding proof by the configured `credential_holder_did`.
 //! - [`handle_issue`] — deposit a delivered credential into the vault.
 //! - [`handle_query`] — answer a verifier's DCQL query with a `present`, or defer
-//!   it for the operator when the verifier is not trusted. The answer never
-//!   says whether anything is held (`consentRequired` to every untrusted
-//!   verifier, one fixed `noMatch` to a trusted one).
+//!   it for the operator when the verifier is not trusted, or where only a
+//!   credential that nobody here accepted would answer. The answer never says
+//!   whether anything is held: `consentRequired`, whatever the reason.
 //!
 //! They used to be bare DIDComm messages typed as their task URI, served beside
 //! the envelope. `bindings/didcomm/0.2` §2 requires a consumer to refuse that
@@ -74,7 +74,7 @@ use crate::error::AppError;
 use crate::operations::credential_exchange::{
     ApprovedPresentation, ConsentPolicy, NO_PRESENTABLE_MATCH, PresentOutcome, RequestedCredential,
     approve_deferred_presentation, build_credential_request_for_offer, defer_presentation,
-    deny_pending_presentation, pending, present_query, receive_issued_credential,
+    deny_pending_presentation, names_a_type, pending, present_query, receive_issued_credential,
 };
 use crate::server::AppState;
 
@@ -312,6 +312,18 @@ pub(super) async fn handle_issue(
         Ok(s) => s,
         Err(e) => return app_error_to_reject(&doc, e),
     };
+    match crate::operations::accepted_credentials::keep_arrived(&state.vault_ks, &stored, &auth.did)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return super::helpers::reject_with(
+                &doc,
+                trust_tasks_rs::RejectReason::Unavailable { retry_after: None },
+            );
+        }
+        Err(e) => return app_error_to_reject(&doc, e),
+    }
     tracing::info!(
         credential_id = %stored.id,
         format = ?stored.format,
@@ -328,9 +340,9 @@ pub(super) async fn handle_issue(
 /// **consent policy** (trusted verifiers from config) is the gate.
 /// `present_query` does match → ACL-gated holder-key resolution →
 /// consent-policy → present. A trusted verifier gets a `present` pushed back on
-/// the query's thread, or `credential-exchange/query:noMatch` — one fixed
-/// answer whether nothing matched or context policy withholds every match. Any
-/// other verifier is answered `credential-exchange/query:consentRequired`,
+/// the query's thread, if a credential that the holder accepted answers it. Its
+/// query that names no type of credential is answered `noMatch`, which depends
+/// on the query alone. Any other query is answered `credential-exchange/query:consentRequired`,
 /// identically whether or not anything matched (the task's Conformance: "noMatch
 /// and \"held but not consented\" MUST be indistinguishable to the verifier").
 /// Only a query that matched is persisted, as a pending presentation with an id
@@ -356,7 +368,18 @@ pub(super) async fn handle_query(
             .clone(),
     );
 
-    let trusted = policy.trusted_verifiers.contains(&verifier_did);
+    // A query that names no type of credential is one this VTA never answers,
+    // whatever it holds, so saying so tells nothing about that.
+    if policy.trusted_verifiers.contains(&verifier_did)
+        && body.dcql_query.validate().is_ok()
+        && !names_a_type(&body.dcql_query)
+    {
+        return refuse_query(
+            &doc,
+            vti_specs::credential_exchange::query::v0_1::error_codes::NO_MATCH,
+            NO_PRESENTABLE_MATCH,
+        );
+    }
 
     let outcome = match present_query(
         &state.vault_ks,
@@ -375,15 +398,7 @@ pub(super) async fn handle_query(
     {
         Ok(o) => o,
         // Nothing this verifier may be shown. Never the operation's own text:
-        // a trusted verifier gets one fixed `noMatch`, an untrusted one the
-        // same `consentRequired` as a query that matched.
-        Err(AppError::NotFound(_)) if trusted => {
-            return refuse_query(
-                &doc,
-                vti_specs::credential_exchange::query::v0_1::error_codes::NO_MATCH,
-                NO_PRESENTABLE_MATCH,
-            );
-        }
+        // the answer is that of a query that waits for the holder.
         Err(AppError::NotFound(_)) => return consent_required(&doc).await,
         Err(e) => return app_error_to_reject(&doc, e),
     };
@@ -411,7 +426,7 @@ pub(super) async fn handle_query(
             if requested.is_empty() {
                 tracing::debug!(
                     verifier = %verifier_did,
-                    "credential query from an untrusted verifier matched nothing presentable; nothing deferred"
+                    "credential query matched nothing presentable; nothing deferred"
                 );
             } else {
                 defer(state, thread, verifier_did, requested, body, purpose);
@@ -482,7 +497,7 @@ fn defer(
     });
 }
 
-/// The one answer every untrusted verifier gets: `consentRequired`, fixed
+/// The one answer to every query that is not presented to at once: `consentRequired`, fixed
 /// message, no `details`, after a short random delay
 /// ([`CONSENT_REQUIRED_JITTER_MS`]).
 async fn consent_required(doc: &TrustTask<Value>) -> TrustTaskOutcome {
@@ -510,6 +525,7 @@ fn refuse_query(
 /// Project an internal pending record into the approver-facing wire summary.
 /// Drops the full DCQL `query` (an internal re-present detail).
 fn summarize(record: pending::PendingPresentation) -> PendingPresentationSummary {
+    let purpose = shown_purpose(&record);
     PendingPresentationSummary {
         id: record.id,
         verifier_did: record.verifier_did,
@@ -518,10 +534,39 @@ fn summarize(record: pending::PendingPresentation) -> PendingPresentationSummary
             .into_iter()
             .map(summarize_requested)
             .collect(),
-        purpose: record.purpose,
+        purpose,
         created_at: record.created_at,
         expires_at: record.expires_at,
     }
+}
+
+/// The verifier's purpose as an approver reads it. Where a credential would be
+/// shown that the holder has not accepted, that is said first, with its issuer:
+/// the task has no member for it. At most as long as the task lets a purpose be.
+fn shown_purpose(record: &pending::PendingPresentation) -> String {
+    const LONGEST: usize = 500;
+    let mut issuers: Vec<_> = record
+        .requested
+        .iter()
+        .filter_map(|r| r.arrived_from.as_deref())
+        .collect();
+    issuers.sort_unstable();
+    issuers.dedup();
+    let Some(first) = issuers.first() else {
+        return record.purpose.clone();
+    };
+    let more = match issuers.len() - 1 {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "[Check first: this would show a credential that was sent to you unasked, issued by \
+         {first}{more}.] {}",
+        record.purpose
+    )
+    .chars()
+    .take(LONGEST)
+    .collect()
 }
 
 fn summarize_requested(r: RequestedCredential) -> RequestedCredentialSummary {
@@ -782,6 +827,15 @@ mod tests {
     /// An SD-JWT-VC issued by a `did:key` — the credential format the vault
     /// verifies with no DID resolver.
     fn minted_credential() -> String {
+        let subject = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        minted_by(
+            9,
+            &affinidi_crypto::did_key::ed25519_pub_to_did_key(subject.verifying_key().as_bytes()),
+        )
+    }
+
+    /// One about `subject_did` from the issuer whose key is `seed`.
+    fn minted_by(seed: u8, subject_did: &str) -> String {
         use affinidi_sd_jwt::error::SdJwtError;
         use affinidi_sd_jwt::signer::JwtSigner;
         use base64::Engine;
@@ -810,23 +864,18 @@ mod tests {
             }
         }
 
-        let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let issuer_did =
             affinidi_crypto::did_key::ed25519_pub_to_did_key(key.verifying_key().as_bytes());
         let signer = Issuer {
             key,
             kid: format!("{issuer_did}#key-0"),
         };
-        let subject_did = affinidi_crypto::did_key::ed25519_pub_to_did_key(
-            ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
-                .verifying_key()
-                .as_bytes(),
-        );
         crate::vault::mint::mint_sd_jwt_vc(
             &crate::vault::mint::MintRequest {
                 vct: "https://openvtc.org/credentials/MembershipCredential",
                 issuer_did: &issuer_did,
-                subject_did: &subject_did,
+                subject_did,
                 claims: &json!({ "givenName": "Alice" }),
                 disclosable: &["givenName"],
                 iat: 1_700_000_000,
@@ -1010,6 +1059,7 @@ mod tests {
                 credential_query_id: "membership".into(),
                 credential_id: "urn:uuid:not-held".into(),
                 claims: vec!["c".repeat(11_000)],
+                arrived_from: None,
             }];
             let record = defer_presentation(
                 &state.vault_ks,
@@ -1146,7 +1196,7 @@ mod tests {
     async fn an_untrusted_verifier_cannot_tell_held_from_unheld() {
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
         state.config.write().await.trusted_presentation_verifiers = Vec::new();
-        let subject = state.config.read().await.vta_did.clone().expect("vta did");
+        let subject = crate::test_support::seed_holder_key(&state, "m/26'/2'/0'/0'", None).await;
         crate::test_support::seed_held_credential(&state.vault_ks, HELD_VCT, "givenName", &subject)
             .await;
         let verifier = super::super::ceremony::ceremony_claims("did:web:stranger.example");
@@ -1214,14 +1264,14 @@ mod tests {
         assert!(deferred.iter().all(|r| r.query.nonce == "verifier-nonce"));
     }
 
-    /// A trusted verifier is told `noMatch` with one fixed answer, whether
-    /// nothing matched or context policy withholds the only match from it.
+    /// A trusted verifier gets one fixed answer, whether nothing matched or
+    /// context policy withholds the only match from it.
     #[tokio::test]
-    async fn a_trusted_verifier_gets_one_no_match_for_unheld_and_withheld() {
+    async fn a_trusted_verifier_gets_one_answer_for_unheld_and_withheld() {
         const VERIFIER: &str = "did:web:trusted.example";
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
         state.config.write().await.trusted_presentation_verifiers = vec![VERIFIER.to_string()];
-        let subject = state.config.read().await.vta_did.clone().expect("vta did");
+        let subject = crate::test_support::seed_holder_key(&state, "m/26'/2'/0'/0'", None).await;
 
         // The held credential belongs to a context that will disclose only to a
         // different verifier.
@@ -1276,17 +1326,279 @@ mod tests {
         );
         assert_eq!(
             body(&withheld)["payload"]["code"],
-            vti_specs::credential_exchange::query::v0_1::error_codes::NO_MATCH.code,
+            vti_specs::credential_exchange::query::v0_1::error_codes::CONSENT_REQUIRED.code,
         );
         assert!(
             body(&withheld)["payload"].get("details").is_none(),
             "{}",
             body(&withheld)
         );
+        // One that names no type is answered from the query alone.
+        let mut untyped = query_doc(HELD_VCT);
+        untyped.payload["dcql_query"]["credentials"][0]
+            .as_object_mut()
+            .expect("a credential query")
+            .remove("meta");
+        let untyped = handle_query(&state, &verifier, untyped).await;
+        assert_eq!(
+            body(&untyped)["payload"]["code"],
+            vti_specs::credential_exchange::query::v0_1::error_codes::NO_MATCH.code,
+            "{}",
+            body(&untyped)
+        );
         assert_eq!(
             pending_count(&state).await,
             0,
             "a trusted query defers nothing"
         );
+    }
+
+    // ── a credential that nobody here accepted ──
+
+    /// The verifier, an unrelated party and an issuer that the holder knows, as
+    /// the seeds of their keys.
+    const VERIFIER_SEED: u8 = 51;
+    const UNRELATED: u8 = 52;
+
+    /// Deliver a task to this VTA by its front door, signed by `seed`.
+    async fn deliver(
+        state: &AppState,
+        seed: u8,
+        type_uri: &str,
+        payload: Value,
+    ) -> TrustTaskOutcome {
+        let sender = crate::test_support::did_for_seed(seed).0;
+        let mut sent = serde_json::to_value(doc(type_uri, payload)).expect("a document");
+        sent["issuer"] = json!(sender);
+        sent["recipient"] = json!(state.config.read().await.vta_did.clone());
+        let now = vta_sdk::tt_time::now_rfc3339_secs();
+        crate::test_support::sign_received_as(seed, "assertionMethod", &now, &mut sent);
+        super::super::accept_from_proven_sender(
+            state,
+            &sender,
+            &serde_json::to_vec(&sent).expect("bytes"),
+            super::super::transport::TransportConfidentiality::EndToEnd,
+        )
+        .await
+    }
+
+    /// A state that trusts the verifier, and a holder DID it has the key of.
+    async fn holder_state() -> (AppState, tempfile::TempDir, String) {
+        let (state, dir) = crate::test_support::build_signing_test_app_state().await;
+        state.config.write().await.trusted_presentation_verifiers =
+            vec![crate::test_support::did_for_seed(VERIFIER_SEED).0];
+        let subject = crate::test_support::seed_holder_key(&state, "m/26'/2'/0'/0'", None).await;
+        (state, dir, subject)
+    }
+
+    /// `seed`'s DID sends this VTA its own credential of the held type.
+    async fn send_credential(state: &AppState, seed: u8, subject: &str) {
+        let credential = minted_by(seed, subject);
+        let out = deliver(
+            state,
+            seed,
+            cx::ISSUE,
+            json!({ "credential_response": { "credential": credential } }),
+        )
+        .await;
+        assert!(out.status.is_success(), "{}", body(&out));
+    }
+
+    async fn ask(state: &AppState) -> TrustTaskOutcome {
+        let query = query_doc(HELD_VCT).payload;
+        deliver(state, VERIFIER_SEED, cx::QUERY, query).await
+    }
+
+    /// The issuer of each membership that was sent out.
+    #[cfg(any(feature = "didcomm", feature = "tsp"))]
+    fn issuers_presented(state: &AppState) -> Vec<String> {
+        use base64::Engine;
+        crate::messaging::push::take_pushes(state)
+            .iter()
+            .map(|pushed| {
+                let token = pushed.body["payload"]["vp_token"]["membership"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("one presentation: {}", pushed.body));
+                let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(token.split('.').nth(1).expect("a payload"))
+                    .expect("base64url");
+                let claims: Value = serde_json::from_slice(&claims).expect("claims");
+                claims["iss"].as_str().expect("iss").to_string()
+            })
+            .collect()
+    }
+
+    /// What the holder accepted answers a trusted verifier at once, whatever else
+    /// arrived: of the same holder, or of another.
+    #[cfg(any(feature = "didcomm", feature = "tsp"))]
+    #[tokio::test]
+    async fn a_trusted_verifier_is_shown_only_what_the_holder_accepted() {
+        let (state, _dir, subject) = holder_state().await;
+        let id = crate::test_support::seed_held_credential(
+            &state.vault_ks,
+            HELD_VCT,
+            "givenName",
+            &subject,
+        )
+        .await;
+        let held = crate::vault::storage::get(&state.vault_ks, &id)
+            .await
+            .expect("read")
+            .expect("held");
+        let another = crate::test_support::did_for_seed(UNRELATED).0;
+        for _ in 0..20 {
+            send_credential(&state, UNRELATED, &subject).await;
+            send_credential(&state, UNRELATED, &another).await;
+        }
+        ask(&state).await;
+        assert_eq!(issuers_presented(&state), [held.issuer_did.expect("iss")]);
+        assert_eq!(pending_count(&state).await, 0);
+    }
+
+    /// Where only a credential that arrived answers, the holder decides: the
+    /// verifier is told so as for any query, and the operator reads who issued it.
+    #[cfg(any(feature = "didcomm", feature = "tsp"))]
+    #[tokio::test]
+    async fn a_credential_that_only_arrived_is_presented_once_approved() {
+        let (state, _dir, subject) = holder_state().await;
+        let nothing_held = ask(&state).await;
+        send_credential(&state, UNRELATED, &subject).await;
+        let answered = ask(&state).await;
+        until_deferred(&state).await;
+        assert_eq!(observable(&answered), observable(&nothing_held));
+        assert!(issuers_presented(&state).is_empty(), "nothing was shown");
+
+        let operator = crate::operations::internal_authority::claims_everywhere("internal:test");
+        let listed = handle_pending_list(&state, &operator, doc(cx::PENDING_LIST, json!({}))).await;
+        let listed = body(&listed)["payload"]["pending"][0].clone();
+        let issuer = affinidi_crypto::did_key::ed25519_pub_to_did_key(
+            ed25519_dalek::SigningKey::from_bytes(&[UNRELATED; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        let purpose = listed["purpose"].as_str().expect("a purpose");
+        assert!(purpose.contains("unasked"), "{purpose}");
+        assert!(purpose.contains(&issuer), "{purpose}");
+        assert!(purpose.ends_with("join the Acme community"), "{purpose}");
+
+        // One that arrives meanwhile does not change what is decided.
+        send_credential(&state, UNRELATED + 1, &subject).await;
+        handle_pending_approve(
+            &state,
+            &operator,
+            doc(cx::PENDING_APPROVE, json!({ "id": listed["id"] })),
+        )
+        .await;
+        assert_eq!(issuers_presented(&state), [issuer]);
+    }
+
+    /// A query that is not well formed gets one answer, whatever is held.
+    #[tokio::test]
+    async fn a_malformed_query_is_answered_alike_whatever_is_held() {
+        #[derive(Debug, Clone, Copy)]
+        enum Held {
+            Nothing,
+            Deposited,
+            Arrived,
+            Withheld,
+        }
+        for trusted in [true, false] {
+            let mut answers = Vec::new();
+            for held in [
+                Held::Nothing,
+                Held::Deposited,
+                Held::Arrived,
+                Held::Withheld,
+            ] {
+                let (state, _dir, subject) = holder_state().await;
+                if !trusted {
+                    state.config.write().await.trusted_presentation_verifiers = Vec::new();
+                }
+                match held {
+                    Held::Nothing => {}
+                    Held::Arrived => send_credential(&state, UNRELATED, &subject).await,
+                    Held::Deposited | Held::Withheld => {
+                        let id = crate::test_support::seed_held_credential(
+                            &state.vault_ks,
+                            HELD_VCT,
+                            "givenName",
+                            &subject,
+                        )
+                        .await;
+                        if matches!(held, Held::Withheld) {
+                            let mut c = crate::vault::storage::get(&state.vault_ks, &id)
+                                .await
+                                .expect("read")
+                                .expect("held");
+                            c.context_id = Some("staff".into());
+                            crate::vault::storage::put(&state.vault_ks, &c)
+                                .await
+                                .expect("bind");
+                            let mut staff = crate::contexts::create_context(
+                                &state.contexts_ks,
+                                "staff",
+                                "Staff",
+                            )
+                            .await
+                            .expect("a context");
+                            staff.context_policy = Some(vta_sdk::context_policy::ContextPolicy {
+                                trusted_verifiers: Some(Default::default()),
+                                ..vta_sdk::context_policy::ContextPolicy::unrestricted()
+                            });
+                            crate::contexts::store_context(&state.contexts_ks, &staff)
+                                .await
+                                .expect("a policy");
+                        }
+                    }
+                }
+                let verifier = super::super::ceremony::ceremony_claims(
+                    &crate::test_support::did_for_seed(VERIFIER_SEED).0,
+                );
+                let mut unknown_claim = query_doc(HELD_VCT);
+                unknown_claim.payload["dcql_query"]["credentials"][0]["claim_sets"] =
+                    json!([["no-such-claim"]]);
+                let mut twice = query_doc(HELD_VCT);
+                let one = twice.payload["dcql_query"]["credentials"][0].clone();
+                twice.payload["dcql_query"]["credentials"] = json!([one, one]);
+                let mut seen = Vec::new();
+                for query in [unknown_claim, twice] {
+                    let answer = handle_query(&state, &verifier, query).await;
+                    assert_eq!(body(&answer)["payload"]["code"], "malformedRequest");
+                    seen.push(observable(&answer));
+                }
+                assert_eq!(pending_count(&state).await, 0, "{held:?}");
+                answers.push(seen);
+            }
+            assert!(
+                answers.windows(2).all(|a| a[0] == a[1]),
+                "trusted {trusted}: {answers:#?}"
+            );
+        }
+    }
+
+    /// The text for the operator stays within the task's bound, and an issuer
+    /// cannot write into it.
+    #[test]
+    fn the_shown_purpose_is_bounded() {
+        let query: QueryBody =
+            serde_json::from_value(query_doc(HELD_VCT).payload).expect("a query");
+        let mut record = pending::PendingPresentation {
+            id: "p".into(),
+            verifier_did: "did:web:v.example".into(),
+            requested: vec![RequestedCredential {
+                credential_query_id: "membership".into(),
+                credential_id: "c".into(),
+                claims: vec![],
+                arrived_from: None,
+            }],
+            purpose: "p".repeat(500),
+            query,
+            status: pending::PendingStatus::Pending,
+            created_at: crate::clock::now(),
+            expires_at: crate::clock::now(),
+        };
+        assert_eq!(shown_purpose(&record), record.purpose);
+        record.requested[0].arrived_from = Some("did:example:x".into());
+        assert_eq!(shown_purpose(&record).chars().count(), 500);
     }
 }
