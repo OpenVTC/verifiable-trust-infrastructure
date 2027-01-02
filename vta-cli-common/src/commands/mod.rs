@@ -17,6 +17,7 @@ pub mod cred_vault;
 pub mod credentials;
 pub mod device;
 pub mod did_key_changes;
+mod did_key_role_edit;
 pub mod did_raise;
 pub mod did_role_keys;
 pub mod did_templates;
