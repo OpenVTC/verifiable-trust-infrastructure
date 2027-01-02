@@ -2292,9 +2292,15 @@ the older host's refusal back.
 `epoch`). Exactly one — the host refuses the wrong shape for the tier.
 
 **`expectedVersion` is the concurrency control.** `Some(0)` is create-only;
-`Some(n)` requires the stored record to be at version `n`, and a mismatch comes
-back carrying the current version so you do not have to re-read to learn what
-you lost to. Versions are assigned by the host, monotonic per **room**, which is
+`Some(n)` requires the stored record to be at version `n`. A mismatch is
+`rooms/records/put:versionConflict`, and `details` carries what you lost to, so
+you do not have to re-read: `currentVersion`, and `currentRecord` as
+`rooms/records/get` returns it. `currentRecord` is there only if your chain also
+confers `read` for an unnamed purpose (`write` alone does not open a record), and
+is replaced by `currentRecordOmitted: true` when it would not fit in an error's
+4096 bytes; read the record then. Neither member is there when no record has the
+key. A curation's mismatch is `rooms/records/curate:versionConflict` with
+`currentVersion` alone. Both keep `details.reason: conflict`. Versions are assigned by the host, monotonic per **room**, which is
 what `sinceVersion` watermarks compare.
 
 **Sealing binds a record to its location.** The AEAD associated data commits to

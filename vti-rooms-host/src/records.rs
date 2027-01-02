@@ -11,7 +11,8 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
 use vti_rooms::audit::RoomOperation;
-use vti_rooms::authz::{self, Action};
+use vti_rooms::authz::{self, Action, AuthorizedAction};
+use vti_rooms::blob_tasks::Refusal;
 use vti_rooms::storage;
 use vti_rooms::wire::{
     ChainBody, ChainResponse, ClaimOwnerBody, CommitsBody, CommitsResponse, CreateRoomBody,
@@ -23,9 +24,9 @@ use vti_rooms::{Record, RecordStatus, Room};
 use vti_rooms_dtg::{DataIntegrityKeys, nomination};
 use vti_specs_rooms::rooms::epoch::{commits::v0_1 as commits_v1, mint::v0_1 as mint_v1};
 use vti_specs_rooms::rooms::owner::{claim::v0_1 as claim_v1, transfer::v0_1 as transfer_v1};
-use vti_specs_rooms::rooms::records::curate::v0_1 as curate_v1;
+use vti_specs_rooms::rooms::records::{curate::v0_1 as curate_v1, put::v0_3 as put_v3};
 use vti_trust_task_server::TrustTaskOutcome;
-use vti_trust_task_server::reject::{reject_with, success_response};
+use vti_trust_task_server::reject::{details_within_bound, reject_with, success_response};
 
 use crate::render::{app_error_to_reject, as_v0_1, payload_json, refused, render};
 use crate::{RegisterRefused, Registration, RoomAudit, RoomCtx, RoomTraffic, now};
@@ -292,8 +293,96 @@ pub(crate) async fn put_record<P>(
                 },
             )
         }
+        Err(AppError::Conflict(why)) => {
+            // `references` still holds the room's write lock, so this is what the write lost to.
+            let lost = lost_race(ctx, &req.room_id, &req.key, req.expected_version).await;
+            let Some(current) = lost else {
+                return app_error_to_reject(doc, &AppError::Conflict(why));
+            };
+            let details = put_conflict_details(ctx, &room, &authorized, current.as_ref()).await;
+            refused(
+                doc,
+                Refusal::Declared {
+                    code: put_v3::error_codes::VERSION_CONFLICT,
+                    message: why,
+                    details: Some(details),
+                },
+            )
+        }
         Err(e) => app_error_to_reject(doc, &e),
     }
+}
+
+/// After a write stating `expected` was refused as a conflict: the record now at `key`
+/// (`None` where there is none), if it is not at that version. `None` when the write lost no
+/// race this can describe — it stated no version, or the record could not be read back — and
+/// the conflict stands as it is, never as a version nothing is stored at.
+async fn lost_race(
+    ctx: &RoomCtx,
+    room_id: &str,
+    key: &str,
+    expected: Option<u64>,
+) -> Option<Option<Record>> {
+    let expected = expected?;
+    match storage::get_record(ctx.host.records(), room_id, key).await {
+        Ok(current) if current.version != expected => Some(Some(current)),
+        Err(AppError::NotFound(_)) if expected != 0 => Some(None),
+        _ => None,
+    }
+}
+
+/// What a refused put says it lost to (`rooms/records/put` consumer item 6). The record itself
+/// goes only to a writer that could have read it: `write` does not imply `read`, and a read is
+/// held to its chain's purposes, of which a put can name none. Audited as the read it is.
+async fn put_conflict_details(
+    ctx: &RoomCtx,
+    room: &Room,
+    authorized: &AuthorizedAction,
+    current: Option<&Record>,
+) -> Value {
+    let mut details = conflict_details(current);
+    let Some(current) = current else {
+        return details;
+    };
+    let purpose = authorized.admit_purpose(None);
+    let reads = authorized
+        .conferred()
+        .iter()
+        .any(|a| a == Action::Read.as_str());
+    if !reads || !purpose.is_granted() {
+        return details;
+    }
+    let version_only = details.clone();
+    details["currentRecord"] = serde_json::to_value(current.committed()).unwrap_or(Value::Null);
+    // SPEC §8.2.2 bounds `details`, and a receiver ignores one over it: the version would be
+    // lost with the record.
+    if !details_within_bound(&details) {
+        details = version_only;
+        details["currentRecordOmitted"] = true.into();
+        return details;
+    }
+    ctx.host
+        .audit(
+            room,
+            authorized,
+            RoomAudit::Operation {
+                operation: RoomOperation::GetRecord,
+                record_key: Some(&current.key),
+                purpose: Some(purpose.audit_label()),
+            },
+        )
+        .await;
+    details
+}
+
+/// The current version, where there is a record. `reason` is what a client that predates the
+/// `versionConflict` codes reads a lost race from.
+fn conflict_details(current: Option<&Record>) -> Value {
+    let mut details = serde_json::json!({ "reason": "conflict" });
+    if let Some(current) = current {
+        details["currentVersion"] = current.version.into();
+    }
+    details
 }
 
 /// Read a record: `rooms/records/get/0.2`, which also names its blobs, and at 0.3 (`v3`) the
@@ -1131,6 +1220,20 @@ pub(crate) async fn handle_curate_record(
                     pinned: curated.pinned,
                 },
             )
+        }
+        Err(AppError::Conflict(why)) => {
+            // `release` still holds the room's write lock.
+            match lost_race(&ctx, &req.room_id, &req.key, req.expected_version).await {
+                Some(current) => refused(
+                    &doc,
+                    Refusal::Declared {
+                        code: curate_v1::error_codes::VERSION_CONFLICT,
+                        message: why,
+                        details: Some(conflict_details(current.as_ref())),
+                    },
+                ),
+                None => app_error_to_reject(&doc, &AppError::Conflict(why)),
+            }
         }
         Err(e) => app_error_to_reject(&doc, &e),
     }
