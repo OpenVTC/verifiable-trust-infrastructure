@@ -33,8 +33,13 @@ serde_json = { workspace = true }
 # `approve-request/0.5`'s `accepts`).
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
-# "Pinning a task version").
-vti-specs = { path = "../vti-specs", version = "0.41" }
+# "Pinning a task version"). Only the families this crate speaks, here and in
+# `vta-sdk` below: each is one large unit for rustc, and the release build runs
+# on a macOS runner with 7 GB of memory. `vtc/*` alone needs more than that.
+vti-specs = { path = "../vti-specs", version = "0.41", default-features = false, features = [
+  "core",
+  "vta",
+] }
 # Parsing the caller-supplied `issuedAt` (RFC 3339) into the instant the
 # TrustTask envelope carries.
 affinidi-time = { workspace = true }
@@ -71,7 +76,8 @@ affinidi-messaging-didcomm = { workspace = true }
 # lookup the approval sheets render through. Costs a DID resolution plus an
 # outbound fetch per claimed name, which is why the app resolves lazily and
 # caches; see `crate::display_name`.
-vta-sdk = { path = "../vta-sdk", version = "0.125", features = [
+# No default features: they compile every spec family (see `vti-specs` above).
+vta-sdk = { path = "../vta-sdk", version = "0.125", default-features = false, features = [
   "session",
   "tsp",
   "agent-names",
