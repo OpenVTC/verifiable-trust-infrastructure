@@ -38,12 +38,12 @@ tsp = ["didcomm", "vta-sdk/tsp"]
 # Reuses the VTA SDK's challenge-response auth (audience-agnostic) and the
 # published join-request protocol types. `session` gates `auth_light` +
 # `protocols`.
-vta-sdk = { path = "../vta-sdk", version = "0.94.6", features = ["session"] }
+vta-sdk = { path = "../vta-sdk", version = "0.94.7", features = ["session"] }
 
 # The room's wire types, and — under the `mls` feature — its group-key and
 # sealing layers, which this crate re-exports rather than owning. A VTA needs
 # both and must not depend on a VTC client, so they live in the shared leaf.
-vti-rooms = { path = "../vti-rooms", version = "0.41" }
+vti-rooms = { path = "../vti-rooms", version = "0.41.4" }
 
 # `TrustTask` — the join-submit document this client signs, and the `#response`
 # envelope the VTC answers it with. Same crate `vta-sdk` builds the document
@@ -53,7 +53,7 @@ trust-tasks-rs = { workspace = true }
 unicode-normalization = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../vti-specs", version = "0.17" }
+vti-specs = { path = "../vti-specs", version = "0.17.3" }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

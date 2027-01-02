@@ -21,10 +21,10 @@ repository.workspace = true
 
 [dependencies]
 # `policy`: the bounded regorus engine shared with the VTC (#2577).
-vti-common = { path = "../vti-common", version = "0.70", features = ["policy"] }
+vti-common = { path = "../vti-common", version = "0.70.6", features = ["policy"] }
 # Types only (default features off): the declarative approvals model + its Rego
 # synthesizer, shared with the CLI so both sides derive the same module.
-vta-sdk = { path = "../vta-sdk", version = "0.94", default-features = false }
+vta-sdk = { path = "../vta-sdk", version = "0.94.7", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

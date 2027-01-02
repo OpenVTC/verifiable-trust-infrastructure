@@ -20,9 +20,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.70" }
-vta-audit = { path = "../vta-audit", version = "0.42" }
-vta-vault = { path = "../vta-vault", version = "0.46" }
+vti-common = { path = "../vti-common", version = "0.70.6" }
+vta-audit = { path = "../vta-audit", version = "0.42.3" }
+vta-vault = { path = "../vta-vault", version = "0.46.5" }
 tracing = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }

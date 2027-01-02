@@ -20,9 +20,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.70" }
-vta-support = { path = "../vta-support", version = "0.45.3" }
-vta-sdk = { path = "../vta-sdk", version = "0.94" }
+vti-common = { path = "../vti-common", version = "0.70.6" }
+vta-support = { path = "../vta-support", version = "0.45.5" }
+vta-sdk = { path = "../vta-sdk", version = "0.94.7" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

@@ -20,8 +20,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.70" }
-vta-sdk = { path = "../vta-sdk", version = "0.94" }
+vti-common = { path = "../vti-common", version = "0.70.6" }
+vta-sdk = { path = "../vta-sdk", version = "0.94.7" }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }

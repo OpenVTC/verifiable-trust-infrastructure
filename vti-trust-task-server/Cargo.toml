@@ -25,11 +25,11 @@ tokio = { workspace = true, features = ["sync"] }
 uuid = { workspace = true }
 # The proof verifier (`trust_task_proof`) and the shared reject vocabulary
 # (`protocols::trust_task_reject_reasons` / `_details`).
-vta-sdk = { path = "../vta-sdk", version = "0.94", default-features = false, features = [
+vta-sdk = { path = "../vta-sdk", version = "0.94.7", default-features = false, features = [
   "proof-verify",
 ] }
 # `AppError`, the acceptance window every VTI node applies.
-vti-common = { path = "../vti-common", version = "0.70" }
+vti-common = { path = "../vti-common", version = "0.70.6" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -24,14 +24,14 @@ transport-harness = [
 
 [dependencies]
 # The VTA itself, with its in-crate fixtures (`test_support`) on.
-vta-service = { path = "../vta-service", version = "0.87", default-features = false, features = [
+vta-service = { path = "../vta-service", version = "0.87.9", default-features = false, features = [
     "test-support",
     "rest",
     "didcomm",
 ] }
-vta-sdk = { path = "../vta-sdk", version = "0.94" }
-vti-common = { path = "../vti-common", version = "0.70" }
-vti-specs = { path = "../vti-specs", version = "0.17" }
+vta-sdk = { path = "../vta-sdk", version = "0.94.7" }
+vti-common = { path = "../vti-common", version = "0.70.6" }
+vti-specs = { path = "../vti-specs", version = "0.17.3" }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-core = { workspace = true }
 affinidi-messaging-sdk = { workspace = true, optional = true }
