@@ -912,3 +912,89 @@ async fn vti_apv_022_a_role_lands_on_the_gesture_beside_another_admin() {
             .is_some()
     );
 }
+
+/// Looks every DID up in vain, for this reason.
+struct FailingHost(fn() -> affinidi_did_resolver_cache_sdk::ResolverError);
+
+impl affinidi_did_resolver_cache_sdk::AsyncResolver for FailingHost {
+    fn name(&self) -> &str {
+        "failing-host"
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        _did: &'a affinidi_tdk::did_common::DID,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = affinidi_did_resolver_cache_sdk::Resolution> + Send + 'a>,
+    > {
+        Box::pin(async move { Some(Err((self.0)())) })
+    }
+}
+
+/// VTI-CLT-026: a new DID whose document cannot be fetched at the moment is no
+/// bad link proof. The caller is told to try again, and nothing moves.
+#[tokio::test]
+async fn a_rotation_to_a_did_that_cannot_be_fetched_is_to_be_asked_again() {
+    use affinidi_did_resolver_cache_sdk::{
+        DIDCacheClient, MethodName, ResolverError, config::DIDCacheConfigBuilder,
+        errors::NetworkFetchError,
+    };
+    fn fetch(status: Option<u16>) -> ResolverError {
+        let e = NetworkFetchError::new("failed");
+        ResolverError::NetworkFetch(match status {
+            Some(status) => e.with_status(status),
+            None => e,
+        })
+    }
+    let cases: [(fn() -> ResolverError, bool); 5] = [
+        (|| fetch(None), true),
+        (|| fetch(Some(503)), true),
+        (|| fetch(Some(404)), false),
+        (|| fetch(Some(410)), false),
+        (|| ResolverError::ResolutionFailed("bad log".into()), false),
+    ];
+    for (failure, again) in cases {
+        let what = failure().to_string();
+        let mut fix = fixture().await;
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        resolver.set_resolver(MethodName::Web, Box::new(FailingHost(failure)));
+        fix.vtc.state.did_resolver = Some(resolver);
+        fix.vtc.router = vtc_service::routes::router().with_state(fix.vtc.state.clone());
+        let r = seed(&fix, AdminAuthority::community_admin()).await;
+        let mut n = Party::new();
+        n.did = "did:web:new.example".into();
+        let proof = link_proof(&n, TEST_VTC_DID, 300);
+
+        let reply = swap(
+            &fix.vtc,
+            &r,
+            json!({ "currentSubject": r.did, "newSubject": n.did, "linkProof": proof }),
+        )
+        .await;
+
+        let code = tt_error_code(&reply);
+        if again {
+            assert_eq!(code, Some("indeterminate"), "{what}: {reply}");
+            assert_eq!(
+                reply["payload"]["details"],
+                json!({ "reference": "didDocument" }),
+                "{what}: {reply}"
+            );
+            assert_eq!(reply["payload"]["retryable"], true, "{what}: {reply}");
+        } else {
+            assert_eq!(
+                code,
+                Some("acl/swap-key:linkProofInvalid"),
+                "{what}: {reply}"
+            );
+            assert_eq!(
+                reply["payload"]["details"]["reason"], "signature_invalid",
+                "{what}: {reply}"
+            );
+        }
+        assert!(entry(&fix, &r.did).await.is_some(), "{what}");
+        assert!(entry(&fix, &n.did).await.is_none(), "{what}");
+    }
+}

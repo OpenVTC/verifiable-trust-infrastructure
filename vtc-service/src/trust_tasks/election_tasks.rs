@@ -697,18 +697,10 @@ fn rfc3339(t: SystemTime) -> String {
 const PRESENTATION_WINDOW: Duration = clock::minutes(10);
 const PRESENTATION_SKEW: Duration = clock::minutes(1);
 
-/// The framework's `indeterminate` (SPEC §8.3, retryable): a presentation's check needed a
-/// reference that could not be obtained. Its `details` name only that reference's kind, never
-/// anything of an election (VTI-VOT-018).
+/// A presentation's check needed a reference that could not be obtained: says nothing of an
+/// election (VTI-VOT-018).
 fn indeterminate(doc: &TrustTask<Value>, reference: &str) -> TrustTaskOutcome {
-    reject_with_code(
-        doc,
-        "indeterminate"
-            .parse()
-            .expect("indeterminate is a standard code"),
-        "the presented credential could not be checked now; send the same document again later",
-        Some(json!({ "reference": reference })),
-    )
+    super::helpers::indeterminate(doc, reference, super::helpers::PRESENTATION_NOT_CHECKED)
 }
 
 /// `vtc/elections/show/0.7` (items 1 – 10), 0.6, which is the same without `ballotBox`, and 0.3
