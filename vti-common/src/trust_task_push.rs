@@ -397,7 +397,9 @@ pub const RESEND_AFTER_RECONNECT: Duration = Duration::from_secs(5);
 pub const WITHDRAWN: &str = "withdrawn";
 
 /// The [`PushOutcome::evidence`] of a push made with
-/// [`push_trust_task_until_answered`] that reached its deadline unanswered.
+/// [`push_trust_task_until_answered`] that ended without an answer: its
+/// deadline passed, or comes before the next attempt would start. In the
+/// second case the node may still owe it, and take a later answer.
 pub const UNANSWERED: &str = "unanswered";
 
 /// How long to wait after attempt `sent` (counting from 1) before the next:
@@ -1028,7 +1030,8 @@ pub async fn push_trust_task(
 ///
 /// - the node no longer owes it ([`PushReissuer::still_owed`]: the recipient
 ///   acknowledged it, or refused it for good) — [`WITHDRAWN`]; or
-/// - `deliver_by` passes — [`UNANSWERED`]. No attempt is queued after it, and
+/// - `deliver_by` passes, or comes before the next attempt would start —
+///   [`UNANSWERED`]. No attempt is queued after it, and
 ///   the attempt in flight is never given a window past it.
 ///
 /// Escalation across transports works as for any push.
@@ -1857,7 +1860,14 @@ async fn answer_pass(
     };
     if !owed {
         abandon_attempt(outbox, &record.attempt_key).await;
-        settle(ctx, record, false, WITHDRAWN).await?;
+        // A node stops owing a push at its deadline too, and then it was not
+        // answered.
+        let evidence = if now >= record.deadline_ms {
+            UNANSWERED
+        } else {
+            WITHDRAWN
+        };
+        settle(ctx, record, false, evidence).await?;
         return Ok(false);
     }
     let Some(next_at) = schedule.next_at_ms else {
@@ -1993,6 +2003,21 @@ async fn settle(
             via = %record.current,
             "push unconfirmable: relayed to the recipient's own mediator, and the recipient \
              is not known to send receipts; not escalated"
+        );
+    } else if evidence == WITHDRAWN {
+        // Not a loss: the recipient's answer ended it, or the node no longer
+        // owes it. What the answer was is the node's to report.
+        info!(
+            recipient = %record.recipient,
+            last_via = %record.current,
+            "push ended: it was answered, or is no longer owed; nothing more is sent"
+        );
+    } else if evidence == UNANSWERED {
+        warn!(
+            recipient = %record.recipient,
+            last_via = %record.current,
+            "push ended without an answer: its deadline has passed, or comes before the \
+             next attempt"
         );
     } else {
         // Surfaced to the operator: every transport the recipient offers has
@@ -3452,6 +3477,103 @@ mod receipt_tests {
             Some((false, WITHDRAWN.to_string()))
         );
         assert_eq!(f.record().await.document["id"], "urn:uuid:attempt-1");
+    }
+
+    /// Keeps the level and the message of every line logged on this thread.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), message.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The operator is warned of a push that got no answer, and not of one
+    /// that was answered. A node stops owing a push at its deadline as well,
+    /// which is not an answer; and a push ends before its deadline when no
+    /// further attempt fits.
+    #[tokio::test]
+    async fn only_an_unanswered_push_is_warned_about() {
+        const DAY_MS: u64 = 86_400_000;
+        const HOUR_MS: u64 = 3_600_000;
+        let no_answer = Some("ended without an answer");
+        let due = Some(now_ms() - 1);
+        for (owed, next_at_ms, deadline_ms, evidence, warned) in [
+            (false, due, now_ms() + DAY_MS, WITHDRAWN, None),
+            (false, due, now_ms() - 1, UNANSWERED, no_answer),
+            (true, due, now_ms() - 1, UNANSWERED, no_answer),
+            // In flight and settled by a receipt; the next attempt would be
+            // four hours later.
+            (true, None, now_ms() + HOUR_MS, UNANSWERED, no_answer),
+        ] {
+            let f = fixture(HashMap::new()).await;
+            f.sent_push(DeliveryScope::Relayed, false).await;
+            f.until_answered(10, next_at_ms, deadline_ms).await;
+            if next_at_ms.is_none() {
+                let mut record = f.record().await;
+                record.document["issuedAt"] = json!(vta_sdk::tt_time::now_rfc3339_secs());
+                f.records.insert(record_key("p1"), &record).await.unwrap();
+                f.receipt_from(ALICE, "p1:0:didcomm");
+                f.receipt_handled(ALICE).await;
+            }
+            let lines = Lines::default();
+            let logging = tracing::subscriber::set_default(lines.clone());
+            sweep(&PushContext {
+                reissuer: Some(&Node { owed }),
+                ..f.ctx()
+            })
+            .await
+            .unwrap();
+            drop(logging);
+            assert_eq!(f.outcome().await.unwrap().2, evidence);
+            let lines = lines.0.lock().unwrap();
+            let warnings: Vec<_> = lines
+                .iter()
+                .filter(|(level, _)| *level == tracing::Level::WARN)
+                .map(|(_, message)| message.as_str())
+                .collect();
+            match warned {
+                None => {
+                    assert!(warnings.is_empty(), "{warnings:?}");
+                    assert!(
+                        lines.iter().any(|(_, m)| m.starts_with("push ended")),
+                        "{lines:?}"
+                    );
+                }
+                Some(text) => {
+                    assert_eq!(warnings.len(), 1, "{warnings:?}");
+                    assert!(warnings[0].contains(text), "{warnings:?}");
+                }
+            }
+        }
     }
 
     /// A node that owes nothing more and keeps no secret in a finished push.
