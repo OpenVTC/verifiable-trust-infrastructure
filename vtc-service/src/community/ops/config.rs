@@ -546,8 +546,8 @@ pub const EXPORT_SCHEMA_VERSION: u32 = 1;
 /// writes this document to a file the envelope is gone and it is
 /// bare JSON, so `schemaVersion` is the only thing a later reader has
 /// to check it against.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConfigExportDocument {
     pub schema_version: u32,
     #[serde(with = "affinidi_time::serde_rfc3339")]
@@ -555,9 +555,7 @@ pub struct ConfigExportDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub community_profile: Option<CommunityProfile>,
     pub config_overrides: HashMap<String, Value>,
-    /// The published shape's extension point. Accepted and not
-    /// interpreted: `deny_unknown_fields` refused it until #1641 batch 3,
-    /// so a schema-valid document carrying `ext` was refused as malformed.
+    /// The published shape's extension point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<Value>,
 }
@@ -579,7 +577,14 @@ pub struct ExportResponse {
 /// the signed document is its only binding (#1641 phase 2, batch 3); the
 /// `POST /v1/admin/config/export` route it replaced had no client.
 pub(crate) async fn export_inner(state: &AppState) -> Result<ExportResponse, AppError> {
-    let community_profile = load_profile(&state.community_ks).await?;
+    let mut community_profile = load_profile(&state.community_ks).await?;
+    // Said even when there are none: an import keeps what the document leaves
+    // out, so an export leaves nothing out.
+    if let Some(profile) = &mut community_profile
+        && profile.extensions.is_null()
+    {
+        profile.extensions = Value::Object(serde_json::Map::new());
+    }
     let store = ConfigStore::new(state.config_ks.clone());
     let config_overrides = store.snapshot().await?;
 
@@ -598,6 +603,53 @@ pub(crate) async fn export_inner(state: &AppState) -> Result<ExportResponse, App
 // Import (diff-and-confirm)
 // ---------------------------------------------------------------------------
 
+/// A [`ConfigExportDocument`] as the import reads it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportDocument {
+    pub schema_version: u32,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[allow(dead_code)]
+    pub exported_at: SystemTime,
+    /// As sent: a field the document leaves out keeps its value and one given
+    /// as `null` is cleared, which [`CommunityProfile`] cannot tell apart.
+    pub community_profile: Option<serde_json::Map<String, Value>>,
+    pub config_overrides: HashMap<String, Value>,
+    /// Accepted and not interpreted: `deny_unknown_fields` refused it until
+    /// #1641 batch 3, so a schema-valid document carrying `ext` was refused as
+    /// malformed.
+    #[allow(dead_code)]
+    pub ext: Option<Value>,
+}
+
+/// The profile an import leaves: `current` with the fields `sent` names
+/// replaced. Without a current profile, the fields left out take the defaults
+/// of a new community.
+fn imported_profile(
+    current: Option<&CommunityProfile>,
+    mut sent: serde_json::Map<String, Value>,
+) -> Result<CommunityProfile, AppError> {
+    let base = current
+        .cloned()
+        .unwrap_or_else(|| CommunityProfile::new("", ""));
+    // `{}` says that there are no extensions, which are stored as `null` or as
+    // `{}`: neither counts as a change from the other.
+    let none = |v: &Value| v.is_null() || v.as_object().is_some_and(|o| o.is_empty());
+    if sent.get("extensions").is_some_and(none) {
+        if none(&base.extensions) {
+            sent.remove("extensions");
+        } else {
+            sent.insert("extensions".into(), Value::Null);
+        }
+    }
+    let mut merged = serde_json::to_value(base)?;
+    if let Some(fields) = merged.as_object_mut() {
+        fields.extend(sent);
+    }
+    serde_json::from_value(merged)
+        .map_err(|e| AppError::Validation(format!("communityProfile: {e}")))
+}
+
 /// The `vtc/config/import/0.1` payload, as the import reads it.
 ///
 /// `confirm` rides in the **payload**, not a query string: a Trust
@@ -611,7 +663,7 @@ pub(crate) async fn export_inner(state: &AppState) -> Result<ExportResponse, App
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportRequest {
-    pub document: ConfigExportDocument,
+    pub document: ImportDocument,
     #[serde(default)]
     pub confirm: bool,
     /// The task's extension point — accepted and not interpreted, for the
@@ -721,7 +773,11 @@ pub(crate) async fn import_inner(
     // freshly-installed VTC with no profile accepts any
     // community_did from the import.
     let current_profile = load_profile(&state.community_ks).await?;
-    if let (Some(current), Some(incoming)) = (&current_profile, &req.community_profile)
+    let incoming_profile = req
+        .community_profile
+        .map(|sent| imported_profile(current_profile.as_ref(), sent))
+        .transpose()?;
+    if let (Some(current), Some(incoming)) = (&current_profile, &incoming_profile)
         && current.community_did != incoming.community_did
     {
         return Err(TaskError::declared(
@@ -741,7 +797,7 @@ pub(crate) async fn import_inner(
     let mut overrides_diff: Vec<FieldDiff> = Vec::new();
     let mut rejected: Vec<RejectedKey> = Vec::new();
 
-    if let Some(incoming) = &req.community_profile {
+    if let Some(incoming) = &incoming_profile {
         for (key, old, new) in
             crate::community::profile::profile_field_pairs(current_profile.as_ref(), incoming)
         {
@@ -814,7 +870,7 @@ pub(crate) async fn import_inner(
     // `rejected` rather than aborting.
     let audit_writer = require_audit_writer(state)?;
 
-    let community_profile_applied = if let Some(incoming) = req.community_profile.clone() {
+    let community_profile_applied = if let Some(incoming) = incoming_profile {
         apply_profile_import(state, incoming, current_profile.as_ref()).await?
     } else {
         Vec::new()

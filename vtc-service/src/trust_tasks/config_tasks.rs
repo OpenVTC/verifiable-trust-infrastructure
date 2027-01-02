@@ -204,8 +204,9 @@ pub(super) async fn handle_did_hosting_list(
 /// `ImportRequest`, the type the import has always diffed from, rather than
 /// mapping the generated `CommunityProfileSnapshot` across member by member:
 /// the diff compares the incoming profile with the stored `CommunityProfile`,
-/// and building that from the JSON with the stored type's own deserializer is
-/// what keeps an unchanged profile reading as unchanged.
+/// and merging the JSON over the stored profile, then reading it with the stored
+/// type's own deserializer, is what keeps an unchanged profile, or a member the
+/// document leaves out, reading as unchanged.
 ///
 /// # Size
 ///

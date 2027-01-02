@@ -820,6 +820,91 @@ async fn import_round_trip_export_then_import_equivalence() {
     assert_eq!(strip_volatile(exported), strip_volatile(dst_exported));
 }
 
+/// An export names every profile field, so importing one leaves the exported
+/// profile, also over fields only the target had set.
+#[tokio::test]
+async fn importing_an_export_leaves_the_exported_profile() {
+    use vtc_service::community::{load_profile, store_profile};
+    let src = build_signed(true).await;
+    let src_admin = admin(&src).await;
+    let exported = seed_profile(&src).await;
+    let (_, document) = export_signed(&src, &src_admin).await;
+    assert_eq!(document["communityProfile"]["extensions"], json!({}));
+
+    let dst = build_signed(true).await;
+    let dst_admin = admin(&dst).await;
+    let mut target = exported.clone();
+    target.logo_url = Some("https://example.com/logo.png".into());
+    target.relationship_identifier_default = "attributed".into();
+    target.personhood.real_human = true;
+    target.extensions = json!({ "org": "acme" });
+    store_profile(&dst.state.community_ks, &target)
+        .await
+        .unwrap();
+
+    let (status, body) = import_signed(&dst, &dst_admin, true, document.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let live = load_profile(&dst.state.community_ks)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live, exported);
+
+    // Into the community it came from, it changes nothing.
+    let (status, body) = import_signed(&src, &src_admin, false, document).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["profileChanges"], json!([]), "{body}");
+}
+
+/// A profile field the document leaves out keeps its value and is no change;
+/// one given as `null` is cleared.
+#[tokio::test]
+async fn import_keeps_the_profile_fields_the_document_leaves_out() {
+    use vtc_service::community::{load_profile, store_profile};
+    let fix = build_signed(true).await;
+    let admin = admin(&fix).await;
+    let mut before = seed_profile(&fix).await;
+    before.logo_url = Some("https://example.com/logo.png".into());
+    before.public_url = Some("https://example.com".into());
+    before.contact_email = Some("ops@example.com".into());
+    before.relationship_identifier_default = "attributed".into();
+    before.personhood.real_human = true;
+    before.extensions = json!({ "org": "acme" });
+    store_profile(&fix.state.community_ks, &before)
+        .await
+        .unwrap();
+
+    let mut document = document_with_profile(COMMUNITY_DID, "Renamed", "en");
+    let sent = document["communityProfile"].as_object_mut().unwrap();
+    sent.remove("description");
+    sent.remove("createdAt");
+    sent.insert("contactEmail".into(), Value::Null);
+
+    for confirm in [false, true] {
+        let (status, body) = import_signed(&fix, &admin, confirm, document.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let changes: std::collections::BTreeMap<&str, &Value> = body["profileChanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| (d["key"].as_str().unwrap(), &d["newValue"]))
+            .collect();
+        assert_eq!(
+            changes,
+            [("contactEmail", &Value::Null), ("name", &json!("Renamed"))].into(),
+            "{body}"
+        );
+    }
+
+    before.name = "Renamed".into();
+    before.contact_email = None;
+    let live = load_profile(&fix.state.community_ks)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live, before);
+}
+
 #[tokio::test]
 async fn import_rejects_unknown_config_key() {
     let fix = build_signed(true).await;
