@@ -319,6 +319,23 @@ async fn every_optional_argument_unset_still_builds_a_conforming_payload() {
         .await,
     );
 
+    // `force` is a member of the delete request alone.
+    assert_conforms(
+        &captured(|c| async move { drop(c.cred_vault_archive("cred-1", None).await) }).await,
+    );
+    assert_conforms(
+        &captured(|c| async move { drop(c.cred_vault_unarchive("cred-1", None).await) }).await,
+    );
+    assert_conforms(
+        &captured(|c| async move { drop(c.cred_vault_restore("cred-1", None).await) }).await,
+    );
+    assert_conforms(
+        &captured(|c| async move { drop(c.cred_vault_purge("cred-1", None).await) }).await,
+    );
+    assert_conforms(
+        &captured(|c| async move { drop(c.cred_vault_delete("cred-1", false, None).await) }).await,
+    );
+
     // ── services (vta/services/*) ────────────────────────────────────
     //
     // These were bespoke REST routes until the SDK moved onto the Trust Tasks;
