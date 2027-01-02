@@ -2,6 +2,60 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.65.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.65.0...vtc-service-v0.65.1) — 2027-01-02
+
+
+### Added
+
+- **vtc**: Stop signing once the community's DID has ended ([#3714](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3714))
+
+* feat(vtc): stop signing once the community's DID has ended
+
+  A VTC whose own DID was deactivated went on signing credentials, status
+  lists and answers that every verifier refuses, and nothing told the operator.
+
+  It now reads its DID's log at the start, every five minutes and when a new
+  log is installed on it. Once the whole log verifies and ends in a
+  deactivation, it stops signing and messaging as the DID.
+
+  - Only a verified end counts. A log that cannot be reached or verified, or
+    that lacks the latest version this VTC has seen, changes nothing and is
+    logged.
+  - The end is stored, so a restart does not sign again, and a restored backup
+    does not undo it.
+  - The log, `vtc status` and the diagnostics (`identityEnded`) say what has
+    stopped, what still works and how to keep the data.
+  - Nothing is destroyed: the store's own key may come from one of the keys.
+
+
+
+### Fixed
+
+- **vtc-service**: Remove rotation and personhood challenges nobody came back for ([#3717](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3717))
+
+A challenge for a DID rotation or a personhood ceremony is removed when it is
+  used. One that is never used stayed in the store for good, with the member's
+  DID in it. The retention sweep now removes both kinds once they have expired.
+  An expired challenge was already refused, so nothing else changes.
+
+- **vtc-service**: Answer indeterminate when a new key's DID cannot be fetched ([#3716](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3716))
+
+`acl/swap-key` looks the new subject's DID up to check its link proof. When
+  the DID document could not be fetched, because of a time-out or a host that
+  is down, the answer was `linkProofInvalid`, which reads as final although
+  the proof had not been checked.
+
+  It is now answered `indeterminate`, which is retryable, with the kind of the
+  reference (`didDocument`) in `details`. An answer about the DID itself stays
+  `linkProofInvalid`: malformed, of an unsupported method, not verifiable, or a
+  host that says 404 or 410. Nothing is changed in either case.
+
+  Elections, bookings and community events already answered `indeterminate` for
+  a presentation, each with its own copy of the code. All of them use one
+  function now, and an operation can return the same answer as a `TaskError`.
+
+
+
 ## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.64.0...vtc-service-v0.65.0) — 2027-01-02
 
 
