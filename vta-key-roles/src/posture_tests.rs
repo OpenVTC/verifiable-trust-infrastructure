@@ -479,6 +479,31 @@ fn an_unservable_pq_hybrid_advertisement_is_dropped() {
     assert!(!drop_unservable_pq_accept(&mut doc), "nothing left to drop");
 }
 
+/// CONVENTIONS §22.6: a service is stranded when the change takes away the last
+/// key that serves it, and only then.
+#[test]
+fn a_transport_is_stranded_by_the_change_that_ends_its_last_key() {
+    use KeyType::{Mlkem768x25519, Mlkem1024, X25519};
+    let tsp = json!([{ "id": "#tsp", "type": "TSPTransport", "serviceEndpoint": "did:example:m" }]);
+    let ends = |service: &Value, messaging: &[KeyType]| {
+        stranded_transport(&level_two(&classical_keys(), service.clone()), messaging)
+            .map(|(id, _)| id)
+    };
+    assert_eq!(
+        ends(&pq_didcomm(), &[Mlkem1024]).as_deref(),
+        Some("#didcomm")
+    );
+    assert_eq!(ends(&pq_didcomm(), &[Mlkem1024, X25519]), None);
+    assert_eq!(ends(&tsp, &[Mlkem1024]).as_deref(), Some("#tsp"));
+    assert_eq!(ends(&tsp, &[Mlkem768x25519]), None);
+    assert_eq!(ends(&json!([]), &[Mlkem1024]), None);
+
+    // No key served it before either: the change ends nothing.
+    let mut keyless = level_two(&classical_keys(), pq_didcomm());
+    keyless["keyAgreement"] = json!([]);
+    assert_eq!(stranded_transport(&keyless, &[Mlkem1024]), None);
+}
+
 /// A document holding an ML-KEM-1024 `messaging` key keeps the advertisement.
 #[test]
 fn a_servable_pq_hybrid_advertisement_is_kept() {

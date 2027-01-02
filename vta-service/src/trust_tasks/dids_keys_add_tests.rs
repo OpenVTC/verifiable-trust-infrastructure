@@ -843,6 +843,141 @@ async fn a_level_3_identity_is_assurance_level_mismatch_on_1_3_only() {
     );
 }
 
+/// The version ids of `did`'s log, to show that nothing was appended.
+async fn head_version(h: &H, did: &str) -> String {
+    read_head(&h.state.webvh_ks, did)
+        .await
+        .unwrap()
+        .unwrap()
+        .version_id
+}
+
+fn message(b: &Value) -> &str {
+    b["payload"]["message"].as_str().unwrap_or_default()
+}
+
+/// VTI-KEY-228, VTI-KEY-233: a service that holds an identity's keys does not
+/// have one added to it, so an `operational` or `messaging` key needs the
+/// acknowledgement, at the preview and again at the apply. Its use is audited.
+#[tokio::test]
+async fn vti_key_233_a_key_added_to_a_held_did_needs_the_acknowledgement() {
+    let h = H::new().await;
+    let admin = Caller::context_admin();
+    let (did, at) = h.create(&Caller::super_admin()).await;
+    let add = |role: &str, key_type: &str| json!({ "did": did, "role": role, "keyType": key_type });
+    let acknowledged = |mut payload: Value| {
+        payload["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
+        payload
+    };
+
+    // Previewed while nobody holds the keys, applied once a service does.
+    let b = h.call(&admin, ADD_1_4, add("operational", "mldsa65")).await;
+    let hint = &b["payload"]["expects"][0]["hint"];
+    assert_eq!(hint["outcome"], "preview", "not held: {b}");
+    let mut late = add("operational", "mldsa65");
+    late["previewId"] = hint["preview"]["previewId"].clone();
+    vta_webvh::webvh_store::mark_secrets_exported(&h.state.webvh_ks, &did, "trust-task")
+        .await
+        .unwrap();
+
+    let mut dry = add("messaging", "x25519");
+    dry["dryRun"] = json!(true);
+    for payload in [
+        late,
+        dry,
+        add("operational", "ed25519"),
+        add("messaging", "mlkem1024"),
+    ] {
+        let b = h.call(&admin, ADD_1_4, payload.clone()).await;
+        assert_eq!(code(&b), "taskFailed", "{payload}: {b}");
+        assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+        assert!(message(&b).contains("vta/dids:heldElsewhere:"), "{b}");
+        assert!(message(&b).contains("org.openvtc.holder-break"), "{b}");
+        // Not "re-send": the plan is bound to the request without the acknowledgement.
+        assert!(message(&b).contains("preview again with"), "{b}");
+    }
+    assert_eq!(head_version(&h, &did).await, at, "nothing was appended");
+    assert!(!h.audit_text().await.contains("did.keys.holder_break"));
+
+    h.add(&admin, ADD_1_4, acknowledged(add("messaging", "mlkem1024")))
+        .await;
+    assert_ne!(head_version(&h, &did).await, at);
+    assert!(h.audit_text().await.contains("did.keys.holder_break"));
+}
+
+/// An `attestation` key never leaves the VTA, so adding one strands no holder.
+#[tokio::test]
+async fn an_attestation_key_is_added_to_a_held_did_without_an_acknowledgement() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
+        .await
+        .unwrap();
+    h.add(
+        &sa,
+        ADD_1_4,
+        json!({ "did": did, "role": "attestation", "keyType": "mldsa44" }),
+    )
+    .await;
+    assert!(!h.audit_text().await.contains("did.keys.holder_break"));
+}
+
+/// The VTA is the holder of its own identity, whatever a marker says: a key is added to it
+/// without an acknowledgement.
+#[tokio::test]
+async fn a_key_is_added_to_the_vtas_own_identity_without_an_acknowledgement() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.create_with_didcomm(&sa).await;
+    h.make_own(&did, true).await;
+    crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
+        .await
+        .unwrap();
+    h.add(
+        &sa,
+        ADD_1_4,
+        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
+    )
+    .await;
+    assert!(!h.audit_text().await.contains("did.keys.holder_break"));
+}
+
+/// VTI-KEY-231: on the mediator this VTA connects through, no acknowledgement
+/// lets a key senders use at once be added online; an ML-KEM-1024 key is not
+/// used before the hybrid profile is advertised.
+#[tokio::test]
+async fn vti_key_231_only_an_unused_key_is_added_online_to_the_connected_mediator() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, at) = h.create(&sa).await;
+    h.state.config.write().await.messaging =
+        Some(serde_json::from_value(json!({ "mediator_did": did })).unwrap());
+    let b = h
+        .call(
+            &sa,
+            ADD_1_4,
+            json!({
+                "did": did, "role": "messaging", "keyType": "x25519",
+                "ext": { "org.openvtc.holder-break": { "acknowledge": true } },
+            }),
+        )
+        .await;
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    assert!(
+        message(&b).contains("vta/dids:wouldStrandTransport:"),
+        "{b}"
+    );
+    assert_eq!(head_version(&h, &did).await, at);
+
+    let mut add = json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" });
+    let b = h.call(&sa, ADD_1_4, add.clone()).await;
+    assert!(message(&b).contains("vta/dids:heldElsewhere:"), "{b}");
+    add["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
+    h.add(&sa, ADD_1_4, add).await;
+    assert_ne!(head_version(&h, &did).await, at);
+}
+
 const ADD_1_4: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.4";
 const UPDATE_1_3: &str = "https://trusttasks.org/spec/vta/dids/update/1.3";
 const MEDIATOR: &str = "did:webvh:QmMediator:mediator.example";

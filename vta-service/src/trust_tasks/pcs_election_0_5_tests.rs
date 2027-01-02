@@ -805,8 +805,10 @@ async fn a_small_group_vote_needs_the_members_confirmation() {
         json!({ "smallGroupConfirmed": false }),
         json!({ "manifestDigest": digest }),
     ] {
-        let out = vta.send(register, v.register(not_confirmed)).await;
-        assert_eq!(code(&out), "vta/pcs/voter/register:smallGroupNotConfirmed");
+        for uri in [register, uris::TASK_VTA_PCS_VOTER_REGISTER_0_7] {
+            let out = vta.send(uri, v.register(not_confirmed.clone())).await;
+            assert_eq!(code(&out), "vta/pcs/voter/register:smallGroupNotConfirmed");
+        }
     }
     for older in [
         uris::TASK_VTA_PCS_VOTER_REGISTER_0_5,
@@ -827,7 +829,8 @@ async fn a_small_group_vote_needs_the_members_confirmation() {
     let out = vta.send(register, v.register(json!({}))).await;
     assert_eq!(code(&out), "vta/pcs/voter/register:smallGroupNotConfirmed");
     v.ticket(&vta, &registered).await;
-    let voted = ok(&vta.send(uris::TASK_VTA_PCS_VOTE_0_6, v.vote("yes")).await);
+    // A ticket asked for at 0.6 is voted with at 0.7.
+    let voted = ok(&vta.send(uris::TASK_VTA_PCS_VOTE_0_7, v.vote("yes")).await);
     let receipt = v.cast(&voted["castDocument"]).await;
     v.close();
     v.count(2).await;
@@ -861,9 +864,19 @@ async fn the_election_a_ticket_was_taken_for_is_kept_with_its_floor() {
     let kept = ok(&vta
         .send(uris::TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1, list)
         .await);
+    let ext = kept["ext"]["org.openvtc.elections"].as_object().unwrap();
+    assert_eq!(ext["manifestDigest"], digest_multibase(&v.digest));
+    assert_eq!(ext["crowdFloor"], 25);
+    // With them only what a check needs to know of the close (VTI-VOT-053).
+    let named: Vec<_> = ext.keys().map(String::as_str).collect();
     assert_eq!(
-        kept["ext"]["org.openvtc.elections"],
-        json!({ "manifestDigest": digest_multibase(&v.digest), "crowdFloor": 25 })
+        named,
+        [
+            "allowEarlyClose",
+            "crowdFloor",
+            "manifestDigest",
+            "votingClosesAt"
+        ]
     );
 }
 
@@ -871,9 +884,25 @@ async fn the_election_a_ticket_was_taken_for_is_kept_with_its_floor() {
 /// item 4): a digest of neither form is refused, and a vote is held to the one recorded.
 #[tokio::test]
 async fn the_rules_recorded_at_registration_are_the_ones_a_vote_is_held_to() {
+    held_to_the_rules_recorded(
+        uris::TASK_VTA_PCS_VOTER_REGISTER_0_6,
+        uris::TASK_VTA_PCS_VOTE_0_6,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_rules_recorded_are_the_same_at_0_7() {
+    held_to_the_rules_recorded(
+        uris::TASK_VTA_PCS_VOTER_REGISTER_0_7,
+        uris::TASK_VTA_PCS_VOTE_0_7,
+    )
+    .await;
+}
+
+async fn held_to_the_rules_recorded(register: &str, vote: &str) {
     let vta = Vta::new().await;
     let mut v = Vote::new(open(), Some(10));
-    let register = uris::TASK_VTA_PCS_VOTER_REGISTER_0_6;
     let out = vta
         .send(register, v.register(json!({ "manifestDigest": NO_DIGEST })))
         .await;
@@ -882,8 +911,7 @@ async fn the_rules_recorded_at_registration_are_the_ones_a_vote_is_held_to() {
     let registered = ok(&vta.send(register, v.register(named)).await);
     let (_, record) = vta.stored("voter:").await;
     assert_eq!(record["rules"], serde_json::to_value(v.rules).unwrap());
-    // Before a ticket: 0.6 names that first.
-    let vote = uris::TASK_VTA_PCS_VOTE_0_6;
+    // Before a ticket: from 0.6 that is named first.
     assert_eq!(
         code(&vta.send(vote, v.vote("yes")).await),
         "vta/pcs/vote:notFound"
@@ -901,21 +929,23 @@ async fn the_rules_recorded_at_registration_are_the_ones_a_vote_is_held_to() {
     assert_eq!(code(&list), "vta/pcs/voter/receipts/list:notFound");
     v.ticket(&vta, &registered).await;
     // Another question is another election. The projection has the manifest's digest and says
-    // nothing of what is asked, so it is refused.
+    // nothing of what is asked, so it is refused; so is a digest beside the text it is of.
     let with = |m: Value| {
         let mut p = v.vote("yes");
         p["manifest"] = m;
         p
     };
     let projection = rule_set::project(&v.manifest).unwrap();
-    let out = vta.send(vote, with(projection.clone())).await;
-    let out = String::from_utf8_lossy(&out.body);
-    assert!(out.contains("in place of a text"), "{out}");
-    let mut asked = v.register(json!({ "manifestDigest": digest_multibase(&v.digest) }));
-    asked["manifest"] = projection;
-    let out = vta.send(register, asked).await;
-    let out = String::from_utf8_lossy(&out.body);
-    assert!(out.contains("in place of a text"), "{out}");
+    let mut beside = v.manifest.clone();
+    beside["titleDigest"] = projection["titleDigest"].clone();
+    for m in [projection, beside] {
+        let out = vta.send(vote, with(m.clone())).await;
+        assert_eq!(code(&out), "malformedRequest");
+        let mut asked = v.register(json!({ "manifestDigest": digest_multibase(&v.digest) }));
+        asked["manifest"] = m;
+        let out = vta.send(register, asked).await;
+        assert_eq!(code(&out), "malformedRequest");
+    }
     let mut other = v.manifest.clone();
     other["questions"][0]["options"][1]["key"] = json!("never");
     assert_eq!(
@@ -1013,13 +1043,17 @@ async fn the_new_versions_vote_in_an_earlier_election() {
     // Without its digest it is taken for one registered under 0.5: then the vote cannot pass.
     let named = json!({ "manifestDigest": digest_multibase(&v.digest) });
     let registered = ok(&vta
-        .send(uris::TASK_VTA_PCS_VOTER_REGISTER_0_6, v.register(named))
+        .send(uris::TASK_VTA_PCS_VOTER_REGISTER_0_7, v.register(named))
         .await);
     let (_, record) = vta.stored("voter:").await;
     assert!(record.get("rules").is_none(), "as every record before");
     v.ticket(&vta, &registered).await;
     let mut receipts = Vec::new();
-    for uri in [uris::TASK_VTA_PCS_VOTE_0_6, uris::TASK_VTA_PCS_VOTE_0_4] {
+    for uri in [
+        uris::TASK_VTA_PCS_VOTE_0_6,
+        uris::TASK_VTA_PCS_VOTE_0_4,
+        uris::TASK_VTA_PCS_VOTE_0_7,
+    ] {
         let voted = ok(&vta.send(uri, v.vote("yes")).await);
         receipts.push(v.cast(&voted["castDocument"]).await);
     }
@@ -1048,8 +1082,10 @@ async fn a_voters_records_from_before_0_5_still_serve() {
         .send(uris::TASK_VTA_PCS_VOTER_REGISTER_0_5, v.register(json!({})))
         .await);
     v.ticket(&vta, &registered).await;
-    // The row the older build wrote, spelled out: this build writes the same.
-    let (key, now) = vta.stored("voter:").await;
+    // The row the older build wrote, spelled out: this build writes the same and one member more.
+    let (key, mut now) = vta.stored("voter:").await;
+    let added = now.as_object_mut().unwrap().remove("allowEarlyClose");
+    assert_eq!(added, Some(json!(true)));
     let old: Value = serde_json::from_str(&format!(
         r#"{{"contextId":"member","community":"{}","electionId":"agm-2027","manifestDigest":"{}",
             "votingKey":"{}","ballotBox":"{}","votingCloses":{},"suite":"ps-ddh-bls12381",
@@ -1373,16 +1409,49 @@ async fn trustees_decrypt_a_sealed_election_once_the_count_reaches_the_floor() {
         p["ceremony"] = steps.clone();
         p
     };
-    // 0.5 and before cannot read this election's digest; 0.6 names the wrong manifest by its own
+    // 0.5 and before cannot read this election's digest; from 0.6 the wrong manifest has its own
     // code.
-    let sealed_vote = uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_6;
+    let sealed_vote = uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_7;
+    let sealed_vote_0_6 = uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_6;
     let old = uris::TASK_VTA_PCS_VOTE_ENCRYPTED_0_5;
     let out = t.vta.send(old, vote(&t.v, "yes")).await;
     assert_eq!(code(&out), "vta/pcs/vote-encrypted:ballotInvalid");
     let mut other = vote(&t.v, "yes");
     other["manifest"]["questions"][0]["options"][1]["key"] = json!("never");
-    let out = t.vta.send(sealed_vote, other).await;
-    assert_eq!(code(&out), "vta/pcs/vote-encrypted:manifestMismatch");
+    for uri in [sealed_vote, sealed_vote_0_6] {
+        let out = t.vta.send(uri, other.clone()).await;
+        assert_eq!(code(&out), "vta/pcs/vote-encrypted:manifestMismatch");
+    }
+    // At 0.7 a manifest with a digest in place of any of its texts, or beside one, is refused before
+    // its own digest is asked, which the texts are no part of (VTI-VOT-014).
+    let mut whole = t.v.manifest.clone();
+    whole["description"] = json!("Held online");
+    let projection = rule_set::project(&whole).unwrap();
+    let at = |p: &str| projection.pointer(p).unwrap().clone();
+    let question = "/questions/0";
+    let option = "/questions/0/options/0";
+    let without = |parent: &str, text: &str, digest: &str| {
+        let mut m = whole.clone();
+        let o = m.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        o.remove(text).unwrap();
+        o.insert(digest.into(), at(&format!("{parent}/{digest}")));
+        m
+    };
+    let mut beside = whole.clone();
+    beside["titleDigest"] = at("/titleDigest");
+    for m in [
+        projection.clone(),
+        without("", "title", "titleDigest"),
+        without("", "description", "descriptionDigest"),
+        without(question, "text", "textDigest"),
+        without(option, "label", "labelDigest"),
+        beside,
+    ] {
+        let mut p = vote(&t.v, "yes");
+        p["manifest"] = m;
+        let out = t.vta.send(sealed_vote, p.clone()).await;
+        assert_eq!(code(&out), "malformedRequest", "{}", p["manifest"]);
+    }
     // Voting parameters that do not decode, and those of another key than the ticket's.
     let mut undecodable = vote(&t.v, "yes");
     undecodable["parameters"]["votingKey"] = json!("z3ZeMb8yW1fRq2Rr5b6tHn7Kx9Lp2Vd");
@@ -1394,8 +1463,9 @@ async fn trustees_decrypt_a_sealed_election_once_the_count_reaches_the_floor() {
         assert_eq!(code(&out), "vta/pcs/vote-encrypted:parametersInvalid");
     }
     let mut receipts = Vec::new();
-    for choice in ["no", "yes"] {
-        let voted = ok(&t.vta.send(sealed_vote, vote(&t.v, choice)).await);
+    // A ticket serves both versions: the first cast is made at 0.6, its replacement at 0.7.
+    for (uri, choice) in [(sealed_vote_0_6, "no"), (sealed_vote, "yes")] {
+        let voted = ok(&t.vta.send(uri, vote(&t.v, choice)).await);
         assert_eq!(
             voted["castDocument"]["type"],
             "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1"

@@ -351,6 +351,8 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         Ok(n) => tracing::debug!(deliveries = n, "forgot ended hcp removal notice deliveries"),
         Err(e) => tracing::warn!(error = %e, "hcp removal notice sweep failed; retrying next pass"),
     }
+    // Before a status changes: a withdrawn entry must not come back.
+    crate::trust_tasks::hcp::carry_through_withdrawals(state, crate::clock::now()).await;
     // VC Evidence: keep the status lists fresh and move entries between
     // active, suspended and revoked (HCP 14.7).
     crate::trust_tasks::hcp::refresh_credential_statuses(state).await;
@@ -370,15 +372,16 @@ pub(crate) async fn apply_due_removals(
     state: &crate::server::AppState,
     now: std::time::SystemTime,
 ) {
+    let list = ListWrite::begin().await;
     let configured = state.config.read().await.hcp.management_client.clone();
-    let candidates = match crate::trust_tasks::hcp::management_candidates(state).await {
+    let candidates = match list.candidates(state).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "hcp management-client removals not checked; retrying next pass");
             return;
         }
     };
-    match vta_hcp::management_client::apply_due_with_events(
+    let due = vta_hcp::management_client::apply_due_with_events(
         &state.hcp.stores,
         &state.audit_sink,
         configured.as_deref(),
@@ -386,8 +389,9 @@ pub(crate) async fn apply_due_removals(
         &state.hcp.policy,
         now,
     )
-    .await
-    {
+    .await;
+    drop(list);
+    match due {
         Ok((o, _)) if o == vta_hcp::management_client::DueOutcome::default() => {}
         Ok((o, events)) => {
             tracing::info!(
@@ -413,9 +417,13 @@ pub(crate) async fn apply_due_removals(
 /// that key acknowledges, refuses, or 24 hours pass
 /// ([`crate::messaging::push::push_trust_task_until_answered`]: TSP before
 /// DIDComm, and the TSP reconnect resend). Best effort: the change is already
-/// recorded, and a failure to sign or queue is logged and audited
+/// recorded, and a failure is logged and audited
 /// ([`vta_hcp::management_client::NOTICE_ACTION`], `notQueued`), never
-/// returned; the push sweep queues it again ([`requeue_removal_notices`]).
+/// returned.
+///
+/// Every delivery is recorded before the first is signed. One that is recorded
+/// and could not be signed or queued is queued again by the push sweep
+/// ([`requeue_removal_notices`]); one that could not be recorded is not.
 pub(crate) async fn notify_removal_events(
     state: &crate::server::AppState,
     events: &[vta_hcp::management_client::RemovalEvent],
@@ -423,82 +431,83 @@ pub(crate) async fn notify_removal_events(
     if events.is_empty() {
         return;
     }
-    let vta_did = state.config.read().await.vta_did.clone();
+    let mut deliveries = Vec::new();
     for event in events {
         let notice_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         let payload = event.payload(&notice_id);
         for recipient in &event.recipients {
             let thread_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-            let outcome =
-                send_removal_notice(state, vta_did.as_deref(), recipient, &thread_id, &payload)
-                    .await;
-            let (result, error) = match &outcome {
-                Ok(push) => {
-                    tracing::info!(
-                        notice = %notice_id,
-                        event = event.kind.as_str(),
-                        push = %push,
-                        "hcp removal notice queued"
-                    );
-                    ("queued", None)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        notice = %notice_id,
-                        event = event.kind.as_str(),
-                        error = %e,
-                        "hcp removal notice not queued; the change stands"
-                    );
-                    ("notQueued", Some(e.as_str()))
-                }
-            };
-            let detail = serde_json::json!({
-                "noticeId": notice_id,
-                "threadId": thread_id,
-                "event": event.kind.as_str(),
-                "target": event.removal.did.as_str(),
-                "requestedBy": event.removal.requested_by.as_str(),
-                "error": error,
-            })
-            .to_string();
-            vta_audit::record_with_detail_best_effort(
-                &state.audit_sink,
-                vta_hcp::management_client::NOTICE_ACTION,
-                vta_did.as_deref().unwrap_or("vta"),
-                Some(recipient.as_str()),
-                result,
-                None,
-                None,
-                Some(&detail),
-            )
-            .await;
+            let recorded =
+                record_removal_notice(state, &notice_id, recipient, &thread_id, &payload).await;
+            deliveries.push((event, notice_id.clone(), recipient, thread_id, recorded));
         }
+    }
+    let vta_did = state.config.read().await.vta_did.clone();
+    for (event, notice_id, recipient, thread_id, recorded) in deliveries {
+        let outcome = match recorded {
+            Ok(delivery) => queue_removal_notice(state, vta_did.as_deref(), &delivery).await,
+            Err(e) => Err(e),
+        };
+        let (result, error) = match &outcome {
+            Ok(push) => {
+                tracing::info!(
+                    notice = %notice_id,
+                    event = event.kind.as_str(),
+                    push = %push,
+                    "hcp removal notice queued"
+                );
+                ("queued", None)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    notice = %notice_id,
+                    event = event.kind.as_str(),
+                    error = %e,
+                    "hcp removal notice not queued; the change stands"
+                );
+                ("notQueued", Some(e.as_str()))
+            }
+        };
+        let detail = serde_json::json!({
+            "noticeId": notice_id,
+            "threadId": thread_id,
+            "event": event.kind.as_str(),
+            "target": event.removal.did.as_str(),
+            "requestedBy": event.removal.requested_by.as_str(),
+            "error": error,
+        })
+        .to_string();
+        vta_audit::record_with_detail_best_effort(
+            &state.audit_sink,
+            vta_hcp::management_client::NOTICE_ACTION,
+            vta_did.as_deref().unwrap_or("vta"),
+            Some(recipient.as_str()),
+            result,
+            None,
+            None,
+            Some(&detail),
+        )
+        .await;
     }
 }
 
-/// Record, sign and queue the first attempt at one removal notice to
-/// `recipient`. The delivery is recorded first, so an attempt that cannot be
-/// signed or queued (no VTA DID yet, a signing failure, no transport) is
-/// queued again by [`requeue_removal_notices`] until its 24 hours end.
-/// `Ok` is the push id: queued, not delivered.
-async fn send_removal_notice(
+/// Record the delivery of one removal notice to `recipient`, so that an attempt
+/// that cannot be signed or queued (no VTA DID yet, a signing failure, no
+/// transport) is queued again by [`requeue_removal_notices`] until its 24 hours
+/// end.
+async fn record_removal_notice(
     state: &crate::server::AppState,
-    vta_did: Option<&str>,
+    notice_id: &str,
     recipient: &Vid,
     thread_id: &str,
     payload: &serde_json::Value,
-) -> Result<String, String> {
+) -> Result<vta_hcp::model::RemovalNoticeDelivery, String> {
     let now = std::time::SystemTime::now();
     let gives_up_at = now
         .checked_add(vta_hcp::management_client::REMOVAL_NOTICE_DELIVER_FOR)
         .ok_or("delivery window out of range")?;
-    let notice_id = payload
-        .get("noticeId")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
     let delivery = vta_hcp::model::RemovalNoticeDelivery::pending(
-        notice_id,
+        notice_id.to_owned(),
         thread_id.to_owned(),
         recipient.clone(),
         now,
@@ -511,22 +520,28 @@ async fn send_removal_notice(
         .put_removal_notice(&delivery)
         .await
         .map_err(|e| format!("delivery not recorded: {e}"))?;
-    queue_removal_notice(state, vta_did, &delivery).await
+    Ok(delivery)
 }
 
 /// The `hcp/management-client/removal-notice` version a notice with `payload`
-/// is sent at: 0.1, which every Management Client speaks, unless the payload
-/// names a DID longer than 0.1's 2,048 characters, which only 0.2 carries
-/// (trust-tasks-tf #1543). A key that cannot read 0.2 could not have read
-/// that notice at 0.1 either.
+/// is sent at: the earliest whose schema carries it. That is 0.1, which every
+/// Management Client speaks, unless the payload names a DID longer than 0.1's
+/// 2,048 characters (0.2: 4,096, trust-tasks-tf #1543; 0.3: 8,192, #1648). A
+/// notice is never sent at a version its own payload does not fit: the key
+/// would refuse it as malformed, which ends its delivery.
 pub(crate) fn removal_notice_type(payload: &serde_json::Value) -> &'static str {
     use vta_sdk::trust_tasks::{
         TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1 as V0_1,
         TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2 as V0_2,
+        TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3 as V0_3,
     };
-    let fits_0_1 = vti_specs::schema_index::schema_for(V0_1)
-        .is_some_and(|schema| vta_sdk::schema_cache::check(schema, payload).is_ok());
-    if fits_0_1 { V0_1 } else { V0_2 }
+    [V0_1, V0_2]
+        .into_iter()
+        .find(|uri| {
+            vti_specs::schema_index::schema_for(uri)
+                .is_some_and(|schema| vta_sdk::schema_cache::check(schema, payload).is_ok())
+        })
+        .unwrap_or(V0_3)
 }
 
 /// Sign an attempt at `delivery` (a fresh document on its `threadId`, its
@@ -630,6 +645,7 @@ pub(crate) async fn removal_notice_still_owed(
     let bare = ty.strip_suffix("#request").unwrap_or(ty);
     if bare != vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
         && bare != vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+        && bare != vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3
     {
         return None;
     }
@@ -776,6 +792,104 @@ pub(crate) async fn management_candidates_in(
     candidates.sort();
     candidates.dedup();
     Ok(candidates)
+}
+
+/// Held from reading the candidates in the ACL to writing the Management
+/// Client list they decide. A rotation moves the ACL entry and then the list
+/// ([`ListWrite::candidates`]): between the two, another writer that had read
+/// the candidates before the move would take the new key for one that is no
+/// longer an administrator, and drop it.
+pub(crate) struct ListWrite {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl ListWrite {
+    pub(crate) async fn begin() -> Self {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        Self {
+            _held: LOCK.lock().await,
+        }
+    }
+
+    /// The candidates for the person's Management Client, once the stored list
+    /// follows every listed key whose holder has rotated it (VTI-CLT-025;
+    /// `vta_hcp::management_client::follow_rotation`). Every path that writes
+    /// the list reads them here, so a rotated key is followed and not dropped,
+    /// also where the process ended between the ACL's move and the list's. An
+    /// error is returned, and the caller then drops nothing.
+    pub(crate) async fn candidates(
+        &self,
+        state: &crate::server::AppState,
+    ) -> Result<Vec<Vid>, HcpError> {
+        let configured = state.config.read().await.hcp.management_client.clone();
+        // Each round that goes on has followed a rotation, and an entry
+        // rotates twice in ten minutes at most.
+        for _ in 0..=2 * vta_hcp::management_client::MAX_KEYS {
+            let candidates = crate::trust_tasks::hcp::management_candidates(state).await?;
+            if configured.is_some() || !follow_one_rotation(state, &candidates).await? {
+                return Ok(candidates);
+            }
+        }
+        Err(HcpError::Internal(
+            "the HCP Management Client's keys kept rotating".into(),
+        ))
+    }
+}
+
+/// Follow the rotation of the first listed key that is not in `candidates` and
+/// has one the list can follow; whether there was one.
+async fn follow_one_rotation(
+    state: &crate::server::AppState,
+    candidates: &[Vid],
+) -> Result<bool, HcpError> {
+    let Some(stored) = state.hcp.stores.management_client_for_update().await? else {
+        return Ok(false);
+    };
+    for key in &stored.record.keys {
+        if candidates.contains(&key.did) {
+            continue;
+        }
+        let Some(to) = crate::trust_tasks::hcp::rotated_to(state, &key.did).await? else {
+            continue;
+        };
+        // Read after the move, so that they have the new DID.
+        let now = crate::trust_tasks::hcp::management_candidates(state).await?;
+        let followed = vta_hcp::management_client::follow_rotation(
+            &state.hcp.stores,
+            &state.audit_sink,
+            None,
+            &now,
+            &key.did,
+            &to,
+            crate::clock::now(),
+        )
+        .await?;
+        if let Some(events) = followed {
+            notify_removal_events(state, &events).await;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// After `acl/swap-key` moved `from`'s entry to `to`: the Management Client
+/// list follows. Best effort, since the entry has moved: what fails here is
+/// done by the next writer of the list, the sweep's pass at the latest
+/// ([`ListWrite::candidates`]). `[hcp] management_client` is the operator's to
+/// change (VTI-HCP-023), so one that names `from` is only reported.
+pub(crate) async fn after_rotation(state: &crate::server::AppState, from: &str, to: &str) {
+    let configured = state.config.read().await.hcp.management_client.clone();
+    if configured.as_deref() == Some(from) {
+        tracing::warn!(
+            from,
+            to,
+            "[hcp] management_client names a key that has rotated: HCP requests reach nobody \
+             until the configuration names its new DID"
+        );
+    }
+    if let Err(e) = ListWrite::begin().await.candidates(state).await {
+        tracing::warn!(error = %e, "the hcp management-client list has not followed a key swap; retrying next pass");
+    }
 }
 
 /// Whether `did` is a key on the Management Client list in effect (`config`,

@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::{info, warn};
 
+pub mod branch;
 pub mod counter;
 pub mod expiry_index;
 pub mod flusher;
@@ -1474,7 +1475,12 @@ impl LocalStore {
             "opening store"
         );
 
-        let db = builder.open()?;
+        let setup = builder.into_config();
+        let db = match fjall::Database::open(setup.clone()) {
+            // Perhaps by this process, which closed it while its disk was slow.
+            Err(fjall::Error::Locked) if flusher::wait_for_left() => fjall::Database::open(setup)?,
+            opened => opened?,
+        };
         // fjall 3.1 never flushes keyspaces below 64 MiB each and ignores
         // its write-buffer limit, so without this every write stays in
         // memory for the life of the process (see [`flusher`]).

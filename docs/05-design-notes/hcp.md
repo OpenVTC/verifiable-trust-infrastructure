@@ -450,12 +450,15 @@ adds dedicated management tokens beside it (below); the departure from HCP's
 token model is recorded (§12).
 
 **Choosing and naming the Management Client** (`hcp/management-client/{get,set}/0.1`
-and `0.2`, dtgwg-trust-tasks-tf #1501 and #1505, the suite's questions 74 and 82;
+to `0.3`, dtgwg-trust-tasks-tf #1501 and #1505, the suite's questions 74 and 82;
 `vta_hcp::management_client`). 0.2 bounds each DID at 4,096 characters rather
 than 2,048 (trust-tasks-tf #1543), so an ML-DSA-65 or -87 `did:key` can be a
-key; 0.1 is still answered, and refuses (`taskFailed`, naming 0.2) to answer a
-list holding a DID it cannot carry rather than leave the key out. A
-`removal-notice` goes at 0.1 unless it names such a DID, then at 0.2. The Management Client is an **ordered list of
+key; 0.3 bounds it at 8,192 (#1648), so the `did:peer:2` of a post-quantum
+client can be one too, or be named as the administrator who added a key or
+asked for a removal. The earlier versions are still answered, and refuse
+(`taskFailed`, naming 0.3) to answer a list holding a DID they cannot carry
+rather than leave the key out; a change asked at one stands. A
+`removal-notice` goes at the earliest version that carries every DID it names. The Management Client is an **ordered list of
 the person's keys**, one per device, at most `maxKeys` (8), one of them the
 **primary**. Wherever a specification requires "the Management Client in
 effect", any listed key qualifies: governance, a tokenless create, a
@@ -480,6 +483,43 @@ paths (a grant request, governance) drop it, closing its period with no
 remover, so it cannot return if the DID is made an admin again; `get` leaves
 it in place. A record from before #1505 (one stored DID) is read as a one-key
 list (`ManagementClientRecordWire`).
+
+**A listed key that rotates** is followed, not dropped. `acl/swap-key` moves an
+entry to a new key at its holder's own request: a change of name, not of
+authority (VTI-CLT-025, VTI-ACL-074), so the new DID takes the old one's place
+on the stored list, as the primary where it was the primary. Keyring does this
+the first time it connects: the owner code it shows is a temporary `did:key`,
+which it swaps for a key it keeps, and a list naming the owner code used to
+name nobody from then on. Nothing is conferred that the old key could not do at
+once by itself (`add` the new key, `remove` its own), and nothing it was under
+is shed:
+
+- Only a rotation counts, read from the ACL's own record of the move
+  (`acl_move::rotated_to`, whose row is written in the move's batch): a new
+  entry that replaces the old (`record_replacement`, a departure under
+  VTI-ACL-052 item 1), a DID removed and granted again, and a move recorded
+  before rotations were marked are not followed.
+- The new DID must be a candidate, never marked compromised and with no mark
+  pending. Otherwise the old key is dropped, as above.
+- The old key's period closes with `removedBy` itself and the new one opens at
+  that instant with `addedBy` the old (VTI-HCP-024); the person's anchor, and so
+  their `subject.id`, stays.
+- A removal pending against the old key is pending against the new one, with
+  the same `effectiveAt`, and told to every key again as `requested`. One that
+  marks it compromised applies to both keys; with no room to carry it
+  (`maxPendingRemovals`) the rotation is not followed. Removals the old key
+  asked for are the new one's.
+- Under `config` nothing changes (VTI-HCP-023): a configured DID that rotates
+  is a warning in the log, and the stored list follows once the configuration
+  is gone.
+
+The ACL and the list are separate keyspaces, with no transaction over both. The
+swap handler has the list follow at once (`operations::hcp::after_rotation`),
+and every path that writes the list does it first
+(`operations::hcp::ListWrite::candidates`: a grant request, governance, `set`,
+the minute's sweep and its pass at boot), so a process that ends between the two
+loses nothing and no writer drops a key for having moved. That also covers the
+rotation the VTA makes for a claim (`rotate_claim_onto`), at the next pass.
 
 **The key history** (`ManagementClientRecord::history`, never deleted, not
 even when the list empties) holds one period per time a key was on the list:
@@ -550,7 +590,8 @@ Management Client's own reads still return it.
 
   A change is recorded by compare-and-set after a `management_client.set`
   audit row (`set`, `replaced`, `added`, `removed`, `primary`, `compromised`,
-  `removalRequested`, `removalCancelled`) that must land (VTI-AUD-003).
+  `removalRequested`, `removalCancelled`, and `rotated` for a key's rotation,
+  with the old key as its actor) that must land (VTI-AUD-003).
   **Due removals** are applied by `operations::hcp::sweep_holds` (every
   minute) through `management_client::apply_due`: one compare-and-set per
   pass, bounded retries, an audit row per removal (`removalApplied` with the
@@ -586,7 +627,8 @@ Management Client's own reads still return it.
   its delivery is a `mcnotice:<threadId>` row in `hcp_holds`, settled by that
   key's empty `#response` or signed, non-retryable `trust-task-error`, and swept an
   hour after it gives up (`operations::hcp::sweep_holds`). Best effort: the
-  change is recorded first, and a notice that cannot be signed or queued is
+  change is recorded first, its notices go out next, whatever becomes of the
+  answer to the request, and a notice that cannot be signed or queued is
   logged and audited (`management_client.notice`, `notQueued`), never
   undoing the change; its delivery row is recorded first, so the push
   engine's sweep queues it again through the same engine
@@ -743,6 +785,8 @@ purposes = [
 # `pnm hcp management-client set|add|remove|primary`,
 # else the one unrestricted admin ACL entry; with none, a request is refused
 # and governance answers `permissionDenied`.
+# Name the key Keyring keeps, not the owner code it first shows: a configured
+# DID does not follow a key swap, a listed one does.
 management_client = "did:key:z6Mk..."
 # How long removing another Management Client key waits, during which any
 # listed key may cancel it (trust-tasks-tf #1506). 3600..604800; default 86400.
@@ -1080,7 +1124,13 @@ the provider, not a site.
   is empty, so they are withheld until the first sweep. An `active` entry
   whose credential's `validUntil` has passed reads `expired` to the
   Management Client and is disclosed by neither query nor get
-  (`OutsideGrantCause::Expired`). The vault's status-list resolver refuses a
+  (`OutsideGrantCause::Expired`). A withdrawal sets the entry `deleted`
+  whatever its status was. The sweep first carries through, once per store,
+  each recorded withdrawal whose entry is not `deleted`
+  (`vta_hcp::withdrawals`, mark `done:withdrawals` in `hcp_entries`), under a
+  `context.withdrawn` event of the provider whose `reason` says so. An entry
+  confirmed since is left; one with a version recorded since is left and
+  logged by its id. The vault's status-list resolver refuses a
   list credential outside its own validity period (`validFrom`,
   `validUntil`, `expirationDate`). **Import** re-verifies every credential
   an entry carries (`vc_evidence::reverify_imported`, the write's budget):

@@ -2,6 +2,131 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.29.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.28.0...vta-hcp-v0.29.0) — 2027-01-02
+
+
+### Fixed
+
+- Take the new messaging release, hold approval rules for every version of a task, and bound what a service reads ([#3710](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3710))
+
+* fix!: take the new messaging release, hold approval rules for every version of a task, and bound what a service reads
+
+  This change moves `main` to `affinidi-messaging-sdk` 0.63, `affinidi-tdk` 0.65 and the mediator crates of 0.74.1. With it come clearer limits on what a VTA and a VTC read and keep, approval rules that hold a task in all its versions, and fixes to backups, elections, rooms and key changes.
+
+  The release notes have the steps for operators.
+
+  ## What and why
+
+  **Messaging and documents**
+  - Senders that a service knows have places of their own among the messages it handles. When there is no room, a message stays at the mediator and is fetched later.
+  - Ids, encoded keys, signatures, lists of keys and sign-in documents have a stated maximum length. The same size applies to a sign-in document on every transport.
+  - At most 8 proofs are read on one document, and all of them have to name one signer.
+  - A service waits at most 5 seconds when it reads a partner's DID document again. A refusal says that a DID could not be looked up, and the log has the reason.
+  - A sender with a `did:scid` is recognised with and without its source.
+
+  **Approval rules**
+  - A rule for one version of a task holds every version, and the tasks that do the same. If several rules hold a task, the strictest applies.
+  - The passkey routes that the browser uses follow the rules of their tasks.
+  - `pnm approvals explain` shows every rule that holds a task.
+
+  **Credentials that others send**
+  - A credential counts as a relationship when the holder accepted it: deposited by a client, fetched by the VTA, or issued by a community that the VTA asked to join.
+
+  **Backups and keys**
+  - A restored VTA never gives out a key path again. A damaged backup restores as far as it can, and says what is damaged.
+  - `keys rotate-seed` and the task `vta/seeds/rotate` are switched off, because a VTA may not start again after a rotation. Imported keys work again in a VTA whose seed was rotated before.
+
+  **Elections**
+  - `pnm elections verify` compares the election with the ticket, and says what the board shows of a vote whatever its receipt is worth.
+  - The VTA reads the DID documents of the ballot box and the trustees when it takes the ticket.
+  - If a vote was sent and its receipt could not be checked yet, the VTA and `pnm` say so.
+
+  **Rooms**
+  - A room's profile whose author cannot be looked up is shown as not known yet.
+
+  **Hosted Contexts (`hcp`, off by default)**
+  - `hcp/management-client/get`, `set` and `removal-notice` are served in version 0.3, which takes long DIDs.
+  - A withdrawn entry is `deleted` in every status. Earlier withdrawals are corrected once.
+
+  **Logs and metrics**
+  - Requests are logged and counted under their route. `http_requests_total` now counts.
+
+  **Dependencies**
+  - `curve25519-dalek` 4.1.4, the fixed version of the 4.x line (RUSTSEC-2026-0620). The exception for it in `deny.toml` is gone.
+
+  ## Upgrade
+
+  - **Did you ever rotate the seed of this VTA, and has it run without a stop since then?** Do not stop it, not even for this update. Export a backup first (`pnm backup export`), import it into a new VTA (`pnm backup import --move`), and then stop the old one for good.
+  - **Backup first.** After you have restored a backup with this version, do not go back to an older one.
+  - **Order:** the mediator, the VTA, the VTC, then `pnm`, `cnm` and other clients.
+  - **Elections:** update the VTA and the clients that vote together. In an election with trustees, the first vote can be refused once. The VTA says when to try again.
+  - **DID documents:** one with more than 64 keys in a list, or more than 8 long ones such as post-quantum keys, is refused. Take old keys out before you update, and do not list more than that afterwards: this version does not stop you.
+  - **Approval rules:** if `policy.enforcement` is on, read the section on them in the release notes before you update. A rule may now ask for an approval where it did not before.
+  - **Logs and dashboards:** the field `uri=` of the request log is now `route=`, and the label `path` of the VTA's metrics holds the route. Change saved searches, alerts and dashboards.
+  - **Communities, groups and contacts** whose credentials nobody deposited in the VTA: deposit the credential once, or add the party to `[notifications] accept_from`.
+  - **Code that uses the crates:** raise `affinidi-tdk` and `affinidi-messaging-sdk` in the same step as `vta-sdk`. `CompiledPolicy` of `vta-policy` is a type of its own. `StoredCredential` of `vta-vault` has a new field, `accepted`.
+
+  ## Requirements
+
+  VTI-APV-001, VTI-APV-010, VTI-CTX-036, VTI-CTX-037, VTI-NTF-030, VTI-VOT-011, VTI-VOT-053
+
+  ## Backport
+
+  None from this pull request. `release/fig` gets its own, because the code differs.
+
+  ## Checklist
+
+  - [x] Targets `main` (or is a backport / `release-direct` PR into `release/<name>`)
+  - [x] No `version =` edits in any `Cargo.toml`
+  - [x] Tests cover the change; `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean
+
+- **hcp**: The Management Client list follows a listed key's rotation ([#3695](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3695))
+
+A phone named as the person's Management Client by the owner code it first
+  shows stopped being it as soon as it connected: the wallet swaps that
+  temporary did:key for a key it keeps, `acl/swap-key` moved the ACL entry,
+  and the list went on naming a DID that was no longer an administrator. The
+  next grant request dropped it and, with two unrestricted admins, was
+  refused as `subject-unavailable`.
+
+  A rotation is a change of name, not of authority (VTI-CLT-025), so the
+  list now follows it. The new DID takes the old one's place, and is the
+  primary where the old one was. The old key could already do as much by
+  itself at once, by adding the new key and removing its own.
+
+  - Only a rotation counts, read from the ACL's own `moved-to` row, which now
+    says whether it is one. An entry that replaces another
+    (`record_replacement`) and a DID granted afresh are not followed, nor is
+    a move recorded before this change.
+  - A pending removal of the old key stays pending against the new one with
+    its times, and a pending compromise mark reaches both (VTI-HCP-022, 024).
+    A key marked compromised, or that is no unrestricted admin, gains nothing.
+  - Under `[hcp] management_client` nothing changes (VTI-HCP-023); a
+    configured DID that rotates is logged as a warning.
+  - The change is audited first, `rotated`, or not made (VTI-HCP-026).
+
+  The ACL and the list are separate keyspaces, so every path that writes the
+  list has it follow first: the swap, a grant request, governance, `set`, and
+  the sweep with its pass at boot. A process that ends between the two
+  finishes there, and no writer drops a key for having moved.
+
+  A list that lost its key to a swap before this change is not repaired: name
+  the Management Client once more.
+
+- **hcp-client**: A refusal counts only when the VTA signed it ([#3660](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3660))
+
+* fix(hcp-client): a refusal counts only when the VTA signed it
+
+  The client checked who sent a refusal, not whether the VTA had signed it. A
+  refusal without a valid proof by the VTA, or one that names another recipient,
+  now changes nothing: the call fails with `UnexpectedReply` and the request
+  counts as unanswered. One valid proof is enough, as for every other reply.
+
+  Where a key's acknowledgement and its refusal of a removal notice arrive
+  together, the first one recorded stands.
+
+
+
 ## [0.28.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.27.0...vta-hcp-v0.28.0) — 2026-12-31
 
 

@@ -218,6 +218,8 @@ pub struct InboxWatch {
     /// Redelivery owed on the mediator's resync signal, taken by
     /// [`run_inbox_watch`].
     resync: Arc<ResyncRequest>,
+    /// See [`note_left`](Self::note_left).
+    left: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// A redelivery request raised by [`InboxWatch::note_mediator_status`].
@@ -236,6 +238,7 @@ impl Default for InboxWatch {
         Self {
             inner: Arc::default(),
             receive: Arc::default(),
+            left: Arc::default(),
             changes: Arc::new(watch::Sender::new(0)),
             resync: Arc::default(),
         }
@@ -306,6 +309,19 @@ impl InboxWatch {
     pub fn attach_receive_health(&self, rx: watch::Receiver<ReceiveHealth>) {
         *self.receive.lock().expect("receive health mutex") = Some(rx);
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Say how many messages this node leaves in its inbox for want of room
+    /// ([`crate::inbound_places`]). It asks for them itself, so
+    /// [`run_inbox_watch`] does not count them as missed.
+    pub fn note_left(&self, messages: usize) {
+        self.left
+            .store(messages, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The last [`note_left`](Self::note_left).
+    pub fn left(&self) -> usize {
+        self.left.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn update(&self, f: impl FnOnce(&mut InboxHealth)) {
@@ -497,6 +513,21 @@ pub enum Probe {
     /// The request was not sent (the socket is reconnecting, or packing it
     /// failed). Says nothing about the receive leg.
     NotSent,
+}
+
+impl Probe {
+    /// This probe, not counting `left` messages that wait on purpose.
+    fn without(self, left: usize) -> Self {
+        match self {
+            Self::Answered(status) => Self::Answered(InboxStatus {
+                waiting: status
+                    .waiting
+                    .saturating_sub(u32::try_from(left).unwrap_or(u32::MAX)),
+                ..status
+            }),
+            other => other,
+        }
+    }
 }
 
 /// Classify a failed status request.
@@ -888,7 +919,8 @@ pub async fn run_inbox_watch(
         };
         let was_not_delivering = catch_up.unanswered() >= UNANSWERED_ALARM;
         let now = unix_now();
-        let step = catch_up.step(probe, now);
+        let missed = probe.without(health.left());
+        let step = catch_up.step(missed, now);
         if matches!(probe, Probe::Answered(_) | Probe::Refused) {
             reconnects.recovered();
         }
@@ -901,7 +933,7 @@ pub async fn run_inbox_watch(
                     h.waiting = Some(status.waiting);
                     h.longest_waited_secs = status.longest_waited_secs;
                     h.last_answered_at = Some(now);
-                    h.state = if status.needs_catch_up() {
+                    h.state = if matches!(missed, Probe::Answered(s) if s.needs_catch_up()) {
                         InboxCollection::Backlogged
                     } else {
                         InboxCollection::Collecting
@@ -1109,6 +1141,19 @@ async fn redeliver_inbox(atm: &ATM, profile: &Arc<ATMProfile>) -> Result<(), ATM
     Ok(())
 }
 
+/// Ask for what `places` left in `profile`'s inbox, until this is dropped
+/// ([`InboundPlaces::ask_again`](crate::inbound_places::InboundPlaces::ask_again)).
+pub async fn ask_for_left(
+    atm: Arc<ATM>,
+    profile: Arc<ATMProfile>,
+    places: Arc<crate::inbound_places::InboundPlaces>,
+    watch: InboxWatch,
+) {
+    places
+        .ask_again(&watch, || redeliver_inbox(&atm, &profile))
+        .await;
+}
+
 // ─── unprocessable frames ────────────────────────────────────────────────
 
 /// Count the inbound frames the messaging SDK reports it could not unpack, on
@@ -1264,6 +1309,27 @@ mod tests {
             longest_waited_secs: waited,
             oldest_received_time: oldest,
         })
+    }
+
+    /// Messages left in the inbox on purpose are not taken for missed ones.
+    #[test]
+    fn messages_left_for_want_of_room_are_not_missed() {
+        let old = |waiting| {
+            Probe::Answered(InboxStatus {
+                waiting,
+                longest_waited_secs: Some(300),
+                oldest_received_time: None,
+            })
+        };
+        assert_eq!(
+            CatchUp::default().step(old(5).without(5), 1_000),
+            Step::Nothing
+        );
+        assert_eq!(
+            CatchUp::default().step(old(6).without(5), 1_000),
+            Step::Redeliver
+        );
+        assert_eq!(Probe::Unanswered.without(5), Probe::Unanswered);
     }
 
     #[test]

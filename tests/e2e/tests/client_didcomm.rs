@@ -526,26 +526,6 @@ async fn list_seeds_via_didcomm() {
     shutdown_all(client, responder, mediator).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rotate_seed_via_didcomm() {
-    let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_SEEDS_ROTATE_1_0) {
-            tt_ok(
-                trust_tasks::TASK_SEEDS_ROTATE_1_0,
-                json!({"previous_seed_id": 1, "new_seed_id": 2}),
-            )
-        } else {
-            no_handler()
-        }
-    })
-    .await;
-
-    let r = client.rotate_seed(None).await.unwrap();
-    assert_eq!(r.new_seed_id, 2);
-
-    shutdown_all(client, responder, mediator).await;
-}
-
 // ── ACL ─────────────────────────────────────────────────────────────
 
 /// The whole ACL slice rides Trust Tasks as of #884 — the last four methods

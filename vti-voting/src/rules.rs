@@ -113,6 +113,10 @@ pub fn digest_multibase(digest: &[u8; 32]) -> String {
 
 /// The raw digest of a [`digest_multibase`] value, if it is one.
 pub fn digest_from_multibase(text: &str) -> Option<[u8; 32]> {
+    // Longer than a digest is in any base; base58 is not decoded in linear time.
+    if text.len() > 1_024 {
+        return None;
+    }
     let (_, bytes) = multibase::decode(text).ok()?;
     match bytes.as_slice() {
         [0x12, 0x20, rest @ ..] => rest.try_into().ok(),

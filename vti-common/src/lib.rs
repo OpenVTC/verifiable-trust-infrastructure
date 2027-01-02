@@ -20,6 +20,7 @@ pub mod health;
 pub mod host_session;
 pub mod idempotency;
 pub mod identifier;
+pub mod inbound_places;
 pub mod inbound_slot;
 /// Keeping a node's mediator inbox collected: the catch-up watch (with
 /// receive-leg health and bounded socket reconnects), the unprocessable-frame
@@ -33,6 +34,7 @@ pub mod integrity;
 pub mod mediator_account;
 pub mod outbox_store;
 pub mod pagination;
+pub mod placed_inbox;
 /// The bounded regorus engine the VTA and the VTC evaluate policy with (#2577).
 #[cfg(feature = "policy")]
 pub mod policy_engine;
@@ -41,6 +43,7 @@ pub mod process_hardening;
 pub mod rate_limit;
 #[cfg(feature = "tsp")]
 pub mod relationship_store;
+pub mod request_log;
 /// Process plumbing every service shares (`shutdown_signal`).
 pub mod runtime;
 pub mod scid_floors;
@@ -74,3 +77,6 @@ pub mod tsp_reach;
 #[cfg(feature = "tsp")]
 pub mod tsp_route;
 pub mod vault;
+
+/// Multibase text from somebody else, held to a length before it is decoded.
+pub use vta_sdk::bounded_multibase;

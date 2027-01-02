@@ -1011,25 +1011,32 @@ pub(super) async fn handle_voter_read(
     }
 }
 
-/// `vta/pcs/voter/register/0.6`, which records the rule its manifest's digest is taken by, reads the
-/// manifest or its projection, and refuses a small group vote the member has not confirmed
-/// (items 4 and 6, VTI-VOT-067); 0.5, whose `ticketDocument` is, as 0.6's, a `vtc/elections/tickets/issue/0.3`
-/// request carrying, under a credential roll, the member's presentation of
-/// `membershipCredential` (item 9, VTI-VOT-025); and 0.3 and 0.2, whose manifest has no
-/// credential roll and whose `ticketDocument` is a `tickets/issue/0.1` request. The spine holds
-/// each to its own version's schema; each answers through its own response type.
-#[allow(deprecated)] // vta/pcs/voter/register/0.2 – 0.5: still served
+/// `vta/pcs/voter/register/0.7` and 0.6, which record the rule their manifest's digest is taken by,
+/// and refuse a manifest without its texts (VTI-VOT-014) and a small group vote the member has not
+/// confirmed (items 4 and 6, VTI-VOT-067); 0.5, whose `ticketDocument` is, as theirs, a
+/// `vtc/elections/tickets/issue/0.3` request carrying, under a credential roll, the member's
+/// presentation of `membershipCredential` (item 9, VTI-VOT-025); and 0.3 and 0.2, whose manifest
+/// has no credential roll and whose `ticketDocument` is a `tickets/issue/0.1` request. The spine
+/// holds each to its own version's schema; each answers through its own response type.
+#[allow(deprecated)] // vta/pcs/voter/register/0.2 – 0.6: still served
 pub(super) async fn handle_voter_register(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     use crate::operations::pcs_voter::{MembershipPresenter, Registration, TicketVersion};
-    use spec::voter::register::{v0_5, v0_6 as t};
-    let served = version_of::<t::Payload>(&doc);
+    use spec::voter::register::{v0_5, v0_6, v0_7 as t};
+    let latest = names::<t::Payload>(&doc);
+    // 0.7 follows the rules of `voting/_shared/0.5`, as 0.6 does.
+    let served = if latest {
+        TaskVersion::V0_5
+    } else {
+        version_of::<v0_6::Payload>(&doc)
+    };
     let preamble = match served {
         TaskVersion::Earlier => voter_preamble::<v0_5::Payload>(state, auth, &doc).await,
-        TaskVersion::V0_5 => voter_preamble::<t::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 if latest => voter_preamble::<t::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => voter_preamble::<v0_6::Payload>(state, auth, &doc).await,
     };
     let (context, community) = match preamble {
         Ok(v) => v,
@@ -1145,7 +1152,8 @@ pub(super) async fn handle_voter_register(
             // Each version answers through its own response type: 0.3's and 0.2's
             // `ticketDocument` is a tickets/issue/0.1 request.
             match (served, version) {
-                (TaskVersion::V0_5, _) => respond::<t::Response>(&doc, answer),
+                (TaskVersion::V0_5, _) if latest => respond::<t::Response>(&doc, answer),
+                (TaskVersion::V0_5, _) => respond::<v0_6::Response>(&doc, answer),
                 (_, TicketVersion::V0_3) => respond::<v0_5::Response>(&doc, answer),
                 (_, TicketVersion::V0_1) => {
                     respond::<spec::voter::register::v0_3::Response>(&doc, answer)
@@ -1203,21 +1211,29 @@ pub(super) async fn handle_voter_accept(
     }
 }
 
-/// `vta/pcs/vote/0.6`, whose cast is a `voting/ballot/cast/0.2` request and whose manifest's digest
-/// is taken by the rule recorded for the election; and 0.4, 0.3 and 0.2 (a manifest without the
+/// `vta/pcs/vote/0.7` and 0.6, whose cast is a `voting/ballot/cast/0.2` request, whose manifest's
+/// digest is taken by the rule recorded for the election, and which refuse a manifest without its
+/// texts (VTI-VOT-014); and 0.4, 0.3 and 0.2 (a manifest without the
 /// credential roll; under 0.2 a threshold of at least 10), read and answered as 0.4's types once
 /// the spine has held the payload to its own version's schema.
-#[allow(deprecated)] // vta/pcs/vote/0.2 – 0.4: still served
+#[allow(deprecated)] // vta/pcs/vote/0.2 – 0.6: still served
 pub(super) async fn handle_vote(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::vote::{v0_4, v0_6 as t};
-    let version = version_of::<t::Payload>(&doc);
+    use spec::vote::{v0_4, v0_6, v0_7 as t};
+    let latest = names::<t::Payload>(&doc);
+    // 0.7 follows the rules of `voting/_shared/0.5`, as 0.6 does.
+    let version = if latest {
+        TaskVersion::V0_5
+    } else {
+        version_of::<v0_6::Payload>(&doc)
+    };
     let preamble = match version {
         TaskVersion::Earlier => voter_preamble::<v0_4::Payload>(state, auth, &doc).await,
-        TaskVersion::V0_5 => voter_preamble::<t::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 if latest => voter_preamble::<t::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => voter_preamble::<v0_6::Payload>(state, auth, &doc).await,
     };
     let (context, community) = match preamble {
         Ok(v) => v,
@@ -1254,7 +1270,8 @@ pub(super) async fn handle_vote(
             .await;
             match version {
                 TaskVersion::Earlier => respond::<v0_4::Response>(&doc, answer),
-                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+                TaskVersion::V0_5 if latest => respond::<t::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<v0_6::Response>(&doc, answer),
             }
         }
         Err(e) => refuse(&doc, e, |e| match e {
@@ -1282,7 +1299,8 @@ pub(super) async fn handle_voter_receipts_list(
         Err(r) => return r,
     };
     let election = str_of(&doc, "electionId").to_string();
-    match crate::operations::pcs_voter::receipts(state, &context, &community, &election).await {
+    match crate::operations::pcs_voter::receipts(state, auth, &context, &community, &election).await
+    {
         Ok(answer) => {
             audit(
                 state,
@@ -1300,6 +1318,21 @@ pub(super) async fn handle_voter_receipts_list(
             _ => None,
         }),
     }
+}
+
+/// Refuse `doc` with `code`, and what else is `known` under the elections' namespace of `details`.
+fn refuse_telling(
+    doc: &TrustTask<Value>,
+    code: &trust_tasks_rs::DeclaredErrorCode,
+    why: String,
+    known: Option<Value>,
+) -> TrustTaskOutcome {
+    let code = trust_tasks_rs::TrustTaskCode::Extended {
+        slug: code.namespace().to_string(),
+        local: code.local().to_string(),
+    };
+    let details = known.map(|known| json!({ crate::operations::pcs_voter::ELECTIONS_EXT: known }));
+    super::helpers::reject_with_code(doc, code, why, details)
 }
 
 /// `vta/pcs/voter/receipt/0.2`, which recognises a committed cast by its board `entry` and checks its
@@ -1354,6 +1387,18 @@ pub(super) async fn handle_voter_receipt(
                 TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
             }
         }
+        Err(PcsError::ReceiptUnchecked {
+            why,
+            stored,
+            status,
+        }) => {
+            let mut known = json!({ "stored": stored });
+            if let Some(status) = status {
+                known["onBoard"] = json!(matches!(status, "included" | "revealed"));
+                known["status"] = json!(status);
+            }
+            refuse_telling(&doc, &t::error_codes::RECEIPT_INVALID, why, Some(known))
+        }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),
             PcsError::ReceiptInvalid(_) => Some(t::error_codes::RECEIPT_INVALID),
@@ -1363,21 +1408,29 @@ pub(super) async fn handle_voter_receipt(
     }
 }
 
-/// `vta/pcs/vote-encrypted/0.6`, whose manifest's digest is taken by the rule recorded for the
-/// election; and 0.5, 0.4 and 0.3 (a manifest without the credential roll; under 0.3 a threshold of
-/// at least 10), read and answered as 0.5's types. The key is formed here, from the trustees'
-/// signed steps.
+/// `vta/pcs/vote-encrypted/0.7` and 0.6, whose manifest's digest is taken by the rule recorded for
+/// the election; and 0.5, 0.4 and 0.3 (a manifest without the credential roll; under 0.3 a
+/// threshold of at least 10), read and answered as 0.5's types. 0.7's manifest is the whole one
+/// only: a digest in place of a text is no member of its type (VTI-VOT-014). The key is formed
+/// here, from the trustees' signed steps.
 #[allow(deprecated)] // vta/pcs/vote-encrypted/0.3 – 0.6: still served
 pub(super) async fn handle_vote_encrypted(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::vote_encrypted::{v0_5, v0_6 as t};
-    let version = version_of::<t::Payload>(&doc);
+    use spec::vote_encrypted::{v0_5, v0_6, v0_7 as t};
+    let latest = names::<t::Payload>(&doc);
+    // 0.7 follows the rules of `voting/_shared/0.5`, as 0.6 does.
+    let version = if latest {
+        TaskVersion::V0_5
+    } else {
+        version_of::<v0_6::Payload>(&doc)
+    };
     let preamble = match version {
         TaskVersion::Earlier => voter_preamble::<v0_5::Payload>(state, auth, &doc).await,
-        TaskVersion::V0_5 => voter_preamble::<t::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 if latest => voter_preamble::<t::Payload>(state, auth, &doc).await,
+        TaskVersion::V0_5 => voter_preamble::<v0_6::Payload>(state, auth, &doc).await,
     };
     let (context, community) = match preamble {
         Ok(v) => v,
@@ -1415,8 +1468,13 @@ pub(super) async fn handle_vote_encrypted(
             .await;
             match version {
                 TaskVersion::Earlier => respond::<v0_5::Response>(&doc, answer),
-                TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
+                TaskVersion::V0_5 if latest => respond::<t::Response>(&doc, answer),
+                TaskVersion::V0_5 => respond::<v0_6::Response>(&doc, answer),
             }
+        }
+        Err(PcsError::TrusteeReadAgain { why, vote_from }) => {
+            let known = vote_from.map(|from| json!({ "voteFrom": from }));
+            refuse_telling(&doc, &t::error_codes::ELECTION_KEY_INVALID, why, known)
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),

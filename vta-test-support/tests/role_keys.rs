@@ -74,15 +74,24 @@ async fn keys(client: &VtaClient, did: &str, role: &str) -> Vec<String> {
         .collect()
 }
 
-/// The keys of `role`: the one it had, and the one just added.
-async fn with_a_second_key(client: &VtaClient, did: &str, role: &str) -> Vec<String> {
+/// The keys of `role`: the one it had, and the one just added. Where a service
+/// holds the DID's keys (`held`), the VTA asks for the acknowledgement first.
+async fn with_a_second_key(client: &VtaClient, did: &str, role: &str, held: bool) -> Vec<String> {
     let before = keys(client, did, role).await;
     assert_eq!(before.len(), 1);
     let key_type = match role {
         "messaging" => "x25519",
         _ => "ed25519",
     };
-    let add = AddRoleKeyRequest::new(did, role, key_type);
+    let mut add = AddRoleKeyRequest::new(did, role, key_type);
+    if held {
+        let refused = cmd_role_key_add(client, add.clone(), true, true)
+            .await
+            .expect_err("the service does not have the new key");
+        assert!(refused.to_string().contains("held outside"), "{refused}");
+        assert_eq!(keys(client, did, role).await, before);
+        add.acknowledge_holder_break = true;
+    }
     cmd_role_key_add(client, add, true, true)
         .await
         .expect("the key is added");
@@ -110,14 +119,17 @@ async fn a_key_is_added_to_a_role_and_the_old_one_retired() {
         )
         .await
         .expect("the DID is the context's");
-    // A service takes the keys, and is their holder from now on.
-    client
+    // A service takes the keys, and is their holder from now on. It has a
+    // credential of its own: who was given the keys needs a passkey to approve
+    // a change to them.
+    let service = vta.signing_client(0x33, "admin", vec![]).await;
+    service
         .fetch_context_secrets_sealed("community", Some(&did))
         .await
         .expect("the keys are handed over");
 
     for role in ["operational", "messaging"] {
-        let both = with_a_second_key(&client, &did, role).await;
+        let both = with_a_second_key(&client, &did, role, true).await;
         let retire = RetireRoleKeyRequest::new(&did, role, &both[0]);
         let refused = cmd_role_key_retire(&client, retire.clone(), None, true, true)
             .await
@@ -148,7 +160,7 @@ async fn a_key_is_added_to_a_role_and_the_old_one_revoked() {
     let did = identity(&client).await;
 
     for role in ["operational", "messaging"] {
-        let both = with_a_second_key(&client, &did, role).await;
+        let both = with_a_second_key(&client, &did, role, false).await;
         let revoke = RevokeRoleKeyRequest::new(&did, role, &both[0], "2026-12-01T00:00:00Z");
         cmd_role_key_revoke(&client, revoke, true, true)
             .await

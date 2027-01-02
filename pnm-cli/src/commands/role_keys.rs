@@ -27,6 +27,10 @@ pub(crate) enum RoleKeyCommands {
         /// Reason recorded in the audit trail.
         #[arg(long)]
         reason: Option<String>,
+        /// Needed when a service holds this DID's keys itself: it does not have
+        /// the new one until you let it take it, right after. See `--help`.
+        #[arg(long, long_help = role_keys::ADD_HOLDER_BREAK_HELP)]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt (the preview is still
         /// shown).
         #[arg(long = "yes", short = 'y')]
@@ -123,11 +127,13 @@ pub async fn run(
             role,
             key_type,
             reason,
+            acknowledge_holder_break,
             yes,
             approve,
         } => {
             let mut request = AddRoleKeyRequest::new(did, role, key_type);
             request.reason = reason;
+            request.acknowledge_holder_break = acknowledge_holder_break;
             role_keys::cmd_role_key_add(client, request, yes, approve).await
         }
         RoleKeyCommands::Retire {
@@ -176,6 +182,8 @@ mod tests {
         let add = |role| ["add", "--did", DID, role, "--key-type", "ed25519"];
         assert!(parses(&add("operational")));
         assert!(!parses(&add("update")));
+        let held = [&add("operational")[..], &["--acknowledge-holder-break"]].concat();
+        assert!(parses(&held));
         assert!(!parses(&["add", "--did", DID, "messaging"]));
         let retire = ["retire", "--did", DID, "messaging", "--key", KEY];
         assert!(parses(&retire));

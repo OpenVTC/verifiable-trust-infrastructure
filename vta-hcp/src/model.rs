@@ -943,13 +943,14 @@ pub struct ManagementClientRecord {
     /// author and confirmations, so no cap is applied here; the display is
     /// capped instead ([`crate::management_client::FORMER_KEYS_SHOWN`]).
     pub history: Vec<KeyPeriod>,
-    /// The issuer of the last change.
+    /// The issuer of the last change; for a key's rotation, the key it left.
     pub changed_by: Vid,
     /// When.
     #[serde(with = "affinidi_time::serde_rfc3339")]
     pub changed_at: SystemTime,
-    /// The signed request behind the last change, kept as the record of who
-    /// changed the list (the task's retention). It carries no token.
+    /// The signed request behind the last `set`, kept as the record of who
+    /// changed the list (the task's retention). It carries no token. A key's
+    /// rotation, which has none here, leaves it.
     pub request: serde_json::Value,
     /// The removals waiting out the removal delay (trust-tasks-tf #1506), at
     /// most one per target, in the order requested.

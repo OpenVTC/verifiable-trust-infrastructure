@@ -105,6 +105,58 @@ impl GateReject {
             GateReject::Error(e) => app_error_to_reject(doc, e),
         }
     }
+
+    /// Shape for a REST route. A reason that asks for an approval keeps its code
+    /// and its `details` ([`AppError::ApprovalRequired`]), so a client reads the
+    /// refusal of a route and of its task with one parser.
+    #[cfg(feature = "webvh")]
+    fn into_app_error(self) -> AppError {
+        match self {
+            GateReject::Error(e) => e,
+            GateReject::Reason(RejectReason::TaskFailed { reason, details }) => {
+                match APPROVAL_CODES.iter().find(|code| **code == reason) {
+                    Some(code) => AppError::ApprovalRequired {
+                        code,
+                        details: details.unwrap_or(Value::Null),
+                    },
+                    None => AppError::Forbidden(reason),
+                }
+            }
+            GateReject::Reason(RejectReason::PermissionDenied { reason }) => {
+                AppError::Forbidden(reason)
+            }
+            GateReject::Reason(RejectReason::InternalError { reason }) => {
+                AppError::Internal(reason)
+            }
+            // None that the gate gives today; a refusal in any case.
+            GateReject::Reason(other) => AppError::Forbidden(format!("{other:?}")),
+        }
+    }
+}
+
+/// The reasons with which the gate asks for an approval.
+#[cfg(feature = "webvh")]
+const APPROVAL_CODES: [&str; 3] = [
+    "auth:step_up_required",
+    "auth:consent_required",
+    "auth:consent_stale",
+];
+
+/// [`policy_gate`] for a REST route that does `type_uri`'s work, with that
+/// task's payload: the contexts an approval conferred on this one call, or the
+/// refusal. Called by [`super::rest_gate`] only, which every such route uses.
+#[cfg(feature = "webvh")]
+pub(super) async fn rest_gate(
+    state: &AppState,
+    auth: &AuthClaims,
+    type_uri: &str,
+    payload: &Value,
+) -> Result<Vec<String>, AppError> {
+    let mut delegated = Vec::new();
+    match decide(state, auth, type_uri, payload, &mut delegated).await {
+        Some(refused) => Err(refused.into_app_error()),
+        None => Ok(delegated),
+    }
 }
 
 /// The identifier a task acts on, for the policy input and the approver's prompt.
@@ -151,32 +203,19 @@ async fn task_subject(
     crate::policy::input::subject_of(payload)
 }
 
-/// Versions served through the handler of a version they extend, gated by the
-/// rules that name the version they extend: `(served, extended)`.
+/// Versions that are asked about whether or not a policy names them:
+/// `(served, the version before it)`, followed down the chain.
 ///
-/// An approval rule names one Type URI exactly (`input.request.typeUri ==`),
-/// and an operator's own Rego usually does too. A version that extends one
-/// already gated would otherwise arrive at the PDP as a URI no rule names and
-/// run ungated — the same operation, the same handler, a rotation of the same
-/// update key, with the operator's `pnm approvals require …/update/1.0` read as
-/// not applying. So each row here is decided as **both** URIs and the stricter
-/// answer wins: a rule naming either version gates both, and one naming the
-/// newer version alone still applies to it.
+/// [`policy::decide_every_version`] finds the other versions of a task by the
+/// names the policies give them. A policy can speak of a version without naming
+/// it (`endswith(uri, "/1.0")`, a pattern, a string put together), and these
+/// rows held the later version for such a policy before versions were found by
+/// name. They stay so that none of those lapses. A new version needs no row.
 ///
-/// Only a version whose specification `extends` the other and whose dispatch
-/// row is the same handler and class belongs here; the
-/// `extended_versions_share_handler_class_and_plan` test pins the class and
-/// the dry-run.
-/// A chain is followed: 1.3 extends 1.2, which extends 1.1, which extends 1.0,
-/// so a rule naming any of them gates 1.3.
-///
-/// **One exception, failing closed:** `vta/webvh/dids/update/1.4` does not
-/// `extend` 1.3 (it withdraws 1.3's derived X-Wing key), but every request of
-/// an earlier version means the same as a 1.4 request carrying the same
-/// members, and 1.2 and 1.3 are no longer served. A rule written for any of
-/// them must keep gating the update a caller now sends as 1.4 — dropping it
-/// would let a stored approval rule lapse unseen — so 1.4 is chained through
-/// 1.3 and 1.2, named by their URIs since nothing serves them.
+/// Each row is one operation under two versions, with the same handler and
+/// class ([`tests::extended_versions_share_handler_class_and_plan`]). 1.2 and
+/// 1.3 of `vta/webvh/dids/update` are served by nothing and stand here for the
+/// policies written for them.
 pub(crate) const GATED_AS: &[(&str, &str)] = &[
     (
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
@@ -227,45 +266,15 @@ pub(crate) const GATED_AS: &[(&str, &str)] = &[
 const WEBVH_DIDS_UPDATE_1_2: &str = "https://trusttasks.org/spec/vta/webvh/dids/update/1.2";
 const WEBVH_DIDS_UPDATE_1_3: &str = "https://trusttasks.org/spec/vta/webvh/dids/update/1.3";
 
-/// The version `type_uri` extends and is gated as, if any (see [`GATED_AS`]).
-pub(crate) fn gated_as(type_uri: &str) -> Option<&'static str> {
-    let bare = type_uri.split('#').next().unwrap_or(type_uri);
-    GATED_AS
-        .iter()
-        .find(|(served, _)| *served == bare)
-        .map(|(_, extended)| *extended)
-}
-
-/// How much a disposition asks before the task may run.
-fn strictness(d: Disposition) -> u8 {
-    match d {
-        Disposition::Allow => 0,
-        Disposition::RequireStepUp => 1,
-        Disposition::RequireConsent => 2,
-        Disposition::Deny => 3,
+/// The versions `type_uri` is asked about as well, from [`GATED_AS`].
+fn gated_as(type_uri: &str) -> Vec<&'static str> {
+    let mut at = type_uri.split('#').next().unwrap_or(type_uri);
+    let mut chain = Vec::new();
+    while let Some((_, before)) = GATED_AS.iter().find(|(served, _)| *served == at) {
+        chain.push(*before);
+        at = before;
     }
-}
-
-/// [`policy::decide`], with a version in [`GATED_AS`] also decided as the
-/// version it extends — and that one as the version it extends, down the
-/// chain — the stricter answer winning (ties keep the answer for the URI
-/// actually requested).
-pub(crate) fn decide_with_extended(
-    policies: &[(i32, policy::CompiledPolicy)],
-    input: &policy::PolicyInput,
-) -> policy::PolicyDecision {
-    let own = policy::decide(policies, input);
-    let Some(extended) = gated_as(&input.request.type_uri) else {
-        return own;
-    };
-    let mut as_extended = input.clone();
-    as_extended.request.type_uri = extended.to_string();
-    let inherited = decide_with_extended(policies, &as_extended);
-    if strictness(inherited.decision) > strictness(own.decision) {
-        inherited
-    } else {
-        own
-    }
+    chain
 }
 
 /// Why the policy rules refuse a request the VTA makes itself, on another's
@@ -312,10 +321,11 @@ pub(crate) async fn decide_scheduled(
         Evaluated::Unavailable => return Err(ScheduledRefusal::Unavailable),
         Evaluated::Decided(d) => d,
     };
-    match decision.decision {
+    match decision.decision.decision {
         Disposition::Allow => Ok(()),
         Disposition::Deny => Err(ScheduledRefusal::Denied(
             decision
+                .decision
                 .explanation
                 .unwrap_or_else(|| "denied by policy".to_string()),
         )),
@@ -332,7 +342,7 @@ enum Evaluated {
     /// The policy set could not be loaded or evaluated (fail closed).
     Unavailable,
     /// The rules' decision.
-    Decided(policy::PolicyDecision),
+    Decided(policy::HeldDecision),
 }
 
 /// The rules' decision for `type_uri` with `payload`, for `auth`.
@@ -396,15 +406,50 @@ async fn evaluate(
         evaluations.push((policies, input));
     }
 
+    // A policy that names another version of this task holds this one too
+    // ([`policy::decide_every_version`]). Only then, or in several contexts, can
+    // two requirements meet, and only then are the approver sets read to tell
+    // which is the stricter.
+    // So does one that names a task which does the same act as this request
+    // ([`super::same_act`]), in any version.
+    let mut floor: Vec<String> = gated_as(type_uri).into_iter().map(Into::into).collect();
+    for row in super::same_act::applying(state, auth, type_uri, payload).await {
+        floor.extend(uris_of(row, evaluations.iter().map(|(p, _)| p.as_slice())));
+    }
+    let sets = if evaluations.len() > 1
+        || !floor.is_empty()
+        || evaluations
+            .iter()
+            .any(|(policies, _)| !policy::other_versions(policies, type_uri).is_empty())
+    {
+        match effective_approver_sets(state).await {
+            Ok(sets) => sets,
+            Err(e) => {
+                tracing::error!(error = %e, type_uri, "approver sets unreadable — denying (fail-closed)");
+                return Evaluated::Unavailable;
+            }
+        }
+    } else {
+        Default::default()
+    };
+    let consent_holds = !never_waits_on_a_quorum(type_uri);
+    let requester = auth.did.clone();
+
     // On the blocking pool: evaluation is synchronous, CPU-bound and allowed up
-    // to `POLICY_EVAL_TIME_LIMIT` per policy (twice for a `GATED_AS` URI), and on
-    // an executor thread one slow policy stalled unrelated requests (#2623).
+    // to `POLICY_EVAL_TIME_LIMIT` per policy and version named, and on an
+    // executor thread one slow policy stalled unrelated requests (#2623).
     match tokio::task::spawn_blocking(move || {
         combine_per_context(
             evaluations
                 .iter()
-                .map(|(policies, input)| decide_with_extended(policies, input))
+                .map(|(policies, input)| {
+                    let floor: Vec<&str> = floor.iter().map(String::as_str).collect();
+                    policy::decide_every_version(policies, input, &floor, &sets, consent_holds)
+                })
                 .collect(),
+            &requester,
+            &sets,
+            consent_holds,
         )
     })
     .await
@@ -415,6 +460,254 @@ async fn evaluate(
             Evaluated::Unavailable
         }
     }
+}
+
+/// The Type URIs under which the act of `row` is asked about: every served
+/// version of its other task, and every one a policy names.
+fn uris_of<'a>(
+    row: &vta_sdk::approvals::same_act::SameAct,
+    policies: impl Iterator<Item = &'a [(i32, policy::CompiledPolicy)]>,
+) -> Vec<String> {
+    let mut out: Vec<String> = super::dispatched_uris()
+        .into_iter()
+        .filter(|uri| row.is_also(uri))
+        .map(str::to_string)
+        .collect();
+    // No version is 0.0, so every version named is another one.
+    let any = row.also_uri("0.0");
+    for named in policies.flat_map(|p| policy::other_versions(p, &any)) {
+        if !out.contains(&named) {
+            out.push(named);
+        }
+    }
+    out
+}
+
+/// What an operator should know at boot of the policies in force, now that each
+/// holds every version of the tasks it names ([`policy::decide_every_version`]):
+///
+/// - two approval rules for one task that no one approval satisfies, for which
+///   the task is refused;
+/// - a hand-written policy that refuses, or asks more of, a version it names
+///   and thereby a served version it does not name, or another task that does
+///   the same ([`vta_sdk::approvals::same_act`]);
+/// - a rule or policy for a task whose work another one does too, which it does
+///   not hold;
+/// - a rule or policy for a version of `policy/upsert` or `policy/delete` that is
+///   not served, which holds nothing.
+///
+/// What a policy does is found by asking the policy about each version as a request
+/// with no payload from no particular caller, so one that turns on either may
+/// go unreported here. Its refusal says the same when it happens.
+///
+/// Asking takes the policies' own time, so it is done on the blocking pool and
+/// ends after [`VERSION_CHECK_LIMIT`], saying so.
+pub(crate) async fn version_warnings(state: &AppState) -> Result<Vec<String>, AppError> {
+    let rules = policy::approvals::load(&state.policy_ks).await?.rules;
+    let sets = effective_approver_sets(state).await?.into_iter().collect();
+    let mut out: Vec<String> = vta_sdk::approvals::versions::irreconcilable_rules(&rules, &sets)
+        .into_iter()
+        .map(|pair| format!("the task is refused where both apply: {pair}"))
+        .collect();
+
+    let types: Vec<&str> = rules.iter().map(|r| r.task_type.as_str()).collect();
+    for (i, rule) in types.iter().enumerate() {
+        if types[..i].contains(rule) {
+            continue;
+        }
+        if vta_sdk::approvals::versions::versions_stand_alone(rule)
+            && !super::dispatched_uris().contains(rule)
+        {
+            out.push(format!(
+                "the approval rule for {rule} holds nothing: this version is not served, and each \
+                 version of the task is decided by itself. Name a version that is served"
+            ));
+        }
+        out.extend(open_doors(
+            &format!("an approval rule holds {rule}"),
+            rule,
+            &types,
+        ));
+    }
+
+    let rows = policy::storage::list_policies(&state.policy_ks).await?;
+    let until = std::time::Instant::now() + VERSION_CHECK_LIMIT;
+    let of_policies = tokio::task::spawn_blocking(move || policy_version_warnings(&rows, until))
+        .await
+        .map_err(|e| AppError::Internal(format!("the check of the policies panicked: {e}")))?;
+    out.extend(of_policies);
+    Ok(out)
+}
+
+/// The tasks that do the work of `task_type` on the way to their own and that
+/// nothing in `held` holds ([`vta_sdk::approvals::same_act::CONTAINS`]), in one
+/// sentence that begins with `who`.
+fn open_doors(who: &str, task_type: &str, held: &[&str]) -> Option<String> {
+    let tasks: Vec<String> =
+        vta_sdk::approvals::same_act::contained_elsewhere(task_type, held.iter().copied())
+            .into_iter()
+            .map(|task| match task.ends_with('/') {
+                true => format!("`{task}*`"),
+                false => format!("`{task}`"),
+            })
+            .collect();
+    (!tasks.is_empty()).then(|| {
+        format!(
+            "{who}, but what it is for is also done on the way by {}, which nothing holds. If that \
+             should be held, write a rule for it",
+            tasks.join(", ")
+        )
+    })
+}
+
+/// How long [`version_warnings`] may ask the hand-written policies at start.
+const VERSION_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The hand-written policies' part of [`version_warnings`].
+fn policy_version_warnings(
+    rows: &[policy::PolicyModule],
+    until: std::time::Instant,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for row in rows {
+        if !row.enabled || row.id == vta_sdk::approvals::DECLARATIVE_POLICY_ID {
+            continue;
+        }
+        let Ok(compiled) = policy::compile(&row.module, &row.id) else {
+            continue; // Reported when the active set is loaded.
+        };
+        let context = row.applies_to.first().map_or("default", String::as_str);
+        let asks = |uri: &str, class| {
+            let mut input = policy::build_policy_input(uri, &Value::Null, "", "", &[], class);
+            input.context_id = context.to_string();
+            policy::evaluate_decision(&compiled, &input).map(|d| d.map(|d| d.decision))
+        };
+        let one = [(row.priority, compiled.clone())];
+        // Named Type URI → what the policy does with it, and whom it now holds:
+        // versions of its task, and tasks that do the same with when they do.
+        type Holds<'a> = (&'a str, Vec<String>, Vec<String>);
+        let mut held: std::collections::BTreeMap<String, Holds<'_>> = Default::default();
+        let mut open: std::collections::BTreeMap<String, &str> = Default::default();
+        let does = |named: &str, class| match asks(named, class) {
+            Ok(Some(Disposition::Deny)) => Some("refuses"),
+            Ok(Some(Disposition::RequireStepUp | Disposition::RequireConsent)) => {
+                Some("requires an approval for")
+            }
+            Ok(_) => None,
+            Err(_) => Some("cannot be evaluated for"),
+        };
+        let late = || std::time::Instant::now() >= until;
+        let cut_short = || {
+            format!(
+                "the check of which task versions the policies hold took too long and was ended at \
+                 policy `{}`: what it and the policies after it do is not reported",
+                row.id
+            )
+        };
+        let served = super::dispatched_uris();
+        let by_name: Vec<&str> = served
+            .iter()
+            .copied()
+            .filter(|uri| policy::names_version(&compiled, uri))
+            .collect();
+        for &uri in &served {
+            if vta_sdk::approvals::versions::versions_stand_alone(uri) {
+                for version in policy::versions_named(&compiled, uri) {
+                    let task = uri.rsplit_once('/').map_or(uri, |(task, _)| task);
+                    let named = format!("{task}/{version}");
+                    if !served.contains(&named.as_str()) {
+                        out.push(format!(
+                            "policy `{}` names {named}, which is not served, and each version of \
+                             the task is decided by itself: what it says of that version holds \
+                             nothing. Name {uri}",
+                            row.id
+                        ));
+                    }
+                }
+            }
+            let class = super::class_for(uri);
+            // A task that contains this one's work, once per policy.
+            if (by_name.contains(&uri) || !policy::other_versions(&one, uri).is_empty())
+                && !vta_sdk::approvals::same_act::contained_elsewhere(uri, by_name.iter().copied())
+                    .is_empty()
+            {
+                let names = std::iter::once(uri.to_string())
+                    .filter(|u| by_name.contains(&u.as_str()))
+                    .chain(policy::other_versions(&one, uri));
+                for named in names {
+                    if late() {
+                        out.push(cut_short());
+                        return out;
+                    }
+                    if let Some(does) = does(&named, class) {
+                        open.insert(named, does);
+                    }
+                }
+            }
+            if by_name.contains(&uri) {
+                continue;
+            }
+            let of_acts = vta_sdk::approvals::same_act::SameAct::of(uri).flat_map(|act| {
+                uris_of(act, std::iter::once(one.as_slice()))
+                    .into_iter()
+                    .filter(|also| {
+                        !policy::versions_named(&compiled, also).is_empty()
+                            && (by_name.contains(&also.as_str())
+                                || !served.contains(&also.as_str()))
+                    })
+                    .map(move |also| (also, Some(act.when)))
+            });
+            let of_versions = policy::other_versions(&one, uri)
+                .into_iter()
+                .map(|v| (v, None));
+            for (named, when) in of_versions.chain(of_acts) {
+                if late() {
+                    out.push(cut_short());
+                    return out;
+                }
+                let Some(does) = does(&named, class) else {
+                    continue;
+                };
+                // Says as much of the served version by itself: nothing new.
+                if matches!((asks(&named, class), asks(uri, class)), (Ok(a), Ok(b)) if a == b) {
+                    continue;
+                }
+                let entry = held
+                    .entry(named)
+                    .or_insert_with(|| (does, Vec::new(), Vec::new()));
+                match when {
+                    None => entry.1.push(uri.to_string()),
+                    Some(when) => entry.2.push(format!("{uri} ({when})")),
+                }
+            }
+        }
+        for (named, (does, versions, acts)) in held {
+            let mut holds = Vec::new();
+            if !versions.is_empty() {
+                holds.push(format!(
+                    "holds every version of the task, so also {}",
+                    versions.join(", ")
+                ));
+            }
+            if !acts.is_empty() {
+                holds.push(format!("holds what does the same: {}", acts.join(", ")));
+            }
+            out.push(format!(
+                "policy `{}` {does} {named}, which {}. If it was meant for that Type URI alone, add \
+                 a rule to the policy that decides the others by name",
+                row.id,
+                holds.join(", and ")
+            ));
+        }
+        for (named, does) in open {
+            out.extend(open_doors(
+                &format!("policy `{}` {does} {named}", row.id),
+                &named,
+                &by_name,
+            ));
+        }
+    }
+    out
 }
 
 /// The contexts an operation reaching `reach` is decided in (VTI-APV-001).
@@ -459,50 +752,27 @@ async fn contexts_to_decide(
 /// (VTI-APV-001: it must satisfy the rule that applies in each).
 ///
 /// A `deny` anywhere denies. Otherwise the strictest answer wins — a step-up
-/// satisfies every context asking for one, and a consent requirement asked for
-/// by every context that asks for consent satisfies them all. Two contexts
-/// asking for **different** consent (another approver set, threshold or
-/// exclusion) cannot both be met by the one grant a consent ceremony yields, so
-/// the operation is denied with an explanation rather than held for one of
-/// them: an approval of the one would carry it through the other's rule.
+/// satisfies every context asking for one, and where contexts ask for consent, the
+/// one requirement whose approvals meet all the others'
+/// ([`policy::strictest`], as for two versions of a task). Two contexts asking
+/// for consent that no one approval can give both cannot be met by the one grant
+/// a consent ceremony yields, so the operation is denied with an explanation
+/// rather than held for one of them: an approval of the one would carry it
+/// through the other's rule.
 /// `decisions` is never empty; an empty list is denied (fail closed).
 pub(crate) fn combine_per_context(
-    decisions: Vec<policy::PolicyDecision>,
-) -> policy::PolicyDecision {
-    if let Some(denied) = decisions.iter().find(|d| d.decision == Disposition::Deny) {
-        return denied.clone();
-    }
-    let key = |rc: &Option<RequireConsent>| {
-        rc.as_ref().map(|rc| {
-            (
-                rc.approver_set.clone(),
-                rc.min_approvals,
-                rc.exclude_requester,
-            )
-        })
-    };
-    let mut consents = decisions
-        .iter()
-        .filter(|d| d.decision == Disposition::RequireConsent)
-        .map(|d| key(&d.require_consent));
-    if let Some(first) = consents.next()
-        && consents.any(|k| k != first)
-    {
-        return policy::PolicyDecision::default_deny(
+    decisions: Vec<policy::HeldDecision>,
+    requester: &str,
+    sets: &std::collections::HashMap<String, Vec<String>>,
+    consent_holds: bool,
+) -> policy::HeldDecision {
+    policy::strictest(&decisions, requester, sets, consent_holds).unwrap_or_else(|_| {
+        policy::PolicyDecision::default_deny(
             "the operation reaches contexts whose approval rules require different consent, \
              which one approval cannot satisfy (VTI-APV-001); submit it once per context",
-        );
-    }
-    decisions
-        .into_iter()
-        .reduce(|a, b| {
-            if strictness(b.decision) > strictness(a.decision) {
-                b
-            } else {
-                a
-            }
-        })
-        .unwrap_or_else(|| policy::PolicyDecision::default_deny("no policy decision was reached"))
+        )
+        .into()
+    })
 }
 
 /// The gate proper: one decision, no transport.
@@ -534,13 +804,13 @@ async fn decide(
     // of a caller who has not met its own entry's requirement.
     let rule_denies = decision
         .as_ref()
-        .is_some_and(|d| matches!(d.decision, Disposition::Deny));
+        .is_some_and(|d| matches!(d.decision.decision, Disposition::Deny));
     if !rule_denies
         && let Some(reason) = super::entry_step_up::check(state, auth, type_uri, payload).await
     {
         return Some(GateReject::Reason(reason));
     }
-    let decision = decision?;
+    let policy::HeldDecision { decision, reauth } = decision?;
 
     match decision.decision {
         Disposition::Allow => None,
@@ -574,6 +844,12 @@ async fn decide(
             );
             None
         }
+        // Both: first the caller's own part, so nobody is asked to approve a
+        // request that does not have it. An elevated session keeps it met while
+        // the approval is on its way.
+        Disposition::RequireConsent if reauth && auth.acr != STEP_UP_TARGET_ACR => Some(
+            GateReject::Reason(super::step_up::initiate_self_step_up(state, auth, payload).await),
+        ),
         Disposition::RequireConsent => {
             consent_gate(
                 state,
@@ -727,6 +1003,33 @@ async fn consent_gate(
         }));
     }
 
+    // An approval by a party to a key change counts for nothing (CONVENTIONS
+    // §22.8), so for such a task the set is what is left without them: nobody
+    // asks them, and what one of them signed is dropped with the grant below.
+    #[cfg(feature = "webvh")]
+    let parties = match crate::operations::did_webvh::key_roles_held::parties_among(
+        state, type_uri, payload, &members,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => return Some(GateReject::Error(e)),
+    };
+    #[cfg(not(feature = "webvh"))]
+    let parties: Vec<String> = Vec::new();
+    let members: Vec<String> = members
+        .into_iter()
+        .filter(|m| !parties.contains(m))
+        .collect();
+    let of_parties = if parties.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " An approval by the identity or by a service that holds its keys does not count: {}.",
+            parties.join(", ")
+        )
+    };
+
     // An existing grant authorizes this payload — but it was minted minutes ago,
     // against a world that may have moved. Three things get re-checked here, and
     // all three used to be one:
@@ -767,6 +1070,7 @@ async fn consent_gate(
                 .collect();
             grant.approvers = with_authority;
             if let Err(why) = approvals_still_authorize(&require, &members, &grant, &auth.did) {
+                let why = format!("{why}{of_parties}");
                 let why = if without.is_empty() {
                     why
                 } else {
@@ -973,7 +1277,8 @@ async fn consent_gate(
                          vouches for both entries (`pnm acl update <did> --vouch`), or gives the \
                          approver the rights. Grant an approver approve-scope (or admin) over `{ctx}`, \
                          or run this as a principal that already holds the context — otherwise \
-                         the approval would succeed but the update would still be refused.",
+                         the approval would succeed but the update would still be refused.\
+                         {of_parties}",
                     require.approver_set
                 ),
             }));
@@ -1010,7 +1315,7 @@ async fn consent_gate(
                 "this task reaches {}, and only {able} of the required {min_approvals} member(s) \
                  of approver set `{}` can approve it: a member must hold approve authority \
                  covering it (VTI-APV-006), and must not be a requester the rule excludes. \
-                 Grant the approvers an approve scope covering it{}.",
+                 Grant the approvers an approve scope covering it{}.{of_parties}",
                 describe_reach(&reach),
                 require.approver_set,
                 if reach.all { " (`all`)" } else { "" },
@@ -2424,6 +2729,52 @@ mod tests {
     const UPDATE_1_0: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0;
     const UPDATE_1_1: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1;
 
+    /// A version no longer served, and so not spelt out: the censuses would take
+    /// it for one this VTA sends.
+    fn update_1_3() -> String {
+        UPDATE_1_0.replace("/1.0", "/1.3")
+    }
+
+    /// A row for each task whose later versions a policy may hold without naming
+    /// them, followed to the end.
+    #[test]
+    fn the_versions_before_are_followed_down_the_chain() {
+        let update = |v: &str| UPDATE_1_0.replace("/1.0", v);
+        let chain = |v: &str| gated_as(&update(v));
+        assert_eq!(
+            chain("/1.5"),
+            [
+                update("/1.4"),
+                update_1_3(),
+                update("/1.2"),
+                update("/1.1"),
+                update("/1.0")
+            ]
+        );
+        assert_eq!(chain("/1.1#request"), [UPDATE_1_0]);
+        assert!(chain("/1.0").is_empty() && gated_as(UNGATED_URI).is_empty());
+    }
+
+    /// Every extending version shares the extended one's authoritative class
+    /// and its dry-run planner, so the consent surface shows the same
+    /// consequences (the key rotation) for both.
+    #[test]
+    fn extended_versions_share_handler_class_and_plan() {
+        for (served, _) in GATED_AS {
+            // A retired version (1.2, 1.3) is in the chain only to carry its
+            // rules on; compare a served one with the nearest served ancestor.
+            let Some(a) = super::super::class_for(served) else {
+                continue;
+            };
+            let (extended, b) = gated_as(served)
+                .into_iter()
+                .find_map(|e| Some((e, super::super::class_for(e)?)))
+                .expect("a served ancestor");
+            assert_eq!(a, b, "{served} must be classed as {extended}");
+            assert_eq!(a.side_effects, crate::policy::SideEffectLevel::Destructive);
+        }
+    }
+
     /// The declarative approvals row for `rules`, under an allow-all baseline,
     /// with enforcement on — the shape `pnm approvals require` leaves.
     async fn gate_with_rules(state: &AppState, rules: &[vta_sdk::approvals::ApprovalRule]) {
@@ -2450,46 +2801,6 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn update_1_1_is_gated_as_update_1_0() {
-        assert_eq!(gated_as(UPDATE_1_1), Some(UPDATE_1_0));
-        assert_eq!(
-            gated_as(&format!("{UPDATE_1_1}#response")),
-            Some(UPDATE_1_0)
-        );
-        assert_eq!(gated_as(WEBVH_DIDS_UPDATE_1_2), Some(UPDATE_1_1));
-        assert_eq!(
-            gated_as(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4),
-            Some(WEBVH_DIDS_UPDATE_1_3)
-        );
-        assert_eq!(gated_as(UPDATE_1_0), None);
-        assert_eq!(gated_as(UNGATED_URI), None);
-    }
-
-    /// Every extending version shares the extended one's authoritative class
-    /// and its dry-run planner, so the consent surface shows the same
-    /// consequences (the key rotation) for both.
-    #[test]
-    fn extended_versions_share_handler_class_and_plan() {
-        for (served, _) in GATED_AS {
-            // A retired version (1.2, 1.3) is in the chain only to carry its
-            // rules on; compare a served one with the nearest served ancestor.
-            let Some(a) = super::super::class_for(served) else {
-                continue;
-            };
-            let mut extended = gated_as(served);
-            while let Some(e) = extended
-                && super::super::class_for(e).is_none()
-            {
-                extended = gated_as(e);
-            }
-            let extended = extended.expect("a served ancestor");
-            let b = super::super::class_for(extended).expect("extended version is dispatched");
-            assert_eq!(a, b, "{served} must be classed as {extended}");
-            assert_eq!(a.side_effects, crate::policy::SideEffectLevel::Destructive);
-        }
-    }
-
     /// `vta/webvh/dids/update/1.4` replaces 1.2 and 1.3, which are no longer
     /// served: a rule written for 1.0, or for the retired 1.3, still holds a
     /// 1.4 request — a stored approval rule never lapses because callers moved
@@ -2497,9 +2808,9 @@ mod tests {
     #[tokio::test]
     async fn a_rule_for_an_earlier_version_holds_1_4() {
         const UPDATE_1_4: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4;
-        for named in [UPDATE_1_0, WEBVH_DIDS_UPDATE_1_3] {
+        for named in [UPDATE_1_0.to_string(), update_1_3()] {
             let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
-            gate_with_rules(&state, &[vta_sdk::approvals::ApprovalRule::reauth(named)]).await;
+            gate_with_rules(&state, &[vta_sdk::approvals::ApprovalRule::reauth(&named)]).await;
             let mut auth = crate::test_support::super_admin_claims();
             auth.acr = "aal1".into();
             assert!(
@@ -2708,7 +3019,9 @@ mod tests {
             &auth.amr,
             super::super::class_for(UPDATE_1_1),
         );
-        let decision = decide_with_extended(&policies, &input);
+        let decision =
+            crate::policy::decide_every_version(&policies, &input, &[], &Default::default(), true)
+                .decision;
         assert_eq!(decision.decision, Disposition::RequireConsent);
         assert_eq!(
             decision
@@ -2733,10 +3046,42 @@ mod tests {
         );
     }
 
-    /// A rule naming 1.1 alone still applies to 1.1 (the stricter answer wins,
-    /// never the inherited one by default), and does not reach back to 1.0.
+    /// A seed rotation is refused before an approval is asked for: under a rule
+    /// that requires one, the caller gets the refusal and nothing is pending.
     #[tokio::test]
-    async fn a_rule_naming_1_1_holds_1_1_only() {
+    async fn a_refused_seed_rotation_asks_for_no_approval() {
+        use vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED;
+        const ROTATE: &str = vta_sdk::trust_tasks::TASK_SEEDS_ROTATE_1_0;
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let rule = vta_sdk::approvals::ApprovalRule::consent(ROTATE, "ops");
+        gate_with_rules(&state, &[rule]).await;
+        let mut auth = crate::test_support::super_admin_claims();
+        auth.acr = "aal2".into();
+        let entry =
+            vti_common::acl::AclEntry::new(auth.did.clone(), vti_common::acl::Role::Admin, "test");
+        vti_common::acl::store_acl_entry(&state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let mut request = doc(ROTATE);
+        request.payload = serde_json::json!({});
+        let held = policy_gate(&state, &auth, ROTATE, &request, &mut Vec::new()).await;
+        assert!(held.is_some(), "the rule does hold the task at the gate");
+        let pending = || state.task_consent_ks.prefix_iter_raw("");
+        for (row, _) in pending().await.unwrap() {
+            state.task_consent_ks.remove(row).await.unwrap();
+        }
+        crate::test_support::sign_as_test_admin(&mut request);
+        let source = super::super::ClaimsSource::Unbacked;
+        let outcome = super::super::dispatch_claimed(&state, &auth, source, request).await;
+        let body: Value = serde_json::from_slice(&outcome.body).unwrap();
+        assert!(body.to_string().contains(SEED_ROTATION_REFUSED), "{body}");
+        assert!(pending().await.unwrap().is_empty());
+    }
+
+    /// A rule naming the newer version holds the older one, which is the same
+    /// operation and still served.
+    #[tokio::test]
+    async fn a_rule_naming_1_1_holds_1_0() {
         let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
         gate_with_rules(
             &state,
@@ -2753,82 +3098,284 @@ mod tests {
         assert!(
             policy_gate(&state, &auth, UPDATE_1_0, &doc(UPDATE_1_0), &mut Vec::new())
                 .await
-                .is_none()
+                .is_some()
         );
     }
 
-    /// The stricter of the two decisions wins, whichever URI produced it.
     #[test]
     fn vti_apv_001_each_context_s_rule_must_be_met() {
-        let at = |d: Disposition, set: Option<(&str, u32)>| crate::policy::PolicyDecision {
-            decision: d,
-            mode: None,
-            step_up: None,
-            require_consent: set.map(|(s, n)| RequireConsent {
-                approver_set: s.into(),
-                exclude_requester: false,
-                min_approvals: n,
-            }),
-            ttl_seconds_cap: None,
-            explanation: None,
+        let at = |d: Disposition, set: Option<(&str, u32)>| {
+            policy::HeldDecision::from(policy::PolicyDecision {
+                decision: d,
+                mode: None,
+                step_up: None,
+                require_consent: set.map(|(s, n)| RequireConsent {
+                    approver_set: s.into(),
+                    exclude_requester: false,
+                    min_approvals: n,
+                }),
+                ttl_seconds_cap: None,
+                explanation: None,
+            })
+        };
+        let sets: std::collections::HashMap<String, Vec<String>> = [
+            ("ops", vec!["a", "b", "c"]),
+            ("leads", vec!["a", "b"]),
+            ("eng", vec!["d"]),
+        ]
+        .into_iter()
+        .map(|(n, m)| (n.to_string(), m.into_iter().map(str::to_string).collect()))
+        .collect();
+        let combined = |d: Vec<policy::HeldDecision>| combine_per_context(d, "x", &sets, true);
+        let terms = |d: &policy::HeldDecision| {
+            let rc = d.decision.require_consent.clone().expect("consent");
+            (rc.approver_set, rc.min_approvals, rc.exclude_requester)
         };
         use Disposition::{Allow, Deny, RequireStepUp};
         let consent = Disposition::RequireConsent;
-        // The strictest requirement among the contexts.
-        let d = combine_per_context(vec![
+        // The strictest requirement among the contexts; somebody other than the
+        // caller approves where one of them asks for a re-authentication.
+        let d = combined(vec![
             at(Allow, None),
             at(RequireStepUp, None),
             at(consent, Some(("ops", 1))),
         ]);
-        assert_eq!(d.decision, consent);
-        assert_eq!(d.require_consent.unwrap().approver_set, "ops");
-        // The same consent in two contexts is met by one approval.
-        let d = combine_per_context(vec![
-            at(consent, Some(("ops", 2))),
-            at(consent, Some(("ops", 2))),
-        ]);
-        assert_eq!(d.decision, consent);
-        // Different consent cannot be met by one grant: denied, not held for
-        // one of them.
-        for other in [("eng", 2), ("ops", 1)] {
-            let d = combine_per_context(vec![
+        assert_eq!(terms(&d), ("ops".into(), 1, true));
+        // The same consent in two contexts is met by one approval, and so is
+        // consent whose approvals would meet the other's.
+        for (other, met) in [
+            (("ops", 2), ("ops", 2)),
+            (("ops", 1), ("ops", 2)),
+            (("leads", 2), ("leads", 2)),
+        ] {
+            let d = combined(vec![
                 at(consent, Some(("ops", 2))),
-                at(Allow, None),
                 at(consent, Some(other)),
             ]);
-            assert_eq!(d.decision, Deny, "{other:?}");
+            assert_eq!(terms(&d), (met.0.into(), met.1, false), "{other:?}");
+        }
+        // Consent that one grant cannot give both: denied, not held for one of
+        // them, unless the task waits on nobody's approval.
+        for other in [("eng", 2), ("leads", 1)] {
+            let of = || {
+                vec![
+                    at(consent, Some(("ops", 2))),
+                    at(RequireStepUp, None),
+                    at(consent, Some(other)),
+                ]
+            };
+            assert_eq!(combined(of()).decision.decision, Deny, "{other:?}");
+            let waits_on_nobody = combine_per_context(of(), "x", &sets, false);
+            assert_eq!(waits_on_nobody.decision.decision, RequireStepUp);
         }
         // A deny anywhere denies.
-        let d = combine_per_context(vec![at(RequireStepUp, None), at(Deny, None)]);
-        assert_eq!(d.decision, Deny);
-        assert_eq!(combine_per_context(vec![]).decision, Deny);
-        assert_eq!(combine_per_context(vec![at(Allow, None)]).decision, Allow);
+        let decision = |d| combined(d).decision.decision;
+        assert_eq!(
+            decision(vec![at(RequireStepUp, None), at(Deny, None)]),
+            Deny
+        );
+        assert_eq!(decision(vec![]), Deny);
+        assert_eq!(decision(vec![at(Allow, None)]), Allow);
     }
 
+    /// Two versions, one asking the caller to re-authenticate and one for the
+    /// approval of a set the caller is alone in: both are asked for, and the
+    /// caller's approval by itself carries nothing.
+    #[tokio::test]
+    async fn the_caller_s_own_approval_does_not_replace_its_reauthentication() {
+        // Neither has a dry run, which would ask for a payload.
+        const FIRST: &str = vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_1;
+        const SECOND: &str = vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_2;
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        gate_with_rules(
+            &state,
+            &[
+                vta_sdk::approvals::ApprovalRule::reauth(FIRST),
+                consent_rule(SECOND, "ops"),
+            ],
+        )
+        .await;
+        let approver = "did:key:zApprover";
+        let mut entry = crate::acl::AclEntry::new(approver, crate::acl::Role::Admin, "test");
+        entry.approve_scope = vta_sdk::acl::ApproveScope::All;
+        crate::acl::store_acl_entry(&state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let mut auth = crate::test_support::super_admin_claims();
+        for (who, acr, asked_for) in [
+            (approver, "aal1", "auth:step_up_required"),
+            (approver, "aal2", "auth:consent_required"),
+            ("did:key:zSomebodyElse", "aal1", "auth:consent_required"),
+        ] {
+            auth.did = who.into();
+            auth.acr = acr.into();
+            for uri in [FIRST, SECOND] {
+                let held = decide(&state, &auth, uri, &json!({}), &mut Vec::new()).await;
+                let Some(GateReject::Reason(RejectReason::TaskFailed { reason, .. })) = held else {
+                    panic!("{who} at {acr}, {uri}: not held");
+                };
+                assert_eq!(reason, asked_for, "{who} at {acr}, {uri}");
+            }
+        }
+    }
+
+    /// One served version each. A second one has to be held by the rules for the
+    /// first some other way: `versions_stand_alone` leaves it out. What an
+    /// administrator may do with them is in `tests/it/trust_task_admin.rs`.
     #[test]
-    fn the_stricter_decision_wins() {
-        let deny_1_0 = format!(
+    fn the_policy_tasks_are_served_in_one_version_each() {
+        use vta_sdk::trust_tasks::{TASK_POLICY_DELETE_0_1, TASK_POLICY_UPSERT_0_3};
+        let served: Vec<&str> = super::super::dispatched_uris()
+            .into_iter()
+            .filter(|u| vta_sdk::approvals::versions::versions_stand_alone(u))
+            .collect();
+        assert_eq!(served, [TASK_POLICY_UPSERT_0_3, TASK_POLICY_DELETE_0_1]);
+    }
+
+    /// A policy that takes its time does not hold up the start.
+    #[test]
+    fn the_check_at_start_ends_in_time() {
+        let row = module("mine", 300, &deny_only(UPDATE_1_0));
+        let now = std::time::Instant::now();
+        let cut = policy_version_warnings(std::slice::from_ref(&row), now);
+        assert_eq!(cut.len(), 1, "{cut:?}");
+        assert!(cut[0].contains("took too long") && cut[0].contains("`mine`"));
+        let whole = policy_version_warnings(&[row], now + VERSION_CHECK_LIMIT);
+        assert_eq!(
+            whole.len(),
+            2,
+            "what it holds, and what it does not: {whole:?}"
+        );
+        assert!(
+            whole.iter().all(|w| w.contains("`mine` refuses")),
+            "{whole:?}"
+        );
+    }
+
+    fn consent_rule(uri: &str, set: &str) -> vta_sdk::approvals::ApprovalRule {
+        vta_sdk::approvals::ApprovalRule::consent(uri, set)
+    }
+
+    async fn enforce(state: &AppState, on: bool) {
+        state.config.write().await.policy.enforcement = on;
+    }
+
+    /// A row as an operator's `policy/upsert` leaves it.
+    async fn store_module(state: &AppState, id: &str, priority: i32, rego: &str) {
+        crate::policy::storage::store_policy(&state.policy_ks, &module(id, priority, rego))
+            .await
+            .unwrap();
+    }
+
+    fn deny_only(uri: &str) -> String {
+        format!(
             "package vta.policy\nimport rego.v1\n\
-             decision := {{\"decision\": \"deny\"}} if input.request.typeUri == \"{UPDATE_1_0}\"\n\
-             decision := {{\"decision\": \"allow\"}} if input.request.typeUri != \"{UPDATE_1_0}\""
+             decision := {{\"decision\": \"deny\"}} if input.request.typeUri == \"{uri}\""
+        )
+    }
+
+    /// With enforcement off nothing is decided, whichever version a rule or a
+    /// policy names, and two rules that conflict refuse nothing.
+    #[tokio::test]
+    async fn with_enforcement_off_no_version_is_held() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        gate_with_rules(
+            &state,
+            &[
+                consent_rule(UPDATE_1_0, "ops"),
+                consent_rule(&update_1_3(), "ops"),
+            ],
+        )
+        .await;
+        store_module(&state, "mine", 300, &deny_only(UPDATE_1_0)).await;
+        let mut auth = crate::test_support::super_admin_claims();
+        auth.acr = "aal1".into();
+        enforce(&state, false).await;
+        for uri in [UPDATE_1_0, UPDATE_1_1] {
+            assert!(
+                policy_gate(&state, &auth, uri, &doc(uri), &mut Vec::new())
+                    .await
+                    .is_none(),
+                "{uri}"
+            );
+        }
+        enforce(&state, true).await;
+        for uri in [UPDATE_1_0, UPDATE_1_1] {
+            assert!(
+                policy_gate(&state, &auth, uri, &doc(uri), &mut Vec::new())
+                    .await
+                    .is_some(),
+                "{uri}"
+            );
+        }
+    }
+
+    /// The caller is told which policy and which version stand in the way.
+    #[tokio::test]
+    async fn a_refusal_for_another_version_names_it() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        gate_with_rules(&state, &[]).await;
+        store_module(&state, "mine", 300, &deny_only(UPDATE_1_0)).await;
+        let auth = crate::test_support::super_admin_claims();
+        let refused = policy_gate(&state, &auth, UPDATE_1_1, &doc(UPDATE_1_1), &mut Vec::new())
+            .await
+            .expect("held by the refusal of 1.0");
+        let body = String::from_utf8(refused.body.to_vec()).unwrap();
+        for part in ["`mine`", UPDATE_1_0, "by name"] {
+            assert!(body.contains(part), "{part} in {body}");
+        }
+    }
+
+    /// What the log says at boot: each pair of rules that conflicts, and each
+    /// served version a policy now refuses without naming it.
+    #[tokio::test]
+    async fn boot_names_the_rules_and_policies_that_need_attention() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        gate_with_rules(
+            &state,
+            &[
+                consent_rule(UPDATE_1_0, "ops"),
+                consent_rule(&update_1_3(), "ops"),
+            ],
+        )
+        .await;
+        // The same requirement twice, and a baseline that allows: only what
+        // another task does on the way.
+        let warnings = version_warnings(&state).await.unwrap();
+        assert!(
+            warnings.iter().all(|w| w.contains("which nothing holds")),
+            "{warnings:?}"
         );
-        let policies = vec![(0, crate::policy::compile(&deny_1_0, "deny-1-0").unwrap())];
-        let mut input = crate::policy::build_policy_input(
-            UPDATE_1_1,
-            &serde_json::json!({}),
-            "did:key:zCaller",
-            "aal2",
-            &[],
-            None,
-        );
-        assert_eq!(
-            decide_with_extended(&policies, &input).decision,
-            Disposition::Deny
-        );
-        input.request.type_uri = UNGATED_URI.into();
-        assert_eq!(
-            decide_with_extended(&policies, &input).decision,
-            Disposition::Allow
-        );
+
+        crate::policy::storage::delete_policy(
+            &state.policy_ks,
+            vta_sdk::approvals::DECLARATIVE_POLICY_ID,
+        )
+        .await
+        .unwrap();
+        crate::policy::seed_declarative_approvals(
+            &state.policy_ks,
+            &[
+                consent_rule(UPDATE_1_0, "ops"),
+                consent_rule(&update_1_3(), "eng"),
+            ],
+            &std::collections::HashMap::from([
+                ("ops".to_string(), vec!["did:key:zOne".to_string()]),
+                ("eng".to_string(), vec!["did:key:zTwo".to_string()]),
+            ]),
+            &vta_sdk::tt_time::now_rfc3339_offset(),
+        )
+        .await
+        .unwrap();
+        store_module(&state, "mine", 300, &deny_only(UPDATE_1_0)).await;
+        let mut warnings = version_warnings(&state).await.unwrap();
+        warnings.retain(|w| !w.contains("which nothing holds"));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for part in [UPDATE_1_0, &update_1_3(), "`ops`", "`eng`"] {
+            assert!(warnings[0].contains(part), "{part} in {warnings:?}");
+        }
+        for part in ["`mine` refuses", UPDATE_1_0, UPDATE_1_1] {
+            assert!(warnings[1].contains(part), "{part} in {warnings:?}");
+        }
     }
 }

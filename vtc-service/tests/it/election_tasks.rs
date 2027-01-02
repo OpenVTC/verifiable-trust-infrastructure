@@ -1601,6 +1601,36 @@ async fn a_waiting_election_needs_its_approvals_to_count_at_each_attempt() {
     assert!(is_created(&tv, "recount").await);
 }
 
+/// A restore refuses the creation, whether the approval comes during it or an attempt does: the
+/// action keeps its approval, and the election is created once a restore has completed.
+#[tokio::test]
+async fn an_election_approved_during_a_restore_is_created_after_it() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let (chair, approver) = (admin(&tv).await, admin(&tv).await);
+    let id = parked_election(&tv, &chair, "restored").await;
+
+    let restore = tv.state.elections.restore().await;
+    let (_, ack) = decide(&tv, &approver, &id, "approve").await;
+    let ack = payload(&ack);
+    assert_eq!(
+        ack["ext"]["org.openvtc"]["actionStatus"], "waiting",
+        "{ack}"
+    );
+    // One that did not complete leaves it waiting.
+    drop(restore);
+    next_attempt(&tv, &id).await;
+    let shown = shown_action(&tv, &chair, &id).await;
+    assert_eq!(shown["status"], "open", "{shown}");
+    assert_eq!(shown["approvals"].as_array().unwrap().len(), 1);
+    assert!(!is_created(&tv, "restored").await);
+
+    tv.state.elections.restore().await.completed();
+    next_attempt(&tv, &id).await;
+    assert_eq!(shown_action(&tv, &chair, &id).await["status"], "completed");
+    assert!(is_created(&tv, "restored").await);
+}
+
 #[tokio::test]
 async fn any_other_refusal_ends_a_waiting_election() {
     let bx = InProcessBox::new();
@@ -2483,6 +2513,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
         Arc::new(Shared {
             did_resolver,
             resolver_url: None,
+            held: Default::default(),
         }),
         stopped,
     ));
@@ -2717,6 +2748,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
         Arc::new(Shared {
             did_resolver,
             resolver_url: None,
+            held: Default::default(),
         }),
         stopped,
     ));
@@ -3677,10 +3709,11 @@ async fn an_election_import_leaves_a_marker_it_did_not_set() {
     assert!(import_in_progress(&tv.state.config_ks).await.unwrap());
 }
 
-/// VTI-VOT-022: a creation that waited for its ballot box across a restore creates nothing. The
-/// same one completed meanwhile, and a ticket was taken that the restore forgot.
+/// VTI-VOT-022: a restore waits for a creation that is asking its ballot box, and lets nothing new
+/// start meanwhile. The same election was created since and a ticket taken, which the restore
+/// forgets: the creation that waited creates nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_election_creation_that_waited_across_a_restore_creates_nothing() {
+async fn a_restore_waits_for_an_election_creation_under_way() {
     use vtc_service::backup::{export_backup, import_backup};
     use vtc_service::elections::store;
     use vtc_service::keys::seed_store::PlaintextSecretStore;
@@ -3693,27 +3726,30 @@ async fn an_election_creation_that_waited_across_a_restore_creates_nothing() {
     let backup = export_backup(&tv.state, &secrets, RESTORE_PW, false)
         .await
         .unwrap();
-    let hold = Arc::new(tokio::sync::Notify::new());
-    *bx.hold_show.lock().unwrap() = Some(hold.clone());
     let m = manifest("agm", false);
-    let first = tokio::spawn({
-        let (tv, chair, m) = (tv.clone(), chair.clone(), m.clone());
-        async move { create(&tv, &chair, m).await }
-    });
-    while bx.shows.load(Ordering::SeqCst) == 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let (first, hold) = creation_under_way(&bx, &tv, &chair, m.clone()).await;
     let (status, doc) = create(&tv, &chair, m.clone()).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     let b = read_election(&tv, &bob, "agm").await;
     take_ticket(&tv, &bob, &b).await;
-    import_backup(&tv.state, &secrets, &backup, RESTORE_PW, true)
-        .await
-        .unwrap();
+    let restore = tokio::spawn({
+        let tv = tv.clone();
+        async move {
+            let secrets = PlaintextSecretStore::new(tv.data_dir());
+            import_backup(&tv.state, &secrets, &backup, RESTORE_PW, true).await
+        }
+    });
+    while !tv.state.elections.restore_pending() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let (status, doc) = ask_again(&tv, &bob, &b).await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(doc.to_string().contains("restored from a backup"), "{doc}");
+    assert!(!restore.is_finished());
     hold.notify_one();
-    let (status, doc) = first.await.unwrap();
-    assert_ne!(status, StatusCode::OK, "{doc}");
-    assert!(doc.to_string().contains("nothing was created"), "{doc}");
+    let (_, doc) = first.await.unwrap();
+    assert_eq!(tt_error_code(&doc), CREATE_ERR_ELECTION_EXISTS, "{doc}");
+    restore.await.unwrap().unwrap();
     let ks = tv.state.elections.ks();
     assert!(store::get(ks, "agm").await.unwrap().is_none());
 
@@ -3722,6 +3758,162 @@ async fn an_election_creation_that_waited_across_a_restore_creates_nothing() {
     assert_eq!(status, StatusCode::OK, "{doc}");
     let (_, doc) = ask_again(&tv, &bob, &b).await;
     assert_eq!(tt_error_code(&doc), ISSUE_ERR_NOT_OPEN, "{doc}");
+}
+
+/// A creation of `agm` that waits for its ballot box, and what lets it go on.
+async fn creation_under_way(
+    bx: &InProcessBox,
+    tv: &Arc<TestVtc>,
+    chair: &Arc<Party>,
+    m: Value,
+) -> (
+    tokio::task::JoinHandle<(StatusCode, Value)>,
+    Arc<tokio::sync::Notify>,
+) {
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *bx.hold_show.lock().unwrap() = Some(hold.clone());
+    let creating = tokio::spawn({
+        let (tv, chair) = (tv.clone(), chair.clone());
+        async move { create(&tv, &chair, m).await }
+    });
+    while bx.shows.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    (creating, hold)
+}
+
+/// VTI-VOT-022: a creation is one act. One a restore waits for is registered and answered as
+/// created, and only then does the restore clear it. Asked for again, it is taken back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_creation_under_way_is_finished_before_a_restore_begins() {
+    use vtc_service::backup::{export_backup, import_backup};
+    use vtc_service::elections::store;
+    use vtc_service::keys::seed_store::PlaintextSecretStore;
+    let bx = InProcessBox::new();
+    let tv = Arc::new(community(bx.clone()).await);
+    tv.state.config.write().await.config_path = tv.data_dir().join("config.toml");
+    let chair = Arc::new(admin(&tv).await);
+    let bob = member(&tv).await;
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    let backup = export_backup(&tv.state, &secrets, RESTORE_PW, false)
+        .await
+        .unwrap();
+    let m = manifest("agm", false);
+    let (creating, hold) = creation_under_way(&bx, &tv, &chair, m.clone()).await;
+    let restore = tokio::spawn({
+        let tv = tv.clone();
+        async move {
+            let secrets = PlaintextSecretStore::new(tv.data_dir());
+            import_backup(&tv.state, &secrets, &backup, RESTORE_PW, true).await
+        }
+    });
+    while !tv.state.elections.restore_pending() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    hold.notify_one();
+    let (status, doc) = creating.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["payload"]["state"], "registered", "{doc}");
+    assert_eq!(bx.registered_at.lock().unwrap().len(), 1);
+    restore.await.unwrap().unwrap();
+    let ks = tv.state.elections.ks();
+    assert!(store::get(ks, "agm").await.unwrap().is_none());
+
+    let (status, doc) = create(&tv, &chair, m).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let b = read_election(&tv, &bob, "agm").await;
+    refused_a_ticket(&tv, &bob, &b).await;
+}
+
+/// An import given up while it waits changes nothing: the creation it waited for stands, and
+/// tickets are issued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_given_up_while_it_waits_leaves_a_creation_whole() {
+    use vtc_service::backup::{export_backup, import_backup, import_in_progress};
+    use vtc_service::keys::seed_store::PlaintextSecretStore;
+    let bx = InProcessBox::new();
+    let tv = Arc::new(community(bx.clone()).await);
+    tv.state.config.write().await.config_path = tv.data_dir().join("config.toml");
+    let chair = Arc::new(admin(&tv).await);
+    let bob = member(&tv).await;
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    let backup = export_backup(&tv.state, &secrets, RESTORE_PW, false)
+        .await
+        .unwrap();
+    let (creating, hold) = creation_under_way(&bx, &tv, &chair, manifest("agm", false)).await;
+    {
+        let restore = import_backup(&tv.state, &secrets, &backup, RESTORE_PW, true);
+        tokio::pin!(restore);
+        while !tv.state.elections.restore_pending() {
+            let short = std::time::Duration::from_millis(5);
+            assert!(tokio::time::timeout(short, &mut restore).await.is_err());
+        }
+    }
+    assert!(!import_in_progress(&tv.state.config_ks).await.unwrap());
+    hold.notify_one();
+    let (status, doc) = creating.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let b = read_election(&tv, &bob, "agm").await;
+    take_ticket(&tv, &bob, &b).await;
+}
+
+/// A close is one act too: the final head is kept although a restore began to wait meanwhile.
+#[tokio::test]
+async fn a_close_under_way_keeps_the_final_head_before_a_restore_begins() {
+    let bx = InProcessBox::new();
+    let (tv, chair, _bob, _b) = voting_open(&bx).await;
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *bx.hold_close.lock().unwrap() = Some(hold.clone());
+    let short = std::time::Duration::from_millis(50);
+    let mut closing = Box::pin(close_agm(&tv, &chair));
+    while bx.closes.load(Ordering::SeqCst) == 0 {
+        assert!(tokio::time::timeout(short, &mut closing).await.is_err());
+    }
+    let mut restore = Box::pin(tv.state.elections.restore());
+    assert!(tokio::time::timeout(short, &mut restore).await.is_err());
+    hold.notify_one();
+    let (status, doc) = closing.await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let restore = restore.await;
+    restore.nothing_replaced();
+    drop(restore);
+    assert!(record(&tv, "agm").await.final_checkpoint);
+}
+
+/// The service signs with the keys it started with. Restored with others, it registers no pending
+/// election and creates none until it is restarted.
+#[tokio::test]
+async fn after_a_restore_with_other_keys_nothing_is_registered_before_the_restart() {
+    use vtc_service::backup::{export_backup, import_backup, import_in_progress};
+    use vtc_service::keys::seed_store::{PlaintextSecretStore, SecretStore};
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    tv.state.config.write().await.config_path = tv.data_dir().join("config.toml");
+    let chair = admin(&tv).await;
+    let secrets = PlaintextSecretStore::new(tv.data_dir());
+    secrets.set(b"the keys of the backup").await.unwrap();
+    bx.lose_registration.store(true, Ordering::SeqCst);
+    let (status, doc) = create(&tv, &chair, manifest("agm", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let backup = export_backup(&tv.state, &secrets, RESTORE_PW, false)
+        .await
+        .unwrap();
+    secrets.set(b"the keys of the service").await.unwrap();
+    bx.lose_registration.store(false, Ordering::SeqCst);
+    let sent = bx.registered_at.lock().unwrap().len();
+
+    import_backup(&tv.state, &secrets, &backup, RESTORE_PW, true)
+        .await
+        .unwrap();
+    assert!(!import_in_progress(&tv.state.config_ks).await.unwrap());
+    sweep(&tv, SystemTime::now() + clock::minutes(2)).await;
+    assert_eq!(bx.registered_at.lock().unwrap().len(), sent);
+    let (status, doc) = create(&tv, &chair, manifest("another", false)).await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(
+        doc.to_string().contains("until the service is restarted"),
+        "{doc}"
+    );
 }
 
 /// A ballot box may answer `electionUnknown` with or without the task's name.

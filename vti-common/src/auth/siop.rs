@@ -293,7 +293,8 @@ fn ed25519_pubkey_from_did_key(did: &str) -> Result<[u8; 32], SiopError> {
     let multibase = did
         .strip_prefix("did:key:")
         .ok_or(SiopError::NotEd25519DidKey)?;
-    let (_base, bytes) = multibase::decode(multibase).map_err(|_| SiopError::NotEd25519DidKey)?;
+    let (_base, bytes) =
+        vta_sdk::bounded_multibase::decode(multibase).map_err(|_| SiopError::NotEd25519DidKey)?;
     let key = bytes
         .strip_prefix(&[0xed, 0x01])
         .ok_or(SiopError::NotEd25519DidKey)?;

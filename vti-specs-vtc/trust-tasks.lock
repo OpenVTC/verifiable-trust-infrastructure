@@ -1728,13 +1728,19 @@ digest = "sha256:039cb55e3016fd16eda48234580401dba46579926db9919d8c40ac5b1d8867e
 slug = "vtc/members/personhood/assert"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/members/personhood/assert/0.1"
-digest = "sha256:298b83a0056e805f25254054fa8bb1c4e5fab118107f348a6c6427e029cfa5cf"
+digest = "sha256:b0a4f4088efbfbab40e7da8b407d1b18fa70b4cdd7ca1944c18a9c426c8a4d39"
 
 [[task]]
 slug = "vtc/members/personhood/assert"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vtc/members/personhood/assert/0.2"
-digest = "sha256:b68314641ff7482f9ee1fd5d22690d74d47de56b8abc4e8c76ef96c6e3526e25"
+digest = "sha256:63c97a8ab1a34a0df6ca2cf14aee3454e6a598e95f500325b76983922fb6941b"
+
+[[task]]
+slug = "vtc/members/personhood/assert"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/vtc/members/personhood/assert/0.3"
+digest = "sha256:6e259d07a0673529d11020cabb22fb8673c2246dd68f63cc1b1fb0a71f1905a1"
 
 [[task]]
 slug = "vtc/members/personhood/challenge"

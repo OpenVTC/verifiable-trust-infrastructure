@@ -157,6 +157,7 @@ pub async fn run(config: VotingConfig) -> anyhow::Result<()> {
         let shared = Arc::new(Shared {
             did_resolver: did_resolver.clone(),
             resolver_url: config.resolver_url.clone(),
+            held: Default::default(),
         });
         let mut session = IdentitySession::new(
             BallotBoxResponder::new(state.clone()),

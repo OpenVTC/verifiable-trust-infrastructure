@@ -230,6 +230,12 @@ change this, since the adopter need not have agreed to it. To repair it, an
 administrator who holds both rights vouches for the two entries, or gives the
 approver the rights.
 
+A service that holds an identity's keys approves no planned change to them. Neither
+does the identity itself. So for a rule on `vta/dids/keys/add`, `rotate` or
+`retire`, `vta/dids/changes/advance`, `vta/dids/posture/set`, `vta/dids/upgrade`,
+`vta/webvh/dids/update` or `rotate-keys`, such a member of the approver set is not
+asked, and its approval does not count. Name enough other approvers.
+
 `pnm acl update <did> --vouch` vouches for an entry: it shows who made it and
 what it may do, and asks first (`--yes` in a script). That administrator then
 counts as its maker where the one it had was removed; a maker that is still there

@@ -407,6 +407,13 @@ pub fn admin_claims_for_context(context: &str) -> AuthClaims {
     }
 }
 
+/// A `did:peer:2` as long as a post-quantum client's, about 5,100 characters.
+/// It names no real key: for tests that store or answer a DID, not for ones
+/// that resolve it.
+pub fn long_client_did() -> String {
+    format!("did:peer:2.Vz6Mk{}", "k".repeat(5_084))
+}
+
 /// Build + sign + verify a template-driven `BootstrapRequest` with no
 /// admin rollover and no extra template vars.
 pub async fn signed_request(template_name: &str, context_hint: &str) -> VerifiedBootstrapRequest {
@@ -1660,6 +1667,7 @@ async fn build_test_app_sealed_with(
             // default: a post-quantum client did:peer is ~2,700 characters.
             DIDCacheConfigBuilder::default()
                 .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES)
+                .with_host_policy(vta_sdk::resolver::webvh_host_policy())
                 .build(),
         )
         .await
@@ -2407,7 +2415,7 @@ pub async fn seed_held_credential(
         vault_ks,
         &body,
         None,
-        None,
+        Some(vta_vault::model::DEPOSIT_SOURCE.to_string()),
         crate::clock::now(),
     )
     .await
@@ -2604,6 +2612,7 @@ pub async fn seed_room_membership(
                 valid_until: None,
                 received_at: crate::clock::rfc3339_offset(now),
                 source: None,
+                accepted: false,
                 tags: Default::default(),
                 body: serde_json::to_vec(cred).expect("serialize the credential"),
                 lifecycle: vti_common::vault::VaultStatus::Active,

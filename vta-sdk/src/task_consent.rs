@@ -112,8 +112,8 @@ pub enum TaskConsentError {
 /// entropy, and yields exactly `hex(digest)[..6]`, the code approver devices
 /// have always shown.
 pub fn match_code(payload_digest: &str) -> Result<String, TaskConsentError> {
-    let (_base, bytes) =
-        multibase::decode(payload_digest).map_err(|e| TaskConsentError::Digest(e.to_string()))?;
+    let (_base, bytes) = crate::bounded_multibase::decode(payload_digest)
+        .map_err(|e| TaskConsentError::Digest(e.to_string()))?;
     let digest = bytes
         .strip_prefix(&MULTIHASH_SHA2_256_32)
         .filter(|d| d.len() == 32)

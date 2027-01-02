@@ -635,6 +635,12 @@ pub const VAULT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
                 Segment::hidden_rest(),
             ],
         },
+        // `joined:<community DID>\0<applicant DID>`, only ever read whole.
+        Family {
+            name: "joined",
+            head: b"joined:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
         Family {
             name: "consent",
             head: b"consent:",
@@ -766,6 +772,19 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "imported",
             head: b"imported:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `witness:<name>`: a did:webvh witness service this VTA may use.
+        Family {
+            name: "witness",
+            head: b"witness:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `witness-proofs:<log DID>`: the witnesses' proofs for the DID's log,
+        // as its did-witness.json. Goes with the DID's record.
+        Family {
+            name: "witness_proofs",
+            head: b"witness-proofs:",
             segments: &[Segment::hidden_rest()],
         },
         // `ties:<identity>:<digest>`: what a DID stated that its log no longer says
@@ -2060,6 +2079,11 @@ pub const CALENDAR_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
         },
         Family {
+            name: "ftgone",
+            head: b"ftgone:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+        Family {
             name: "ftset",
             head: b"ftset:",
             segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
@@ -2248,6 +2272,12 @@ pub const HCP_ENTRIES_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "erased",
             head: b"erased:",
             segments: &[Segment::hidden_rest()],
+        },
+        // Set once the withdrawals recorded before were carried through.
+        Family {
+            name: "withdrawals_done",
+            head: b"done:withdrawals",
+            segments: &[],
         },
     ],
 };

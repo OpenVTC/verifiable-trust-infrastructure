@@ -1053,6 +1053,7 @@ async fn vti_cal_062_a_choice_turned_off_meanwhile_answers_no_poll() {
             valid_until: None,
             received_at: "2026-01-01T00:00:00Z".into(),
             source: None,
+            accepted: false,
             tags: Default::default(),
             body: b"{}".to_vec(),
             lifecycle: vti_common::vault::VaultStatus::Active,
@@ -1110,4 +1111,246 @@ async fn vti_cal_062_a_choice_turned_off_meanwhile_answers_no_poll() {
         assert_eq!(answered.unwrap(), usize::from(!turned_off));
         assert_eq!(host.sent(POLL_ANSWER_TYPE), usize::from(!turned_off));
     }
+}
+
+// ─── telling the invitees ────────────────────────────────────────────────
+
+use super::super::told_invitees::{Answers, Invitees, in_time};
+
+/// A host VTA and `count` contacts it can reach.
+async fn host_and_invitees(count: usize) -> (AppState, tempfile::TempDir, String, Invitees) {
+    let (mut state, dir, host) = vta("garden-host").await;
+    let invitees = Invitees::known_to(&mut state, count).await;
+    for who in &invitees.dids {
+        befriend(&state, &host, who).await;
+    }
+    (state, dir, host, invitees)
+}
+
+async fn ask(state: &AppState, host: &str, invitees: &Invitees) -> String {
+    let who: Vec<&str> = invitees.dids.iter().map(String::as_str).collect();
+    let made = ok(&in_time(create(state, host, &who, "visible")).await);
+    made["request"]["requestId"].as_str().unwrap().to_string()
+}
+
+fn about(uri: &str, id: &str) -> TrustTask<Value> {
+    task(uri, json!({ "contextId": CTX, "requestId": id }))
+}
+
+async fn close(state: &AppState, id: &str) -> TrustTaskOutcome {
+    let doc = about(uris::TASK_VTA_FINDTIME_CLOSE_0_1, id);
+    in_time(handle_close(state, &admin_claims_for_context(CTX), doc)).await
+}
+
+async fn delete(state: &AppState, id: &str) -> TrustTaskOutcome {
+    let doc = about(uris::TASK_VTA_FINDTIME_DELETE_0_1, id);
+    in_time(handle_delete(state, &admin_claims_for_context(CTX), doc)).await
+}
+
+async fn owed(state: &AppState) -> Vec<ftop::Removed> {
+    ftop::removed_in(&state.calendar_ks, CTX).await.unwrap()
+}
+
+/// Making and closing a request is answered, and an invitee is served, while another invitee
+/// has yet to answer the notification.
+#[tokio::test]
+async fn a_request_is_made_answered_and_closed_while_an_invitee_does_not_answer() {
+    let (state, _d, host, invitees) = host_and_invitees(1).await;
+    invitees.answer(Answers::NotYet);
+    let id = ask(&state, &host, &invitees).await;
+    invitees.told_of(1).await;
+
+    let answer = task(
+        uris::TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1,
+        json!({ "requestId": id, "answers": [
+            { "slotId": "sat-am", "choice": "yes" }, { "slotId": "sun-pm", "choice": "no" }],
+            "answeredBy": "invitee" }),
+    );
+    let me = &invitees.dids[0];
+    ok(&in_time(handle_invitee_answer(&state, &call(&host, me), answer)).await);
+    ok(&close(&state, &id).await);
+
+    // The close is not missed by the pass that was still sending.
+    invitees.answer(Answers::Accepted);
+    invitees.told_of(2).await;
+    ftop::settled(&state, CTX, &id).await;
+    let told = invitees.revisions();
+    assert_eq!(told, [(1, "available".into()), (2, "withdrawn".into())]);
+    let r = ftop::get(&state.calendar_ks, CTX, &id).await.unwrap();
+    let r = r.unwrap();
+    assert_eq!(r.invitees[0].notice.sent_revision, 2);
+    assert_eq!(r.invitees[0].answers.len(), 2, "the answer given meanwhile");
+}
+
+/// A request deleted while its first notification is on its way: the invitee it was going to
+/// is told of the withdrawal, the next one is told nothing at all.
+#[tokio::test]
+async fn a_request_deleted_while_it_is_being_sent_is_withdrawn() {
+    let (state, _d, host, invitees) = host_and_invitees(2).await;
+    invitees.answer(Answers::NotYet);
+    let id = ask(&state, &host, &invitees).await;
+    invitees.told_of(1).await;
+    ok(&delete(&state, &id).await);
+
+    // Gone for the host, in every way it could be asked for.
+    let auth = admin_claims_for_context(CTX);
+    let show = about(uris::TASK_VTA_FINDTIME_SHOW_0_1, &id);
+    let out = handle_show(&state, &auth, show).await;
+    assert_eq!(code(&out), "vta/findtime/show:notFound");
+    let list = task(
+        uris::TASK_VTA_FINDTIME_LIST_0_1,
+        json!({ "contextId": CTX }),
+    );
+    let listed = ok(&handle_list(&state, &auth, list).await);
+    assert_eq!(listed["requests"], json!([]));
+    assert_eq!(
+        code(&close(&state, &id).await),
+        "vta/findtime/close:notFound"
+    );
+    assert_eq!(
+        code(&delete(&state, &id).await),
+        "vta/findtime/delete:notFound"
+    );
+    // And for the invitee.
+    let show = task(
+        uris::TASK_VTA_FINDTIME_INVITEE_SHOW_0_1,
+        json!({ "requestId": id }),
+    );
+    let out = handle_invitee_show(&state, &call(&host, &invitees.dids[0]), show).await;
+    assert_eq!(code(&out), "vta/findtime/invitee/show:notFound");
+    // What is kept names the invitee who may have been told, and nothing of the request.
+    let kept = owed(&state).await;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].owed.len(), 1);
+    assert_eq!(kept[0].owed[0].invitee, invitees.dids[0]);
+    let text = serde_json::to_string(&kept[0]).unwrap();
+    assert!(
+        !text.contains("Coffee") && !text.contains("sat-am"),
+        "{text}"
+    );
+
+    invitees.answer(Answers::Accepted);
+    invitees.told_of(2).await;
+    ftop::settled(&state, CTX, &id).await;
+    let told = invitees.told();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!((told[0].2, told[0].3.as_str()), (1, "available"));
+    assert_eq!((told[1].2, told[1].3.as_str()), (2, "withdrawn"));
+    assert_eq!(told[0].1, told[1].1, "of the same notification");
+    assert_eq!(told[1].0, invitees.dids[0]);
+    assert!(owed(&state).await.is_empty(), "nothing left to keep");
+}
+
+/// The VTA stopped after a sending began and before it knew how it ended: the invitee may
+/// have been told, so a deletion after the restart still withdraws.
+#[tokio::test]
+async fn a_sending_cut_off_by_a_restart_counts_as_perhaps_told() {
+    let (state, _d, host, invitees) = host_and_invitees(1).await;
+    invitees.answer(Answers::NotYet);
+    let id = ask(&state, &host, &invitees).await;
+    invitees.told_of(1).await;
+    // As the store is at that moment, under a request no pass runs over.
+    let r = ftop::get(&state.calendar_ks, CTX, &id).await.unwrap();
+    let mut r = r.unwrap();
+    assert_eq!(r.invitees[0].notice.sent_revision, 0);
+    r.request_id = "ftr_AsAfterTheRestart00001".into();
+    ftop::put(&state.calendar_ks, &r).await.unwrap();
+    invitees.answer(Answers::Accepted);
+    ftop::settled(&state, CTX, &id).await;
+
+    ok(&delete(&state, &r.request_id).await);
+    ftop::settled(&state, CTX, &r.request_id).await;
+    let told = invitees.revisions();
+    assert_eq!(told, [(1, "available".into()), (2, "withdrawn".into())]);
+}
+
+/// A withdrawal that fails is kept and tried again, for [`ftop::WITHDRAWAL_DAYS`]; deleting
+/// the context ends it at once.
+#[tokio::test]
+async fn a_deleted_requests_withdrawal_is_tried_for_a_limited_time() {
+    let (state, _d, host, invitees) = host_and_invitees(1).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let id = ask(&state, &host, &invitees).await;
+        ftop::settled(&state, CTX, &id).await;
+        ids.push(id);
+    }
+    invitees.answer(Answers::Refused);
+    for id in &ids {
+        ok(&delete(&state, id).await);
+        ftop::settled(&state, CTX, id).await;
+    }
+    assert_eq!(owed(&state).await.len(), 3);
+
+    // The sweeper's pass, once the invitee answers again.
+    invitees.answer(Answers::Accepted);
+    ftop::settled(&state, CTX, &ids[0]).await;
+    assert_eq!(invitees.revisions().last(), Some(&(2, "withdrawn".into())));
+    let kept = owed(&state).await;
+    assert_eq!(kept.len(), 2);
+
+    // Too old: given up, and nothing is sent.
+    let old = ftop::Removed {
+        removed_at: crate::clock::in_days(-ftop::WITHDRAWAL_DAYS),
+        ..kept[0].clone()
+    };
+    let key = format!("ftgone:{CTX}\0{}", old.request_id);
+    state.calendar_ks.insert(key, &old).await.unwrap();
+    let before = invitees.told().len();
+    ftop::settled(&state, CTX, &old.request_id).await;
+    assert_eq!(invitees.told().len(), before);
+    assert_eq!(owed(&state).await.len(), 1);
+
+    crate::operations::calendar::purge_context(&state.calendar_ks, CTX)
+        .await
+        .unwrap();
+    assert!(owed(&state).await.is_empty());
+}
+
+/// However many requests are deleted, only so many are kept for their withdrawals, and the
+/// oldest goes first.
+#[tokio::test]
+async fn the_deleted_requests_kept_are_bounded() {
+    let (state, _d, host, invitees) = host_and_invitees(1).await;
+    let id = ask(&state, &host, &invitees).await;
+    ftop::settled(&state, CTX, &id).await;
+    let now = crate::clock::now();
+    for n in 0..ftop::MAX_REMOVED {
+        let gone = ftop::Removed {
+            request_id: format!("ftr_{n:04}"),
+            context_id: CTX.into(),
+            host: host.clone(),
+            removed_at: now - std::time::Duration::from_secs(5000 - n as u64),
+            owed: vec![ftop::Withdrawal {
+                invitee: invitees.dids[0].clone(),
+                notification_id: format!("ntf-{n}"),
+                revision: 2,
+            }],
+        };
+        let key = format!("ftgone:{CTX}\0{}", gone.request_id);
+        state.calendar_ks.insert(key, &gone).await.unwrap();
+    }
+    invitees.answer(Answers::NotYet);
+    ok(&delete(&state, &id).await);
+    let kept = owed(&state).await;
+    assert_eq!(kept.len(), ftop::MAX_REMOVED);
+    assert_eq!(kept[0].request_id, "ftr_0001", "the oldest is given up");
+    assert_eq!(kept.last().unwrap().request_id, id);
+}
+
+/// A request that was never sent to anyone leaves nothing behind.
+#[tokio::test]
+async fn a_request_nobody_was_told_of_is_deleted_whole() {
+    let (state, _d, host, invitees) = host_and_invitees(1).await;
+    let r = ftop::new_request(
+        &json!({ "contextId": CTX, "host": host, "title": "x", "voters": "hidden",
+                 "slots": [slot("a", &day(4, 10)), slot("b", &day(5, 10))],
+                 "invitees": invitees.dids }),
+        crate::clock::now(),
+    );
+    ftop::put(&state.calendar_ks, &r).await.unwrap();
+    ok(&delete(&state, &r.request_id).await);
+    assert!(owed(&state).await.is_empty());
+    ftop::settled(&state, CTX, &r.request_id).await;
+    assert!(invitees.told().is_empty());
 }

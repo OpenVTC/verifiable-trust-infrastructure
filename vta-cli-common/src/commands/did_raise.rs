@@ -2,14 +2,15 @@
 //! raise's `--layout` (`role=alg[,alg]`, checked against `vta-key-roles`'
 //! registry before anything is sent), and, when the VTA refuses a change of a
 //! DID held outside it (`vta/dids:heldElsewhere`, VTI-KEY-233), the command
-//! to run again with `--acknowledge-holder-break`, verbatim.
+//! to run again with `--acknowledge-holder-break`, verbatim. The last is for
+//! `dids ml-kem-key` too.
 
 use crate::render::{OwnText, own_text};
 use vta_sdk::error::VtaError;
 use vta_sdk::specs::vta::dids::create::v1_5 as registry_types;
 use vta_sdk::specs::vta::dids::upgrade::v1_5::RoleLayout;
 
-/// What a holder break is, shared by both commands' long help.
+/// What a holder break is, shared by the commands' long help.
 macro_rules! holder_break_what {
     () => {
         "A holder break: the DID's document changes before a holder of its keys \
@@ -32,6 +33,13 @@ pub const UPGRADE_HOLDER_BREAK_HELP: &str = concat!(
     " Never honoured for the mediator this VTA connects through (VTI-KEY-231), or \
      with `--previous-keys revoke`, which would leave the holder no key of a role \
      (VTI-KEY-230): that change is offline only."
+);
+
+/// `dids ml-kem-key --acknowledge-holder-break`'s long help.
+pub const ML_KEM_HOLDER_BREAK_HELP: &str = concat!(
+    holder_break_what!(),
+    " On the mediator this VTA connects through it counts for `--list` alone, and \
+     only while the hybrid profile is not advertised (VTI-KEY-231)."
 );
 
 /// `dids posture --acknowledge-holder-break`'s long help.
@@ -130,7 +138,8 @@ pub fn layout_args(layout: &[RoleLayout]) -> Vec<String> {
 }
 
 /// The VTA's refusal of a change that would strand a holder of the DID's
-/// keys outside it (`vta/dids:heldElsewhere`): the declared code at a
+/// keys outside it (`vta/dids:heldElsewhere`, and `vta/webvh:heldElsewhere` for
+/// `dids ml-kem-key`): the declared code at a
 /// `vta/dids/_shared/0.6` §22 version, or before it a conflict whose message
 /// names the code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,14 +164,14 @@ pub(crate) const NO_OVERRIDE_MARKERS: [&str; 3] =
 
 /// `error` read as a [`HeldElsewhere`] refusal, or `None` for anything else.
 pub fn held_elsewhere(error: &VtaError) -> Option<HeldElsewhere> {
-    const CODE: &str = "vta/dids:heldElsewhere";
+    const CODES: [&str; 2] = ["vta/dids:heldElsewhere", "vta/webvh:heldElsewhere"];
     let (text, details) = match error {
         VtaError::Rejected {
             code,
             message,
             details,
-        } if code == CODE => (message.as_str(), details.clone()),
-        VtaError::Conflict(body) if body.contains(CODE) => (
+        } if CODES.contains(&code.as_str()) => (message.as_str(), details.clone()),
+        VtaError::Conflict(body) if CODES.iter().any(|c| body.contains(c)) => (
             body.as_str(),
             serde_json::from_str::<serde_json::Value>(body)
                 .ok()

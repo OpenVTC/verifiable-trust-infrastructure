@@ -58,6 +58,16 @@
 //! first pass resets each held removal's `effectiveAt` to that time plus the
 //! removal delay, so a listed key can still cancel it before it applies.
 //!
+//! # A listed key that rotates (VTI-CLT-025)
+//!
+//! A key's holder may move its ACL entry to a new key: a change of name, not
+//! of authority. The list names keys by DID, so [`follow_rotation`], given a
+//! rotation the spine read from its ACL's own record, puts the new DID in the
+//! old one's place. It is no more than the old key could do itself at once
+//! (`add` the new key, `remove` its own), and it carries what the old key was
+//! under: a removal pending against it stays pending against the new one.
+//! Under `config` nothing changes until the configuration is lifted.
+//!
 //! # Provenance ("Provenance")
 //!
 //! The key history decides whether a write is the person's, under `config`
@@ -99,7 +109,7 @@ pub const FORMER_KEYS_SHOWN: usize = 64;
 const CAS_ATTEMPTS: usize = 8;
 
 /// Serialises this process's writers of the Management Client record
-/// ([`set`], [`apply_due`], [`drop_stale`]). The compare-and-set stays the
+/// ([`set`], [`apply_due`], [`drop_stale`], [`follow_rotation`]). The compare-and-set stays the
 /// guard against any other writer; the lock keeps two of this process's
 /// writers from both auditing a change only one of them records, so a due
 /// removal's `removalApplied` / `removalLapsed` row is written once.
@@ -376,18 +386,13 @@ fn former_keys(record: &ManagementClientRecord) -> Vec<KeyPeriod> {
 /// still as read: each leaves the list with its period closed and no
 /// `removedBy`, and the first remaining key becomes primary where the
 /// primary left. Best effort: a failure leaves them ignored, as before.
-pub async fn drop_stale(stores: &HcpStores, resolution: &Resolution) {
-    drop_stale_with_events(stores, resolution).await;
-}
-
-/// [`drop_stale`], also returning the pending removals it ended
-/// ([`RemovalEvent`], `lapsed` with `targetLeft`): those whose target was
-/// dropped and that carry no compromise mark, each to be told to the
-/// person's keys and its target (`hcp/management-client/removal-notice`).
-pub async fn drop_stale_with_events(
-    stores: &HcpStores,
-    resolution: &Resolution,
-) -> Vec<RemovalEvent> {
+///
+/// Returns the pending removals it ended ([`RemovalEvent`], `lapsed` with
+/// `targetLeft`): those whose target was dropped and that carry no compromise
+/// mark, each to be told to the person's keys and its target
+/// (`hcp/management-client/removal-notice`).
+#[must_use = "each event is to be told to the person's keys"]
+pub async fn drop_stale(stores: &HcpStores, resolution: &Resolution) -> Vec<RemovalEvent> {
     let Some(read) = &resolution.stale else {
         return Vec::new();
     };
@@ -467,6 +472,143 @@ fn append(record: &mut ManagementClientRecord, did: &Vid, at: SystemTime, by: &V
     if record.primary.is_none() {
         record.primary = Some(did.clone());
     }
+}
+
+/// Put `to` in the place of the listed key `from`, whose holder moved its ACL
+/// entry to `to` (VTI-CLT-025). The caller has established the rotation;
+/// `candidates` was read after it.
+///
+/// `to` takes `from`'s position, and is the primary where `from` was. `from`'s
+/// period closes, removed by itself, and `to`'s opens, added by `from`; the
+/// person's anchor and every other period stay (VTI-HCP-024). A removal
+/// pending against `from` is pending against `to`, with its times; one that
+/// marks `from` compromised stays for that mark too. The removals `from` asked
+/// for are `to`'s.
+///
+/// Returns `None`, with nothing changed, where the list does not follow:
+/// `configured` names the Management Client (VTI-HCP-023), `from` is not
+/// listed, `to` is not a candidate, `to` has been marked compromised or has a
+/// removal pending, or a mark cannot be carried within
+/// [`MAX_PENDING_REMOVALS`]. `from` is then a key that is no longer a
+/// candidate, like any other.
+///
+/// Otherwise returns the removals now pending against `to`, each a
+/// `requested` event. The change is audited first ([`SET_ACTION`], `rotated`;
+/// VTI-HCP-026, VTI-AUD-003), and not made where that fails.
+pub async fn follow_rotation(
+    stores: &HcpStores,
+    audit: &vta_audit::SharedAuditSink,
+    configured: Option<&str>,
+    candidates: &[Vid],
+    from: &Vid,
+    to: &Vid,
+    now: SystemTime,
+) -> Result<Option<Vec<RemovalEvent>>, HcpError> {
+    if configured.is_some() || !candidates.contains(to) || from == to {
+        return Ok(None);
+    }
+    let _write = LIST_WRITE.lock().await;
+    let mut audited = false;
+    for _ in 0..CAS_ATTEMPTS {
+        let Some(read) = stores.management_client_for_update().await? else {
+            return Ok(None);
+        };
+        let mut next = read.record.clone();
+        if !rename(&mut next, from, to, now) {
+            return Ok(None);
+        }
+        next.changed_by = from.clone();
+        next.changed_at = now;
+        if !audited {
+            let detail = json!({
+                "did": to.as_str(),
+                "previous": from.as_str(),
+                "primary": next.primary.as_ref().map(Vid::as_str),
+                "keys": next.keys.iter().map(|k| k.did.as_str()).collect::<Vec<_>>(),
+            })
+            .to_string();
+            vta_audit::record_with_detail(
+                audit,
+                SET_ACTION,
+                from.as_str(),
+                Some(to.as_str()),
+                "rotated",
+                None,
+                None,
+                Some(&detail),
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "management-client rotation audit row not written; not following");
+                HcpError::AuditUnavailable
+            })?;
+            audited = true;
+        }
+        if stores.set_management_client(Some(&read), &next).await? {
+            tracing::info!(
+                from = %from.as_str(),
+                to = %to.as_str(),
+                "the HCP Management Client list follows a key's rotation"
+            );
+            return Ok(Some(
+                next.pending_for(to)
+                    .map(|p| RemovalEvent {
+                        kind: RemovalEventKind::Requested,
+                        removal: p.clone(),
+                        occurred_at: now,
+                        cancelled_by: None,
+                        lapse_reason: None,
+                        recipients: recipients(&next, None, candidates, to),
+                    })
+                    .into_iter()
+                    .collect(),
+            ));
+        }
+    }
+    Err(HcpError::Internal(
+        "the HCP Management Client list kept changing under a rotation".into(),
+    ))
+}
+
+/// [`follow_rotation`]'s change to `record`; `false` where it does not follow,
+/// and `record` is then not to be used.
+fn rename(record: &mut ManagementClientRecord, from: &Vid, to: &Vid, now: SystemTime) -> bool {
+    let marked = |p: &KeyPeriod| &p.did == to && p.compromised_since.is_some();
+    if !record.lists(from) || record.history.iter().any(marked) || record.pending_for(to).is_some()
+    {
+        return false;
+    }
+    let was_primary = record.primary.as_ref() == Some(from);
+    let position = record.keys.iter().position(|k| &k.did == from);
+    close(record, from, now, Some(from));
+    if !record.lists(to) {
+        append(record, to, now, from);
+        if let (Some(position), Some(key)) = (position, record.keys.pop()) {
+            record.keys.insert(position, key);
+        }
+    }
+    if was_primary {
+        record.primary = Some(to.clone());
+    }
+    for p in record
+        .pending
+        .iter_mut()
+        .filter(|p| &p.requested_by == from)
+    {
+        p.requested_by = to.clone();
+    }
+    if let Some(i) = record.pending.iter().position(|p| &p.did == from) {
+        if !record.pending[i].compromised {
+            record.pending[i].did = to.clone();
+        } else if record.pending.len() < MAX_PENDING_REMOVALS {
+            let mut carried = record.pending[i].clone();
+            carried.did = to.clone();
+            record.pending.push(carried);
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// What `hcp/management-client/set` is asked to do (`action`).
@@ -610,11 +752,18 @@ pub struct SetOutcome {
 }
 
 impl SetOutcome {
-    /// The `hcp/management-client/set/0.2` response (0.1's, as JSON).
+    /// The `hcp/management-client/set/0.3` response (0.1's and 0.2's, as JSON).
     pub fn into_response(self) -> Result<crate::wire::management_client_set::Response, HcpError> {
+        // With no stored key the sole administrator is the list in effect, of
+        // one key, shown as `get` shows it: `keys` is never empty.
+        let keys = if self.keys.is_empty() {
+            vec![json!({ "did": self.primary.as_str(), "addedAt": null, "addedBy": null })]
+        } else {
+            self.keys.iter().map(key_json).collect::<Vec<_>>()
+        };
         let mut response = json!({
             "managementClient": self.primary.as_str(),
-            "keys": self.keys.iter().map(key_json).collect::<Vec<_>>(),
+            "keys": keys,
             "source": "store",
             "changed": self.changed,
         });

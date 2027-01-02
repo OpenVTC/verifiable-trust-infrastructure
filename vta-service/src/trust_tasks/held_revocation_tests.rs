@@ -38,6 +38,7 @@ impl Service {
         };
         let mut add = json!({
             "did": self.held.did, "role": "operational", "keyType": "ed25519",
+            "ext": { "org.openvtc.holder-break": { "acknowledge": true } },
         });
         let b = call(add.clone()).await;
         add["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();

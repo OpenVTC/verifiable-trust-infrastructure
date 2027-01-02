@@ -246,6 +246,11 @@ pub struct StoredCredential {
     /// Free-form provenance string (e.g. the exchange thread / source DID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Whether a client of this VTA deposited the credential, or this VTA
+    /// obtained it itself. `false` is one that an issuer sent, and every record
+    /// stored before this field; read it through [`Self::is_accepted`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
     /// Holder-applied labels. Not indexed in this task (search by tag is a
     /// later DCQL concern); carried so the round-trip is lossless.
     ///
@@ -288,7 +293,25 @@ pub struct StoredCredential {
     pub grace_until: Option<String>,
 }
 
+/// The [`StoredCredential::source`] of a credential a client deposited.
+pub const DEPOSIT_SOURCE: &str = "vault/credentials/receive/0.1";
+/// How the [`StoredCredential::source`] of a witness's credential begins.
+pub const WITNESS_SOURCE_PREFIX: &str = "witness/session ";
+
 impl StoredCredential {
+    /// Whether a client deposited the credential or this VTA obtained it. One
+    /// that an issuer sent is held, but says nothing of what the holder wants.
+    ///
+    /// A record of an earlier release has only its `source`, which this VTA
+    /// wrote: the two fixed texts, or the sender's DID.
+    pub fn is_accepted(&self) -> bool {
+        self.accepted
+            || self
+                .source
+                .as_deref()
+                .is_some_and(|s| s == DEPOSIT_SOURCE || s.starts_with(WITNESS_SOURCE_PREFIX))
+    }
+
     /// `true` when the credential is in normal use (not archived/deleted) —
     /// the only state from which it may be presented.
     pub fn is_active(&self) -> bool {
@@ -404,6 +427,10 @@ impl StoredCredential {
             terms.push((IndexField::Purpose, p.as_index_token()));
         }
         terms.push((IndexField::Status, self.status.as_index_token().to_string()));
+        if !self.is_accepted() && self.lifecycle != VaultStatus::Deleted {
+            let sender = self.source.clone().unwrap_or_default();
+            terms.push((IndexField::ArrivedFrom, sender));
+        }
         terms
     }
 }
@@ -418,6 +445,9 @@ pub enum IndexField {
     IssuerDid,
     Purpose,
     Status,
+    /// Who sent a credential that is not accepted
+    /// ([`StoredCredential::is_accepted`]) and not deleted.
+    ArrivedFrom,
 }
 
 impl IndexField {
@@ -431,6 +461,7 @@ impl IndexField {
             IndexField::IssuerDid => "issuer",
             IndexField::Purpose => "purpose",
             IndexField::Status => "status",
+            IndexField::ArrivedFrom => "arrived",
         }
     }
 }
@@ -455,6 +486,7 @@ mod tests {
             valid_until: None,
             received_at: "2026-06-03T00:00:00Z".into(),
             source: None,
+            accepted: false,
             tags: std::collections::BTreeMap::new(),
             body: b"opaque".to_vec(),
             lifecycle: VaultStatus::Active,
@@ -462,6 +494,26 @@ mod tests {
             deleted_at: None,
             grace_until: None,
         }
+    }
+
+    /// A record of an earlier release says only by its `source` how it came here.
+    #[test]
+    fn a_credential_is_accepted_by_its_mark_or_by_a_source_this_vta_wrote() {
+        let with = |source: Option<&str>, accepted| StoredCredential {
+            source: source.map(str::to_string),
+            accepted,
+            ..sample()
+        };
+        assert!(with(Some(DEPOSIT_SOURCE), false).is_accepted());
+        assert!(with(Some("witness/session s-1"), false).is_accepted());
+        assert!(with(Some("did:example:sender"), true).is_accepted());
+        assert!(!with(Some("did:example:sender"), false).is_accepted());
+        assert!(!with(None, false).is_accepted());
+
+        let old = serde_json::to_value(with(Some("did:example:sender"), false)).unwrap();
+        assert!(old.get("accepted").is_none());
+        let read: StoredCredential = serde_json::from_value(old).unwrap();
+        assert!(!read.is_accepted());
     }
 
     #[test]

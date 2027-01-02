@@ -1189,6 +1189,7 @@ impl MockVta {
                 ctx.state.did_resolver.as_ref(),
                 None,
                 vta_service::messaging::receipt_policy::VtaReceiptPolicy::shared(&ctx.state),
+                vta_service::messaging::service::known_senders(&ctx.state),
             )
             .await
             .expect("build VTA messaging over the test mediator"),
@@ -1320,6 +1321,17 @@ impl MockVta {
             state,
             t.shutdown.clone(),
         )));
+    }
+
+    /// The places of the VTA's messaging loop, for a test to fill.
+    #[cfg(feature = "transport-harness")]
+    pub fn inbound_places(&self) -> Arc<vti_common::inbound_places::InboundPlaces> {
+        self.transports
+            .as_ref()
+            .expect("inbound_places() requires start_with_transports()")
+            .messaging
+            .placed
+            .places()
     }
 
     /// How many messages the embedded mediator holds for `did`, waiting for it
@@ -1733,6 +1745,7 @@ impl MockVta {
             self.ctx.state.did_resolver.as_ref(),
             None,
             vta_service::messaging::receipt_policy::VtaReceiptPolicy::shared(&self.ctx.state),
+            vta_service::messaging::service::known_senders(&self.ctx.state),
         )
         .await
         .expect("build a listener over the test mediator")

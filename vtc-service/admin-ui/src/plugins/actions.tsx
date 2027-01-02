@@ -462,10 +462,10 @@ function ActionCardSurface({ action, detail = false }: { action: Action; detail?
                     <>
                       <dt>Waiting for</dt>
                       <dd>
-                        The ballot box did not answer, so the election is not created yet. The
-                        community asks it again by itself at{" "}
-                        <strong>{formatIso(waitingOn.nextAttemptAt)}</strong>, and keeps asking
-                        until it answers or this request expires.
+                        The election is not created yet: its ballot box did not answer, or a backup
+                        is being restored. The community tries again by itself at{" "}
+                        <strong>{formatIso(waitingOn.nextAttemptAt)}</strong>, and keeps trying
+                        until it succeeds or this request expires.
                       </dd>
                     </>
                   )}

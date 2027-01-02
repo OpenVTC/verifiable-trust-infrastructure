@@ -2045,6 +2045,21 @@ async fn boot(
         });
     }
 
+    // The messaging key a refresh replaced: gone once the document stops listing it.
+    {
+        let state = state.clone();
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(crate::setup::retiring::RECHECK_EVERY) => {}
+                }
+                crate::setup::retiring::recheck(&state).await;
+            }
+        });
+    }
+
     // OpenID4VP wallet sessions: close each at `expiresAt` if no wallet
     // answered — dropping its response key, which the specification requires
     // of a closed session — and drop records nothing reads any more. Every
@@ -2606,7 +2621,7 @@ fn run_rest_thread(
             .layer(host_layer)
             .layer(hsts)
             .layer(cors_layer)
-            .layer(TraceLayer::new_for_http())
+            .layer(request_log())
             .layer(TimeoutLayer::with_status_code(
                 axum::http::StatusCode::REQUEST_TIMEOUT,
                 REST_REQUEST_TIMEOUT,
@@ -2617,7 +2632,7 @@ fn run_rest_thread(
             .layer(host_layer)
             .layer(hsts)
             .layer(cors_layer)
-            .layer(TraceLayer::new_for_http())
+            .layer(request_log())
             .layer(TimeoutLayer::with_status_code(
                 axum::http::StatusCode::REQUEST_TIMEOUT,
                 REST_REQUEST_TIMEOUT,
@@ -2926,25 +2941,33 @@ async fn init_auth(
             }
         };
 
-    // A did:webs VTC whose VTA rotated its key (`pnm webs rotate`) holds a key
-    // its document no longer lists, and a verifier refuses what that key signs
-    // (VTI-KEY-042): refuse to boot, naming `vtc keys request` / `refresh`. An
-    // unreachable host proves nothing, so it only warns.
-    if vtc_did.starts_with("did:webs:")
-        && let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored)
-    {
-        match did_resolver.resolve(&vtc_did).await {
-            Ok(resolved) => {
-                if let Ok(document) = serde_json::to_value(&resolved.doc)
-                    && let Some(why) = crate::setup::refresh::stale_signing_key(&bundle, &document)
-                {
+    // A VTC whose VTA replaced its key holds one its document no longer lists, and
+    // others refuse what it signs (VTI-KEY-042). A did:webs refuses to start on
+    // that, naming `vtc keys request` / `refresh`. A did:webvh at level 2 starts
+    // and says so: what does not need the key, such as sign-in with a passkey,
+    // works. A document that cannot be read proves nothing, so that is logged.
+    let mut retiring_messaging = Vec::new();
+    if let Ok(bundle) = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored) {
+        use crate::setup::refresh;
+        match crate::setup::own_document::read(config, &did_resolver, &vtc_did).await {
+            Ok(document) => {
+                if let Some(why) = refresh::stale_signing_key(&bundle, &document) {
                     return Err(AppError::Config(why));
                 }
+                for finding in refresh::stale_bundle_findings(&bundle, &document) {
+                    error!("{}", finding.message);
+                }
+                let community = at_rest.keyspace(keyspaces::COMMUNITY)?;
+                match crate::setup::retiring::usable(&community, &vtc_did, &document).await {
+                    Ok(keys) => retiring_messaging = keys,
+                    Err(e) => error!(error = %e, "the replaced messaging key cannot be read"),
+                }
             }
-            Err(e) => warn!(
+            Err(e) => error!(
                 %vtc_did,
                 error = %e,
-                "could not resolve the VTC's did:webs to check its keys are current"
+                "could not check that this VTC's document still lists its keys, nor use a \
+                 messaging key that a refresh replaced"
             ),
         }
     }
@@ -2994,6 +3017,10 @@ async fn init_auth(
              `messaging` key"
         ),
         (_, Err(e)) => warn!("failed to create VTC key-agreement secret: {e}"),
+    }
+    // The one before it, to decrypt with alone: nothing names it as the VTC's.
+    for secret in retiring_messaging {
+        secrets_resolver.insert(secret).await;
     }
 
     // 3. JWT signing key from config (random key, not derived from VTC keys)
@@ -3433,6 +3460,80 @@ async fn audit_offline_change(state: &AppState, w: &crate::install::PendingBreak
     written.is_ok()
 }
 
+/// The layer that logs every request at debug, under its route.
+fn request_log<B>() -> TraceLayer<
+    tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
+    fn(&axum::http::Request<B>) -> tracing::Span,
+> {
+    TraceLayer::new_for_http().make_span_with(
+        (|request: &axum::http::Request<B>| {
+            vti_common::request_log::request_span(request, tracing::Level::DEBUG)
+        }) as fn(&axum::http::Request<B>) -> tracing::Span,
+    )
+}
+
+#[cfg(test)]
+mod request_log_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_secret_in_an_address_is_not_logged() {
+        const SECRET: &str = "5ec3e75ec3e75ec3e7";
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let ok = || axum::routing::get(|| async { "" });
+                    let app = axum::Router::new()
+                        .route("/badges/shared/{token}", ok())
+                        .route("/admin/install", ok())
+                        .layer(request_log());
+                    for path in [
+                        format!("/badges/shared/{SECRET}"),
+                        format!("/admin/install?token={SECRET}"),
+                        format!("/badge/shared/{SECRET}"),
+                    ] {
+                        let request = axum::http::Request::get(path)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                        app.clone().oneshot(request).await.unwrap();
+                    }
+                });
+        });
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains(SECRET), "{log}");
+        for route in ["/badges/shared/{token}", "/admin/install", "unmatched"] {
+            assert!(
+                log.contains(&format!("route=\"{route}\"")),
+                "{route}: {log}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod handle_wait_tests {
     use super::*;
@@ -3804,6 +3905,52 @@ mod p0_9_init_auth_tests {
             }
             Err(other) => panic!("expected an Internal boot failure, got {other:?}"),
             Ok(_) => panic!("init_auth booted over an audit_key it cannot migrate"),
+        }
+    }
+
+    /// The DID that join requests are addressed to issues the membership and the
+    /// role. A member's VTA relies on it: it knows the credentials of a community
+    /// it asked by that DID (`vta-service`'s `operations::accepted_credentials`).
+    #[tokio::test]
+    async fn a_community_issues_as_the_did_that_join_requests_go_to() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vti_trust_task_server::SpineHooks;
+        let seed = [0x11u8; 32];
+        let key = Secret::generate_ed25519(None, Some(&seed));
+        let community = format!("did:key:{}", key.get_public_keymultibase().unwrap());
+        let secret = FixedStore([seed, [0x22u8; 32]].concat());
+        let (store, _dir) = temp_store();
+        let config = config_with_did(Some(&community));
+        // The signer as a start makes it, in a community of the same DID.
+        let Ok(started) = init_auth(&config, &secret, &store).await else {
+            panic!("the community starts")
+        };
+        let vtc = crate::test_support::TestVtc::builder()
+            .with_credential_signer(started.6.expect("a credential signer"))
+            .build()
+            .await;
+        vtc.state.config.write().await.vtc_did = config.vtc_did.clone();
+        crate::status_list::ensure_initial(
+            &vtc.state.status_lists_ks,
+            affinidi_status_list::StatusPurpose::Revocation,
+            "https://community.example/status".to_string(),
+        )
+        .await
+        .unwrap();
+
+        let spine = crate::trust_tasks::VtcSpine { state: &vtc.state };
+        let recipient = spine.recipient().await.expect("a recipient");
+        assert_eq!(recipient, community);
+        let issued = crate::ceremony::execute::issue_member_credentials(
+            &vtc.state,
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            crate::acl::VtcRole::Member,
+        )
+        .await
+        .expect("issue");
+        for credential in [&issued.0, &issued.1] {
+            let credential = serde_json::to_value(credential).unwrap();
+            assert_eq!(credential["issuer"], recipient, "{credential}");
         }
     }
 

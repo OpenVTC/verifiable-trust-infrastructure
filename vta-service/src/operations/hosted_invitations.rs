@@ -11,7 +11,11 @@
 //! each revision not yet sent, **as the host** (`operations::send_as`, VTI-TRN-023), signed
 //! with the host's `authentication` key (VTI-NTF-006). A send that fails leaves the revision
 //! unsent, and the next pass sends it again: the calendar sweeper calls [`settle_all`] every
-//! pass, and every change that may move an invitation calls [`settle`] at once.
+//! pass, and every change that may move an invitation begins [`settle`] at once and is answered
+//! without waiting for it. No lock is held while something is sent.
+//!
+//! Inviting a revoked invitee again makes a fresh notification. The withdrawal of the earlier
+//! one, where it is not sent yet, is kept beside it ([`Invitation::owed`]).
 //!
 //! Nothing is sent once the event has ended: its notification has lapsed (VTI-NTF-064). The
 //! notification carries the host, the event's identifier, the task that opens it, the audience
@@ -32,7 +36,15 @@ use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
 use super::hosted_events::HostedEvent;
+use super::passes::Passes;
 use crate::server::AppState;
+
+/// The most withdrawals of earlier notifications one invitation keeps. An invitee who cannot
+/// be told of that many is not invited again until one is sent.
+pub const MAX_OWED: usize = 8;
+
+/// The events [`settle`] is running over.
+static PASSES: Passes = Passes::new();
 
 /// The audit actor of a notification sent for an invitation: this agent, carrying on an
 /// invitation a party with standing made.
@@ -129,9 +141,46 @@ pub struct Invitation {
     #[serde(with = "affinidi_time::serde_rfc3339")]
     pub updated_at: SystemTime,
     pub notice: Notice,
+    /// Withdrawals of earlier notifications not sent yet, at most [`MAX_OWED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<Withdrawal>,
+}
+
+/// The withdrawal of an earlier notification of an invitation, still to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Withdrawal {
+    pub notification_id: String,
+    pub revision: u64,
 }
 
 impl Invitation {
+    /// The withdrawal its notification owes once the invitation is replaced.
+    fn withdrawal(&self, ev: &HostedEvent) -> Option<Withdrawal> {
+        let mut notice = self.notice.clone();
+        notice.advance(ev.sequence, true);
+        (notice.sent_revision < notice.revision).then_some(Withdrawal {
+            notification_id: notice.notification_id,
+            revision: notice.revision,
+        })
+    }
+
+    /// Whether a revoked invitation can be made active again: there is room for the withdrawal
+    /// it owes.
+    #[must_use]
+    pub fn can_invite_again(&self, ev: &HostedEvent) -> bool {
+        self.owed.len() < MAX_OWED || self.withdrawal(ev).is_none()
+    }
+
+    /// Make a revoked invitation active with a fresh notification, keeping the withdrawal the
+    /// earlier one owes.
+    pub fn invite_again(&mut self, ev: &HostedEvent, now: SystemTime) {
+        self.owed.extend(self.withdrawal(ev));
+        self.status = "active".into();
+        self.updated_at = now;
+        self.notice = Notice::new(ev.sequence);
+    }
+
     #[must_use]
     pub fn active(&self) -> bool {
         self.status == "active"
@@ -253,13 +302,13 @@ pub async fn invitations(
     Ok(out)
 }
 
+fn inv_key(ctx: &str, event_id: &str, invitation_id: &str) -> String {
+    format!("{}{invitation_id}", inv_prefix(ctx, event_id))
+}
+
 pub async fn put_invitation(ks: &KeyspaceHandle, inv: &Invitation) -> Result<(), AppError> {
     ks.insert(
-        format!(
-            "{}{}",
-            inv_prefix(&inv.context_id, &inv.event_id),
-            inv.invitation_id
-        ),
+        inv_key(&inv.context_id, &inv.event_id, &inv.invitation_id),
         inv,
     )
     .await
@@ -466,41 +515,74 @@ pub async fn is_contact(
 /// thing's holder, the invitee as the audience, the period, and nothing else of the event.
 #[must_use]
 pub fn notify_payload(ev: &HostedEvent, inv: &Invitation) -> Value {
-    let mut n = json!({
-        "notificationId": inv.notice.notification_id,
-        "revision": inv.notice.revision,
-        "kind": KIND_EVENT,
-        "subject": {
-            "heldBy": ev.host,
-            "id": ev.event_id,
-            "openWith": INVITEE_OPEN_WITH,
-        },
-        "audience": inv.invitee,
-        "status": if inv.notice.withdrawn { "withdrawn" } else { "available" },
-        "relayable": false,
-    });
-    if let Some((start, end)) = ev.period() {
-        n["validFrom"] = json!(stamp(start));
-        n["validUntil"] = json!(stamp(end));
-    }
-    json!({ "notification": n })
+    Sending::latest(ev, inv).payload()
 }
 
-/// Build, sign as the host and send one revision of `inv`'s notification. `Ok` only when the
-/// first hop accepted it.
-async fn send_revision(
-    state: &AppState,
-    ev: &HostedEvent,
-    inv: &Invitation,
-) -> Result<(), AppError> {
-    let now = crate::clock::now();
+/// One revision of one notification of an invitation, about to be sent.
+#[derive(Debug, Clone)]
+struct Sending {
+    event: HostedEvent,
+    invitation_id: String,
+    invitee: String,
+    notification_id: String,
+    revision: u64,
+    withdrawn: bool,
+}
+
+impl Sending {
+    fn latest(ev: &HostedEvent, inv: &Invitation) -> Self {
+        Self {
+            event: ev.clone(),
+            invitation_id: inv.invitation_id.clone(),
+            invitee: inv.invitee.clone(),
+            notification_id: inv.notice.notification_id.clone(),
+            revision: inv.notice.revision,
+            withdrawn: inv.notice.withdrawn,
+        }
+    }
+
+    fn withdrawal(ev: &HostedEvent, inv: &Invitation, w: &Withdrawal) -> Self {
+        Self {
+            notification_id: w.notification_id.clone(),
+            revision: w.revision,
+            withdrawn: true,
+            ..Self::latest(ev, inv)
+        }
+    }
+
+    fn payload(&self) -> Value {
+        let mut n = json!({
+            "notificationId": self.notification_id,
+            "revision": self.revision,
+            "kind": KIND_EVENT,
+            "subject": {
+                "heldBy": self.event.host,
+                "id": self.event.event_id,
+                "openWith": INVITEE_OPEN_WITH,
+            },
+            "audience": self.invitee,
+            "status": if self.withdrawn { "withdrawn" } else { "available" },
+            "relayable": false,
+        });
+        if let Some((start, end)) = self.event.period() {
+            n["validFrom"] = json!(stamp(start));
+            n["validUntil"] = json!(stamp(end));
+        }
+        json!({ "notification": n })
+    }
+}
+
+/// Build, sign as the host and send one revision of a notification. `Ok` only when the first
+/// hop accepted it.
+async fn send_revision(state: &AppState, s: &Sending) -> Result<(), AppError> {
+    let ev = &s.event;
     let mut doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1,
         "issuer": ev.host,
-        "recipient": inv.invitee,
-        "issuedAt": stamp(now),
-        "payload": notify_payload(ev, inv),
+        "recipient": s.invitee,
+        "issuedAt": stamp(crate::clock::now()),
+        "payload": s.payload(),
     });
     if let Some((_, end)) = ev.period() {
         doc["expiresAt"] = json!(stamp(end));
@@ -511,47 +593,118 @@ async fn send_revision(
     // there made (VTI-PEV-013), as a room-list redelivery carries on its caller's delivery.
     let auth = crate::operations::internal_authority::claims_in(ACTOR, &ev.context_id);
     let doc = super::room_act::sign_as(state, &auth, &ev.host, doc).await?;
-    super::send_as::send_as(state, &auth, &ev.context_id, &ev.host, &inv.invitee, &doc).await?;
+    super::send_as::send_as(state, &auth, &ev.context_id, &ev.host, &s.invitee, &doc).await?;
     Ok(())
+}
+
+/// The revisions a pass has tried: one that failed is left for the next pass.
+type Tried = std::collections::BTreeSet<(String, u64)>;
+
+/// Bring the invitations of an event in step with it and take the next revision to send, an
+/// earlier notification's withdrawal first. The caller holds the hosted events' lock.
+async fn next_owed(
+    ks: &KeyspaceHandle,
+    event_id: &str,
+    tried: &Tried,
+    now: SystemTime,
+) -> Result<Option<Sending>, AppError> {
+    let Some(ev) = super::hosted_events::get(ks, event_id).await? else {
+        return Ok(None);
+    };
+    // A draft has invited nobody; an ended event's notifications have lapsed.
+    if ev.status == "draft" || ev.ended(now) {
+        return Ok(None);
+    }
+    let cancelled = ev.status == "cancelled";
+    let untried = |id: &str, revision: u64| !tried.contains(&(id.to_string(), revision));
+    for mut inv in invitations(ks, &ev).await? {
+        if inv.notice.advance(ev.sequence, cancelled || !inv.active()) {
+            inv.updated_at = now;
+            put_invitation(ks, &inv).await?;
+        }
+        if let Some(w) = inv
+            .owed
+            .iter()
+            .find(|w| untried(&w.notification_id, w.revision))
+        {
+            return Ok(Some(Sending::withdrawal(&ev, &inv, w)));
+        }
+        let n = &inv.notice;
+        if n.sent_revision < n.revision && untried(&n.notification_id, n.revision) {
+            return Ok(Some(Sending::latest(&ev, &inv)));
+        }
+    }
+    Ok(None)
+}
+
+/// Record that the first hop accepted `s`, on the invitation as it is now: it may have
+/// changed, or be gone, since the sending began. The caller holds the hosted events' lock.
+async fn record_sent(ks: &KeyspaceHandle, s: &Sending) -> Result<(), AppError> {
+    let key = inv_key(&s.event.context_id, &s.event.event_id, &s.invitation_id);
+    let Some(mut inv) = ks.get::<Invitation>(key).await? else {
+        return Ok(());
+    };
+    if inv.notice.notification_id == s.notification_id {
+        inv.notice.sent_revision = inv.notice.sent_revision.max(s.revision);
+    } else {
+        inv.owed
+            .retain(|w| w.notification_id != s.notification_id || w.revision > s.revision);
+    }
+    put_invitation(ks, &inv).await
 }
 
 /// Bring every invitation of `ev` in step with it and send each revision not yet sent
 /// (VTI-PEV-011, VTI-PEV-012). A failed send is left for the next pass. Returns how many
-/// revisions were sent.
+/// revisions were sent; none where another pass runs, which sends what this one would.
 pub async fn settle(state: &AppState, event_id: &str) -> Result<usize, AppError> {
-    let now = crate::clock::now();
-    let _g = super::hosted_events::lock().await;
-    let Some(ev) = super::hosted_events::get(&state.calendar_ks, event_id).await? else {
+    let ks = &state.calendar_ks;
+    let Some(pass) = PASSES.begin(event_id) else {
         return Ok(0);
     };
-    // A draft has invited nobody; an ended event's notifications have lapsed.
-    if ev.status == "draft" || ev.ended(now) {
-        return Ok(0);
-    }
-    let cancelled = ev.status == "cancelled";
+    let mut tried = Tried::new();
     let mut sent = 0;
-    for mut inv in invitations(&state.calendar_ks, &ev).await? {
-        let changed = inv.notice.advance(ev.sequence, cancelled || !inv.active());
-        if changed {
-            inv.updated_at = now;
-            put_invitation(&state.calendar_ks, &inv).await?;
-        }
-        if inv.notice.sent_revision >= inv.notice.revision {
-            continue;
-        }
-        match send_revision(state, &ev, &inv).await {
+    loop {
+        let sending = {
+            let _g = super::hosted_events::lock().await;
+            let Some(next) = next_owed(ks, event_id, &tried, crate::clock::now()).await? else {
+                // Ended under the lock: see `operations::passes`.
+                drop(pass);
+                return Ok(sent);
+            };
+            next
+        };
+        tried.insert((sending.notification_id.clone(), sending.revision));
+        match send_revision(state, &sending).await {
             Ok(()) => {
-                inv.notice.sent_revision = inv.notice.revision;
-                put_invitation(&state.calendar_ks, &inv).await?;
+                let _g = super::hosted_events::lock().await;
+                record_sent(ks, &sending).await?;
                 sent += 1;
             }
             Err(e) => {
-                tracing::warn!(event = %ev.event_id, invitation = %inv.invitation_id, error = %e,
+                tracing::warn!(event = %event_id, invitation = %sending.invitation_id, error = %e,
                     "an invitation's notification was not sent; the next pass tries again");
             }
         }
     }
-    Ok(sent)
+}
+
+/// Begin [`settle`] without waiting for it. What it does not get to, a restart included, the
+/// sweeper's next pass does.
+pub fn settle_soon(state: &AppState, event_id: &str) {
+    let (state, event_id) = (state.clone(), event_id.to_string());
+    tokio::spawn(async move {
+        if let Err(e) = settle(&state, &event_id).await {
+            tracing::warn!(event = %event_id, error = %e, "invitations not settled; the sweeper retries");
+        }
+    });
+}
+
+/// Everything the event's invitations owe has been tried once. Tests only.
+#[cfg(test)]
+pub(crate) async fn settled(state: &AppState, event_id: &str) {
+    PASSES.ended(event_id).await;
+    settle(state, event_id).await.unwrap();
+    PASSES.ended(event_id).await;
 }
 
 /// [`settle`] every hosted event — the sweeper's pass.
@@ -581,6 +734,7 @@ pub fn new_invitation(ev: &HostedEvent, invitee: &str, now: SystemTime) -> Invit
         created_at: now,
         updated_at: now,
         notice: Notice::new(ev.sequence),
+        owed: Vec::new(),
     }
 }
 

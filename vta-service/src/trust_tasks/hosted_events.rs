@@ -213,7 +213,7 @@ pub(super) async fn handle_update(
         return app_error_to_reject(&doc, e);
     }
     drop(_g);
-    settle_after(state, &event.event_id).await;
+    crate::operations::hosted_invitations::settle_soon(state, &event.event_id);
     respond::<t::Response>(&doc, json!({ "event": event.to_wire(true) }))
 }
 
@@ -252,7 +252,7 @@ pub(super) async fn handle_publish(
     }
     drop(_g);
     audit(state, "events.publish", &auth.did, &event).await;
-    settle_after(state, &event.event_id).await;
+    crate::operations::hosted_invitations::settle_soon(state, &event.event_id);
     respond::<t::Response>(&doc, json!({ "event": event.to_wire(true) }))
 }
 
@@ -296,7 +296,7 @@ pub(super) async fn handle_cancel(
     }
     drop(_g);
     audit(state, "events.cancel", &auth.did, &event).await;
-    settle_after(state, &event.event_id).await;
+    crate::operations::hosted_invitations::settle_soon(state, &event.event_id);
     respond::<t::Response>(&doc, json!({ "event": event.to_wire(true) }))
 }
 
@@ -489,15 +489,6 @@ pub(super) async fn handle_show(state: &AppState, auth: &AuthClaims, doc: Doc) -
         "invitations": invs.iter().map(hi::Invitation::to_wire).collect::<Vec<_>>(),
     });
     respond::<t::Response>(&doc, body)
-}
-
-/// Settle the event's invitations after a change that may move them — a new revision on a
-/// `sequence` change, a withdrawal on cancellation (VTI-PEV-012). A failure is left for the
-/// sweeper's next pass.
-async fn settle_after(state: &AppState, event_id: &str) {
-    if let Err(e) = crate::operations::hosted_invitations::settle(state, event_id).await {
-        tracing::warn!(event = %event_id, error = %e, "invitations not settled; the sweeper retries");
-    }
 }
 
 #[cfg(test)]

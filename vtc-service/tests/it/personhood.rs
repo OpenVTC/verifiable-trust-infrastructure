@@ -41,7 +41,7 @@ use vtc_service::test_support::TestVtc;
 
 const PUBLIC_URL: &str = "https://vtc.example.com";
 const CHALLENGE_TASK: &str = "https://trusttasks.org/spec/vtc/members/personhood/challenge/0.1";
-const ASSERT_TASK: &str = "https://trusttasks.org/spec/vtc/members/personhood/assert/0.2";
+const ASSERT_TASK: &str = "https://trusttasks.org/spec/vtc/members/personhood/assert/0.3";
 const REVOKE_TASK: &str = "https://trusttasks.org/spec/vtc/members/personhood/revoke/0.1";
 /// A data-only subject: seeded as a member, but never a document signer —
 /// stands in for "some other member" wherever a test names a subject it
@@ -307,6 +307,26 @@ fn presentation_with(holder: &str, challenge: &str, nonce: &str) -> serde_json::
     })
 }
 
+/// The versions served answer alike where no relationship proof is involved.
+#[tokio::test]
+async fn both_served_versions_answer_the_same_refusal() {
+    let fix = build_fixture().await;
+    let unknown = uuid::Uuid::new_v4().to_string();
+    for version in ["0.2", "0.3"] {
+        let task = ASSERT_TASK.replace("0.3", version);
+        let payload = json!({
+            "did": fix.person.did,
+            "presentation": presentation_with(&fix.person.did, &unknown, &unknown),
+        });
+        let (_, body) = signed(&fix, &fix.person, &task, payload).await;
+        assert_eq!(
+            rest_error_code(&body),
+            ASSERT_ERR_CHALLENGE_EXPIRED,
+            "{version}: {body}"
+        );
+    }
+}
+
 /// The fixture's person asserts `presentation` about themselves.
 async fn post_assert(fix: &Fixture, presentation: serde_json::Value) -> (StatusCode, Value) {
     signed(
@@ -325,6 +345,12 @@ async fn assert_with_unknown_challenge_is_refused() {
     let (status, body) =
         post_assert(&fix, presentation_with(&fix.person.did, &unknown, &unknown)).await;
     assert!(status.is_client_error(), "{status}: {body}");
+    assert_eq!(rest_error_code(&body), ASSERT_ERR_CHALLENGE_EXPIRED);
+
+    // Nor is one that no community mints.
+    let odd = presentation_with(&fix.person.did, "not-an-id", "not-an-id");
+    let (_, body) = post_assert(&fix, odd).await;
+    assert_eq!(rest_error_code(&body), ASSERT_ERR_CHALLENGE_EXPIRED);
 }
 
 /// The replay defence. `proof.challenge` sits inside the proof block, which
@@ -349,6 +375,7 @@ async fn assert_without_a_signed_nonce_is_refused() {
         status.is_client_error(),
         "a presentation whose challenge appears only in the unsigned proof block must be refused: {body}"
     );
+    assert_eq!(rest_error_code(&body), ASSERT_ERR_PRESENTATION_INVALID);
 }
 
 /// The same defence from the other side: a captured presentation whose
@@ -369,6 +396,7 @@ async fn assert_with_mismatched_signed_and_unsigned_challenge_is_refused() {
         status.is_client_error(),
         "swapping the unsigned challenge on a captured presentation must be refused: {body}"
     );
+    assert_eq!(rest_error_code(&body), ASSERT_ERR_PRESENTATION_INVALID);
 }
 
 // ─── Revoke ───────────────────────────────────────────────
@@ -502,11 +530,11 @@ async fn revoke_returns_the_declared_not_found_for_unknown_member() {
 use vti_specs::vtc::members::personhood as personhood_spec;
 
 const CHALLENGE_ERR_NOT_FOUND: &str = personhood_spec::challenge::v0_1::error_codes::NOT_FOUND.code;
-const ASSERT_ERR_NOT_FOUND: &str = personhood_spec::assert::v0_1::error_codes::NOT_FOUND.code;
+const ASSERT_ERR_NOT_FOUND: &str = personhood_spec::assert::v0_3::error_codes::NOT_FOUND.code;
 const ASSERT_ERR_CHALLENGE_EXPIRED: &str =
-    personhood_spec::assert::v0_1::error_codes::CHALLENGE_EXPIRED.code;
+    personhood_spec::assert::v0_3::error_codes::CHALLENGE_EXPIRED.code;
 const ASSERT_ERR_PRESENTATION_INVALID: &str =
-    personhood_spec::assert::v0_1::error_codes::PRESENTATION_INVALID.code;
+    personhood_spec::assert::v0_3::error_codes::PRESENTATION_INVALID.code;
 const REVOKE_ERR_NOT_FOUND: &str = personhood_spec::revoke::v0_1::error_codes::NOT_FOUND.code;
 
 /// The extended error code carried by a refusal's payload.
@@ -533,7 +561,7 @@ async fn personhood_challenge_and_revoke_for_a_non_member_are_the_declared_not_f
     assert_eq!(rest_error_code(&body), REVOKE_ERR_NOT_FOUND, "{body}");
 }
 
-/// Every code `assert/0.1` declares. None of these reach the resolver, which
+/// Every code `assert/0.3` declares. None of these reach the resolver, which
 /// this fixture does not have: each refusal comes before it, as it should —
 /// caller errors are not masked by daemon prerequisites.
 #[tokio::test]
@@ -563,6 +591,19 @@ async fn the_personhood_assert_task_answers_with_the_codes_its_spec_declares() {
     assert_eq!(
         rest_error_code(&body),
         ASSERT_ERR_CHALLENGE_EXPIRED,
+        "{body}"
+    );
+
+    // presentationInvalid: a presentation that answers no challenge at all.
+    let mut presentation = presentation_with(&fix.person.did, &unknown, &unknown);
+    presentation["proof"]
+        .as_object_mut()
+        .unwrap()
+        .remove("challenge");
+    let (_, body) = post_assert(&fix, presentation).await;
+    assert_eq!(
+        rest_error_code(&body),
+        ASSERT_ERR_PRESENTATION_INVALID,
         "{body}"
     );
 

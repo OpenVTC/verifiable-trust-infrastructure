@@ -22,6 +22,9 @@ updates:
     # the ecosystem within about a week, and this makes Dependabot wait that
     # week before proposing it. SECURITY updates are NOT subject to the
     # cooldown, so an advisory still arrives the day it lands.
+    #
+    # It holds for the version Dependabot names. The lock file can get a newer
+    # one, which lockfile-age.yml refuses (every cargo and npm entry here).
     cooldown:
       default-days: 7
     # Enough headroom for a normal week without burying the queue. A security

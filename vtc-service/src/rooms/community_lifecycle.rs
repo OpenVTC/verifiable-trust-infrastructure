@@ -687,6 +687,7 @@ pub async fn unarchive(
     }
     let from = room.status.clone();
     set_frozen(state, room_id, false).await?;
+    super::repair_unarchived_room(state, room_id).await;
     let now = vti_rooms::clock::now();
     room.status = OwnerStatus {
         state: RoomState::Active,

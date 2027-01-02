@@ -63,6 +63,25 @@ pub async fn migrate_room_keys(
     let repair =
         storage::repair_shared_versions(&state.rooms_ks, &state.room_records_ks, &state.room_files)
             .await?;
+    log_repair(how, &repair);
+    Ok(out)
+}
+
+/// Give the records of `room_id` that share a version one each, now that its owner has
+/// unarchived it: while it was archived they had to stay. A failure is logged; the next
+/// start tries again.
+pub(crate) async fn repair_unarchived_room(state: &crate::server::AppState, room_id: &str) {
+    let repair = storage::repair_shared_versions_in(
+        &state.rooms_ks,
+        &state.room_records_ks,
+        &state.room_files,
+        room_id,
+    )
+    .await;
+    log_repair("unarchive", &repair);
+}
+
+fn log_repair(how: &str, repair: &storage::SharedVersionRepair) {
     for m in &repair.moved {
         tracing::info!(
             how,
@@ -92,5 +111,4 @@ pub async fn migrate_room_keys(
              tries again"
         );
     }
-    Ok(out)
 }

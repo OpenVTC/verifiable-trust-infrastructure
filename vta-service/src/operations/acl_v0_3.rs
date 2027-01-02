@@ -918,6 +918,142 @@ fn narrowed_axis(held: &WireEntry, requested: &WireEntry) -> Option<&'static str
     }
 }
 
+/// Whether `after` lets its subject do anything `before` does not: the axes of
+/// [`narrowed_axis`] the other way round, the purposes, the rooms and the
+/// lifetime of what it presents, the role, and the step-up the entry asks of it.
+pub(crate) fn adds_rights(before: &AclEntry, after: &AclEntry) -> bool {
+    let rooms_wider = match (&before.presentation_rooms, &after.presentation_rooms) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(held), Some(now)) => now.iter().any(|room| {
+            !held.contains(room)
+                || match (
+                    before.presentation_room_until(room),
+                    after.presentation_room_until(room),
+                ) {
+                    (None, _) => false,
+                    (Some(_), None) => true,
+                    (Some(held), Some(now)) => now > held,
+                }
+        }),
+    };
+    let lives_longer = match (
+        before.presentation_lifetime_secs,
+        after.presentation_lifetime_secs,
+    ) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(held), Some(now)) => now > held,
+    };
+    // Any change but one from nothing asked to something asked.
+    let step_up = |e: &AclEntry| {
+        (
+            e.step_up_require,
+            e.step_up_approver.clone().filter(|a| !a.is_empty()),
+        )
+    };
+    let step_up_looser = step_up(before) != step_up(after)
+        && (v1::step_up_require_to_wire(before.step_up_require).is_some()
+            || step_up(before).1.is_some());
+    before.role != after.role
+        || narrowed_axis(&render(after), &render(before)).is_some()
+        || !after.purposes.is_within(&before.purposes)
+        || rooms_wider
+        || lives_longer
+        || step_up_looser
+}
+
+/// [`adds_rights`] for an amendment not yet applied; one that cannot be applied
+/// counts as adding.
+pub(crate) fn update_adds_rights(stored: &AclEntry, body: &UpdateBody) -> bool {
+    amended(stored, body).is_none_or(|after| adds_rights(stored, &after))
+}
+
+/// `stored` with `body` applied, for [`update_adds_rights`]; `None` where it
+/// cannot be, where it states an attestation grant, which stands anew with the
+/// caller as its writer, or where it states all the entry may do, which vouches
+/// for the entry ([`AclEntry::vouched`]) and may lift a limit on it.
+fn amended(stored: &AclEntry, body: &UpdateBody) -> Option<AclEntry> {
+    let states_all = body.act.is_some()
+        && body.keys.is_some()
+        && body.capabilities.is_some()
+        && body.approve.is_some()
+        && body.purposes.is_some();
+    if states_all {
+        return None;
+    }
+    let mut after = stored.clone();
+    if let Some(act) = &body.act {
+        after.allowed_contexts = act_contexts(&stored.role, act).ok()?;
+    }
+    if let Some(scope) = &body.capabilities {
+        let (capabilities, dids) = capabilities_and_attestation(&stored.role, scope).ok()?;
+        after.capabilities = capabilities;
+        if !dids.is_empty() {
+            return None;
+        }
+        after.attestation_grants.clear();
+    }
+    if let Some(scope) = amended_approve_scope(stored, body).ok()? {
+        after.approve_scope = scope;
+    }
+    if let Some(keys) = &body.keys {
+        after.allowed_keys = keys.to_allowed_keys().map(|k| k.into_iter().collect());
+    }
+    if let Some(expires_at) = body.expires_at {
+        after.expires_at = expires_at.map(to_epoch);
+    }
+    if let Some(step_up) = &body.step_up {
+        if let Some(approver) = &step_up.approver {
+            after.step_up_approver = approver.clone();
+        }
+        if let Some(require) = &step_up.require {
+            after.step_up_require = v1::parse_step_up_require(require.as_deref()).ok()?;
+        }
+    }
+    if let Some(purposes) = &body.purposes {
+        after.purposes = purposes.clone();
+    }
+    match &body.rooms {
+        RoomsInExt::Absent => {}
+        RoomsInExt::Clear | RoomsInExt::Only(_) => {
+            after.presentation_rooms = body.rooms.room_ids();
+            after.presentation_room_until = room_until(&body.rooms);
+        }
+    }
+    if let Some(cap) = body.presentation_lifetime {
+        after.presentation_lifetime_secs = cap;
+    }
+    Some(after)
+}
+
+/// The approve scope `body` leaves `stored` with, where it states one.
+///
+/// The approve pair is judged as a pair: replacing one keeps the other as
+/// stored (an `approve` with `approveCapabilities` left absent keeps the
+/// stored `ceiling` when the entry already approves anything).
+fn amended_approve_scope(
+    stored: &AclEntry,
+    body: &UpdateBody,
+) -> Result<Option<ApproveScope>, V03Error> {
+    Ok(match (&body.approve, &body.approve_capabilities) {
+        (None, None) => None,
+        (a, c) => {
+            let stored_approve = AuthorityScope::from_approve_scope(&stored.approve_scope);
+            let stored_caps = (!stored.approve_scope.confers_nothing())
+                .then_some(ApproveCapabilityScope::Ceiling);
+            let a = a.clone().unwrap_or(stored_approve);
+            let c = c
+                .clone()
+                .or(stored_caps)
+                // A scope newly granted with no approvable capabilities
+                // stated confers nothing; say so rather than guess `ceiling`.
+                .or(Some(ApproveCapabilityScope::None));
+            Some(approve_scope(Some(&a), c.as_ref())?)
+        }
+    })
+}
+
 // ─── acl/show/0.3 ────────────────────────────────────────────────────────
 
 /// `acl/show/0.3`. An entry the caller may not audit is `entry: null`, the
@@ -1286,25 +1422,7 @@ pub async fn update(
             (Some(caps), Some(grants))
         }
     };
-    // The approve pair is judged as a pair: replacing one keeps the other as
-    // stored (an `approve` with `approveCapabilities` left absent keeps the
-    // stored `ceiling` when the entry already approves anything).
-    let approve = match (&body.approve, &body.approve_capabilities) {
-        (None, None) => None,
-        (a, c) => {
-            let stored_approve = AuthorityScope::from_approve_scope(&stored.approve_scope);
-            let stored_caps = (!stored.approve_scope.confers_nothing())
-                .then_some(ApproveCapabilityScope::Ceiling);
-            let a = a.clone().unwrap_or(stored_approve);
-            let c = c
-                .clone()
-                .or(stored_caps)
-                // A scope newly granted with no approvable capabilities
-                // stated confers nothing; say so rather than guess `ceiling`.
-                .or(Some(ApproveCapabilityScope::None));
-            Some(approve_scope(Some(&a), c.as_ref())?)
-        }
-    };
+    let approve = amended_approve_scope(&stored, &body)?;
     let step_up = body.step_up.clone().unwrap_or_default();
     if let Some(Some(r)) = &step_up.require {
         step_up_require(Some(r))?;

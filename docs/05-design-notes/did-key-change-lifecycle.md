@@ -101,11 +101,11 @@ The document is re-rendered wholesale from the role keys by
 | `vta/dids/upgrade/1.1–1.3` (raise from level 1 to 2) | `operations/did_webvh/key_roles_upgrade.rs`, `trust_tasks/dids_upgrade.rs` | Every role is minted: attestation, operational and messaging (default layout in `layout_to_mint`) | **Every level-1 method is replaced**, including the `keyAgreement` x25519 key and any ML-KEM key (`previous_keys`: "every one of which the raise replaces"). `retire` removes them. `revoke` keeps them listed but marked `revoked`, in no relationship. `keep` keeps only the single `authentication` key, as `operational`. `key-roles-implementation.md` §8c-iii already notes "`retire` is applied without an overlap period". | **No.** Whatever `previousKeys` says, the holder loses its keys before it has the new ones. |
 | `vta/dids/posture/set/1.0`, moving up | `key_roles_posture.rs`, `vta-key-roles/src/posture.rs` | ML-DSA-65 operational, ML-DSA attestation, ML-KEM-1024 and MLKEM768-X25519 messaging, as the services require | Classical keys are carried over | Additive. But the holder gets the new PQ keys only at its next refresh, and senders may use them before then. |
 | `vta/dids/posture/set/1.0`, moving down | same file (`posture.rs:451-456`) | — | **Every PQ key is retired**, and a retired key never comes back (CONVENTIONS §21.7 item 3) | **No.** |
-| `vta/dids/keys/add/1.1–1.4` | `key_roles_add.rs`, `vta-key-roles/src/add.rs` | One role key | None | Additive, with the same refresh lag. |
+| `vta/dids/keys/add/1.1–1.4` | `key_roles_add.rs`, `vta-key-roles/src/add.rs` | One role key | None | Additive, with the same refresh lag; on a held DID an `operational` or `messaging` key needs the acknowledgement (*Interim guard*). |
 | `vta/dids/keys/rotate/1.1–1.3` | `key_roles_rotate.rs`, `vta-key-roles/src/rotate.rs` | The successor is published **beside** the predecessor (phase 1 of CONVENTIONS §10.2) | None. The switch is a `KeySchedule` row, not an entry. The predecessor is removed by a later entry, from `keys/retire` or from auto-retire at `overlapUntil` (`key_roles_auto_retire.rs`). Default overlap is `DEFAULT_OVERLAP_SECS`, the 24 h verifier cache cap. | **In the document, yes.** But only the VTA's clock drives the switch and the retirement. Auto-retire publishes the removal whether or not the holder ever loaded the successor. |
 | `vta/dids/keys/retire/1.1–1.3` | `key_roles_retire.rs` | — | The key leaves its relationship, `keyRoles` and `verificationMethod`. Its record is retired, so it is never again in a secrets bundle. | Planned, but the holder is never considered. |
 | `vta/dids/keys/revoke/1.1–1.3` | `key_roles_revoke.rs` | An emergency replacement is minted if the role would otherwise be empty | The key leaves every relationship, with no overlap (VTI-KEY-123) | **No, by design** (compromise). The holder is told at once (*Notices and answers*). |
-| `vta/webvh/dids/update/1.0, 1.1, 1.4` (level 1 only) | `trust_tasks/webvh.rs`, `operations/did_webvh/update/` | Whatever the caller's document says. 1.4 can add or remove ML-KEM-1024 (`update/ml_kem.rs`) and X-Wing keys (`update/xwing.rs`). | Whatever the caller's document leaves out | Depends on the caller. Setting `pqHybridDidcomm: true` is the caller *vouching* that the holder "fetches the ML-KEM-1024 key … at its next refresh" (`did_webvh/pq_accept.rs:18-23`). |
+| `vta/webvh/dids/update/1.0, 1.1, 1.4` (level 1 only) | `trust_tasks/webvh.rs`, `operations/did_webvh/update/` | Whatever the caller's document says. 1.4 can add or remove ML-KEM-1024 (`update/ml_kem.rs`) and X-Wing keys (`update/xwing.rs`). | Whatever the caller's document leaves out | Depends on the caller; on a held DID an added key needs the acknowledgement too (*Interim guard*). Setting `pqHybridDidcomm: true` is the caller *vouching* that the holder "fetches the ML-KEM-1024 key … at its next refresh" (`did_webvh/pq_accept.rs:18-23`). |
 | `vta/webvh/dids/rotate-keys/1.0` (level 1 only) | `operations/did_webvh/update/rotate.rs` | New material for every key held | **Same ids, new material**, in one entry. The old record is kept as `{id}@{versionId}`, revoked. | **No, and it is the worst case.** The holder cannot even tell from the key id that its key changed. |
 | The VTA's own identity | `own_raise.rs`, `own_key_switch.rs`, `own_identity.rs` | — | — | Done carefully, in process. The VTA switches only once the host serves the new document, and retires the old material for good (`vta-service/CLAUDE.md` *Changed own key ids*; `docs/02-vta/mediator-connection.md`). It works because the holder *is* the VTA. |
 
@@ -128,7 +128,7 @@ client is `pnm did-mgmt dids posture`.
 | Holder | How it gets the keys | How it learns of a change |
 |---|---|---|
 | **Mediator** | At boot (`src/common/config/vta_bootstrap.rs`): when self-mediated and the cache is fresh, it boots from the cache without contacting the VTA. With an expired cache it tries REST, then falls back to the expired cache. The cache (`vta_cache.rs`) is an HMAC'd backend entry with `[secrets] cache_ttl` defaulting to 30 days. | **It polls.** `src/tasks/vta_refresh.rs` runs every `clamp(cache_ttl/4, 5 min, 1 h)`, which is 1 h by default and 6 h when `cache_ttl = 0`. When self-mediated, `src/tasks/vta_loopback.rs` signs `vta/contexts/secrets` as the mediator's VTA credential (a `did:key`), writes it straight into the VTA's queue, and polls the credential's own queue for 30 s. There is no push, no admin reload, and no handler for a notice from the VTA. |
-| **VTC** (`vtc-service`) | A sealed bundle at setup. It keeps no VTA credential (`src/setup/refresh.rs`). `bundle_from_raw` hard-codes `#key-0`/`#key-1` (`src/setup/bundle.rs:515-518`). | It does not. An operator-driven `vtc keys request` → `pnm keys bundle` → `vtc keys refresh` exists, **for level-1 did:webs only** (`setup/refresh.rs`). Boot refuses a stale signing key (`stale_signing_key`), also did:webs only. Message key ids fall back to `#key-0`/`#key-1` when resolution fails (`src/messaging.rs:135-150`). |
+| **VTC** (`vtc-service`) | A sealed bundle at setup. It keeps no VTA credential (`src/setup/refresh.rs`). `bundle_from_raw` hard-codes `#key-0`/`#key-1` (`src/setup/bundle.rs:515-518`). | It does not. An operator-driven `vtc keys request` → `pnm keys bundle` → `vtc keys refresh` exists, for level-1 did:webs and for level-2 did:webvh (`setup/refresh.rs`). With a stale signing key a did:webs refuses to start (`stale_signing_key`); a did:webvh starts and reports it (`stale_key_findings`). To replace a key: add one at the VTA, `refresh --take-newest`, retire the old one (`pnm did-mgmt role-keys add` and `retire`); revoke it instead only if it may have leaked. Message key ids fall back to `#key-0`/`#key-1` when resolution fails (`src/messaging.rs:135-150`). |
 | **Witness** (`vti-witness`) | A `DidSecretsBundle` per identity, opened once at setup (`src/keys.rs`, `src/setup.rs`). Signs with the first Ed25519 key. | It does not. |
 | **Voting service** | Same pattern (`vti-voting-service/src/identity.rs`) | It does not. |
 | **Room host** (`room-host`) | Fetches `vta/contexts/secrets` at boot through `vti_secrets::IntegrationOnboarding` (`src/onboarding.rs`), and falls back to its cache | Only at restart. |
@@ -555,6 +555,16 @@ is in a backup. An ended change is kept 31 days.
 Nothing here publishes or removes a key: the operation that runs the change
 does, and asks for the next phase once every holder has answered.
 
+### Who may add or retire a key of a held role
+
+`keys/add` and `keys/retire` ask who the caller is, as a rotation does
+(CONVENTIONS §7, §22.8). A caller that holds the keys under
+`context-secrets-release`, and the identity itself, get `permissionDenied`. A
+caller that was given the keys in another way, such as the administrator a
+provisioning made, needs an approval that shows a person was there: a passkey.
+This is for the `operational` and `messaging` roles. The keys of the others never
+leave the VTA.
+
 ### Rotating a key a service holds, as built
 
 `vta/dids/keys/rotate/1.6` runs the phases below for the `operational` and
@@ -878,9 +888,13 @@ VTC, witness and voting service.
 
 - Until they have it, they are holders with no notice transport. Their changes
   park at phase A until the operator re-delivers the keys and runs `advance`.
-- The VTC's `setup/refresh.rs` flow is that manual path today. It needs
-  extending from did:webs to did:webvh, and its `#key-0`/`#key-1` fallbacks
-  replaced by selection by role (VTI-KEY-094).
+- The VTC's `setup/refresh.rs` flow is the VTC's half of that manual path. It
+  takes over the keys of a did:webs, and of a did:webvh at level 2, where it
+  selects them by role (VTI-KEY-094) among the keys the document lists and keeps
+  the replaced `messaging` key to decrypt with. The VTA's half is missing: a VTC
+  provisioned by the VTA has no entry that can be given keys, so a rotation of
+  its `operational` or `messaging` key is refused (`heldElsewhere`) before a
+  change is opened.
 
 ### Changes on the VTA side for capability advertisement
 
@@ -913,11 +927,17 @@ true:
 **What the guard does.** It runs at preview and again at apply, on every
 operation that is break-before-make today: `upgrade`, `posture/set` lowering
 and raising (which publishes keys the holder has never had, VTI-KEY-228),
+`keys/add` of an `operational` or `messaging` key (for the same reason),
 `webvh/dids/rotate-keys`, `keys/retire`, `keys/revoke`, and
-`webvh/dids/update` dropping a key.
+`webvh/dids/update` dropping a key or listing a new one. An update is read by
+key and relationship, so a key taken out of `keyAgreement` counts although its
+method stays. A document that newly advertises the hybrid post-quantum DIDComm
+profile counts too, there and in `vta/dids/update`: senders use a listed ML-KEM-1024
+key only from then on. did:webs identities are outside the guard, having no holder
+record yet.
 
 - **Held DID, planned change** (`upgrade`, `posture/set` in either direction,
-  `rotate-keys`, `keys/retire`, an `update` that drops a key): refused with
+  `keys/add`, `rotate-keys`, `keys/retire`, an `update` that drops or adds a key): refused with
   `vta/dids:heldElsewhere`, naming the holder evidence and the safe sequence,
   unless the request carries the explicit override. Every use of the override
   is audited with the holder evidence it overrode, and logged `security_alert`.
@@ -963,7 +983,11 @@ overlap.
   to confirm that the holder's software uses them, stop it, apply, re-deliver
   and start it again. Lowering the posture is the way back, and retires the new
   keys for good.
-- **`webvh/dids/update`:** names the dropped key ids.
+- **`webvh/dids/update`:** names the dropped and the added keys, with the
+  relationship where the method stays.
+- **A key nobody uses yet**, an ML-KEM-1024 key before the profile is advertised or
+  a key the VTA does not hold: the acknowledgement counts on the VTA's own mediator
+  too. VTI-KEY-231 forbids removing, revoking and replacing there, not listing.
 - **`keys/revoke`, last key:** "this leaves the holder no key in <role>. Stop
   the VTA and revoke offline, then re-deliver its keys."
 - **Mediator:** "this DID is the mediator this VTA connects through; applying

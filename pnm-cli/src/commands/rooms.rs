@@ -387,6 +387,7 @@ pub(crate) async fn run(
                     no_emoji,
                     record_members,
                     no_record_members,
+                    replace,
                     member,
                 } => {
                     custody::cmd_rooms_profile_set(
@@ -423,6 +424,7 @@ pub(crate) async fn run(
                             },
                         },
                         member.as_deref(),
+                        replace,
                     )
                     .await
                 }

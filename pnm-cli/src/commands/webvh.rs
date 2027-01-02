@@ -192,12 +192,22 @@ pub(crate) async fn run(
             pq_hybrid,
             no_pq_hybrid,
             label,
+            acknowledge_holder_break,
             no_confirm,
         } => {
             webvh::print_ml_kem_key_replacement(&did);
             let key = (list || remove).then_some(list);
             let pq = (pq_hybrid || no_pq_hybrid).then_some(pq_hybrid);
-            webvh::cmd_webvh_did_ml_kem_key(client, &did, key, pq, label, no_confirm).await
+            webvh::cmd_webvh_did_ml_kem_key(
+                client,
+                &did,
+                key,
+                pq,
+                label,
+                acknowledge_holder_break,
+                no_confirm,
+            )
+            .await
         }
         WebvhCommands::RegisterDid {
             did,

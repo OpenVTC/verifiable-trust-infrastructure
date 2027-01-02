@@ -2132,6 +2132,11 @@ pub(crate) enum RoomProfileCommands {
         /// Drop the list: writers may use none of the optional record members.
         #[arg(long)]
         no_record_members: bool,
+        /// Replace the current profile whole, even if it cannot be read: what you do
+        /// not give is left out. For when the DID of whoever wrote it no longer
+        /// answers. Says first what is being replaced. Needs `--name`.
+        #[arg(long, requires = "name")]
+        replace: bool,
         #[arg(long)]
         member: Option<String>,
     },
@@ -4432,6 +4437,14 @@ pub(crate) enum WebvhCommands {
         /// Audit label for this update.
         #[arg(long)]
         label: Option<String>,
+        /// List or remove the key, or advertise the profile, although a service
+        /// outside this VTA holds the DID's keys: it does not have the new one,
+        /// or loses one it uses, until it is given the keys again. See `--help`.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::ML_KEM_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
         /// other command; `--no-confirm` is still accepted (#2591).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -5145,6 +5158,14 @@ pub(crate) enum DidMgmtDidCommands {
         /// Audit label for this update.
         #[arg(long)]
         label: Option<String>,
+        /// List or remove the key, or advertise the profile, although a service
+        /// outside this VTA holds the DID's keys: it does not have the new one,
+        /// or loses one it uses, until it is given the keys again. See `--help`.
+        #[arg(
+            long,
+            long_help = vta_cli_common::commands::did_raise::ML_KEM_HOLDER_BREAK_HELP
+        )]
+        acknowledge_holder_break: bool,
         /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
         /// other command; `--no-confirm` is still accepted (#2591).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
@@ -5427,6 +5448,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     pq_hybrid,
                     no_pq_hybrid,
                     label,
+                    acknowledge_holder_break,
                     no_confirm,
                 } => WebvhCommands::MlKemKeyDid {
                     did,
@@ -5435,6 +5457,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     pq_hybrid,
                     no_pq_hybrid,
                     label,
+                    acknowledge_holder_break,
                     no_confirm,
                 },
                 DidMgmtDidCommands::Register {
@@ -7231,8 +7254,8 @@ pub(crate) enum KeyCommands {
     },
     /// List seed generations
     Seeds,
-    /// Rotate to a new seed generation. Asks first on a terminal, and
-    /// without one needs `--yes`.
+    /// Refused: after a seed rotation the VTA cannot open its store when it
+    /// starts again.
     RotateSeed {
         /// Read the BIP-39 mnemonic for the new seed from this file, or `-`
         /// for stdin (asked without echo on a terminal). Random if omitted.
@@ -7549,6 +7572,29 @@ mod bootstrap_connect_flag_tests {
         }
         let neither = Cli::try_parse_from(["pnm", "bootstrap", "claim-did", "discard"]);
         assert!(neither.is_err());
+    }
+
+    /// The refusal of a seed rotation names commands to an operator whose VTA
+    /// must not be stopped: this pnm has each of them.
+    #[test]
+    fn the_commands_a_refused_seed_rotation_names_exist() {
+        use vta_sdk::protocols::seed_management::rotate::SEED_ROTATION_REFUSED;
+        let named: Vec<&str> = SEED_ROTATION_REFUSED
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        assert!(named.iter().any(|c| c.starts_with("pnm backup import")));
+        for command in named {
+            let rest: &[&str] = match command {
+                c if c.starts_with("pnm backup import") => &["vta.vtabak"],
+                c if c.ends_with("dids register") => &["--did", "did:example:a", "--server", "s"],
+                _ => &[],
+            };
+            let args = command.split(' ').chain(rest.iter().copied());
+            let parsed = Cli::try_parse_from(args).map(drop);
+            assert!(parsed.is_ok(), "{command}: {}", parsed.unwrap_err());
+        }
     }
 
     #[test]

@@ -616,6 +616,45 @@ async fn a_claim_within_its_lease_is_not_resumed() {
     assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
 }
 
+/// VTI-KEY-228, VTI-KEY-231: a document that newly advertises the hybrid profile has senders use
+/// a key the holder of the DID may not have.
+#[tokio::test]
+async fn vti_key_228_advertising_the_hybrid_profile_of_a_held_identity_is_acknowledged() {
+    let h = H::new().await;
+    let (did, _) = h.create().await;
+    let mut document = h.document(&did).await;
+    document["service"] = json!([{
+        "id": format!("{did}#didcomm"), "type": "DIDCommMessaging",
+        "serviceEndpoint": [{ "uri": "https://m.example", "accept": ["didcomm/v2"] }],
+    }]);
+    let plain = json!({ "did": did, "document": document });
+    crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
+        .await
+        .unwrap();
+    // A service alone touches no key.
+    h.update(UPDATE, plain).await;
+
+    let mut document = h.document(&did).await;
+    assert!(vta_sdk::did_templates::set_pq_hybrid_accept(
+        &mut document,
+        true
+    ));
+    let hybrid = json!({ "did": did, "document": document });
+    let b = h.call(hybrid.clone()).await;
+    assert!(b.to_string().contains("vta/dids:heldElsewhere:"), "{b}");
+    let mut acknowledged = hybrid;
+    acknowledged["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
+    let messaging = serde_json::from_value(json!({ "mediator_did": did })).unwrap();
+    h.state.config.write().await.messaging = Some(messaging);
+    let b = h.call(acknowledged.clone()).await;
+    assert!(
+        b.to_string().contains("vta/dids:wouldStrandTransport:"),
+        "{b}"
+    );
+    h.state.config.write().await.messaging = None;
+    h.update(UPDATE, acknowledged).await;
+}
+
 // ---- The in-flight rule: a plan holding a signed entry (review of #3227) ----
 
 /// Count the history entries signed through the chokepoint.
@@ -713,6 +752,55 @@ async fn an_unconfirmed_publish_keeps_the_plan_and_resumes_the_same_entry_r1_1_r
         h.host().served_version(&record.mnemonic).as_deref(),
         Some(new_version)
     );
+}
+
+/// An added key whose entry is signed when a service takes the identity's keys
+/// is finished by the same request: the entry may be published already, and the
+/// plan would otherwise hold up every other change.
+#[tokio::test]
+async fn an_added_key_with_a_signed_entry_is_finished_after_a_release() {
+    const ADD: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4;
+    let h = H::hosted().await;
+    let (did, _) = h.create().await;
+    let auth = h.admin();
+    let call = |payload: Value| async {
+        body(
+            &super::super::dids_keys_add::handle_keys_add(
+                &h.state,
+                &auth,
+                doc_with(&auth.did, ADD, payload),
+            )
+            .await,
+        )
+    };
+    let mut apply = json!({ "did": did, "role": "operational", "keyType": "ed25519" });
+    let b = call(apply.clone()).await;
+    let preview_id = b["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    apply["previewId"] = json!(preview_id);
+    let held = call(apply.clone()).await;
+    h.approve(&held).await;
+    h.host().fail_next_publishes(1);
+    let b = call(apply.clone()).await;
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    let mut plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+    assert!(plan.holds_signed_entry());
+
+    vta_webvh::webvh_store::mark_secrets_exported(&h.state.webvh_ks, &did, "trust-task")
+        .await
+        .unwrap();
+    plan.state = vta_key_roles::plan::PlanState::Applying {
+        since: affinidi_time::unix_seconds(crate::clock::now()) - 600,
+    };
+    h.state
+        .dids_plans_ks
+        .insert(format!("plan:{preview_id}"), &plan)
+        .await
+        .unwrap();
+    let b = call(apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
 }
 
 /// A publish that lands but whose reply is lost is confirmed by reading the

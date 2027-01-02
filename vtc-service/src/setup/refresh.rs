@@ -1,4 +1,7 @@
-//! Taking over the keys of a `did:webs` VTC after its VTA rotated them.
+//! Taking over the keys of a VTC after its VTA rotated them: of a level-1
+//! `did:webs`, and of a `did:webvh` that separates its keys by role (level 2).
+//!
+//! # `did:webs`
 //!
 //! A level-1 `did:webs` VTC (VTI-KEY-146) signs with its key event log's one
 //! key-state key. `pnm webs rotate` replaces that key, and with it the key's id
@@ -21,9 +24,23 @@
 //!   ([`VtcKeyBundle::carry_derivation_root_to`]). The successor carries that
 //!   root, so the store stays readable.
 //!
-//! [`stale_signing_key`] is the same comparison run at boot: a VTC whose
-//! document no longer lists its signing key refuses to start, naming the
-//! command that fixes it.
+//! # Level 2 `did:webvh`
+//!
+//! The VTC holds the document's `operational` and `messaging` keys; the VTA
+//! keeps the ones that sign credentials, so what was issued stays valid. A
+//! planned rotation (`vta/dids/keys/rotate`) lists the successor beside its
+//! predecessor, the VTA hands the successor over once it has switched to it, and
+//! retires the predecessor later. The refresh belongs between the two. Which
+//! kind a VTC is, its document says: setup stores the same bundle shape for both
+//! levels. The predecessor's messaging key is kept to decrypt with
+//! (`super::retiring`).
+//!
+//! # At boot
+//!
+//! [`stale_signing_key`]: a `did:webs` VTC whose document no longer lists its
+//! signing key refuses to start, naming the command that fixes it. A level 2
+//! `did:webvh` VTC starts, since what does not need the key still works
+//! ([`stale_key_findings`]: logged, and shown by `vtc status` and the console).
 
 use serde_json::Value;
 use vta_sdk::did_secrets::DidSecretsBundle;
@@ -31,10 +48,17 @@ use vta_sdk::keys::KeyType;
 use vta_sdk::node_keys::NodeKeyIds;
 use vti_common::error::AppError;
 
+use crate::transport_capability::{Finding, FindingCode, Severity};
+
 use super::bundle::{
     VtcKeyBundle, decode_private_multibase, ed25519_priv_codec, encode_public_multibase,
     x25519_priv_codec,
 };
+
+/// How the operator gets the new keys here, with the VTC stopped.
+const TAKE_OVER: &str = "Take over the new keys with the VTC stopped: `vtc keys request`, then \
+     `pnm keys bundle <context> --recipient <request>` on the admin workstation, then `vtc keys \
+     refresh --bundle <file> --digest <digest>`";
 
 /// The operator command that writes the request [`successor_bundle`]'s input
 /// is sealed to. Named in every refusal that it fixes.
@@ -49,6 +73,17 @@ pub enum Refresh {
     Successor(Box<VtcKeyBundle>),
 }
 
+/// Which key of a role to take where the VTA hands over several that are in use.
+/// At level 2 only: a `did:webs` has one of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Take {
+    /// The one held now, if it is among them.
+    Held,
+    /// The one the document lists last, which is where the VTA puts a key it
+    /// adds. Taking it again changes nothing.
+    Newest,
+}
+
 /// Build the bundle that replaces `current`, from the keys the VTA sealed
 /// (`secrets`) and the VTC's freshly resolved `document`.
 ///
@@ -61,13 +96,11 @@ pub fn successor_bundle(
     current: &VtcKeyBundle,
     secrets: &DidSecretsBundle,
     document: &Value,
+    take: Take,
 ) -> Result<Refresh, AppError> {
     let did = current.integration_did.as_str();
     if !did.starts_with("did:webs:") {
-        return Err(AppError::Validation(format!(
-            "{did} is not a did:webs: only a did:webs VTC's keys change under it (`pnm webs \
-             rotate`), so there is nothing to take over"
-        )));
+        return level_two_successor(current, secrets, document, take);
     }
     if current.has_key_roles() || !current.additional_signing_keys.is_empty() {
         return Err(AppError::Validation(format!(
@@ -137,12 +170,279 @@ pub fn successor_bundle(
     Ok(Refresh::Successor(Box::new(next)))
 }
 
+/// [`successor_bundle`] for a `did:webvh` whose document separates its keys by
+/// role: its `operational` key signs, its `messaging` key decrypts.
+fn level_two_successor(
+    current: &VtcKeyBundle,
+    secrets: &DidSecretsBundle,
+    document: &Value,
+    take: Take,
+) -> Result<Refresh, AppError> {
+    let did = current.integration_did.as_str();
+    if vta_sdk::key_assurance::separates_keys_by_role(document) != Ok(true) {
+        return Err(AppError::Validation(format!(
+            "{did}'s document does not separate its keys by role (key assurance level 2). Taking \
+             over rotated keys is implemented for such a did:webvh and for a did:webs only: at \
+             level 1 the new keys have the ids of the old ones, and credentials signed before \
+             no longer verify"
+        )));
+    }
+    if current.has_key_roles() {
+        return Err(AppError::Validation(format!(
+            "the stored keys of {did} include one that signs credentials, which its VTA keeps at \
+             level 2; provision this VTC its keys again from its VTA"
+        )));
+    }
+    if secrets.did != did {
+        return Err(AppError::Validation(format!(
+            "the bundle holds the keys of {}, not this VTC's {did}; seal this VTC's context \
+             (`pnm keys bundle <context>`)",
+            secrets.did
+        )));
+    }
+    let signing = role_key(
+        secrets,
+        document,
+        ("operational", "authentication", KeyType::Ed25519),
+        &current.ed25519_key_id,
+        take,
+    )?;
+    let messaging = role_key(
+        secrets,
+        document,
+        ("messaging", "keyAgreement", KeyType::X25519),
+        &current.x25519_key_id,
+        take,
+    )?;
+    if signing.public == current.ed25519_public_multibase
+        && signing.id == current.ed25519_key_id
+        && messaging.public == current.x25519_public_multibase
+        && messaging.id == current.x25519_key_id
+    {
+        return Ok(Refresh::Current);
+    }
+    let mut next = VtcKeyBundle {
+        integration_did: did.to_string(),
+        ed25519_key_id: signing.id,
+        ed25519_public_multibase: signing.public,
+        ed25519_private_multibase: signing.private,
+        x25519_key_id: messaging.id,
+        x25519_public_multibase: messaging.public,
+        x25519_private_multibase: messaging.private,
+        // At level 2 the VTA signs credentials; the VTC has no key that does.
+        additional_signing_keys: Vec::new(),
+        authentication_key: None,
+        derivation_root_multibase: None,
+    };
+    current.carry_derivation_root_to(&mut next)?;
+    Ok(Refresh::Successor(Box::new(next)))
+}
+
+struct RoleKey {
+    id: String,
+    public: String,
+    private: String,
+}
+
+/// The key of `secrets` that `document` binds to a role, in the role's
+/// relationship. Of several in use, the one `take` says; if that is the one held
+/// and it is not among them, the first listed.
+/// The VTA hands over only keys in use, so the predecessor of a finished switch
+/// is not among them.
+fn role_key(
+    secrets: &DidSecretsBundle,
+    document: &Value,
+    (role, relationship, key_type): (&str, &str, KeyType),
+    held: &str,
+    take: Take,
+) -> Result<RoleKey, AppError> {
+    let did = secrets.did.as_str();
+    let related = ids(did, document.get(relationship));
+    let bound: Vec<String> = ids(did, document.get("keyRoles").and_then(|r| r.get(role)))
+        .into_iter()
+        .filter(|id| related.contains(id))
+        .collect();
+    let mut found: Option<RoleKey> = None;
+    for id in &bound {
+        let Some(entry) = secrets
+            .secrets
+            .iter()
+            .find(|s| s.key_id == *id && s.key_type == key_type)
+        else {
+            continue;
+        };
+        let (raw, codec) = if key_type == KeyType::Ed25519 {
+            let private =
+                decode_private_multibase(&entry.private_key_multibase, ed25519_priv_codec())?;
+            let key = ed25519_dalek::SigningKey::from_bytes(&private).verifying_key();
+            (key.to_bytes(), [0xed, 0x01])
+        } else {
+            let private =
+                decode_private_multibase(&entry.private_key_multibase, x25519_priv_codec())?;
+            let secret = x25519_dalek::StaticSecret::from(*private);
+            (
+                x25519_dalek::PublicKey::from(&secret).to_bytes(),
+                [0xec, 0x01],
+            )
+        };
+        check_published(document, did, id, &raw)?;
+        if found.is_none() || take == Take::Newest || id == held {
+            found = Some(RoleKey {
+                id: id.clone(),
+                public: encode_public_multibase(&raw, codec),
+                private: entry.private_key_multibase.clone(),
+            });
+        }
+    }
+    found.ok_or_else(|| {
+        AppError::Validation(format!(
+            "the bundle holds no {key_type:?} `{role}` key that {did}'s document lists ({}). It \
+             was sealed before the document changed: seal it again (`pnm keys bundle \
+             <context>`). If this VTC serves its own DID log, install the current one first \
+             (`cnm did-log install`)",
+            bound.join(", ")
+        ))
+    })
+}
+
+/// The absolute ids in a relationship or role of `did`'s document.
+fn ids(did: &str, entries: Option<&Value>) -> Vec<String> {
+    entries
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().or_else(|| e.get("id")?.as_str()))
+        .map(|id| absolute(did, id))
+        .collect()
+}
+
+fn absolute(did: &str, id: &str) -> String {
+    match id.strip_prefix('#') {
+        Some(fragment) => format!("{did}#{fragment}"),
+        None => id.to_string(),
+    }
+}
+
+/// Whether `document` lists the key `public` (multibase) for key agreement under
+/// `id`, and does not mark it revoked.
+pub(crate) fn publishes(document: &Value, did: &str, id: &str, public: &str) -> bool {
+    let Ok((_, bytes)) = multibase::decode(public) else {
+        return false;
+    };
+    let revoked = method(document, did, id).is_some_and(|m| m.get("revoked").is_some());
+    !revoked
+        && ids(did, document.get("keyAgreement"))
+            .iter()
+            .any(|listed| listed == id)
+        && bytes.len() == 34
+        && published_key(document, did, id).as_deref() == Some(&bytes[2..])
+}
+
+/// What is wrong between the keys this VTC holds and its `document`, for a
+/// `did:webvh` at level 2: the same words for the log, `vtc status` and the
+/// console. `messaging` is the public key it receives under.
+pub(crate) fn stale_key_findings(
+    did: &str,
+    signing: (&str, &[u8]),
+    messaging: Option<(&str, &[u8])>,
+    document: &Value,
+) -> Vec<Finding> {
+    if !is_level_two(did, document) {
+        return Vec::new();
+    }
+    let finding = |code, summary: &str, message: String| Finding {
+        code,
+        severity: Severity::Error,
+        protocol: None,
+        summary: summary.into(),
+        message,
+    };
+    let mut out = Vec::new();
+    let (id, key) = signing;
+    if !lists_key(document, did, "authentication", key) {
+        out.push(finding(
+            FindingCode::SigningKeyNotListed,
+            "the DID document does not list the key this VTC signs with",
+            format!(
+                "{did}'s document does not list the key this VTC signs with ({id}): its VTA \
+                 replaced the key, and others refuse what the old one signs (VTI-KEY-042). \
+                 {TAKE_OVER}"
+            ),
+        ));
+    }
+    if let Some((id, key)) = messaging
+        && !lists_key(document, did, "keyAgreement", key)
+    {
+        out.push(finding(
+            FindingCode::MessagingKeyNotListed,
+            "the DID document does not list the key this VTC receives messages with",
+            format!(
+                "{did}'s document does not list the messaging key this VTC holds ({id}), so it \
+                 cannot read what is sent to it. {TAKE_OVER}"
+            ),
+        ));
+    }
+    out
+}
+
+/// [`stale_key_findings`] for the keys in `bundle`.
+pub(crate) fn stale_bundle_findings(bundle: &VtcKeyBundle, document: &Value) -> Vec<Finding> {
+    let raw = |multibase: &str| {
+        let (_, bytes) = multibase::decode(multibase).ok()?;
+        (bytes.len() == 34).then(|| bytes[2..].to_vec())
+    };
+    let (Some(signing), Some(messaging)) = (
+        raw(&bundle.ed25519_public_multibase),
+        raw(&bundle.x25519_public_multibase),
+    ) else {
+        return Vec::new();
+    };
+    stale_key_findings(
+        &bundle.integration_did,
+        (&bundle.ed25519_key_id, &signing),
+        Some((&bundle.x25519_key_id, &messaging)),
+        document,
+    )
+}
+
+/// The signing key `document` lists before the one in `bundle`, both listed: an
+/// old key that is to be retired. Receivers of TSP check a signature against the
+/// first Ed25519 key listed alone.
+pub(crate) fn signing_key_listed_before(bundle: &VtcKeyBundle, document: &Value) -> Option<String> {
+    let did = bundle.integration_did.as_str();
+    if !is_level_two(did, document) {
+        return None;
+    }
+    let (_, held) = multibase::decode(&bundle.ed25519_public_multibase).ok()?;
+    let held = held.get(2..)?;
+    let listed: Vec<(String, Vec<u8>)> = ids(did, document.get("authentication"))
+        .into_iter()
+        .filter_map(|id| published_key(document, did, &id).map(|key| (id, key)))
+        .collect();
+    let at = listed.iter().position(|(_, key)| key == held)?;
+    (at > 0).then(|| listed[0].0.clone())
+}
+
+/// Whether `document` lists the raw key `key` in `relationship`, under any id,
+/// and does not mark it revoked.
+fn lists_key(document: &Value, did: &str, relationship: &str, key: &[u8]) -> bool {
+    ids(did, document.get(relationship)).iter().any(|id| {
+        published_key(document, did, id).as_deref() == Some(key)
+            && method(document, did, id).is_some_and(|m| m.get("revoked").is_none())
+    })
+}
+
+fn is_level_two(did: &str, document: &Value) -> bool {
+    !did.starts_with("did:webs:")
+        && vta_sdk::key_assurance::separates_keys_by_role(document) == Ok(true)
+}
+
 /// Why `bundle`'s signing key no longer signs for `document`, or `None` when
 /// the document still publishes it under the id the bundle stores.
 ///
-/// Only a level-1 `did:webs` bundle is judged: its key ids are its keys
-/// (`<did>#<CESR key>`), so a rotation changes them. Any other bundle answers
-/// `None`.
+/// Judged for a level-1 `did:webs` alone, whose key ids are its keys (`<did>#<CESR
+/// key>`), so that a rotation changes them. A `did:webvh` at level 2 is judged by
+/// [`stale_key_findings`]; any other bundle by neither.
 pub fn stale_signing_key(bundle: &VtcKeyBundle, document: &Value) -> Option<String> {
     let did = bundle.integration_did.as_str();
     if !did.starts_with("did:webs:") || bundle.has_key_roles() {
@@ -234,22 +534,24 @@ fn check_published(document: &Value, did: &str, id: &str, public: &[u8]) -> Resu
     }
 }
 
+/// The verification method `document` gives `id`.
+fn method<'a>(document: &'a Value, did: &str, id: &str) -> Option<&'a Value> {
+    document
+        .get("verificationMethod")?
+        .as_array()?
+        .iter()
+        .find(|m| {
+            m.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|m| absolute(did, m) == id)
+        })
+}
+
 /// The raw public key `document` publishes under `id` (`publicKeyJwk` of an
 /// OKP key, or `publicKeyMultibase` with its two-byte multicodec prefix).
 fn published_key(document: &Value, did: &str, id: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
-    let vm = document
-        .get("verificationMethod")?
-        .as_array()?
-        .iter()
-        .find(|vm| {
-            vm.get("id").and_then(Value::as_str).is_some_and(|vm_id| {
-                vm_id == id
-                    || vm_id
-                        .strip_prefix('#')
-                        .is_some_and(|f| format!("{did}#{f}") == id)
-            })
-        })?;
+    let vm = method(document, did, id)?;
     if let Some(x) = vm
         .get("publicKeyJwk")
         .and_then(|jwk| jwk.get("x"))
@@ -354,9 +656,13 @@ mod tests {
     fn vti_key_042_a_rotated_key_is_taken_over_and_the_root_kept() {
         let r = rotated();
         let current = stored(&r.did, &r.before);
-        let Refresh::Successor(next) =
-            successor_bundle(&current, &sealed_after(&r.did, &r.after), &r.after).unwrap()
-        else {
+        let Refresh::Successor(next) = successor_bundle(
+            &current,
+            &sealed_after(&r.did, &r.after),
+            &r.after,
+            Take::Held,
+        )
+        .unwrap() else {
             panic!("a rotated key is a successor");
         };
         let ids = NodeKeyIds::from_document(&r.did, &r.after).unwrap();
@@ -384,7 +690,7 @@ mod tests {
             ],
         };
         assert!(matches!(
-            successor_bundle(&current, &same, &r.before).unwrap(),
+            successor_bundle(&current, &same, &r.before, Take::Held).unwrap(),
             Refresh::Current
         ));
         assert_eq!(stale_signing_key(&current, &r.before), None);
@@ -404,7 +710,7 @@ mod tests {
                 entry(&ids.key_agreement.unwrap(), KeyType::X25519, &KA),
             ],
         };
-        let err = successor_bundle(&current, &old, &r.after).unwrap_err();
+        let err = successor_bundle(&current, &old, &r.after, Take::Held).unwrap_err();
         assert!(err.to_string().contains("pnm keys bundle"), "{err}");
     }
 
@@ -419,7 +725,7 @@ mod tests {
             KeyType::Ed25519,
             &[7; 32],
         );
-        let err = successor_bundle(&current, &forged, &r.after).unwrap_err();
+        let err = successor_bundle(&current, &forged, &r.after, Take::Held).unwrap_err();
         assert!(err.to_string().contains("is not the key"), "{err}");
     }
 
@@ -429,19 +735,341 @@ mod tests {
         let current = stored(&r.did, &r.before);
         let mut other = sealed_after(&r.did, &r.after);
         other.did = "did:webs:other.example:EAbc".into();
-        let err = successor_bundle(&current, &other, &r.after).unwrap_err();
+        let err = successor_bundle(&current, &other, &r.after, Take::Held).unwrap_err();
         assert!(err.to_string().contains("not this VTC's"), "{err}");
     }
 
     #[test]
-    fn a_did_webvh_vtc_has_nothing_to_take_over() {
+    fn a_level_1_did_webvh_is_not_judged_and_takes_nothing_over() {
         let current = bundle_from_raw("did:webvh:QmX:vtc.example", &SIGNING, &KA);
         let secrets = DidSecretsBundle {
             did: current.integration_did.clone(),
             secrets: Vec::new(),
         };
-        let err = successor_bundle(&current, &secrets, &serde_json::json!({})).unwrap_err();
-        assert!(err.to_string().contains("not a did:webs"), "{err}");
+        let err =
+            successor_bundle(&current, &secrets, &serde_json::json!({}), Take::Held).unwrap_err();
+        assert!(err.to_string().contains("level 2"), "{err}");
         assert_eq!(stale_signing_key(&current, &serde_json::json!({})), None);
+    }
+
+    // ── did:webvh at level 2 ────────────────────────────────────────────
+
+    const WEBVH: &str = "did:webvh:QmX:vtc.example";
+    const NEXT_KA: [u8; 32] = [0x45; 32];
+
+    fn webvh_key(id: &str, key_type: KeyType, raw: &[u8; 32]) -> SecretEntry {
+        entry(&format!("{WEBVH}#{id}"), key_type, raw)
+    }
+
+    fn public(entry: &SecretEntry) -> String {
+        let bundle = if entry.key_type == KeyType::Ed25519 {
+            let raw = decode_private_multibase(&entry.private_key_multibase, ed25519_priv_codec());
+            let key = ed25519_dalek::SigningKey::from_bytes(&raw.unwrap()).verifying_key();
+            (key.to_bytes(), [0xed, 0x01])
+        } else {
+            let raw = decode_private_multibase(&entry.private_key_multibase, x25519_priv_codec());
+            let key = x25519_dalek::StaticSecret::from(*raw.unwrap());
+            (x25519_dalek::PublicKey::from(&key).to_bytes(), [0xec, 0x01])
+        };
+        encode_public_multibase(&bundle.0, bundle.1)
+    }
+
+    /// A level-2 document that lists `keys`, in their order, by role.
+    fn level_two(keys: &[&SecretEntry]) -> Value {
+        let of = |t: KeyType| -> Vec<&str> {
+            let listed = keys.iter().filter(|k| k.key_type == t);
+            listed.map(|k| k.key_id.as_str()).collect()
+        };
+        let (operational, messaging) = (of(KeyType::Ed25519), of(KeyType::X25519));
+        let methods: Vec<Value> = keys
+            .iter()
+            .map(|k| {
+                serde_json::json!({
+                    "id": k.key_id, "type": "Multikey", "controller": WEBVH,
+                    "publicKeyMultibase": public(k),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "id": WEBVH,
+            "verificationMethod": methods,
+            "authentication": operational,
+            "keyAgreement": messaging,
+            "keyRoles": { "operational": operational, "messaging": messaging },
+        })
+    }
+
+    struct Keys {
+        old_op: SecretEntry,
+        old_msg: SecretEntry,
+        new_op: SecretEntry,
+        new_msg: SecretEntry,
+    }
+
+    fn keys() -> Keys {
+        Keys {
+            old_op: webvh_key("op-1", KeyType::Ed25519, &SIGNING),
+            old_msg: webvh_key("msg-1", KeyType::X25519, &KA),
+            new_op: webvh_key("op-2", KeyType::Ed25519, &NEXT),
+            new_msg: webvh_key("msg-2", KeyType::X25519, &NEXT_KA),
+        }
+    }
+
+    fn sealed(keys: &[&SecretEntry]) -> DidSecretsBundle {
+        DidSecretsBundle {
+            did: WEBVH.into(),
+            secrets: keys.iter().map(|k| (*k).clone()).collect(),
+        }
+    }
+
+    /// What setup stored for the old keys.
+    fn held(k: &Keys) -> VtcKeyBundle {
+        let mut bundle = bundle_from_raw(WEBVH, &SIGNING, &KA);
+        bundle.ed25519_key_id = k.old_op.key_id.clone();
+        bundle.x25519_key_id = k.old_msg.key_id.clone();
+        bundle.derivation_root_multibase =
+            Some(multibase::encode(multibase::Base::Base58Btc, [0x46; 32]));
+        bundle
+    }
+
+    /// Old and new are listed, the VTA hands over the new: both are taken, and
+    /// the store's key stays.
+    #[test]
+    fn a_level_2_vtc_takes_over_the_keys_its_vta_switched_to() {
+        let k = keys();
+        let current = held(&k);
+        let overlap = level_two(&[&k.old_op, &k.new_op, &k.old_msg, &k.new_msg]);
+        let Refresh::Successor(next) = successor_bundle(
+            &current,
+            &sealed(&[&k.new_op, &k.new_msg]),
+            &overlap,
+            Take::Held,
+        )
+        .unwrap() else {
+            panic!("the VTA switched to other keys");
+        };
+        assert_eq!(next.ed25519_key_id, k.new_op.key_id);
+        assert_eq!(next.ed25519_public_multibase, public(&k.new_op));
+        assert_eq!(next.x25519_key_id, k.new_msg.key_id);
+        assert_eq!(next.x25519_public_multibase, public(&k.new_msg));
+        assert_eq!(
+            *next.derivation_root().unwrap(),
+            *current.derivation_root().unwrap()
+        );
+        // Neither is stale while both are listed.
+        for bundle in [&current, &*next] {
+            assert!(stale_bundle_findings(bundle, &overlap).is_empty());
+        }
+    }
+
+    /// Before the switch the VTA hands over the keys held already.
+    #[test]
+    fn a_level_2_vtc_keeps_the_keys_still_in_use() {
+        let k = keys();
+        let overlap = level_two(&[&k.old_op, &k.new_op, &k.old_msg, &k.new_msg]);
+        assert!(matches!(
+            successor_bundle(
+                &held(&k),
+                &sealed(&[&k.old_op, &k.old_msg]),
+                &overlap,
+                Take::Held
+            )
+            .unwrap(),
+            Refresh::Current
+        ));
+        // So does a VTC that is handed both, in any order.
+        for both in [
+            sealed(&[&k.new_op, &k.old_op, &k.new_msg, &k.old_msg]),
+            sealed(&[&k.old_op, &k.new_op, &k.old_msg, &k.new_msg]),
+        ] {
+            assert!(matches!(
+                successor_bundle(&held(&k), &both, &overlap, Take::Held).unwrap(),
+                Refresh::Current
+            ));
+        }
+        let new_first = level_two(&[&k.new_op, &k.old_op, &k.new_msg, &k.old_msg]);
+        let all = sealed(&[&k.new_op, &k.old_op, &k.new_msg, &k.old_msg]);
+        assert!(matches!(
+            successor_bundle(&held(&k), &all, &new_first, Take::Held).unwrap(),
+            Refresh::Current
+        ));
+    }
+
+    /// One role rotated, the other as it was.
+    #[test]
+    fn a_level_2_vtc_takes_over_one_role_alone() {
+        let k = keys();
+        let document = level_two(&[&k.old_op, &k.old_msg, &k.new_msg]);
+        let Refresh::Successor(next) = successor_bundle(
+            &held(&k),
+            &sealed(&[&k.old_op, &k.new_msg]),
+            &document,
+            Take::Held,
+        )
+        .unwrap() else {
+            panic!("the messaging key is a new one");
+        };
+        assert_eq!(next.ed25519_key_id, k.old_op.key_id);
+        assert_eq!(next.x25519_key_id, k.new_msg.key_id);
+    }
+
+    /// Never a key the document does not list, or lists as another key.
+    #[test]
+    fn a_level_2_vtc_takes_no_key_its_document_does_not_list() {
+        let k = keys();
+        let new = sealed(&[&k.new_op, &k.new_msg]);
+        let unpublished = level_two(&[&k.old_op, &k.old_msg]);
+        let err = successor_bundle(&held(&k), &new, &unpublished, Take::Held).unwrap_err();
+        assert!(err.to_string().contains("pnm keys bundle"), "{err}");
+        // One of the two is not enough.
+        let half = level_two(&[&k.old_op, &k.new_op, &k.old_msg]);
+        assert!(successor_bundle(&held(&k), &new, &half, Take::Held).is_err());
+
+        let other = webvh_key("op-2", KeyType::Ed25519, &[7; 32]);
+        let document = level_two(&[&other, &k.new_msg]);
+        let err = successor_bundle(&held(&k), &new, &document, Take::Held).unwrap_err();
+        assert!(err.to_string().contains("is not the key"), "{err}");
+    }
+
+    #[test]
+    fn a_level_2_vtc_holds_a_stale_key_once_it_is_removed_or_revoked() {
+        let k = keys();
+        let both = [
+            FindingCode::SigningKeyNotListed,
+            FindingCode::MessagingKeyNotListed,
+        ];
+        let removed = level_two(&[&k.new_op, &k.new_msg]);
+        let found = stale_bundle_findings(&held(&k), &removed);
+        assert_eq!(found.iter().map(|f| f.code).collect::<Vec<_>>(), both);
+        assert!(found.iter().all(|f| f.severity == Severity::Error));
+        assert!(
+            found
+                .iter()
+                .all(|f| f.message.contains(REFRESH_COMMAND)
+                    && f.message.contains("vtc keys refresh"))
+        );
+
+        // Still published, and out of what it was used for.
+        let mut unused = level_two(&[&k.old_op, &k.new_op, &k.old_msg, &k.new_msg]);
+        for relationship in ["authentication", "keyAgreement"] {
+            unused[relationship].as_array_mut().unwrap().remove(0);
+        }
+        let found = stale_bundle_findings(&held(&k), &unused);
+        assert_eq!(found.iter().map(|f| f.code).collect::<Vec<_>>(), both);
+        let old = public(&k.old_msg);
+        assert!(!publishes(&unused, WEBVH, &k.old_msg.key_id, &old));
+
+        let mut revoked = level_two(&[&k.old_op, &k.new_op, &k.old_msg, &k.new_msg]);
+        for method in [0, 2] {
+            revoked["verificationMethod"][method]["revoked"] = "2026-12-01T00:00:00Z".into();
+        }
+        let found = stale_bundle_findings(&held(&k), &revoked);
+        assert_eq!(found.iter().map(|f| f.code).collect::<Vec<_>>(), both);
+        // Nothing refuses the start of such a VTC.
+        assert_eq!(stale_signing_key(&held(&k), &removed), None);
+    }
+
+    /// Added keys are taken on request, all of them, and again without effect.
+    #[test]
+    fn a_level_2_vtc_takes_the_newest_key_when_asked() {
+        let k = keys();
+        let document = level_two(&[&k.old_op, &k.new_op, &k.old_msg, &k.new_msg]);
+        let all = sealed(&[&k.new_op, &k.old_op, &k.new_msg, &k.old_msg]);
+        let Refresh::Successor(next) =
+            successor_bundle(&held(&k), &all, &document, Take::Newest).unwrap()
+        else {
+            panic!("there are newer keys");
+        };
+        assert_eq!(next.ed25519_key_id, k.new_op.key_id);
+        assert_eq!(next.x25519_key_id, k.new_msg.key_id);
+        // The old signing key is named until it is retired, and only once
+        // another is held.
+        assert_eq!(signing_key_listed_before(&held(&k), &document), None);
+        assert_eq!(
+            signing_key_listed_before(&next, &document),
+            Some(k.old_op.key_id.clone())
+        );
+        let retired = level_two(&[&k.new_op, &k.new_msg]);
+        assert_eq!(signing_key_listed_before(&next, &retired), None);
+        for take in [Take::Newest, Take::Held] {
+            assert!(matches!(
+                successor_bundle(&next, &all, &document, take).unwrap(),
+                Refresh::Current
+            ));
+        }
+        // One key added: the other role stays as it is.
+        let document = level_two(&[&k.old_op, &k.new_op, &k.old_msg]);
+        let handed = sealed(&[&k.old_op, &k.new_op, &k.old_msg]);
+        let Refresh::Successor(next) =
+            successor_bundle(&held(&k), &handed, &document, Take::Newest).unwrap()
+        else {
+            panic!("there is a newer signing key");
+        };
+        assert_eq!(next.ed25519_key_id, k.new_op.key_id);
+        assert_eq!(next.x25519_key_id, k.old_msg.key_id);
+    }
+
+    /// A raise can leave the one key of level 1 under its old id.
+    #[test]
+    fn a_key_listed_under_another_id_is_not_stale() {
+        let k = keys();
+        let mut current = held(&k);
+        current.ed25519_key_id = format!("{WEBVH}#key-0");
+        let document = level_two(&[&k.old_op, &k.old_msg]);
+        assert!(stale_bundle_findings(&current, &document).is_empty());
+    }
+
+    /// The replaced messaging key goes on decrypting exactly as long as the
+    /// document lists it and does not mark it revoked.
+    #[tokio::test]
+    async fn a_replaced_messaging_key_is_kept_while_the_document_lists_it() {
+        use crate::setup::retiring;
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap();
+        let ks = store.keyspace("community").unwrap();
+        let k = keys();
+        let overlap = level_two(&[&k.old_op, &k.new_op, &k.old_msg, &k.new_msg]);
+        assert!(
+            retiring::usable(&ks, WEBVH, &overlap)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        retiring::keep(&ks, &held(&k)).await.unwrap();
+        retiring::keep(&ks, &held(&k)).await.unwrap();
+        let kept = retiring::usable(&ks, WEBVH, &overlap).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, k.old_msg.key_id);
+        assert_eq!(kept[0].get_private_bytes(), KA);
+
+        let mut revoked = overlap.clone();
+        revoked["verificationMethod"][2]["revoked"] = "2026-12-01T00:00:00Z".into();
+        assert!(
+            retiring::usable(&ks, WEBVH, &revoked)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Deleted, not passed over.
+        assert!(
+            retiring::usable(&ks, WEBVH, &overlap)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        retiring::keep(&ks, &held(&k)).await.unwrap();
+        let after = level_two(&[&k.new_op, &k.new_msg]);
+        assert!(
+            retiring::usable(&ks, WEBVH, &after)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(retiring::ids(&ks).await.unwrap().is_empty());
     }
 }

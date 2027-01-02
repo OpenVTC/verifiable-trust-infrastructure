@@ -149,8 +149,12 @@ member who took one before could cast twice. So after such a loss, never reuse t
 election created since the community's backup: create it under another one. Keep every manifest you
 create an election from outside the community, so that you can tell which these are.
 
-From the start of an import until one completes, the community issues no ticket and creates no
-election, and no backup can be exported from it.
+Nothing acts on an election while an import runs. It waits until what is under way is done, such as
+a ticket or an election being created, and from then until it completes the community issues no
+ticket, and creates, closes, cancels and certifies no election. Where the backup holds other keys
+than the service runs with, this lasts until the restart: until then the service would register an
+election under its earlier voting key. No backup can be exported from the community while an import
+runs, or after one that did not complete.
 
 ### Signing keys from an environment variable
 
@@ -192,7 +196,7 @@ the backup file until it has completed.
 `config.toml.before-import`, readable by its owner only, and removes it when it has completed. So
 the service's user must be able to write to that folder, or the import stops before it changes
 anything; in a container, mount the folder and not the file alone, or the copy is lost with the
-container. If the import is stopped while it writes the file, the service and `vtc admin
+container. `vtc keys refresh` does the same where the file holds the key bundle. If the import is stopped while it writes the file, the service and `vtc admin
 import-backup` refuse the damaged file and print the command that puts the copy back
 (`cp '…/config.toml.before-import' '…/config.toml'`). Run it, then import again.
 

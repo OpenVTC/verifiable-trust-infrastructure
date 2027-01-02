@@ -137,6 +137,13 @@ pub(crate) async fn register_inner(
     };
 
     if accepted.entries_added > 0 {
+        // This VTC reads its own document from the new log at once: which keys to
+        // send under, and whether it still lists the ones held here.
+        if let Some(resolver) = state.did_resolver.as_ref() {
+            resolver.remove(&did).await;
+        }
+        let reader = state.clone();
+        tokio::spawn(async move { crate::setup::retiring::recheck(&reader).await });
         if let Some(writer) = state.audit_writer.as_ref() {
             writer
                 .write(

@@ -147,7 +147,6 @@ async fn every_optional_argument_unset_still_builds_a_conforming_payload() {
         })
         .await,
     );
-    assert_conforms(&captured(|c| async move { drop(c.rotate_seed(None).await) }).await);
 
     // ── acl ──────────────────────────────────────────────────────────
     assert_conforms(

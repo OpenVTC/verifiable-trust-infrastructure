@@ -143,7 +143,7 @@ use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
 #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 use vti_specs::hcp::import::v0_1 as import;
 use vti_specs::hcp::import::v0_2 as import_0_2;
-use vti_specs::hcp::management_client::set::v0_2 as management_client_set;
+use vti_specs::hcp::management_client::set::v0_3 as management_client_set;
 use vti_specs::hcp::rules::list::v0_1 as rules_list;
 use vti_specs::hcp::rules::remove::v0_1 as rules_remove;
 use vti_specs::hcp::rules::set::v0_1 as rules_set;
@@ -266,6 +266,7 @@ fn is_removal_notice_answer(type_uri: &str) -> bool {
     type_uri.strip_suffix("#response").is_some_and(|u| {
         u == vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
             || u == vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+            || u == vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3
     })
 }
 
@@ -860,6 +861,17 @@ pub(crate) async fn management_candidates(state: &AppState) -> Result<Vec<Vid>, 
     crate::operations::hcp::management_candidates_in(&state.acl_ks).await
 }
 
+/// The DID that `did`'s holder has rotated its ACL entry to (VTI-CLT-025), if
+/// it has and that entry stands (`operations::acl_move::rotated_to`).
+pub(crate) async fn rotated_to(state: &AppState, did: &Vid) -> Result<Option<Vid>, HcpError> {
+    Ok(
+        crate::operations::acl_move::rotated_to(&state.acl_ks, did.as_str())
+            .await
+            .map_err(|e| HcpError::Internal(format!("acl: {e}")))?
+            .map(Vid::new),
+    )
+}
+
 /// Whether `did` is one of the VTA's admins, in any scope, unexpired: who may
 /// read `hcp/management-client/get`.
 async fn is_administrator(state: &AppState, did: &str) -> Result<bool, HcpError> {
@@ -888,6 +900,29 @@ async fn resolve_management_client(
     let configured = state.config.read().await.hcp.management_client.clone();
     let candidates = management_candidates(state).await?;
     vta_hcp::management_client::resolve(&state.hcp.stores, configured.as_deref(), &candidates).await
+}
+
+/// [`resolve_management_client`] on a mutating path: a listed key that has
+/// rotated is followed (`operations::hcp::ListWrite::candidates`), and one that
+/// is no longer a candidate is dropped from the stored list, its events told.
+/// An error following a rotation is returned, and nothing is dropped.
+async fn settled_management_client(
+    state: &AppState,
+) -> Result<vta_hcp::management_client::Resolution, HcpError> {
+    let resolution = resolve_management_client(state).await?;
+    if resolution.dropped.is_empty() {
+        return Ok(resolution);
+    }
+    let list = crate::operations::hcp::ListWrite::begin().await;
+    let configured = state.config.read().await.hcp.management_client.clone();
+    let candidates = list.candidates(state).await?;
+    let resolution =
+        vta_hcp::management_client::resolve(&state.hcp.stores, configured.as_deref(), &candidates)
+            .await?;
+    let events = vta_hcp::management_client::drop_stale(&state.hcp.stores, &resolution).await;
+    drop(list);
+    crate::operations::hcp::notify_removal_events(state, &events).await;
+    Ok(resolution)
 }
 
 /// Who a `vta/memory` write into the person's HCP context source is, for the
@@ -1037,10 +1072,7 @@ async fn management_client(state: &AppState) -> Result<String, HcpError> {
 pub(crate) async fn enrolled(
     state: &AppState,
 ) -> Result<vta_hcp::management_client::Enrolled, HcpError> {
-    let resolution = resolve_management_client(state).await?;
-    let events =
-        vta_hcp::management_client::drop_stale_with_events(&state.hcp.stores, &resolution).await;
-    crate::operations::hcp::notify_removal_events(state, &events).await;
+    let resolution = settled_management_client(state).await?;
     match resolution.enrolled() {
         Ok(e) => Ok(e),
         Err(e) => {
@@ -2038,6 +2070,48 @@ pub(crate) async fn refresh_credential_statuses(state: &AppState) {
     }
 }
 
+/// Set `deleted` the entries whose recorded withdrawal left them as they were
+/// ([`vta_hcp::withdrawals::carry_through`]), once per store. Run on the HCP
+/// sweep, as the provider, whose DID its events name: without one it waits.
+pub(crate) async fn carry_through_withdrawals(state: &AppState, now: std::time::SystemTime) {
+    let Some(vta_did) = state.config.read().await.vta_did.clone() else {
+        return;
+    };
+    let origin = RequestOrigin::new(
+        Vid::new(vta_did.clone()),
+        Some(Vid::new(vta_did)),
+        Transport::Didcomm,
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        None,
+    );
+    let policy = live_policy(state).await;
+    let ctx = HcpCtx::new(
+        &state.hcp.stores,
+        &state.audit_sink,
+        &*state.hcp.keys,
+        &policy,
+        &origin,
+        now,
+    );
+    match vta_hcp::withdrawals::carry_through(&ctx).await {
+        Ok(None) => {}
+        Ok(Some(o)) if o == vta_hcp::withdrawals::Outcome::default() => {}
+        Ok(Some(o)) => {
+            let revised_since: Vec<&str> = o.revised_since.iter().map(|id| id.as_str()).collect();
+            tracing::info!(
+                corrected = o.corrected,
+                unsettled = o.unsettled,
+                revised_since = revised_since.join(" "),
+                "hcp entries withdrawn earlier are marked deleted now; those revised since their \
+                 withdrawal are left for the person to withdraw again or keep"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp withdrawals not carried through; retrying next pass")
+        }
+    }
+}
+
 /// Record a `grant.revoked` for each grant a restore ended and has none yet
 /// ([`vta_hcp::revoke::record_restore_revocations`]). Run on every boot once
 /// the audit sink exists, since the restore itself runs before there is one;
@@ -2287,7 +2361,7 @@ fn summary_0_1(
         .map_err(|e| HcpError::Internal(format!("disclosure summary 0.1: {e}")))
 }
 
-/// `hcp/management-client/get/0.1` and `0.2` (the suite's question 74; hcp.md §4.4):
+/// `hcp/management-client/get/0.1` to `0.3` (the suite's question 74; hcp.md §4.4):
 /// the Management Client in effect, where the choice comes from, and whether
 /// a grant request could reach it now. Any administrator, in any scope, over a
 /// binding that authenticates its sender, with the issuer proven. A read: a
@@ -2311,7 +2385,8 @@ pub(super) async fn handle_management_client_get(
         Ok(response) => success_within_asked(
             &doc,
             response,
-            vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+            vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_3,
+            "ask hcp/management-client/get/0.3",
         ),
         Err(e) => refuse(state, &ctx, &doc, e).await,
     }
@@ -2320,15 +2395,20 @@ pub(super) async fn handle_management_client_get(
 /// Answer `response` at the version `doc` asked, or, where that is an earlier
 /// version whose response schema cannot carry it, refuse naming `current`.
 ///
-/// `hcp/management-client/{get,set}` 0.1 bound every DID at 2,048 characters
-/// and 0.2 at 4,096 (trust-tasks-tf #1543); the answer is the same otherwise.
-/// A list naming an ML-DSA-65 or -87 `did:key` is answered at 0.2 only, never
-/// with a member 0.1 cannot carry or with a key left out, which would
-/// misreport who governs.
+/// `hcp/management-client/{get,set}` 0.1 bound every DID at 2,048 characters,
+/// 0.2 at 4,096 (trust-tasks-tf #1543) and 0.3 at 8,192 (#1648); the answer is
+/// the same otherwise. A list naming a longer DID is never answered with a
+/// member the asked version cannot carry or with a key left out, which would
+/// misreport who governs. For a `set` the change is recorded by then, and its
+/// removal events told.
+///
+/// `otherwise` is the refusal's text after "the answer names a DID longer than
+/// … carries": what the caller does to read it.
 fn success_within_asked<R: serde::Serialize>(
     doc: &TrustTask<Value>,
     response: R,
     current: &str,
+    otherwise: &str,
 ) -> TrustTaskOutcome {
     let asked = doc.type_uri.to_string();
     if asked != current {
@@ -2341,7 +2421,7 @@ fn success_within_asked<R: serde::Serialize>(
                 doc,
                 trust_tasks_rs::RejectReason::TaskFailed {
                     reason: format!(
-                        "the answer names a DID longer than {asked} carries; ask {current}"
+                        "the answer names a DID longer than {asked} carries; {otherwise}"
                     ),
                     details: None,
                 },
@@ -2351,7 +2431,7 @@ fn success_within_asked<R: serde::Serialize>(
     success_response(doc, response)
 }
 
-/// `hcp/management-client/set/0.1` and `0.2` (the suite's question 74; hcp.md §4.4):
+/// `hcp/management-client/set/0.1` to `0.3` (the suite's question 74; hcp.md §4.4):
 /// name the person's Management Client. Signed by an administrator
 /// unrestricted in scope, over a binding that authenticates its sender; the
 /// rules are [`vta_hcp::management_client::set`]'s.
@@ -2396,34 +2476,41 @@ pub(super) async fn handle_management_client_set(
             );
         }
     };
+    let list = crate::operations::hcp::ListWrite::begin().await;
     let configured = state.config.read().await.hcp.management_client.clone();
-    let candidates = match management_candidates(state).await {
+    let candidates = match list.candidates(state).await {
         Ok(c) => c,
         Err(e) => return refuse(state, &ctx, &doc, e).await,
     };
-    let outcome =
+    let done =
         vta_hcp::management_client::set(&ctx, configured.as_deref(), &candidates, &req, &request)
-            .await
-            .and_then(|mut done| {
-                // The change is recorded; each removal event it made is told
-                // to the person's keys and the target, best effort, after.
-                let events = std::mem::take(&mut done.events);
-                done.into_response().map(|response| (response, events))
-            });
-    let outcome = match outcome {
-        Ok((response, events)) => {
-            crate::operations::hcp::notify_removal_events(state, &events).await;
-            Ok(response)
-        }
-        Err(e) => Err(e),
+            .await;
+    drop(list);
+    let mut done = match done {
+        Ok(done) => done,
+        Err(e) => return refuse(state, &ctx, &doc, e).await,
     };
-    match outcome {
+    // The change is recorded, so each removal event it made is told now to
+    // the person's keys and the target, best effort, whatever becomes of the
+    // answer below.
+    let events = std::mem::take(&mut done.events);
+    crate::operations::hcp::notify_removal_events(state, &events).await;
+    // An answer the asked version cannot carry must not read as a change that
+    // failed: the caller would ask again.
+    let otherwise = if done.changed {
+        "the change is recorded: read the list with hcp/management-client/get/0.3"
+    } else {
+        "the list already was as asked: read it with hcp/management-client/get/0.3"
+    };
+    match done.into_response() {
         Ok(response) => success_within_asked(
             &doc,
             response,
-            vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+            vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_3,
+            otherwise,
         ),
-        Err(e) => refuse(state, &ctx, &doc, e).await,
+        // Not `refuse`: nothing was refused, the change stands.
+        Err(e) => to_wire(&doc, &e),
     }
 }
 

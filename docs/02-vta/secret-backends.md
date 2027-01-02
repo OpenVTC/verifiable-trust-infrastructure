@@ -706,6 +706,12 @@ Without `backend = "plaintext"` it is unreachable on a keyring build;
 without `allow_plaintext = true` it is a hard config error. The service
 emits a `WARN` log line at startup when this backend is selected.
 
+A write goes to a new file (`.seed.plaintext.tmp-…`, mode `0600`) that then
+takes the place of the old one, so a crash leaves the old content or the new.
+What an interrupted write leaves behind is removed at the next one. When the
+directory cannot be written, or the file is a mount of its own, the file is
+written in place with a `WARN`; a crash in the middle can then lose the seed.
+
 Use only when first-boot-bringing-up a VTA in a sandbox where you
 plan to migrate to a real backend before any production traffic hits
 the system. Or when you are deliberately testing failure modes.

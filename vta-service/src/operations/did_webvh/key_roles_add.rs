@@ -32,6 +32,13 @@
 //!    (`KeyPurpose::DidVerificationMethod`) and custodian record are written
 //!    with the successor's when the plan is spent (`activate_and_complete`).
 //!
+//! **A holder outside this VTA** (VTI-KEY-228, VTI-KEY-233). A service that
+//! holds the identity's keys does not have the added one, and senders and
+//! verifiers use it from the entry on. So an `operational` or `messaging` key
+//! is refused on such an identity (`vta/dids:heldElsewhere`, as the conflict:
+//! no version of this task declares it) unless the request acknowledges it
+//! ([`refuse_held_elsewhere`]).
+//!
 //! The preview names every change the entry makes (VTI-KEY-180): `addKey`,
 //! and the update authority's `rotateUpdateKey` and `commitUpdateKey`.
 //!
@@ -58,6 +65,7 @@ use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRefusal, RoleKeyReque
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -133,6 +141,21 @@ impl From<KeyRoleRefusal> for KeyRoleAddError {
     }
 }
 
+/// A held-key refusal as the request's version takes it (`holder_guard`): no
+/// version of this task declares the codes yet, so it is the conflict.
+impl From<holder_guard::CheckError> for KeyRoleAddError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
+    }
+}
+
 impl From<RoleKeyRefusal> for KeyRoleAddError {
     fn from(r: RoleKeyRefusal) -> Self {
         refused(r.code(), r.to_string())
@@ -201,6 +224,62 @@ async fn refuse_own_identity(
             OWN_IDENTITY_ADD_REFUSAL.into(),
         )));
     }
+    Ok(())
+}
+
+/// Whether `request` is the apply of this caller's own plan, for this very
+/// request, whose entry is already signed.
+async fn resumes_signed_entry(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+) -> Result<bool, KeyRoleAddError> {
+    let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) else {
+        return Ok(false);
+    };
+    Ok(PlanStore::new(deps.plans_ks)
+        .holds_signed_entry_of(preview_id, request.type_uri, &auth.did, &digest(request)?)
+        .await?)
+}
+
+/// Refuse a key a service that holds the DID's keys would not have: it is
+/// published before the holder can use it (VTI-KEY-228). The request's
+/// acknowledgement overrides it. On this VTA's own mediator it does so only for
+/// an ML-KEM-1024 key no sender uses yet, `document` not advertising the hybrid
+/// profile. Never for the VTA's own identity, whose holder is this process.
+async fn refuse_held_elsewhere(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    log_did: &str,
+    document: &Value,
+) -> Result<(), KeyRoleAddError> {
+    if !holder_guard::holder_may_hold(request.role)
+        || super::key_roles_rotate::is_own_identity(deps, request.did, log_did).await?
+    {
+        return Ok(());
+    }
+    let what = format!(
+        "adding to it publishes a new {} key in `{}`",
+        request.key_type, request.role
+    );
+    let safe = holder_guard::deliver_before_adding();
+    let unused =
+        request.key_type == KeyType::Mlkem1024 && !holder_guard::advertises_pq_hybrid(document);
+    holder_guard::check(
+        deps.guard_stores(),
+        Family::Dids,
+        &auth.did,
+        request.did,
+        log_did,
+        request.type_uri,
+        request.raw,
+        match unused {
+            true => Break::Listed { what, safe },
+            false => Break::Planned { what, safe },
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -435,6 +514,11 @@ async fn add(
     super::holder_guard::check_owner(deps.webvh_ks, &log_did, type_uri)
         .await
         .map_err(AppError::from)?;
+    if let Some(why) =
+        super::key_roles_held::refuse_party(deps, &log_did, request.role, &auth.did).await?
+    {
+        return Err(KeyRoleAddError::Denied(why));
+    }
     if let Some(why) = super::key_roles_held::busy(deps, &log_did, request.role).await? {
         return Err(in_progress(why));
     }
@@ -444,6 +528,11 @@ async fn add(
     let level = identity.declared_level();
     refuse_unlisted_key_type(&request)?;
     refuse_own_identity(deps, &request, &log_did).await?;
+    // At the preview and again at the apply. An apply resuming its own signed
+    // entry finishes what was checked: that entry may be published already.
+    if !resumes_signed_entry(deps, auth, &request).await? {
+        refuse_held_elsewhere(deps, auth, &request, &log_did, &head.document).await?;
+    }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against

@@ -1,0 +1,54 @@
+name: Lock file age
+
+# The versions a Dependabot pull request locks are at least 7 days old. The
+# cooldown in dependabot.yml cannot promise that by itself: it holds for the
+# version Dependabot names, not for the one that lands in the lock file.
+# See scripts/check-lockfile-age.py for the check and its two exceptions.
+#
+# Its own workflow, like branch-rules.yml, for the trigger: the label
+# `young-versions-ok` must re-run it, and it counts only for the run it starts.
+#
+# pull_request_target, so that workflow and script are main's and not the pull
+# request's. Nothing of the pull request is checked out or run: its lock files
+# are read as text. The token reads this public repository; no secret is used.
+#
+# No filter on the label: a run skipped for another label would hide a red one.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lockfile-age-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lockfile-age:
+    name: lock file age
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    # One request a second to crates.io, for each new version.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # main (the default for pull_request_target), with its history for the
+      # merge base; file contents are fetched when they are read.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Check the new versions against their publication dates
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+        run: |
+          git fetch --no-tags origin "$BASE" "$HEAD"
+          python3 scripts/check-lockfile-age.py

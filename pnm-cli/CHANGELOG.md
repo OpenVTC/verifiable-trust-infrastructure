@@ -2,6 +2,177 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.97.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.96.0...pnm-cli-v0.97.0) — 2027-01-02
+
+
+### Added
+
+- **elections**: Vote, check and serve as a trustee in elections with a crowd floor ([#3668](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3668))
+- **pnm-cli**: Add, retire and revoke a key of a role ([#3665](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3665))
+
+`pnm did-mgmt role-keys add|retire|revoke`, and the client calls behind them.
+  Together with a refresh at the service, `add` and `retire` replace a key of a
+  service that holds its DID's keys itself. `revoke` is for a key that may have
+  leaked: it publishes that claim, and its help says so.
+
+  The VTA cannot see which key a service uses and refuses to retire one of a DID
+  whose keys are held elsewhere until that is acknowledged. pnm says what to do
+  first, asks whether the service already uses the new key, and sends the answer
+  as the reason.
+
+- **vta-service**: Serve vta/dids/attest/0.2 ([#3647](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3647))
+
+* feat(vta-service): serve vta/dids/attest/0.2
+
+  Version 0.2 of the task takes DIDs longer than 4,096 characters. The VTA
+  serves it beside 0.1 and checks each request against the limits of the version
+  it names. The SDK's client still sends 0.1.
+
+
+
+### Fixed
+
+- Take the new messaging release, hold approval rules for every version of a task, and bound what a service reads ([#3710](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3710))
+
+* fix!: take the new messaging release, hold approval rules for every version of a task, and bound what a service reads
+
+  This change moves `main` to `affinidi-messaging-sdk` 0.63, `affinidi-tdk` 0.65 and the mediator crates of 0.74.1. With it come clearer limits on what a VTA and a VTC read and keep, approval rules that hold a task in all its versions, and fixes to backups, elections, rooms and key changes.
+
+  The release notes have the steps for operators.
+
+  ## What and why
+
+  **Messaging and documents**
+  - Senders that a service knows have places of their own among the messages it handles. When there is no room, a message stays at the mediator and is fetched later.
+  - Ids, encoded keys, signatures, lists of keys and sign-in documents have a stated maximum length. The same size applies to a sign-in document on every transport.
+  - At most 8 proofs are read on one document, and all of them have to name one signer.
+  - A service waits at most 5 seconds when it reads a partner's DID document again. A refusal says that a DID could not be looked up, and the log has the reason.
+  - A sender with a `did:scid` is recognised with and without its source.
+
+  **Approval rules**
+  - A rule for one version of a task holds every version, and the tasks that do the same. If several rules hold a task, the strictest applies.
+  - The passkey routes that the browser uses follow the rules of their tasks.
+  - `pnm approvals explain` shows every rule that holds a task.
+
+  **Credentials that others send**
+  - A credential counts as a relationship when the holder accepted it: deposited by a client, fetched by the VTA, or issued by a community that the VTA asked to join.
+
+  **Backups and keys**
+  - A restored VTA never gives out a key path again. A damaged backup restores as far as it can, and says what is damaged.
+  - `keys rotate-seed` and the task `vta/seeds/rotate` are switched off, because a VTA may not start again after a rotation. Imported keys work again in a VTA whose seed was rotated before.
+
+  **Elections**
+  - `pnm elections verify` compares the election with the ticket, and says what the board shows of a vote whatever its receipt is worth.
+  - The VTA reads the DID documents of the ballot box and the trustees when it takes the ticket.
+  - If a vote was sent and its receipt could not be checked yet, the VTA and `pnm` say so.
+
+  **Rooms**
+  - A room's profile whose author cannot be looked up is shown as not known yet.
+
+  **Hosted Contexts (`hcp`, off by default)**
+  - `hcp/management-client/get`, `set` and `removal-notice` are served in version 0.3, which takes long DIDs.
+  - A withdrawn entry is `deleted` in every status. Earlier withdrawals are corrected once.
+
+  **Logs and metrics**
+  - Requests are logged and counted under their route. `http_requests_total` now counts.
+
+  **Dependencies**
+  - `curve25519-dalek` 4.1.4, the fixed version of the 4.x line (RUSTSEC-2026-0620). The exception for it in `deny.toml` is gone.
+
+  ## Upgrade
+
+  - **Did you ever rotate the seed of this VTA, and has it run without a stop since then?** Do not stop it, not even for this update. Export a backup first (`pnm backup export`), import it into a new VTA (`pnm backup import --move`), and then stop the old one for good.
+  - **Backup first.** After you have restored a backup with this version, do not go back to an older one.
+  - **Order:** the mediator, the VTA, the VTC, then `pnm`, `cnm` and other clients.
+  - **Elections:** update the VTA and the clients that vote together. In an election with trustees, the first vote can be refused once. The VTA says when to try again.
+  - **DID documents:** one with more than 64 keys in a list, or more than 8 long ones such as post-quantum keys, is refused. Take old keys out before you update, and do not list more than that afterwards: this version does not stop you.
+  - **Approval rules:** if `policy.enforcement` is on, read the section on them in the release notes before you update. A rule may now ask for an approval where it did not before.
+  - **Logs and dashboards:** the field `uri=` of the request log is now `route=`, and the label `path` of the VTA's metrics holds the route. Change saved searches, alerts and dashboards.
+  - **Communities, groups and contacts** whose credentials nobody deposited in the VTA: deposit the credential once, or add the party to `[notifications] accept_from`.
+  - **Code that uses the crates:** raise `affinidi-tdk` and `affinidi-messaging-sdk` in the same step as `vta-sdk`. `CompiledPolicy` of `vta-policy` is a type of its own. `StoredCredential` of `vta-vault` has a new field, `accepted`.
+
+  ## Requirements
+
+  VTI-APV-001, VTI-APV-010, VTI-CTX-036, VTI-CTX-037, VTI-NTF-030, VTI-VOT-011, VTI-VOT-053
+
+  ## Backport
+
+  None from this pull request. `release/fig` gets its own, because the code differs.
+
+  ## Checklist
+
+  - [x] Targets `main` (or is a backport / `release-direct` PR into `release/<name>`)
+  - [x] No `version =` edits in any `Cargo.toml`
+  - [x] Tests cover the change; `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean
+
+- **vta**: Ask before a key is added to a DID whose keys a service holds ([#3680](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3680))
+
+* fix(vta): ask before a key is added to a DID whose keys a service holds
+
+  vta/dids/keys/add publishes a key at once, and a service that holds the
+  identity's keys does not have it (VTI-KEY-228). An operational or messaging key
+  for such a DID is refused at the preview and at the apply unless the request
+  acknowledges it, as a raise of its posture is (VTI-KEY-233). An apply whose
+  entry is already signed is finished as before.
+
+- **vta-sdk**: Keep a key that a release lacks and the DID's document lists ([#3639](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3639))
+
+* fix(vta-sdk)!: keep a key that a release lacks and the DID's document lists
+
+  A VTA can release a set of keys that lacks one still in use, by a fault or
+  while a change is unfinished. Destroying that key protects no one and can stop
+  the service. `vta/contexts/secrets/2.0` calls such a release incomplete, and
+  now the SDK does too.
+
+  - `ContextSecretsRelease::withdrawn` names the keys to destroy, or says that
+    the release is incomplete and which keys it lacks. It needs the keys held and
+    the DID's document, so the test cannot be left out.
+  - `integration::startup` can ask for the keys by `vta/contexts/secrets/2.0`:
+    sealed to a key made for the request, checked against the DID's document, and
+    followed by the rules for withdrawn, missing, staged, retiring and revoked
+    keys. Every caller now says how it asks, and there is no default:
+    `KeyRelease::Sealed`, or `KeyRelease::UnsealedForSelfServedDid` for a service
+    that serves its own DID document and cannot resolve it at boot. A refused 2.0
+    request is never repeated as 1.0.
+  - `SessionBackend::load` returns `Zeroizing<String>`: a session holds a private
+    key.
+
+  What users of the SDK change:
+
+  - `ContextSecretsRelease::shows_withdrawn` is gone. Collect the keys held as
+    `HeldKey`, resolve the DID afresh, and call
+    `release.withdrawn(&held, Some(&document))`. On `Err(IncompleteRelease)`,
+    destroy nothing, do not record the `bundleVersion`, send no `adopted`, tell
+    the operator, and ask again later.
+  - `SecretCache` stores and loads `KeptSecrets` instead of `DidSecretsBundle`,
+    and has a new method, `clear`. The bundle is `KeptSecrets::bundle`, and
+    `KeptSecrets::from(bundle)` makes one. What is cached already still reads,
+    and an earlier SDK reads what is cached now. A `load` that finds something
+    unreadable returns an error, not `None`.
+  - `StartupResult` has the new fields `set_aside`, `missing` and `loaded`: empty,
+    empty and `None` where one is built by hand. `StartupResult::from_cache` makes
+    one from a cache.
+  - `VtaServiceConfig::new` and `VtaContextConfig::new` take a `KeyRelease` as
+    their last argument, and `VtaContextConfig` has the field `key_release`. Pass
+    `KeyRelease::Sealed`, unless the service serves its own DID document: then
+    `KeyRelease::UnsealedForSelfServedDid` starts it as before.
+  - An implementation of `SessionBackend::load` ends in `.map(Zeroizing::new)`. A
+    caller reads the value as `&str`, as before.
+  - The feature `integration` now includes `sealed-transfer`.
+
+- Refuse a setup key without a claim window, and restore or delete a suspended entry ([#3631](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3631))
+
+* fix: tell the operator to grant a new setup key, not the deleted one
+
+  A DID whose entry was deleted cannot be granted again in the same scope
+  (VTI-ACL-086). Three refusals during setup still advised `pnm acl delete`
+  followed by `pnm acl create` for the same DID, which is refused. They now
+  say to start the setup again with a new key and grant that one. A context
+  reprovision to a request key that already has an entry no longer offers to
+  reuse that key either.
+
+
+
 ## [0.96.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.95.0...pnm-cli-v0.96.0) — 2026-12-31
 
 

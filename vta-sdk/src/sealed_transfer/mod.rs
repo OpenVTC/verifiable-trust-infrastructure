@@ -146,7 +146,7 @@ pub fn bundle_digest_multibase(bundle: &SealedBundle) -> String {
 /// the digest is an integrity pin, and silently accepting an algorithm this
 /// build cannot compute would turn a mismatch into a pass.
 pub fn multibase_digest_to_hex(value: &str) -> Result<String, SealedTransferError> {
-    let (_base, bytes) = multibase::decode(value).map_err(|e| {
+    let (_base, bytes) = crate::bounded_multibase::decode(value).map_err(|e| {
         SealedTransferError::Armor(format!("digestMultibase is not multibase: {e}"))
     })?;
     match bytes.split_at_checked(2) {

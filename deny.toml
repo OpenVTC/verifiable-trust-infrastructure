@@ -102,15 +102,6 @@ ignore = [
   RUSTSEC-2026-0543.
   """ },
 
-  { id = "RUSTSEC-2026-0542", reason = """
-  humantime is marked unmaintained because chrono is (RUSTSEC-2026-0543).
-  Status only, no vulnerability; humantime 2.4.0 has no dependencies in
-  Cargo.lock, so chrono's status does not reach it. Reached through
-  object_store and the mediator. Drop when those leave humantime, or with
-  RUSTSEC-2026-0543.
-  """ },
-
-
   { id = "RUSTSEC-2026-0545", reason = """
   zip < 9: AES entries returned without checking their authentication code.
   Same sole path as RUSTSEC-2026-0367 (nitro_attest's build script), which
@@ -151,27 +142,13 @@ ignore = [
   Drop when regorus moves off chrono-tz (or with RUSTSEC-2026-0543).
   """ },
 
-  { id = "RUSTSEC-2026-0542", reason = """
-  humantime is unmaintained (informational; no patched release). Reached
-  only through affinidi-messaging-test-mediator, an optional dependency
-  behind the test-harness features of vta-service, vtc-service and
-  vta-test-support (an embedded mediator for transport tests), which uses it
-  to parse duration strings in its own configuration. "Unmaintained" is the
-  only flagged risk.
-
-  Drop when the mediator moves off humantime.
-  """ },
-
   { id = "RUSTSEC-2021-0127", reason = """
-  serde_cbor 0.11.x is unmaintained. Used only by
-  aws-nitro-enclaves-nsm-api for parsing Nitro attestation
-  documents (COSE_Sign1 envelope). The attestation parser is
-  read-only against quotes signed by the AWS Nitro PKI; the
-  attack surface is "AWS infrastructure produces a malicious
-  CBOR quote", which is well outside our threat model.
+  serde_cbor 0.11.x is unmaintained. Tests only: `nitro_attest` 0.2.0, a
+  dev-dependency of vta-sdk for the attestation tests, takes it directly and
+  through aws-nitro-enclaves-nsm-api 0.4. The code that reads quotes from
+  outside is on nsm-api 0.6, which parses with ciborium.
 
-  Drop when aws-nitro-enclaves-nsm-api migrates to ciborium (or
-  a maintained CBOR library).
+  0.2.0 is nitro_attest's latest release. Drop when it leaves serde_cbor.
   """ },
 
 

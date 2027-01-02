@@ -26,6 +26,7 @@ pub mod audit_checkpoint;
 /// `descriptor_deps_from_app_state` below), and the deployment glue — how a
 /// restored seed is committed — in `crate::restore`.
 pub use vta_backup::ops as backup;
+pub mod accepted_credentials;
 /// Runtime Policy Decision Point management (`policy/*`).
 /// The notifications this VTA holds for its principal (`notifications/*`,
 /// `vta/notifications/*`, VTI-NTF-022 – 053).
@@ -106,6 +107,7 @@ pub mod own_identity;
 /// Switching the running VTA to its own identity's keys under changed ids,
 /// in process (VTI-KEY-125, VTI-KEY-147, VTI-KEY-150). Never feature-gated.
 pub mod own_key_switch;
+mod passes;
 /// Passkey login — DID-VM-resolved WebAuthn assertion verification.
 /// Drives `vta/auth/passkey-login-{start,finish}/1.0` trust-tasks.
 /// Distinct from [`passkey_vms`] which handles VM *enrolment*.
@@ -173,7 +175,7 @@ pub(crate) mod signing_classification;
 #[cfg(test)]
 mod signing_decision_census;
 #[cfg(test)]
-mod signing_door_census;
+pub(crate) mod signing_door_census;
 /// Which caller may have a document signed that acts at this VTA as another
 /// DID: one rule, applied by every signing door.
 pub(crate) mod standing_documents;

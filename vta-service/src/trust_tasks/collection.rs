@@ -39,8 +39,8 @@ use crate::operations::notifications as held;
 use crate::server::AppState;
 
 use super::helpers::{
-    TRANSPORT_TRUST_TASK, TrustTaskOutcome, app_error_to_reject, parse_payload, reject_declared,
-    reject_with, success_response,
+    TRANSPORT_TRUST_TASK, TrustTaskOutcome, app_error_to_reject, leave_out_where_refused,
+    parse_payload, reject_declared, reject_with, success_response,
 };
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -60,6 +60,19 @@ fn respond<R: serde::de::DeserializeOwned + serde::Serialize>(
             },
         ),
     }
+}
+
+/// An answer carrying a context's `setting`, without `changedBy` and
+/// `changedAt` (present together or not at all) where the version asked for
+/// cannot carry the DID that last changed it.
+fn respond_setting<R: serde::de::DeserializeOwned + serde::Serialize>(
+    doc: &TrustTask<Value>,
+    answer: Value,
+) -> TrustTaskOutcome {
+    respond::<R>(
+        doc,
+        leave_out_where_refused::<R>(answer, "setting", &["changedBy", "changedAt"]),
+    )
 }
 
 /// Whole seconds with `Z`. Takes the engine's instants as they are.
@@ -282,7 +295,7 @@ pub(super) async fn handle_settings_show(
         .unwrap_or_default()
         .to_string();
     match engine::show_setting(state, auth, &context).await {
-        Ok(view) => respond::<t::Response>(&doc, json!({ "setting": view.to_wire() })),
+        Ok(view) => respond_setting::<t::Response>(&doc, json!({ "setting": view.to_wire() })),
         Err(CollectionError::PermissionDenied) => permission_denied(&doc),
         Err(CollectionError::App(e)) => app_error_to_reject(&doc, e),
         Err(other) => reject_with(
@@ -318,7 +331,7 @@ pub(super) async fn handle_settings_set(
     )
     .await
     {
-        Ok(change) => respond::<t::Response>(
+        Ok(change) => respond_setting::<t::Response>(
             &doc,
             json!({ "setting": change.setting.to_wire(), "changed": change.changed }),
         ),
