@@ -120,28 +120,42 @@ pub(crate) async fn holder_is_member(
     kb_kid: Option<&str>,
     member: &str,
 ) -> bool {
+    holder_is_member_now(state, holder, kb_kid, member)
+        .await
+        .unwrap_or(false)
+}
+
+/// [`holder_is_member`], with the error when the member's document could not be read: then
+/// it is not known whose key it is.
+pub(crate) async fn holder_is_member_now(
+    state: &AppState,
+    holder: &str,
+    kb_kid: Option<&str>,
+    member: &str,
+) -> Result<bool, affinidi_data_integrity::DataIntegrityError> {
     use vta_sdk::trust_task_proof::purpose::PurposeVmResolver as _;
     if holder == member {
-        return true;
+        return Ok(true);
     }
     let Some(kid) = kb_kid else {
-        return false;
+        return Ok(false);
     };
     let Some((did, fragment)) = kid.split_once('#') else {
-        return false;
+        return Ok(false);
     };
     if did != member || fragment.is_empty() {
-        return false;
+        return Ok(false);
     }
     let resolver = DidVmResolver::new(state.did_resolver.clone());
     match resolver
         .resolve_vm_for_purpose(kid, vti_common::auth::ProofPurpose::Authentication)
         .await
     {
-        Ok(key) => vta_sdk::jws::JwsKey::from_resolved(&key)
+        Ok(key) => Ok(vta_sdk::jws::JwsKey::from_resolved(&key)
             .map(|k| k.did_key() == holder)
-            .unwrap_or(false),
-        Err(_) => false,
+            .unwrap_or(false)),
+        Err(e) if vta_sdk::trust_task_proof::is_unretrievable(&e) => Err(e),
+        Err(_) => Ok(false),
     }
 }
 

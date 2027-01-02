@@ -45,5 +45,6 @@ pub use verify::{
     verify_presentation_with_anchors, verify_vp_token, verify_vp_token_with_anchors,
 };
 pub(crate) use verify::{
-    VERIFY_TIME, in_time, is_bbs_2023_presentation, same_did, subject_is, verify_vp_token_from,
+    PresentationRefusal, VERIFY_TIME, in_time, is_bbs_2023_presentation, same_did, subject_is,
+    verify_presentation_or_refusal, verify_vp_token_from,
 };

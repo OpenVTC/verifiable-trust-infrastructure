@@ -303,6 +303,51 @@ pub async fn verify_presentation_with_anchors(
     anchors: &X509TrustAnchors,
     now: SystemTime,
 ) -> Result<VerifiedPresentation, AppError> {
+    verify_presentation_or_refusal(
+        vp_token,
+        expected_aud,
+        expected_nonce,
+        did_resolver,
+        anchors,
+        now,
+    )
+    .await
+    .map_err(AppError::from)
+}
+
+/// Why [`verify_presentation_or_refusal`] refused a presentation.
+#[derive(Debug)]
+pub(crate) enum PresentationRefusal {
+    /// The issuer's DID document could not be read, so its key was not checked.
+    NotRetrieved(AppError),
+    /// The presentation was checked, and is wrong.
+    Refused(AppError),
+}
+
+impl From<AppError> for PresentationRefusal {
+    fn from(e: AppError) -> Self {
+        Self::Refused(e)
+    }
+}
+
+impl From<PresentationRefusal> for AppError {
+    fn from(r: PresentationRefusal) -> Self {
+        match r {
+            PresentationRefusal::NotRetrieved(e) | PresentationRefusal::Refused(e) => e,
+        }
+    }
+}
+
+/// [`verify_presentation_with_anchors`], telling an issuer whose document could not be read
+/// from a presentation that is wrong.
+pub(crate) async fn verify_presentation_or_refusal(
+    vp_token: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    anchors: &X509TrustAnchors,
+    now: SystemTime,
+) -> Result<VerifiedPresentation, PresentationRefusal> {
     let compact = vp_token.as_str().ok_or_else(|| {
         AppError::Validation("vp_token must be a compact SD-JWT-VC string".into())
     })?;
@@ -324,7 +369,14 @@ pub async fn verify_presentation_with_anchors(
             let issuer_key = resolver
                 .resolve_vm_for_purpose(&issuer_vm, vti_common::auth::ProofPurpose::AssertionMethod)
                 .await
-                .map_err(|e| AppError::Validation(format!("verification method refused: {e}")))?;
+                .map_err(|e| {
+                    let refusal = AppError::Validation(format!("verification method refused: {e}"));
+                    if vta_sdk::trust_task_proof::is_unretrievable(&e) {
+                        PresentationRefusal::NotRetrieved(refusal)
+                    } else {
+                        PresentationRefusal::Refused(refusal)
+                    }
+                })?;
             JwsKey::from_resolved(&issuer_key)
                 .map_err(|e| AppError::Validation(format!("issuer key: {e}")))?
         }
@@ -364,9 +416,9 @@ pub async fn verify_presentation_with_anchors(
     let result = verify_sd_jwt(&sd, &issuer_verifier, &hasher, &options)
         .map_err(|e| AppError::Validation(format!("presentation verification failed: {e}")))?;
     if !result.is_verified() {
-        return Err(AppError::Validation(
-            "holder key-binding (kb-jwt) did not verify".into(),
-        ));
+        return Err(
+            AppError::Validation("holder key-binding (kb-jwt) did not verify".into()).into(),
+        );
     }
 
     check_temporal(&result.claims, now)?;

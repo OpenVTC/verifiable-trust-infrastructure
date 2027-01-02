@@ -28,9 +28,11 @@ use std::time::SystemTime;
 
 use affinidi_data_integrity::{DataIntegrityError, ResolvedKey};
 use serde_json::{Value, json};
+use vta_sdk::trust_task_proof::is_unretrievable;
 use vti_common::auth::{ProofPurpose, PurposeVmResolver};
 
 use crate::ceremony::CredentialStatus;
+use crate::credentials::exchange::PresentationRefusal;
 use crate::credentials::proof_set;
 use crate::credentials::vm_resolver::DidVmResolver;
 use crate::server::AppState;
@@ -123,6 +125,15 @@ impl<'a> Noting<'a> {
         }
     }
 
+    /// Note the refusal `e` about `did`. One that says the document was not read is taken at
+    /// its word: a second look can find an older copy, or a host that answers by now, and
+    /// neither means that the key was checked.
+    async fn note(&self, e: &DataIntegrityError, did: &str) {
+        if is_unretrievable(e) || !obtainable(self.state, did).await {
+            self.unobtainable.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn unobtainable(&self) -> bool {
         self.unobtainable.load(Ordering::SeqCst)
     }
@@ -147,11 +158,8 @@ impl PurposeVmResolver for Noting<'_> {
         purpose: ProofPurpose,
     ) -> Result<ResolvedKey, DataIntegrityError> {
         let out = self.inner.resolve_vm_for_purpose(vm, purpose).await;
-        if out.is_err() {
-            let did = vm.split('#').next().unwrap_or(vm);
-            if !obtainable(self.state, did).await {
-                self.unobtainable.store(true, Ordering::SeqCst);
-            }
+        if let Err(e) = &out {
+            self.note(e, vm.split('#').next().unwrap_or(vm)).await;
         }
         out
     }
@@ -165,8 +173,8 @@ impl PurposeVmResolver for Noting<'_> {
         affinidi_data_integrity::DataIntegrityError,
     > {
         let out = self.inner.published_key_types(did, purpose).await;
-        if out.is_err() && !obtainable(self.state, did).await {
-            self.unobtainable.store(true, Ordering::SeqCst);
+        if let Err(e) = &out {
+            self.note(e, did).await;
         }
         out
     }
@@ -440,7 +448,7 @@ async fn check_sd_jwt(
         .map(str::to_string);
 
     let verified = if bound {
-        crate::credentials::exchange::verify_presentation_with_anchors(
+        crate::credentials::exchange::verify_presentation_or_refusal(
             &json!(compact),
             community,
             document_id,
@@ -449,14 +457,16 @@ async fn check_sd_jwt(
             now,
         )
         .await
-        .ok()
+        .map_err(Some)
     } else {
-        None
+        Err(None)
     };
-    let issuer_reachable = match &issuer {
-        Some(i) => obtainable(state, base_did(i)).await,
-        None => true,
+    let issuer_reachable = match (&verified, &issuer) {
+        (Err(Some(PresentationRefusal::NotRetrieved(_))), _) => false,
+        (Err(_), Some(i)) => obtainable(state, base_did(i)).await,
+        _ => true,
     };
+    let verified = verified.ok();
     let proof_or_unknown = |pass: bool| {
         if pass {
             Step::Pass
@@ -471,7 +481,7 @@ async fn check_sd_jwt(
     let (holder_step, subject) = match &verified {
         Some(v) => {
             let kid = crate::directory::present::kb_jwt_kid(compact);
-            let is_signer = crate::directory::present::holder_is_member(
+            let is_signer = crate::directory::present::holder_is_member_now(
                 state,
                 &v.holder_did,
                 kid.as_deref(),
@@ -486,10 +496,11 @@ async fn check_sd_jwt(
                 .map(|s| base_did(s).to_string());
             let about_signer = subject.as_deref().is_none_or(|s| s == signer);
             (
-                if is_signer && about_signer && v.holder_bound {
-                    Step::Pass
-                } else {
-                    Step::Fail
+                match is_signer {
+                    _ if !about_signer || !v.holder_bound => Step::Fail,
+                    Ok(true) => Step::Pass,
+                    Ok(false) => Step::Fail,
+                    Err(_) => Step::Unknown("didDocument"),
                 },
                 signer.to_string(),
             )
@@ -557,5 +568,345 @@ mod tests {
         );
         let out = conclude(&[(Check::Binding, Step::Pass)], iss, "did:example:s".into());
         assert!(matches!(out, Outcome::Passed(p) if p.subject == "did:example:s"));
+    }
+
+    // ── A DID document that cannot be read now ──
+
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+    use affinidi_did_resolver_cache_sdk::{
+        AsyncResolver, DIDCacheClient, MethodName, Resolution, ResolverError,
+        config::DIDCacheConfigBuilder,
+    };
+    use affinidi_secrets_resolver::secrets::Secret;
+    use affinidi_tdk::did_common::{DID, Document};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    const COMMUNITY: &str = "did:web:community.example";
+    const REQUEST: &str = "urn:uuid:request";
+
+    /// A did:web host whose first `fails` reads fail.
+    #[derive(Clone)]
+    struct Host {
+        fails: usize,
+        reads: Arc<AtomicUsize>,
+        document: Value,
+    }
+
+    impl AsyncResolver for Host {
+        fn name(&self) -> &str {
+            "test-host"
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _did: &'a DID,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
+            Box::pin(async move {
+                let read = self.reads.fetch_add(1, Ordering::SeqCst);
+                Some(if read < self.fails {
+                    Err(ResolverError::ResolutionFailed("no answer in time".into()))
+                } else {
+                    Ok(serde_json::from_value(self.document.clone()).unwrap())
+                })
+            })
+        }
+    }
+
+    fn multikey(seed: u8) -> String {
+        Secret::generate_ed25519(None, Some(&[seed; 32]))
+            .get_public_keymultibase()
+            .unwrap()
+    }
+
+    /// `did`'s document, whose one key is `seed`'s, at `#{key}`.
+    fn document(did: &str, key: &str, seed: u8) -> Value {
+        let id = format!("{did}#{key}");
+        json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": id, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": multikey(seed),
+            }],
+            "assertionMethod": [id],
+            "authentication": [id],
+        })
+    }
+
+    /// A community that reads did:web from a host: its first `fails` reads fail, and then
+    /// it serves `served`. `cached` is what the community has read before.
+    async fn community(
+        fails: usize,
+        served: Value,
+        cached: Option<Value>,
+    ) -> crate::test_support::TestVtc {
+        let mut vtc = crate::test_support::TestVtc::builder().build().await;
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        resolver.set_resolver(
+            MethodName::Web,
+            Box::new(Host {
+                fails,
+                reads: Arc::default(),
+                document: served,
+            }),
+        );
+        if let Some(cached) = cached {
+            let document: Document = serde_json::from_value(cached.clone()).unwrap();
+            resolver
+                .add_did_document(cached["id"].as_str().unwrap(), document)
+                .await;
+        }
+        vtc.state.did_resolver = Some(resolver);
+        vtc
+    }
+
+    async fn sign(doc: &Value, vm: &str, seed: u8, purpose: &str) -> Value {
+        let secret = Secret::generate_ed25519(Some(vm), Some(&[seed; 32]));
+        let options = SignOptions::new().with_proof_purpose(purpose);
+        let proof = DataIntegrityProof::sign(doc, &secret, options)
+            .await
+            .unwrap();
+        let mut signed = doc.clone();
+        signed["proof"] = serde_json::to_value(proof).unwrap();
+        signed
+    }
+
+    /// A did:key member, and its W3C presentation of a credential that `issuer` signed
+    /// with `#key-1` (seed 1).
+    async fn di_presentation(issuer: &str) -> (String, Value) {
+        let key = multikey(7);
+        let member = format!("did:key:{key}");
+        let vc = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiableCredential", "MembershipCredential"],
+            "issuer": issuer,
+            "validFrom": "2020-01-01T00:00:00Z",
+            "credentialSubject": { "id": member },
+        });
+        let vc = sign(&vc, &format!("{issuer}#key-1"), 1, "assertionMethod").await;
+        let vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": member,
+            "nonce": REQUEST,
+            "domain": COMMUNITY,
+            "verifiableCredential": [vc],
+        });
+        let vp = sign(&vp, &format!("{member}#{key}"), 7, "authentication").await;
+        (member, vp)
+    }
+
+    struct JwtKey {
+        seed: u8,
+        kid: String,
+    }
+
+    impl affinidi_sd_jwt::signer::JwtSigner for JwtKey {
+        fn algorithm(&self) -> &str {
+            "EdDSA"
+        }
+        fn key_id(&self) -> Option<&str> {
+            Some(&self.kid)
+        }
+        fn sign_jwt(
+            &self,
+            header: &Value,
+            payload: &Value,
+        ) -> Result<String, affinidi_sd_jwt::error::SdJwtError> {
+            let part = |v: &Value| URL_SAFE_NO_PAD.encode(v.to_string());
+            // A key-binding JWT is not given the key's id by the library.
+            let mut header = header.clone();
+            header["kid"] = json!(self.kid);
+            let input = format!("{}.{}", part(&header), part(payload));
+            let signature = SigningKey::from_bytes(&[self.seed; 32]).sign(input.as_bytes());
+            let signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+            Ok(format!("{input}.{signature}"))
+        }
+    }
+
+    /// The SD-JWT presentation by `member` of a credential of `issuer`; each signs with
+    /// the key named.
+    fn sd_jwt_presentation(issuer: (&str, JwtKey), member: (&str, JwtKey)) -> Value {
+        use affinidi_sd_jwt::holder::{KbJwtInput, present, select_disclosures};
+        let hasher = affinidi_sd_jwt::hasher::Sha256Hasher;
+        let iat = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let claims = json!({
+            "iss": issuer.0, "sub": member.0, "vct": "membership",
+            "iat": iat, "exp": iat + 600, "level": "gold",
+        });
+        let public = SigningKey::from_bytes(&[member.1.seed; 32]).verifying_key();
+        let jwk = json!({
+            "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(public.as_bytes()),
+        });
+        let frame = json!({ "_sd": ["level"] });
+        let credential =
+            affinidi_sd_jwt::issuer::issue(&claims, &frame, &issuer.1, &hasher, Some(&jwk))
+                .unwrap();
+        let shown = select_disclosures(&credential, &["level"]);
+        let binding = KbJwtInput {
+            audience: COMMUNITY,
+            nonce: REQUEST,
+            signer: &member.1,
+            iat,
+        };
+        json!(
+            present(&credential, &shown, Some(&binding), &hasher)
+                .unwrap()
+                .serialize()
+        )
+    }
+
+    /// Both forms of a did:key member's presentation of a credential that `issuer` signed
+    /// with its `#key-1`.
+    async fn both_forms(issuer: &str) -> (String, [Value; 2]) {
+        let (member, di) = di_presentation(issuer).await;
+        let issuer_key = JwtKey {
+            seed: 1,
+            kid: format!("{issuer}#key-1"),
+        };
+        let member_key = JwtKey {
+            seed: 7,
+            kid: format!("{member}#{}", multikey(7)),
+        };
+        let sd_jwt = sd_jwt_presentation((issuer, issuer_key), (&member, member_key));
+        (member, [di, sd_jwt])
+    }
+
+    const NOT_READ: Outcome = Outcome::Indeterminate {
+        reference: "didDocument",
+    };
+
+    /// The issuer signs with a new key. The copy read before does not list it, and the
+    /// issuer's host does not answer: that is no answer about the key.
+    #[tokio::test]
+    async fn an_older_copy_does_not_decide_while_the_host_is_down() {
+        let mut outs = Vec::new();
+        for (i, form) in ["di", "sd-jwt"].into_iter().enumerate() {
+            let issuer = format!("did:web:{form}.older.example");
+            let (member, forms) = both_forms(&issuer).await;
+            let older = document(&issuer, "key-0", 2);
+            let vtc = community(usize::MAX, json!({}), Some(older)).await;
+            outs.push(
+                check(
+                    &vtc.state,
+                    &forms[i],
+                    REQUEST,
+                    COMMUNITY,
+                    &member,
+                    SystemTime::now(),
+                )
+                .await,
+            );
+        }
+        assert_eq!(outs, [NOT_READ, NOT_READ]);
+    }
+
+    /// The issuer's host answers the second read, not the first. The key was not checked.
+    #[tokio::test]
+    async fn a_host_that_answers_late_does_not_make_the_key_wrong() {
+        let mut outs = Vec::new();
+        for (i, form) in ["di", "sd-jwt"].into_iter().enumerate() {
+            let issuer = format!("did:web:{form}.late.example");
+            let (member, forms) = both_forms(&issuer).await;
+            let vtc = community(1, document(&issuer, "key-1", 1), None).await;
+            let check = || {
+                check(
+                    &vtc.state,
+                    &forms[i],
+                    REQUEST,
+                    COMMUNITY,
+                    &member,
+                    SystemTime::now(),
+                )
+            };
+            outs.push(check().await);
+            let again = check().await;
+            assert!(matches!(again, Outcome::Passed(_)), "{form}: {again:?}");
+        }
+        assert_eq!(outs, [NOT_READ, NOT_READ]);
+    }
+
+    /// A host that answers with a document that does not list the key has answered.
+    #[tokio::test]
+    async fn a_key_the_issuer_does_not_list_stays_a_failure() {
+        for (i, form) in ["di", "sd-jwt"].into_iter().enumerate() {
+            let issuer = format!("did:web:{form}.unlisted.example");
+            let (member, forms) = both_forms(&issuer).await;
+            let vtc = community(0, document(&issuer, "key-0", 2), None).await;
+            let out = check(
+                &vtc.state,
+                &forms[i],
+                REQUEST,
+                COMMUNITY,
+                &member,
+                SystemTime::now(),
+            )
+            .await;
+            assert!(matches!(out, Outcome::Failed { .. }), "{form}: {out:?}");
+        }
+    }
+
+    /// An SD-JWT is held by a key of the member's own document. While that cannot be
+    /// read, it is not known whose key it is.
+    #[tokio::test]
+    async fn a_member_whose_document_is_not_read_is_not_refused_as_another() {
+        let member = "did:web:member.example";
+        let issuer = format!("did:key:{}", multikey(1));
+        let forms = sd_jwt_presentation(
+            (
+                &issuer,
+                JwtKey {
+                    seed: 1,
+                    kid: format!("{issuer}#{}", multikey(1)),
+                },
+            ),
+            (
+                member,
+                JwtKey {
+                    seed: 7,
+                    kid: format!("{member}#key-1"),
+                },
+            ),
+        );
+        let vtc = community(1, document(member, "key-1", 7), None).await;
+        let check = || {
+            check(
+                &vtc.state,
+                &forms,
+                REQUEST,
+                COMMUNITY,
+                member,
+                SystemTime::now(),
+            )
+        };
+        assert_eq!(check().await, NOT_READ);
+        assert!(matches!(check().await, Outcome::Passed(_)));
+
+        let vtc = community(0, document(member, "key-1", 8), None).await;
+        let out = super::check(
+            &vtc.state,
+            &forms,
+            REQUEST,
+            COMMUNITY,
+            member,
+            SystemTime::now(),
+        )
+        .await;
+        assert!(
+            matches!(
+                out,
+                Outcome::Failed {
+                    check: Check::Holder,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
     }
 }
