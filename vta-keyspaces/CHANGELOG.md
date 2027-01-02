@@ -2,6 +2,23 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.75.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.75.0...vta-keyspaces-v0.75.1) — 2027-01-02
+
+
+### Fixed
+
+- **vta**: Record what became of an acknowledged holder break ([#3713](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3713))
+
+* fix(vta): ask before a key is added to a DID whose keys a service holds
+
+  vta/dids/keys/add publishes a key at once, and a service that holds the
+  identity's keys does not have it (VTI-KEY-228). An operational or messaging key
+  for such a DID is refused at the preview and at the apply unless the request
+  acknowledges it, as a raise of its posture is (VTI-KEY-233). An apply whose
+  entry is already signed is finished as before.
+
+
+
 ## [0.75.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.74.0...vta-keyspaces-v0.75.0) — 2027-01-02
 
 

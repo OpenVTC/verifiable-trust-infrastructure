@@ -2,6 +2,20 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.29.2](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.29.1...vti-specs-vta-v0.29.2) — 2027-01-02
+
+
+### Added
+
+- **vta**: Show a revocation that nobody answered as unanswered ([#3715](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3715))
+
+vta/dids/changes/list and advance are served at 0.3, where a revocation that
+  ended after 90 days without every holder's answer has the state `unanswered`.
+  0.1 has no word for it and leaves it out. The SDK has both versions side by
+  side, and pnm asks at 0.3, or at 0.1 where the VTA does not serve it.
+
+
+
 ## [0.29.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.29.0...vti-specs-vta-v0.29.1) — 2027-01-02
 
 
