@@ -38,6 +38,7 @@ mod delegated_consent_e2e;
 mod did_resolve_trust_task;
 mod embedded_vta;
 mod entry_step_up;
+mod fig_served_tasks;
 mod first_boot_minter_census;
 mod hcp_demo;
 mod holders_cli;

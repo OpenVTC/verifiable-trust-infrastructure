@@ -386,7 +386,7 @@ impl VtaClient {
         self.cred_lifecycle(
             trust_tasks::TASK_VAULT_CREDENTIALS_ARCHIVE_0_1,
             id,
-            false,
+            None,
             reason,
         )
         .await
@@ -402,7 +402,7 @@ impl VtaClient {
         self.cred_lifecycle(
             trust_tasks::TASK_VAULT_CREDENTIALS_UNARCHIVE_0_1,
             id,
-            false,
+            None,
             reason,
         )
         .await
@@ -420,7 +420,7 @@ impl VtaClient {
         self.cred_lifecycle(
             trust_tasks::TASK_VAULT_CREDENTIALS_DELETE_0_1,
             id,
-            force,
+            Some(force),
             reason,
         )
         .await
@@ -436,7 +436,7 @@ impl VtaClient {
         self.cred_lifecycle(
             trust_tasks::TASK_VAULT_CREDENTIALS_RESTORE_0_1,
             id,
-            false,
+            None,
             reason,
         )
         .await
@@ -452,22 +452,25 @@ impl VtaClient {
         self.cred_lifecycle(
             trust_tasks::TASK_VAULT_CREDENTIALS_PURGE_0_1,
             id,
-            false,
+            None,
             reason,
         )
         .await
     }
 
-    /// Shared body for the credential archival lifecycle verbs. `force` is
-    /// meaningful only for `delete`.
+    /// Shared body for the credential archival lifecycle verbs. `force` is a
+    /// member of the delete request alone: the other verbs' schemas refuse it.
     async fn cred_lifecycle(
         &self,
         task: &str,
         id: &str,
-        force: bool,
+        force: Option<bool>,
         reason: Option<&str>,
     ) -> Result<Value, VtaError> {
-        let mut payload = json!({ "id": id, "force": force });
+        let mut payload = json!({ "id": id });
+        if let Some(force) = force {
+            payload["force"] = force.into();
+        }
         if let Some(r) = reason {
             payload["reason"] = json!(r);
         }

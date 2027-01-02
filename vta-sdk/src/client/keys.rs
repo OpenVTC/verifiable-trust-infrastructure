@@ -76,15 +76,81 @@ impl VtaClient {
         self.rpc_tt(last, body, timeout).await
     }
 
-    /// [`Self::rpc_tt_newest`] over two versions.
-    pub(crate) async fn rpc_tt_or_earlier<T: serde::de::DeserializeOwned>(
+    /// [`Self::rpc_tt_newest`] over `versions`, and last `before_owners`: the
+    /// version of the same `keys/*` task from before keys had owners
+    /// (VTI-B084), which is all that a VTA of the VTI-Fig release serves.
+    ///
+    /// Without `keyOwner` the two requests are the same bytes and can differ in
+    /// what a bare name means. From 0.2 on (`keys/list` 0.3) it is a key of the
+    /// caller's own namespace. Before, it was whichever key of the VTA had that
+    /// name, which may be somebody else's. A VTA that knows owners still does so
+    /// at the old version: when the caller's own namespace has no such key, it
+    /// takes one stored under that name before owners, whoever owns it. The
+    /// caller's access to it is checked, but it is not the key that was meant.
+    /// So this client never asks the old version of a VTA that knows owners:
+    ///
+    /// - the old version is sent only after every newer one was answered
+    ///   `unsupportedType` / `unsupportedVersion`. A VTA that serves one of them
+    ///   answers it, and any answer ends the asking, a `permissionDenied` or a
+    ///   `notFound` included;
+    /// - nor is it sent when the refusal names a newer version as served, or
+    ///   names versions without the old one;
+    /// - a VTA that serves only the old version has no owners: a name belongs to
+    ///   one key in the whole VTA, and the VTA checks the caller's access to
+    ///   that key's context as it always did.
+    ///
+    /// A request that names an owner is never sent without it. It ends in
+    /// [`VtaError::UnsupportedTaskType`], which says that the VTA is the older
+    /// side. The old answers lack only members that are optional here
+    /// ([`KeyRecord::owner`], the wrapping key's `kemKey`).
+    async fn rpc_keys<T: serde::de::DeserializeOwned>(
         &self,
-        current: &str,
-        earlier: &str,
+        versions: &[&str],
+        before_owners: &str,
         body: serde_json::Value,
         timeout: u64,
     ) -> Result<T, VtaError> {
-        self.rpc_tt_newest(&[current, earlier], body, timeout).await
+        let names_owner = body.get("keyOwner").is_some() || body.get("owner").is_some();
+        let refused = match self.rpc_tt_newest(versions, body.clone(), timeout).await {
+            Err(e @ VtaError::UnsupportedTaskType { .. }) if !names_owner => e,
+            other => return other,
+        };
+        if let VtaError::UnsupportedTaskType {
+            served_versions, ..
+        } = &refused
+        {
+            let serves = |uri: &str| served_versions.iter().any(|v| v == uri);
+            if versions.iter().any(|v| serves(v))
+                || !(served_versions.is_empty() || serves(before_owners))
+            {
+                return Err(refused);
+            }
+        }
+        self.rpc_tt(before_owners, body, timeout).await
+    }
+
+    /// Ask for a new key of `key_type` at each of `versions`, newest first,
+    /// that lists the type. They are the versions over `keys/_shared/0.4`, 0.3
+    /// and 0.2, in that order, and `before_owners` is the one over 0.1. A VTA
+    /// that serves only versions without the type is then reported as older
+    /// than this client, not the request as invalid.
+    async fn rpc_new_key<T: serde::de::DeserializeOwned>(
+        &self,
+        key_type: &KeyType,
+        versions: [&[&str]; 3],
+        before_owners: &str,
+        body: serde_json::Value,
+    ) -> Result<T, VtaError> {
+        let [shared_0_4, shared_0_3, shared_0_2] = versions;
+        if key_type.listed_before_keys_shared_0_3() {
+            let all = [shared_0_4, shared_0_3, shared_0_2].concat();
+            self.rpc_keys(&all, before_owners, body, 30).await
+        } else if key_type.listed_before_keys_shared_0_4() {
+            let listed = [shared_0_4, shared_0_3].concat();
+            self.rpc_tt_newest(&listed, body, 30).await
+        } else {
+            self.rpc_tt_newest(shared_0_4, body, 30).await
+        }
     }
 
     // ── Key methods ─────────────────────────────────────────────────
@@ -124,16 +190,18 @@ impl VtaClient {
             context_id: req.context_id.clone(),
         };
         // `keys/create/0.4` (`mlkem1024`), else 0.3 (`mldsa87`), else 0.2
-        // from a VTA that predates both.
+        // from a VTA that predates both, else 0.1 from one that predates
+        // owners.
         let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody = self
-            .rpc_tt_newest(
-                &[
-                    trust_tasks::TASK_KEYS_CREATE_0_4,
-                    trust_tasks::TASK_KEYS_CREATE_0_3,
-                    trust_tasks::TASK_KEYS_CREATE_0_2,
+            .rpc_new_key(
+                &req.key_type,
+                [
+                    &[trust_tasks::TASK_KEYS_CREATE_0_4],
+                    &[trust_tasks::TASK_KEYS_CREATE_0_3],
+                    &[trust_tasks::TASK_KEYS_CREATE_0_2],
                 ],
+                trust_tasks::TASK_KEYS_CREATE_0_1,
                 serde_json::to_value(&body)?,
-                30,
             )
             .await?;
         let key = wrapped.key;
@@ -180,25 +248,34 @@ impl VtaClient {
         // with no JWE asks 0.3; a VTA that does not serve 0.3 yet
         // (`unsupportedType` / `unsupportedVersion`) refuses before doing
         // anything, so the same request is asked at 0.2, whose response is
-        // 0.3's. A JWE request can only be 0.2. `keys/import/0.4` is 0.3 over
+        // 0.3's. A JWE request can only be 0.2, or 0.1 of a VTA that predates
+        // owners. `keys/import/0.4` is 0.3 over
         // `keys/_shared/0.3` (`mldsa87`), and 0.5 over `keys/_shared/0.4`
         // (`mlkem1024`), each asked first the same way.
         let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody =
             if req.private_key_jwe.is_none() {
-                self.rpc_tt_newest(
-                    &[
-                        trust_tasks::TASK_KEYS_IMPORT_0_5,
-                        trust_tasks::TASK_KEYS_IMPORT_0_4,
-                        trust_tasks::TASK_KEYS_IMPORT_0_3,
-                        trust_tasks::TASK_KEYS_IMPORT_0_2,
+                self.rpc_new_key(
+                    &req.key_type,
+                    [
+                        &[trust_tasks::TASK_KEYS_IMPORT_0_5],
+                        &[trust_tasks::TASK_KEYS_IMPORT_0_4],
+                        &[
+                            trust_tasks::TASK_KEYS_IMPORT_0_3,
+                            trust_tasks::TASK_KEYS_IMPORT_0_2,
+                        ],
                     ],
+                    trust_tasks::TASK_KEYS_IMPORT_0_1,
+                    value,
+                )
+                .await?
+            } else {
+                self.rpc_keys(
+                    &[trust_tasks::TASK_KEYS_IMPORT_0_2],
+                    trust_tasks::TASK_KEYS_IMPORT_0_1,
                     value,
                     30,
                 )
                 .await?
-            } else {
-                self.rpc_tt(trust_tasks::TASK_KEYS_IMPORT_0_2, value, 30)
-                    .await?
             };
         Ok(ImportKeyResponse {
             key_id: wrapped.key.key_id,
@@ -268,12 +345,13 @@ impl VtaClient {
     ) -> Result<ListKeysResponse, VtaError> {
         // `keys/list/0.5` lists `mlkem1024` keys and 0.4 `mldsa87` keys; a VTA
         // serving only an earlier version leaves them out of its answer.
-        self.rpc_tt_newest(
+        self.rpc_keys(
             &[
                 trust_tasks::TASK_KEYS_LIST_0_5,
                 trust_tasks::TASK_KEYS_LIST_0_4,
                 trust_tasks::TASK_KEYS_LIST_0_3,
             ],
+            trust_tasks::TASK_KEYS_LIST_0_2,
             serde_json::to_value(crate::protocols::key_management::list::ListKeysBody {
                 cursor: cursor.map(str::to_string),
                 limit: Some(limit),
@@ -298,12 +376,13 @@ impl VtaClient {
         // This method promises a record, so absence becomes `NotFound` here
         // rather than a decode failure the caller cannot interpret.
         let wrapped: crate::protocols::key_management::get::GetKeyResponseBody = self
-            .rpc_tt_newest(
+            .rpc_keys(
                 &[
                     trust_tasks::TASK_KEYS_SHOW_0_4,
                     trust_tasks::TASK_KEYS_SHOW_0_3,
                     trust_tasks::TASK_KEYS_SHOW_0_2,
                 ],
+                trust_tasks::TASK_KEYS_SHOW_0_1,
                 key_body(key),
                 30,
             )
@@ -329,12 +408,13 @@ impl VtaClient {
         key: impl Into<KeyRef<'a>>,
     ) -> Result<GetKeySecretResponse, VtaError> {
         let key = key.into();
-        self.rpc_tt_newest(
+        self.rpc_keys(
             &[
                 trust_tasks::TASK_KEYS_EXPORT_SECRET_0_4,
                 trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3,
                 trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2,
             ],
+            trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1,
             serde_json::to_value(crate::protocols::key_management::secret::GetKeySecretBody {
                 key_id: key.key_id.to_string(),
                 key_owner: key.owner.map(str::to_string),
@@ -363,9 +443,12 @@ impl VtaClient {
         let listed_before_0_3 = algorithm.listed_before_keys_shared_0_3();
         body["algorithm"] = serde_json::to_value(algorithm)?;
         if listed_before_0_3 {
-            self.rpc_tt_or_earlier(
-                trust_tasks::TASK_KEYS_SIGN_0_3,
-                trust_tasks::TASK_KEYS_SIGN_0_2,
+            self.rpc_keys(
+                &[
+                    trust_tasks::TASK_KEYS_SIGN_0_3,
+                    trust_tasks::TASK_KEYS_SIGN_0_2,
+                ],
+                trust_tasks::TASK_KEYS_SIGN_0_1,
                 body,
                 30,
             )
@@ -413,8 +496,9 @@ impl VtaClient {
             .message_hash(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(message_hash));
         let payload = SignSshsigPayload::try_from(payload)
             .map_err(|e| VtaError::Validation(format!("keys/sign-sshsig request: {e}")))?;
-        self.rpc_tt(
-            trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_2,
+        self.rpc_keys(
+            &[trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_2],
+            trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_1,
             serde_json::to_value(payload)
                 .map_err(|e| VtaError::Protocol(format!("encode keys/sign-sshsig: {e}")))?,
             30,
@@ -449,9 +533,12 @@ impl VtaClient {
             .map_err(|e| VtaError::Validation(format!("keys/sign-jws request: {e}")))?;
         // `keys/sign-jws/0.3` signs with an ML-DSA-87 key too; the request is
         // the same at 0.2, which a VTA that predates 0.3 is asked instead.
-        self.rpc_tt_or_earlier(
-            trust_tasks::TASK_KEYS_SIGN_JWS_0_3,
-            trust_tasks::TASK_KEYS_SIGN_JWS_0_2,
+        self.rpc_keys(
+            &[
+                trust_tasks::TASK_KEYS_SIGN_JWS_0_3,
+                trust_tasks::TASK_KEYS_SIGN_JWS_0_2,
+            ],
+            trust_tasks::TASK_KEYS_SIGN_JWS_0_1,
             serde_json::to_value(payload)
                 .map_err(|e| VtaError::Protocol(format!("encode keys/sign-jws: {e}")))?,
             30,
@@ -555,7 +642,7 @@ impl VtaClient {
         // asked the one before it. An earlier version's response is a 0.6 one
         // too: each only narrows what 0.6 admits.
         let response: crate::protocols::key_management::sign_document::SignDocumentResponse = self
-            .rpc_tt_newest(
+            .rpc_keys(
                 &[
                     trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6,
                     trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5,
@@ -563,6 +650,7 @@ impl VtaClient {
                     trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
                     trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
                 ],
+                trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
                 body,
                 30,
             )
@@ -603,8 +691,9 @@ impl VtaClient {
             .subject_alt_names(subject_alt_names);
         let payload = SignCsrPayload::try_from(payload)
             .map_err(|e| VtaError::Validation(format!("keys/sign-csr request: {e}")))?;
-        self.rpc_tt(
-            trust_tasks::TASK_KEYS_SIGN_CSR_0_2,
+        self.rpc_keys(
+            &[trust_tasks::TASK_KEYS_SIGN_CSR_0_2],
+            trust_tasks::TASK_KEYS_SIGN_CSR_0_1,
             serde_json::to_value(payload)
                 .map_err(|e| VtaError::Protocol(format!("encode keys/sign-csr: {e}")))?,
             30,
@@ -700,8 +789,13 @@ impl VtaClient {
         if let Some(r) = reason {
             body["reason"] = serde_json::Value::String(r.to_string());
         }
-        self.rpc_tt(trust_tasks::TASK_KEYS_REVOKE_0_2, body, 30)
-            .await
+        self.rpc_keys(
+            &[trust_tasks::TASK_KEYS_REVOKE_0_2],
+            trust_tasks::TASK_KEYS_REVOKE_0_1,
+            body,
+            30,
+        )
+        .await
     }
 
     /// [`Self::invalidate_key_with_reason`], with the VTA's word on a stored
@@ -717,7 +811,12 @@ impl VtaClient {
             body["reason"] = serde_json::Value::String(r.to_string());
         }
         let mut reply: serde_json::Value = self
-            .rpc_tt(trust_tasks::TASK_KEYS_REVOKE_0_2, body, 30)
+            .rpc_keys(
+                &[trust_tasks::TASK_KEYS_REVOKE_0_2],
+                trust_tasks::TASK_KEYS_REVOKE_0_1,
+                body,
+                30,
+            )
             .await?;
         let left = secrets_left(&reply["ext"].take());
         let key = serde_json::from_value(reply)
@@ -732,8 +831,13 @@ impl VtaClient {
     ) -> Result<RenameKeyResponse, VtaError> {
         let mut body = key_body(key.into());
         body["newKeyId"] = new_key_id.into();
-        self.rpc_tt(trust_tasks::TASK_KEYS_RENAME_0_2, body, 30)
-            .await
+        self.rpc_keys(
+            &[trust_tasks::TASK_KEYS_RENAME_0_2],
+            trust_tasks::TASK_KEYS_RENAME_0_1,
+            body,
+            30,
+        )
+        .await
     }
 
     /// Set whether a key's private half may be released.
@@ -757,12 +861,13 @@ impl VtaClient {
     > {
         let mut body = key_body(key.into());
         body["exportable"] = exportable.into();
-        self.rpc_tt_newest(
+        self.rpc_keys(
             &[
                 trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_4,
                 trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3,
                 trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2,
             ],
+            trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1,
             body,
             30,
         )
@@ -804,11 +909,12 @@ impl VtaClient {
         // 0.3 (`mlKem1024Key`), else 0.2 from a VTA that predates it: the
         // request is the same empty object, and 0.2's answer is 0.3's without
         // the member, so one response type reads both.
-        self.rpc_tt_newest(
+        self.rpc_keys(
             &[
                 trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
                 trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
             ],
+            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
             serde_json::json!({}),
             30,
         )
