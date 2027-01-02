@@ -171,6 +171,93 @@ pub struct BoxContact {
     pub probed_at: Option<SystemTime>,
 }
 
+/// The rules an election runs under, fixed before it is registered and never changed after: which
+/// versions of the ballot box's tasks it is spoken of in, what its digest covers and whether a
+/// crowd floor holds it (voting CONVENTIONS §10). Plain data, read by every build;
+/// `elections::ops` gives it to `vti-voting` as a `RuleSet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "register")]
+pub enum ElectionRules {
+    /// Registered under `voting/election/register/0.4` or earlier.
+    #[serde(rename = "earlier")]
+    Earlier,
+    /// Registered under `voting/election/register/0.5` (`vtc/elections/create/0.6`).
+    #[serde(rename = "0.5", rename_all = "camelCase")]
+    V0_5 {
+        /// The floor registered: the deployment's, or 2 for a small group vote.
+        crowd_floor: u64,
+        /// Whether the manifest says it is a small group vote's (VTI-VOT-067).
+        small_group: bool,
+        /// Whether the ballot box was given the manifest's projection without text in place of
+        /// the manifest (VTI-VOT-014).
+        projection: bool,
+    },
+}
+
+impl ElectionRules {
+    /// The crowd floor registered, where the rules have one.
+    #[must_use]
+    pub fn crowd_floor(&self) -> Option<u64> {
+        match self {
+            Self::Earlier => None,
+            Self::V0_5 { crowd_floor, .. } => Some(*crowd_floor),
+        }
+    }
+
+    /// Which form of the manifest the ballot box is given, as the audit names it: only where
+    /// there is a choice.
+    #[must_use]
+    pub fn registered_form(&self) -> Option<&'static str> {
+        match self {
+            Self::Earlier => None,
+            Self::V0_5 {
+                projection: true, ..
+            } => Some("projection"),
+            Self::V0_5 { .. } => Some("manifest"),
+        }
+    }
+}
+
+/// The community's count of the tickets it issued for an election, and its delivery to the
+/// ballot box (`voting/election/ticket-count/0.1`). Kept before it is first sent, and the number
+/// never changes after: the ballot box takes one count for ever.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketCount {
+    pub tickets_issued: u64,
+    pub attempts: u32,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_at: SystemTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// The signed request last sent, resent as it is while the ballot box would still take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub signed_at: Option<SystemTime>,
+    /// When the ballot box answered that its board holds this count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub accepted_at: Option<SystemTime>,
+    /// The ballot box refused it, and asking again by itself would not help.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<BoxRefusal>,
+}
+
+/// Fewer parties than the crowd floor are eligible, before voting has opened (create/0.6 item
+/// 13). Set by the elections sweeper and cleared by it once enough are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BelowFloor {
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub since: SystemTime,
+    pub eligible: u64,
+}
+
+/// How long before voting opens an election still below its crowd floor is cancelled.
+pub const CANCEL_BELOW_FLOOR_BEFORE: std::time::Duration = crate::clock::hours(1);
+
 /// How long a registration may go unanswered, or a registered election's ballot box unreachable,
 /// before an administrator is asked to look (`elections.ballotBox.review`).
 pub const BOX_REVIEW_AFTER: std::time::Duration = crate::clock::hours(24);
@@ -198,6 +285,32 @@ pub enum BoxTrouble {
     /// register again by itself: a board head was kept, or voting has opened, so a new board
     /// would not be the one voters cast on (VTI-VOT-050, VTI-VOT-051).
     Unknown { since: SystemTime },
+    /// Created before this build, and its ballot box holds no registration of it: nothing more is
+    /// sent until a manager says whether to register it under the settings it was created with.
+    HeldFromBefore { since: SystemTime },
+    /// Fewer parties than the crowd floor may vote in it. It is cancelled at `cancel_at`; with
+    /// `None`, voting was open before a restore from a backup, whose member list is an older one,
+    /// and only a manager may cancel it.
+    BelowCrowdFloor {
+        since: SystemTime,
+        eligible: u64,
+        crowd_floor: u64,
+        cancel_at: Option<SystemTime>,
+    },
+    /// The ballot box refused the community's ticket count, so it will disclose nothing.
+    TicketCountRefused {
+        code: String,
+        message: String,
+        tickets_issued: u64,
+    },
+    /// Voting is over, and the community was restored from a backup taken while it issued tickets:
+    /// its count may be too low, and one stated is stated for ever, so none is until a manager
+    /// agrees to it.
+    CountAfterRestore {
+        since: SystemTime,
+        tickets_issued: u64,
+        crowd_floor: u64,
+    },
 }
 
 impl BoxTrouble {
@@ -214,8 +327,85 @@ impl BoxTrouble {
                 format!("unreachable:{}", crate::clock::unix_secs(*since))
             }
             Self::Unknown { since } => format!("unknown:{}", crate::clock::unix_secs(*since)),
+            Self::HeldFromBefore { since } => {
+                format!("held:{}", crate::clock::unix_secs(*since))
+            }
+            Self::BelowCrowdFloor {
+                since,
+                cancel_at: None,
+                ..
+            } => {
+                format!("belowFloorOpen:{}", crate::clock::unix_secs(*since))
+            }
+            Self::BelowCrowdFloor { since, .. } => {
+                format!("belowFloor:{}", crate::clock::unix_secs(*since))
+            }
+            Self::TicketCountRefused { code, .. } => format!("countRefused:{code}"),
+            // By number: an item agrees to the one it names and to no other.
+            Self::CountAfterRestore {
+                since,
+                tickets_issued,
+                ..
+            } => format!(
+                "countAfterRestore:{}:{tickets_issued}",
+                crate::clock::unix_secs(*since)
+            ),
         }
     }
+}
+
+/// Everything about `rec` an administrator should be asked to look at, one item each
+/// (`elections.ballotBox.review`): what [`box_trouble`] finds of its ballot box, and what the
+/// crowd floor asks for. Several can hold at once, and none hides another.
+#[must_use]
+pub fn box_troubles(rec: &ElectionRecord, now: SystemTime) -> Vec<BoxTrouble> {
+    let mut out: Vec<BoxTrouble> = box_trouble(rec, now).into_iter().collect();
+    let running = matches!(
+        rec.standing,
+        Standing::PendingRegistration | Standing::RegistrationRefused | Standing::Registered
+    );
+    let opened = rec.opened_before_restore(now);
+    if running
+        && !(opened && now >= rec.voting_closes)
+        && let (Some(b), Some(crowd_floor)) = (&rec.below_floor, rec.crowd_floor())
+    {
+        out.push(BoxTrouble::BelowCrowdFloor {
+            since: b.since,
+            eligible: b.eligible,
+            crowd_floor,
+            cancel_at: (!opened).then(|| rec.voting_opens - CANCEL_BELOW_FLOOR_BEFORE),
+        });
+    }
+    if matches!(rec.standing, Standing::Registered | Standing::Closed)
+        && let Some(c) = &rec.ticket_count
+        && let Some(r) = &c.refusal
+    {
+        out.push(BoxTrouble::TicketCountRefused {
+            code: r.code.clone(),
+            message: r.message.clone(),
+            tickets_issued: c.tickets_issued,
+        });
+    }
+    if let Some(since) = count_held(rec)
+        && let Some(crowd_floor) = rec.crowd_floor()
+        && (rec.standing == Standing::Closed
+            || (rec.standing == Standing::Registered && now >= rec.voting_closes))
+    {
+        out.push(BoxTrouble::CountAfterRestore {
+            since,
+            tickets_issued: rec.tickets_issued,
+            crowd_floor,
+        });
+    }
+    out
+}
+
+/// Since when `rec`'s ticket count waits for a manager: a restore found it issuing tickets, and no
+/// count was fixed before the backup or agreed to since.
+#[must_use]
+pub fn count_held(rec: &ElectionRecord) -> Option<SystemTime> {
+    rec.issuance_closed_by_restore
+        .filter(|_| rec.crowd_floor().is_some() && rec.ticket_count.is_none())
 }
 
 /// What, if anything, about `rec`'s ballot box an administrator should be asked to look at
@@ -225,6 +415,12 @@ impl BoxTrouble {
 pub fn box_trouble(rec: &ElectionRecord, now: SystemTime) -> Option<BoxTrouble> {
     let overdue = |since: SystemTime| crate::clock::since(now, since) >= BOX_REVIEW_AFTER;
     match rec.standing {
+        Standing::PendingRegistration
+            if !rec.issuance_stopped
+                && let Some(since) = rec.held_from_before =>
+        {
+            Some(BoxTrouble::HeldFromBefore { since })
+        }
         Standing::PendingRegistration if !rec.issuance_stopped && overdue(rec.created_at) => {
             let d = rec.delivery.as_ref();
             Some(BoxTrouble::RegistrationUnanswered {
@@ -260,14 +456,21 @@ pub fn box_trouble(rec: &ElectionRecord, now: SystemTime) -> Option<BoxTrouble> 
 }
 
 impl BoxTrouble {
-    /// The reason `vtc/elections/show/0.7` and `list/0.6` name it by (`BallotBoxAttentionReason`).
+    /// The reason `vtc/elections/show/0.7` and `list/0.6` name it by (`BallotBoxAttentionReason`),
+    /// whose list is closed: `None` for what it has no word for, which only the action list says.
     #[must_use]
-    pub fn reason(&self) -> &'static str {
+    pub fn reason(&self) -> Option<&'static str> {
         match self {
-            Self::RegistrationUnanswered { .. } => "registrationUnanswered",
-            Self::RegistrationRefused { .. } => "registrationRefused",
-            Self::Unreachable { .. } => "unreachable",
-            Self::Unknown { .. } => "electionUnknown",
+            // A registration the ballot box does not hold.
+            Self::RegistrationUnanswered { .. } | Self::HeldFromBefore { .. } => {
+                Some("registrationUnanswered")
+            }
+            Self::RegistrationRefused { .. } => Some("registrationRefused"),
+            Self::Unreachable { .. } => Some("unreachable"),
+            Self::Unknown { .. } => Some("electionUnknown"),
+            Self::BelowCrowdFloor { .. }
+            | Self::TicketCountRefused { .. }
+            | Self::CountAfterRestore { .. } => None,
         }
     }
 }
@@ -317,16 +520,22 @@ pub fn ballot_box_view(rec: &ElectionRecord, now: SystemTime) -> Value {
     if let Some(t) = c.probed_at {
         out.insert("probedAt".into(), stamp(t));
     }
-    if let Some(trouble) = box_trouble(rec, now) {
+    if let Some(trouble) = box_trouble(rec, now)
+        && let Some(reason) = trouble.reason()
+    {
         let mut a = serde_json::Map::new();
-        a.insert("reason".into(), Value::String(trouble.reason().into()));
+        a.insert("reason".into(), Value::String(reason.into()));
         match &trouble {
             BoxTrouble::RegistrationUnanswered { since, .. }
             | BoxTrouble::Unreachable { since, .. }
+            | BoxTrouble::BelowCrowdFloor { since, .. }
+            | BoxTrouble::CountAfterRestore { since, .. }
+            | BoxTrouble::HeldFromBefore { since }
             | BoxTrouble::Unknown { since } => {
                 a.insert("since".into(), stamp(*since));
             }
-            BoxTrouble::RegistrationRefused { code, message } => {
+            BoxTrouble::RegistrationRefused { code, message }
+            | BoxTrouble::TicketCountRefused { code, message, .. } => {
                 if !code.is_empty() {
                     a.insert("code".into(), Value::String(bounded(code, BOX_CODE_MAX)));
                 }
@@ -380,7 +589,8 @@ pub struct ElectionRecord {
     pub close_sent_at: Option<SystemTime>,
     /// When a restore found this election able to issue tickets. A ticket issued after the
     /// backup was taken is not in it, so its holder could take a second one (VTI-VOT-022): no
-    /// ticket is issued after a restore, ever. Never cleared.
+    /// ticket is issued after a restore, ever. Never cleared. The tickets counted here may be too
+    /// few, so a count of them waits for a manager ([`BoxTrouble::CountAfterRestore`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(with = "affinidi_time::serde_rfc3339_option")]
     pub issuance_closed_by_restore: Option<SystemTime>,
@@ -437,9 +647,68 @@ pub struct ElectionRecord {
     /// What the community has heard from the ballot box since registration ([`BoxContact`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_contact: Option<BoxContact>,
+    /// The rules the election runs under, written before it is registered. `None` only for a
+    /// record written by a build from before they were kept: an election registered then runs
+    /// under the earlier rules, and one still waiting to be is asked about first
+    /// (`held_from_before`). Never replaced once set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<ElectionRules>,
+    /// When the ballot box said that it holds no registration of an election a build from before
+    /// `rules` left waiting: its delivery stops until a manager decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub held_from_before: Option<SystemTime>,
+    /// The count of the tickets issued, once voting has closed under a crowd floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_count: Option<TicketCount>,
+    /// Set while fewer parties than the crowd floor may vote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub below_floor: Option<BelowFloor>,
+    /// Enough parties to meet the crowd floor were counted within [`CANCEL_BELOW_FLOOR_BEFORE`]
+    /// of voting opening. An election that opened without that is counted once more before any
+    /// ticket is issued in it, and cancelled if they are too few.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub floor_met: bool,
+    /// Nothing of the election is ever to be disclosed: too few tickets were issued, or too few
+    /// ballots cast for its written answers (VTI-VOT-065, VTI-VOT-066). Never cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withheld: bool,
 }
 
 impl ElectionRecord {
+    /// Whether the community counts who may vote in it before it opens: it has a crowd floor, and
+    /// its roll is not a credential one, whose holders are not numbered (VTI-VOT-028).
+    #[must_use]
+    pub fn floor_counted(&self) -> bool {
+        self.crowd_floor().is_some() && self.roll_member_of().is_none()
+    }
+
+    /// Whether voting has opened in an election a restore brought back while it was issuing
+    /// tickets. The community's member list is then the backup's, not the one voting opened with.
+    #[must_use]
+    pub fn opened_before_restore(&self, now: SystemTime) -> bool {
+        self.issuance_closed_by_restore.is_some() && now >= self.voting_opens
+    }
+
+    /// The crowd floor registered with the election: only one created under
+    /// `vtc/elections/create/0.6` has one.
+    #[must_use]
+    pub fn crowd_floor(&self) -> Option<u64> {
+        self.rules.as_ref().and_then(ElectionRules::crowd_floor)
+    }
+
+    /// Whether it is a small group vote (VTI-VOT-067), whose votes are not secret.
+    #[must_use]
+    pub fn is_small_group(&self) -> bool {
+        matches!(
+            self.rules,
+            Some(ElectionRules::V0_5 {
+                small_group: true,
+                ..
+            })
+        )
+    }
+
     /// The DID a credential roll names, when the roll is one.
     #[must_use]
     pub fn roll_member_of(&self) -> Option<&str> {
@@ -984,6 +1253,12 @@ mod tests {
             verified: None,
             pending_end: None,
             box_contact: None,
+            rules: Some(ElectionRules::Earlier),
+            held_from_before: None,
+            ticket_count: None,
+            below_floor: None,
+            floor_met: false,
+            withheld: false,
         }
     }
 

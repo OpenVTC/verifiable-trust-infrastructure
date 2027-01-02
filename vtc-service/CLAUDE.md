@@ -1275,6 +1275,24 @@ When adding a flow, add it here and a line to the root index.
   its proof verified by the reader (`vti_voting::steps::ProvenRequests`, CONVENTIONS §9.6); the
   election key `show` carries is formed by the community from those steps alone, never taken
   from `voting/trustees/status`, which carries no proof.
+- **The crowd floor** (`elections::crowd`, create/0.6, VTI-CRD-053, VTI-VOT-065 – 067, 072): the
+  create version decides, recorded as `ElectionRecord::rules` **before** registration and never
+  changed; `None` is a record from before rules were kept. Such an election is asked of the
+  ballot box only at the versions that carry it (`ops::box_version`), never an older one. Nothing
+  may be stated, authorized or certified out of order: closed board's head
+  (`crowd::closing_head`), then the ticket count (`crowd::state_ticket_count`: the number fixed
+  under `issue_lock` and the signed request kept before it is sent; resent as it is, then signed
+  again with the **same** number, never another; no ticket after it), then decryption. After a
+  restore the record may lack tickets issued since the backup, so `store::count_held` keeps the
+  count unstated until a manager agrees to the number shown (`crowd::count_after_restore`): never
+  state one from a restored record otherwise. Too few
+  tickets sets `withheld`, for good. `crowd::watch` counts the eligible until voting opens:
+  managers told at once, cancelled an hour before. A `rules: None` election not registered is
+  asked about first (`crowd::ask_before_registering`) and registered under the earlier rules only
+  on a manager's approval. `store::box_troubles` gives these beside `box_trouble`, one queue item
+  each; `ask_box_again` acts only on the trouble its item was raised for. `election_tasks::
+  show_refusal` is the one version rule for reads: a small group vote is answered at `show/0.9`
+  alone, which says that its votes are not secret (`state_crowd`).
 - **Credential rolls** (`elections::{roll,presentation}`, VTI-VOT-015 – 018, 025 – 029):
   `roll.memberOf` is classified at create (community, group, or an active member party holding an
   unrevoked VMC of ours; else `rollUntrusted`) and **recorded** (`ElectionRecord::roll_party`) —
@@ -1844,7 +1862,7 @@ When adding a flow, add it here and a line to the root index.
 - **Invariants to preserve**: the notice (`party-notice:<electionId>` in `elections`) is written
   **before** anything is sent; `notifications::election::settle`, run by the election sweeper,
   is its only writer and sender, through the durable member push — never send it from a task
-  handler. It carries only the reference (community, `electionId`, `vtc/elections/show/0.6`,
+  handler. It carries only the reference (community, `electionId`, `vtc/elections/show/0.9`,
   `memberOf`, voting period); nothing is sent after voting closes. Received notifications are
   verified (`verify_delivery`) and kept **exactly as received** (`admin_actions::
   received_document`) in `notifications` (backed up) by the stated policy (ACL entry, or a

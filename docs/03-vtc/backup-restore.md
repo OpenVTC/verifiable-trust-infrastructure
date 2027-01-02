@@ -126,35 +126,54 @@ passkeys*).
 
 A restore closes ticket issuance, for good, on every election that could have
 issued a ticket since the backup was taken: its registration has opened and its
-voting has not closed. The tickets issued in that gap are not in the backup, so
-their holders would otherwise be issued a second ticket and could vote twice
-(VTI-VOT-022). Tickets already taken still vote. A member who took none before
-the backup cannot take one now: to hold the vote for everyone, cancel the
-election and create it again under another identifier. Each closed election is audited
-(`ElectionChanged`, change `issuanceClosedByRestore`) and logged. An election
-whose registration had not yet opened is left as it was.
+voting had not closed. Both times are judged with a margin of five minutes, in
+case this host's clock is not the one the tickets were issued by. The tickets
+issued in that gap are not in the backup, so their holders would otherwise be
+issued a second ticket and could vote twice (VTI-VOT-022). Tickets already
+taken still vote. A member who took none before the backup cannot take one now:
+to hold the vote for everyone, cancel the election and create it again under
+another identifier. Each closed election is audited (`ElectionChanged`, change
+`issuanceClosedByRestore`) and logged. An election whose registration opens more
+than five minutes from now is left as it was.
+
+The community tells the ballot box how many tickets it issued once voting is over, and the ballot
+box takes that number once, for good. After a restore the number may be too low, so for each
+election closed above that has a crowd floor it is held: an `elections.ballotBox.review` item asks
+a manager, once voting is over, and names the number. Approve only if no ticket was issued after
+the backup was taken. Until then the election has no result. Declining leaves it without one for
+good. An election the backup already holds as closed or counted is not held.
+
+If the ballot box took a count **before** the restore and the backup does not have it, the number
+the community holds may now be another. The ballot box then refuses it (`alreadyCounted`), an item
+says so, and approving only sends the same number again. The election can never be certified: hold
+the vote again under another identifier.
+
+A vote that was open when the backup was taken or opened since is never cancelled because of the
+restore. If fewer than its crowd floor are in the restored member list, for instance because some
+joined later, an item asks a manager whether it goes on.
 
 **An election created after the backup** is not in it, but its ballot box still holds it, with the
 votes cast in it. Create it again from the same manifest and identifier to take it back: the
 community asks the ballot box first, finds the election there, and records it with ticket issuance
-closed, because it cannot know who already took a ticket. The answer says so. You can then cancel
-it, which tells the ballot box too, and hold the vote again under another identifier. One whose
-tickets had not opened yet runs as it was created. Another manifest under that identifier is
-refused, and so is an election that has ended. While the ballot box cannot be reached, no election
-is created on it.
+closed and its count held, as above, because it cannot know who already took a ticket. The answer
+says so. You can then cancel it, which tells the ballot box too, and hold the vote again under
+another identifier. One whose tickets had not opened yet runs as it was created. Another manifest
+under that identifier is refused, and so is an election that has ended. If you do not have the
+manifest, use another identifier; the old election runs out at the ballot box, where nothing of an
+election with a crowd floor is disclosed without the community's ticket count.
+
+Nothing acts on an election while an import runs. It waits until what is under way is done, such as
+a ticket or an election being created, and from then until it completes the community issues no
+ticket, states no count, and creates, closes, cancels and certifies no election. Where the backup
+holds other keys than the service runs with, this lasts until the restart: until then the service
+would register an election under its earlier voting key. No backup can be exported from the
+community while an import runs, or after one that did not complete.
 
 **If the ballot box lost data too**, or was itself restored from a backup, it cannot say what it
 held. The community then creates the election as a new one and issues its tickets again, and a
 member who took one before could cast twice. So after such a loss, never reuse the identifier of an
 election created since the community's backup: create it under another one. Keep every manifest you
 create an election from outside the community, so that you can tell which these are.
-
-Nothing acts on an election while an import runs. It waits until what is under way is done, such as
-a ticket or an election being created, and from then until it completes the community issues no
-ticket, and creates, closes, cancels and certifies no election. Where the backup holds other keys
-than the service runs with, this lasts until the restart: until then the service would register an
-election under its earlier voting key. No backup can be exported from the community while an import
-runs, or after one that did not complete.
 
 ### Signing keys from an environment variable
 

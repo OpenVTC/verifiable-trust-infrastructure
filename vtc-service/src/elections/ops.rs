@@ -13,7 +13,7 @@ use vti_specs::voting::election::register::v0_4::Manifest;
 use vti_voting::{
     election::{Election, ElectionId},
     registrar::Registrar,
-    rule_set::RuleSet,
+    rule_set::{self, CrowdRules, RuleSet},
     rules::{self, RuleError},
     steps::ProvenRequests,
 };
@@ -23,7 +23,8 @@ use super::link::{BallotBoxChannel, BoxAnswer, LinkError};
 use super::presentation::{Check, Outcome};
 use super::roll;
 use super::store::{
-    self, BoxContact, BoxTrouble, Delivery, ElectionRecord, RollParty, Standing, TicketIssued,
+    self, BoxContact, BoxTrouble, Delivery, ElectionRecord, ElectionRules, RollParty, Standing,
+    TicketIssued,
 };
 use crate::error::AppError;
 use crate::server::AppState;
@@ -32,14 +33,24 @@ use crate::server::AppState;
 /// voting key, and every ticket of an open election stops verifying.
 const KEY_INFO: &[u8] = b"vtc-voting-pcs-secret/v1";
 
-/// The rules every election here runs under: this VTC registers none under
-/// `voting/election/register/0.5`. An audit by these refuses a board that holds one's entries.
-const REGISTERED_UNDER: RuleSet = RuleSet::Earlier;
+/// The rules `rec` runs under, as `vti-voting` reads them. Always the record's own, never what a
+/// ballot box says of the election, nor the version of a request about it.
+///
+/// # Errors
+/// [`AppError::Internal`] when the recorded floor is not one the manifest admits.
+fn rules_of(rec: &ElectionRecord) -> Result<RuleSet, AppError> {
+    let Some(floor) = rec.crowd_floor() else {
+        return Ok(RuleSet::Earlier);
+    };
+    CrowdRules::registered(&rec.manifest, floor)
+        .map(RuleSet::V0_5)
+        .map_err(|e| AppError::Internal(format!("an election's recorded rules: {e}")))
+}
 
 /// The PCS suite every ticket is issued under (`VotingParameters.suite`).
 pub const SUITE: &str = "ps-ddh-bls12381";
 
-const SPEC: &str = "https://trusttasks.org/spec/";
+pub(super) const SPEC: &str = "https://trusttasks.org/spec/";
 
 /// This community's DID.
 pub async fn community_did(state: &AppState) -> String {
@@ -259,6 +270,17 @@ pub enum CreateError {
     /// A credential roll names a DID this community does not trust for one (VTI-VOT-026).
     RollUntrusted,
     ElectionExists,
+    /// Fewer parties than the deployment's crowd floor are eligible (VTI-VOT-066).
+    BelowCrowdFloor {
+        floor: u64,
+        eligible: u64,
+    },
+    /// As many parties as the deployment's crowd floor, or fewer than 2, are eligible for a
+    /// small group vote (VTI-VOT-067).
+    SmallGroupNotAllowed {
+        floor: u64,
+        eligible: u64,
+    },
     BallotBoxRefused {
         code: String,
         message: String,
@@ -280,10 +302,40 @@ pub struct CheckedManifest {
     pub digest: [u8; 32],
     /// Under a credential roll, what `roll.memberOf` is to the community (item 6).
     pub roll_party: Option<RollParty>,
+    /// The rules the election will run under.
+    pub rules: ElectionRules,
+    /// Whether it is a small group vote whose roll names a party outside the community, so that
+    /// the community cannot count who is eligible and tells the requester (create/0.6 item 8).
+    pub uncounted: bool,
+    /// Under a credential roll naming the community or one of its groups, how many its records
+    /// show could hold the credential, where that is fewer than the crowd floor: the requester is
+    /// told (VTI-VOT-067).
+    pub below_floor: Option<GroupBelowFloor>,
 }
 
-/// Items 2 – 6, against the community and the clock as they are now — run on the request, and
-/// again when a parked binding creation executes (item 7).
+/// A roll naming one of the community's own groups with fewer members than the crowd floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupBelowFloor {
+    pub eligible: u64,
+    pub floor: u64,
+}
+
+/// Which rules a creation asks for: set by the task that carries the manifest, never guessed
+/// from the manifest itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateUnder {
+    /// `vtc/elections/create/0.5` and earlier: no crowd floor holds the election, so none is
+    /// created for fewer parties than it.
+    Earlier,
+    /// A board's idea or a meeting's motion, which have no way to ask for a small group vote yet
+    /// (docs/05-design-notes/voting-divergences.md): under the earlier rules, whatever the number.
+    BoardOrMeeting,
+    /// `vtc/elections/create/0.6`: the crowd floor, small group votes and the ticket count.
+    CrowdFloor,
+}
+
+/// Items 2 – 8, against the community and the clock as they are now — run on the request, and
+/// again when a parked binding creation executes (item 9).
 ///
 /// `acting` is the guard [`create`] then runs under: a backup restored between the two would leave
 /// a check made against another community's members. Take it before anything the manifest is
@@ -295,14 +347,27 @@ pub async fn check_create(
     state: &AppState,
     _acting: &Acting<'_>,
     manifest: &Value,
+    under: CreateUnder,
     now: SystemTime,
 ) -> Result<CheckedManifest, CreateError> {
-    // What needs only the manifest and the clock; `cnm elections manifest check` runs the same.
-    let m = rules::check_new_manifest(manifest, now).map_err(|e| match e {
+    let refused = |e: RuleError| match e {
         RuleError::UnsupportedSecrecy(_) => CreateError::UnsupportedSecrecy,
         RuleError::InvalidManifest(why) => CreateError::InvalidManifest(why),
         other => CreateError::InvalidManifest(other.to_string()),
-    })?;
+    };
+    let deployment_floor = state.config.read().await.voting.crowd_floor;
+    // What needs only the manifest and the clock; `cnm elections manifest check` runs the same.
+    let (rules, m) = match under {
+        CreateUnder::Earlier | CreateUnder::BoardOrMeeting => (
+            RuleSet::Earlier,
+            rules::check_new_manifest(manifest, now).map_err(refused)?,
+        ),
+        CreateUnder::CrowdFloor => {
+            let (crowd, m) =
+                rule_set::check_new_election(manifest, deployment_floor, now).map_err(refused)?;
+            (RuleSet::V0_5(crowd), m)
+        }
+    };
     if m.community.as_str() != community_did(state).await {
         return Err(CreateError::CommunityMismatch);
     }
@@ -332,13 +397,69 @@ pub async fn check_create(
     {
         return Err(CreateError::ElectionExists);
     }
-    let digest = rules::manifest_digest(manifest)
-        .map_err(|e| CreateError::InvalidManifest(e.to_string()))?;
+    // Item 8 (VTI-CRD-053, VTI-VOT-066, VTI-VOT-067).
+    let mut uncounted = false;
+    let mut below_floor = None;
+    let kept = match rules {
+        RuleSet::V0_5(crowd) => {
+            let eligible = roll::eligible(state, manifest, roll_party.as_ref()).await?;
+            let floor = deployment_floor;
+            match eligible {
+                Some(n) if crowd.small_group() => {
+                    if n >= floor || n < crowd.crowd_floor() {
+                        return Err(CreateError::SmallGroupNotAllowed { floor, eligible: n });
+                    }
+                }
+                None => uncounted = crowd.small_group(),
+                Some(n) if roll_party.is_none() && n < floor => {
+                    return Err(CreateError::BelowCrowdFloor { floor, eligible: n });
+                }
+                Some(eligible) if eligible < floor => {
+                    below_floor = Some(GroupBelowFloor { eligible, floor });
+                }
+                Some(_) => {}
+            }
+            ElectionRules::V0_5 {
+                crowd_floor: crowd.crowd_floor(),
+                small_group: crowd.small_group(),
+                // The ballot box need not hold the text of a question only the community's
+                // members and the auditors may read (VTI-VOT-014).
+                projection: manifest["board"]["visibility"] == "private",
+            }
+        }
+        _ => {
+            // The one place an election without a crowd floor is refused for too few voters. A roll
+            // the community cannot count is created as before.
+            if under == CreateUnder::Earlier
+                && let Some(eligible) = roll::eligible(state, manifest, roll_party.as_ref()).await?
+                && eligible < deployment_floor
+            {
+                return Err(CreateError::BelowCrowdFloor {
+                    floor: deployment_floor,
+                    eligible,
+                });
+            }
+            ElectionRules::Earlier
+        }
+    };
+    let digest = rule_set::election_digest(&rules, manifest).map_err(refused)?;
     Ok(CheckedManifest {
         manifest: m,
         digest,
         roll_party,
+        rules: kept,
+        uncounted,
+        below_floor,
     })
+}
+
+/// An election created, and whether its ballot box already held it.
+pub struct Created {
+    pub rec: ElectionRecord,
+    /// The ballot box held this same election, which this community has no record of: it was
+    /// created after the backup the community was restored from. Taken back with no ticket issued
+    /// again and its count held, unless its tickets have not opened.
+    pub adopted: bool,
 }
 
 /// Ask `rec`'s ballot box whether it already holds the election, before the community records it.
@@ -395,12 +516,12 @@ async fn already_at_box(
     }
 }
 
-/// Item 8: record the election `pendingRegistration`, then deliver the registration once. The
-/// answer it returns is the record as it then stands.
+/// Item 10: record the election `pendingRegistration`, its rules with it, then deliver the
+/// registration once. The answer it returns is the record as it then stands.
 ///
-/// The ballot box is asked first whether it holds the election already, as it does one created
-/// after the backup this community was restored from. Such an election is taken back, so that a
-/// manager can cancel it, and issues no ticket where any may have been issued before.
+/// The ballot box is asked first whether it holds the election already ([`Created::adopted`]): one
+/// it does is taken back, so that a manager can cancel it, and issues no ticket where any may have
+/// been issued before.
 ///
 /// # Errors
 /// [`CreateError::ElectionExists`] when another creation won the identifier;
@@ -414,7 +535,7 @@ pub async fn create(
     checked: CheckedManifest,
     action_id: Option<String>,
     now: SystemTime,
-) -> Result<ElectionRecord, CreateError> {
+) -> Result<Created, CreateError> {
     let m = &checked.manifest;
     let mut rec = ElectionRecord {
         election_id: m.election_id.as_str().to_string(),
@@ -452,17 +573,27 @@ pub async fn create(
         verified: None,
         pending_end: None,
         box_contact: None,
+        rules: Some(checked.rules),
+        held_from_before: None,
+        ticket_count: None,
+        below_floor: None,
+        floor_met: false,
+        withheld: false,
     };
-    if let Some(opened) = already_at_box(state, &rec).await?
-        && (opened || super::may_have_opened(&rec, now))
-    {
+    // Counted just now ([`check_create`]): the last count before voting opens, where that is near.
+    rec.floor_met = rec.floor_counted() && super::crowd::last_count(&rec, now);
+    let at_box = already_at_box(state, &rec).await?;
+    let adopted = at_box.is_some();
+    if at_box == Some(true) || (adopted && super::may_have_opened(&rec, now)) {
         rec.issuance_closed_by_restore = Some(now);
     }
     if !store::put_new(state.elections.ks(), &rec).await? {
         return Err(CreateError::ElectionExists);
     }
     match deliver_registration(state, acting, rec, now).await? {
-        Delivered::Registered(rec) | Delivered::Pending(rec) => Ok(rec),
+        Delivered::Registered(rec) | Delivered::Pending(rec) | Delivered::Superseded(rec) => {
+            Ok(Created { rec, adopted })
+        }
         Delivered::Refused { rec, code, message } => {
             store::remove(state.elections.ks(), &rec.election_id).await?;
             Err(CreateError::BallotBoxRefused { code, message })
@@ -482,13 +613,16 @@ pub enum Delivered {
         code: String,
         message: String,
     },
+    /// The election was cancelled, or its registration settled, while this one was under way:
+    /// what is recorded stands, and is returned.
+    Superseded(ElectionRecord),
 }
 
 /// First wait between deliveries, and the cap.
 const DELIVERY_BASE_SECS: i64 = 30;
 const DELIVERY_CAP_SECS: i64 = 3600;
 
-fn delivery_backoff(attempts: u32) -> Duration {
+pub(super) fn delivery_backoff(attempts: u32) -> Duration {
     let factor = 1i64.checked_shl(attempts.min(16)).unwrap_or(i64::MAX);
     clock::seconds(
         DELIVERY_BASE_SECS
@@ -497,18 +631,43 @@ fn delivery_backoff(attempts: u32) -> Duration {
     )
 }
 
+/// The wait before an unanswered end is asked for again. A cancellation still able to stop voting
+/// from opening is asked for every pass: the usual wait could outlast it (create/0.6 item 13).
+fn end_backoff(
+    kind: store::EndKind,
+    attempts: u32,
+    rec: Option<&ElectionRecord>,
+    now: SystemTime,
+) -> Duration {
+    let wait = delivery_backoff(attempts);
+    match rec {
+        Some(rec) if kind == store::EndKind::Cancel && now < rec.voting_opens => {
+            wait.min(clock::minutes(1))
+        }
+        _ => wait,
+    }
+}
+
 /// Send `task`, whose request or answer carries `rec`'s manifest (`voting/election/register`,
 /// `voting/election/show`), at the newest version the ballot box serves: 0.4 first. A ballot box
 /// from before it refuses it by version; 0.3 carries the same manifest wherever the roll is not a
 /// credential roll (voting/_shared/0.4, VTI-VOT-025), and 0.2 wherever the threshold is also 10
 /// or more (VTI-VOT-065). A manifest neither can carry keeps the refusal. Each is a different
 /// request on a definite refusal, not a retry: the sweeper stays the one retry owner.
-async fn exchange_with_manifest(
+///
+/// An election under a crowd floor is asked for at 0.5 and nothing else: no earlier version
+/// carries the floor, and the ballot box that took one would hold it to none.
+pub(super) async fn exchange_with_manifest(
     link: &dyn BallotBoxChannel,
     rec: &ElectionRecord,
     task: &str,
     payload: &Value,
 ) -> Result<BoxAnswer, LinkError> {
+    if rec.crowd_floor().is_some() {
+        return link
+            .exchange(&rec.ballot_box, &format!("{SPEC}{task}/0.5"), payload)
+            .await;
+    }
     let mut answer = link
         .exchange(&rec.ballot_box, &format!("{SPEC}{task}/0.4"), payload)
         .await;
@@ -542,12 +701,34 @@ pub async fn deliver_registration(
     mut rec: ElectionRecord,
     now: SystemTime,
 ) -> Result<Delivered, AppError> {
-    let payload = json!({
+    // The rules were recorded with the election, before anything was sent; without them nothing
+    // says which registration this is.
+    let mut payload = json!({
         "community": community_did(state).await,
         "manifest": rec.manifest,
         "manifestDigest": rec.manifest_digest,
         "parameters": parameters(state, &rec).await?,
     });
+    match rec.rules {
+        Some(ElectionRules::V0_5 {
+            crowd_floor,
+            projection,
+            ..
+        }) => {
+            payload["crowdFloor"] = json!(crowd_floor);
+            if projection {
+                payload["manifest"] = rule_set::project(&rec.manifest)
+                    .map_err(|e| AppError::Internal(format!("a stored manifest: {e}")))?;
+            }
+        }
+        Some(ElectionRules::Earlier) => {}
+        None => {
+            return Err(AppError::Internal(format!(
+                "election {} has no recorded rules to register it under",
+                rec.election_id
+            )));
+        }
+    }
     let answer = match state.elections.link() {
         Some(link) => {
             exchange_with_manifest(link.as_ref(), &rec, "voting/election/register", &payload).await
@@ -598,20 +779,89 @@ pub async fn deliver_registration(
             Delivered::Pending(rec.clone())
         }
     };
-    match &out {
-        Delivered::Registered(r) | Delivered::Pending(r) => {
-            let (standing, refusal, delivery) = (r.standing, r.refusal.clone(), r.delivery.clone());
-            store::update(state.elections.ks(), &r.election_id, move |cur| {
-                cur.standing = standing;
-                cur.refusal = refusal;
-                cur.delivery = delivery;
+    // Applied to the record as it is now: a cancellation may have been recorded meanwhile, and is
+    // never undone.
+    let ks = state.elections.ks();
+    let settled = match &out {
+        Delivered::Registered(r) => {
+            store::update(ks, &r.election_id, |cur| {
+                if cur.standing != Standing::PendingRegistration {
+                    return false;
+                }
+                cur.standing = Standing::Registered;
+                cur.refusal = None;
+                cur.delivery = None;
+                true
             })
-            .await?;
+            .await?
+        }
+        Delivered::Pending(r) => {
+            let delivery = r.delivery.clone();
+            store::update(ks, &r.election_id, move |cur| {
+                if cur.standing != Standing::PendingRegistration || cur.issuance_stopped {
+                    return false;
+                }
+                cur.delivery = delivery;
+                true
+            })
+            .await?
         }
         // The caller decides: discard on the first delivery, keep as refused on a later one.
-        Delivered::Refused { .. } => {}
+        Delivered::Refused { .. } | Delivered::Superseded(_) => Some(true),
+    };
+    if settled == Some(true) {
+        return Ok(out);
     }
-    Ok(out)
+    let (Delivered::Registered(rec) | Delivered::Pending(rec)) = &out else {
+        return Ok(out);
+    };
+    let current = store::get(ks, &rec.election_id).await?;
+    // Cancelled here while the ballot box was taking it: it is told, so that nobody votes in it.
+    if matches!(out, Delivered::Registered(_))
+        && current
+            .as_ref()
+            .is_none_or(|c| c.standing == Standing::Cancelled)
+    {
+        let payload = json!({
+            "community": community_did(state).await,
+            "electionId": rec.election_id,
+            "reason": "cancelled before its registration was answered",
+        });
+        match exchange(state, rec, "voting/election/cancel", &payload).await {
+            Ok(BoxAnswer::Success { .. }) => {}
+            other => tracing::warn!(
+                election = %rec.election_id, ballot_box = %rec.ballot_box, answer = ?other.map(|_| ()),
+                "an election cancelled while it was being registered could not be cancelled at its \
+                 ballot box; the community issues no ticket for it"
+            ),
+        }
+    }
+    Ok(Delivered::Superseded(
+        current.unwrap_or_else(|| rec.clone()),
+    ))
+}
+
+/// Record that the ballot box refused `election_id`'s registration, unless the election was
+/// cancelled or its registration settled meanwhile. Returns whether it was recorded.
+///
+/// # Errors
+/// A store failure.
+pub(super) async fn record_refusal(
+    state: &AppState,
+    election_id: &str,
+    refusal: store::BoxRefusal,
+) -> Result<bool, AppError> {
+    let recorded = store::update(state.elections.ks(), election_id, |cur| {
+        if cur.standing != Standing::PendingRegistration || cur.issuance_stopped {
+            return false;
+        }
+        cur.standing = Standing::RegistrationRefused;
+        cur.refusal = Some(refusal);
+        cur.delivery = None;
+        true
+    })
+    .await?;
+    Ok(recorded == Some(true))
 }
 
 // ─── tickets ─────────────────────────────────────────────────────────────
@@ -637,7 +887,9 @@ pub enum IssueError {
     MembershipNotProven(&'static str),
     /// Item 6.4.
     MembershipRevoked,
-    /// A credential-roll election claimed at `tickets/issue/0.1`, which carries no presentation.
+    /// An election claimed at `tickets/issue/0.1`, which `tickets/issue/0.3` alone issues for:
+    /// one under a credential roll, whose claim carries a presentation, or one under a crowd
+    /// floor, whose voter must have been told of it.
     UnsupportedVersion,
     App(AppError),
 }
@@ -780,16 +1032,22 @@ pub async fn issue_ticket(
         return Err(IssueError::ElectionUnknown);
     }
     let credential_roll = rec.roll_member_of().is_some();
-    if credential_roll && !ask.carries_presentation {
+    if (credential_roll || rec.crowd_floor().is_some()) && !ask.carries_presentation {
         return Err(IssueError::UnsupportedVersion);
     }
     // Item 4 (VTI-VOT-024); and never after a restore (VTI-VOT-022).
+    // Nor once the tickets have been counted: the ballot box is told one number for ever, and
+    // `now` may have been read before the count was, while this waited for the lock.
     let open = rec.standing == Standing::Registered
+        && rec.ticket_count.is_none()
         && !rec.issuance_stopped
         && !rec.close_in_flight
         && rec.issuance_closed_by_restore.is_none()
         && now >= rec.registration_opens
-        && now < rec.voting_closes;
+        && now < rec.voting_closes
+        // Nor once voting has opened in an election nobody counted the voters of just before
+        // (VTI-VOT-066): the sweeper's next pass counts them, and cancels it if they are too few.
+        && !super::crowd::uncounted_at_opening(&rec, now);
     if !open {
         return Err(IssueError::NotOpen);
     }
@@ -924,9 +1182,14 @@ enum AtBox {
     Unknown,
 }
 
-/// Read `rec`'s state from its ballot box (`voting/election/show`), as the close specification
-/// tells a community that lost the answer to do.
-async fn state_at_box(state: &AppState, rec: &ElectionRecord, now: SystemTime) -> AtBox {
+/// Read `rec` from its ballot box (`voting/election/show`): the election's summary, and the
+/// document that carried it as the ballot box signed it. `None` when it did not say, or answered
+/// with another election.
+pub(super) async fn shown_at_box(
+    state: &AppState,
+    rec: &ElectionRecord,
+    now: SystemTime,
+) -> Option<(Value, Value)> {
     let id = rec.election_id.as_str();
     let payload = json!({ "community": community_did(state).await, "electionId": id });
     let answer = match box_link(state, &rec.ballot_box).await {
@@ -936,14 +1199,23 @@ async fn state_at_box(state: &AppState, rec: &ElectionRecord, now: SystemTime) -
         Err(e) => Err(e),
     };
     heard_from_box(state, id, &answer, now).await;
-    let Ok(BoxAnswer::Success { payload, .. }) = answer else {
-        return AtBox::Unknown;
+    let Ok(BoxAnswer::Success { payload, document }) = answer else {
+        return None;
     };
-    let e = &payload["election"];
+    let e = payload["election"].clone();
     if e["electionId"] != id || e["manifestDigest"] != rec.manifest_digest.as_str() {
         tracing::warn!(election = id, ballot_box = %rec.ballot_box, "the ballot box answered with the state of another election");
-        return AtBox::Unknown;
+        return None;
     }
+    Some((e, document))
+}
+
+/// `rec`'s state at its ballot box, as the close specification tells a community that lost the
+/// answer to read it.
+async fn state_at_box(state: &AppState, rec: &ElectionRecord, now: SystemTime) -> AtBox {
+    let Some((e, _)) = shown_at_box(state, rec, now).await else {
+        return AtBox::Unknown;
+    };
     match e["state"].as_str().unwrap_or_default() {
         s @ ("closed" | "tallied") => AtBox::Ended(s.to_string()),
         "cancelled" => AtBox::Cancelled,
@@ -954,7 +1226,7 @@ async fn state_at_box(state: &AppState, rec: &ElectionRecord, now: SystemTime) -
 
 /// Record that `election_id` ended as the community asked, unless it already has. Returns
 /// whether this call did.
-async fn record_ended(
+pub(super) async fn record_ended(
     state: &AppState,
     election_id: &str,
     standing: Standing,
@@ -1095,7 +1367,7 @@ pub async fn close(
     if let Some(r) = reason {
         payload["reason"] = json!(r);
     }
-    match exchange(state, &rec.ballot_box, "voting/election/close", &payload).await {
+    match exchange(state, &rec, "voting/election/close", &payload).await {
         Ok(BoxAnswer::Success { payload, .. }) => {
             record_ended(state, election_id, Standing::Closed).await?;
             // Item 5: keep the final head.
@@ -1161,7 +1433,7 @@ pub async fn cancel(
         "electionId": election_id,
         "reason": reason,
     });
-    match exchange(state, &rec.ballot_box, "voting/election/cancel", &payload).await {
+    match exchange(state, &rec, "voting/election/cancel", &payload).await {
         Ok(BoxAnswer::Success { payload, .. }) => {
             store::update(ks, election_id, |cur| cur.standing = Standing::Cancelled).await?;
             Ok(payload["election"]["state"]
@@ -1268,6 +1540,7 @@ pub async fn request_end(
     let Some(Some(attempts)) = started else {
         return Ok(EndAttempt::Settled);
     };
+    let rec = store::get(ks, election_id).await?;
     let outcome = match kind {
         store::EndKind::Close => close(state, acting, election_id, Some(reason), now)
             .await
@@ -1287,7 +1560,7 @@ pub async fn request_end(
                     kind,
                     reason: reason.to_string(),
                     attempts,
-                    next_at: now + delivery_backoff(attempts),
+                    next_at: now + end_backoff(kind, attempts, rec.as_ref(), now),
                     last_error: Some(e),
                 }),
             )
@@ -1315,9 +1588,15 @@ pub async fn checkpoint(
     let Ok(Some(rec)) = store::get(ks, election_id).await else {
         return;
     };
+    // Under a crowd floor the board goes on after it closes, and a head alone does not say on
+    // which side of the close it is.
+    if final_head && rec.crowd_floor().is_some() {
+        super::crowd::closing_head(state, &rec, SystemTime::now()).await;
+        return;
+    }
     let payload = json!({ "community": community_did(state).await, "electionId": election_id });
     let asked = SystemTime::now();
-    let answer = exchange(state, &rec.ballot_box, "voting/board/head", &payload).await;
+    let answer = exchange(state, &rec, "voting/board/head", &payload).await;
     heard_from_box(state, election_id, &answer, asked).await;
     let Ok(BoxAnswer::Success { payload, document }) = answer else {
         return;
@@ -1327,23 +1606,28 @@ pub async fn checkpoint(
     let kept = store::update(ks, election_id, |rec| {
         // Paced by this clock: a box that dates its heads ahead cannot put the next one off.
         rec.checkpoint_asked_at = Some(asked);
-        let repeat = rec.checkpoints.last().is_some_and(|c| c["head"] == head);
-        if !repeat {
-            // At most 256 kept; the final head always is, in place of the oldest after the
-            // first if need be — it is the one certification ends at.
-            if rec.checkpoints.len() >= 256 && final_head {
-                rec.checkpoints.remove(1);
-            }
-            if rec.checkpoints.len() < 256 {
-                rec.checkpoints
-                    .push(json!({ "head": head, "document": document }));
-            }
-        }
+        keep_head(rec, head, document, final_head);
         rec.final_checkpoint |= final_head;
     })
     .await;
     if let Err(e) = kept {
         tracing::warn!(election = election_id, error = %e, "could not keep a board checkpoint");
+    }
+}
+
+/// Add `head` to the heads `rec` keeps, with the document that carried it, unless it is the last
+/// one kept. At most 256 are; one that `must_keep` always is, in place of the oldest after the
+/// first if need be: it is one certification holds the finished board to.
+pub(super) fn keep_head(rec: &mut ElectionRecord, head: Value, document: Value, must_keep: bool) {
+    if rec.checkpoints.last().is_some_and(|c| c["head"] == head) {
+        return;
+    }
+    if rec.checkpoints.len() >= 256 && must_keep {
+        rec.checkpoints.remove(1);
+    }
+    if rec.checkpoints.len() < 256 {
+        rec.checkpoints
+            .push(json!({ "head": head, "document": document }));
     }
 }
 
@@ -1363,12 +1647,15 @@ pub async fn read_election_key(state: &AppState, _acting: &Acting<'_>, election_
     }
     let community = community_did(state).await;
     let sel = json!({ "community": community, "electionId": election_id });
-    let Ok((_, entries)) = read_board(state, &rec.ballot_box, &sel).await else {
+    let Ok((_, entries)) = read_board(state, &rec, &sel).await else {
         return;
     };
-    let proven = prove_trustee_steps(state, &entries).await;
+    let proven = prove_requests(state, &entries).await;
+    let Ok(rules) = rules_of(&rec) else {
+        return;
+    };
     let key = match vti_voting::audit::election_key(
-        &REGISTERED_UNDER,
+        &rules,
         &rec.manifest,
         &community,
         &entries,
@@ -1403,7 +1690,9 @@ pub async fn read_election_key(state: &AppState, _acting: &Acting<'_>, election_
 /// read the board, check it through its closing entry as certification does, compute the targets
 /// here, and send their digest under the closing head. A trustee's VTA decrypts nothing else, so
 /// a ballot box cannot ask the trustees to open one voter's ballot. Best effort: the sweeper calls
-/// it again until the ballot box has accepted it.
+/// it again until the ballot box has accepted it. Under a crowd floor it is sent only once the
+/// ballot box holds the community's ticket count, and never for an election nothing of which may
+/// be disclosed (create/0.6 item 14).
 pub async fn authorize_decryption(state: &AppState, _acting: &Acting<'_>, election_id: &str) {
     let ks = state.elections.ks();
     let Ok(Some(rec)) = store::get(ks, election_id).await else {
@@ -1412,27 +1701,57 @@ pub async fn authorize_decryption(state: &AppState, _acting: &Acting<'_>, electi
     if rec.decryption_authorized || rec.manifest.get("trustees").is_none() {
         return;
     }
-    let community = community_did(state).await;
-    let sel = json!({ "community": community, "electionId": election_id });
-    let Ok((_, entries)) = read_board(state, &rec.ballot_box, &sel).await else {
+    let count = rec.ticket_count.as_ref();
+    if rec.crowd_floor().is_some()
+        && (rec.withheld || count.is_none_or(|c| c.accepted_at.is_none()))
+    {
+        return;
+    }
+    let Ok(rules) = rules_of(&rec) else {
         return;
     };
-    let proven = prove_trustee_steps(state, &entries).await;
+    let community = community_did(state).await;
+    let sel = json!({ "community": community, "electionId": election_id });
+    let Ok((head, entries)) = read_board(state, &rec, &sel).await else {
+        return;
+    };
+    let proven = prove_requests(state, &entries).await;
     let Ok(reg) = registrar(state).await else {
         return;
     };
     let Ok(election) = election_of_record(state, &rec).await else {
         return;
     };
+    let params = reg.params(&election);
     let closing = match vti_voting::audit::decryption(
-        &REGISTERED_UNDER,
+        &rules,
         &rec.manifest,
-        &reg.params(&election),
+        &params,
         &entries,
         &proven,
     ) {
         Ok(Some(c)) => c,
-        Ok(None) => return,
+        Ok(None) => {
+            // Not yet, or never: too few ballots for the written answers it asks for.
+            use vti_voting::audit::{Evidence, HeadRef, Outcome as Stands};
+            if let Some(count) = count
+                && let Ok(head) = HeadRef::from_wire(&head)
+                && let Ok(Stands::WithheldForGood(why)) = vti_voting::audit::outcome(Evidence {
+                    rules,
+                    manifest: &rec.manifest,
+                    params: &params,
+                    entries: &entries,
+                    head,
+                    checkpoints: &[],
+                    result: None,
+                    tickets_issued: Some(count.tickets_issued),
+                    proven: &proven,
+                })
+            {
+                super::crowd::withhold(state, election_id, &why.to_string()).await;
+            }
+            return;
+        }
         Err(why) => {
             tracing::warn!(election = election_id, %why, "the closed board does not hold; decryption not authorized");
             return;
@@ -1464,14 +1783,7 @@ pub async fn authorize_decryption(state: &AppState, _acting: &Acting<'_>, electi
         "targetCount": values.len(),
         "targetsDigest": digest,
     });
-    match exchange(
-        state,
-        &rec.ballot_box,
-        "voting/trustees/authorize",
-        &payload,
-    )
-    .await
-    {
+    match exchange(state, &rec, "voting/trustees/authorize", &payload).await {
         Ok(BoxAnswer::Success { .. }) => {}
         Ok(BoxAnswer::Refused { code, message }) => {
             tracing::warn!(election = election_id, %code, %message, "the ballot box refused the decryption authorization");
@@ -1488,10 +1800,11 @@ pub async fn authorize_decryption(state: &AppState, _acting: &Acting<'_>, electi
     }
 }
 
-/// The signer of each trustee step on a board: the DID its request's proof verifies as
-/// (framework SPEC §4.7), resolved here. A request whose proof does not verify is not vouched
-/// for, and the audit refuses its step (CONVENTIONS §9.6 item 4).
-async fn prove_trustee_steps(state: &AppState, entries: &[Value]) -> ProvenRequests {
+/// The signer of each request a board carries — a trustee's step, this community's ticket count
+/// or decryption authorization: the DID its proof verifies as (framework SPEC §4.7), resolved
+/// here. A request whose proof does not verify is not vouched for, and the audit refuses its
+/// entry (CONVENTIONS §9.6 item 4, §10.3).
+async fn prove_requests(state: &AppState, entries: &[Value]) -> ProvenRequests {
     let resolver = state.trust_task_vm_resolver();
     let resolver = &resolver;
     ProvenRequests::prove(entries, |request| async move {
@@ -1505,11 +1818,11 @@ async fn prove_trustee_steps(state: &AppState, entries: &[Value]) -> ProvenReque
 /// The ballot box's current head and every entry under it, read from the ballot box itself.
 async fn read_board(
     state: &AppState,
-    ballot_box: &str,
+    rec: &ElectionRecord,
     sel: &Value,
 ) -> Result<(Value, Vec<Value>), CertifyError> {
     let unavailable = |e: LinkError| CertifyError::BallotBoxUnavailable(e.to_string());
-    let head = match exchange(state, ballot_box, "voting/board/head", sel).await {
+    let head = match exchange(state, rec, "voting/board/head", sel).await {
         Ok(BoxAnswer::Success { payload, .. }) => payload["head"].clone(),
         Ok(BoxAnswer::Refused { message, .. }) => {
             return Err(CertifyError::BallotBoxUnavailable(message));
@@ -1525,7 +1838,7 @@ async fn read_board(
         page["from"] = json!(entries.len());
         page["limit"] = json!(READ_PAGE);
         page["treeSize"] = json!(tree_size);
-        let read = match exchange(state, ballot_box, "voting/board/read", &page).await {
+        let read = match exchange(state, rec, "voting/board/read", &page).await {
             Ok(BoxAnswer::Success { payload, .. }) => payload,
             Ok(BoxAnswer::Refused { message, .. }) => {
                 return Err(CertifyError::BallotBoxUnavailable(message));
@@ -1580,6 +1893,8 @@ pub struct Certified {
     pub certified_at: SystemTime,
     pub attestations: Vec<Value>,
     pub attestation_issuers: Vec<String>,
+    /// Whether it was a small group vote (VTI-VOT-067).
+    pub small_group: bool,
 }
 
 /// The most entries one `voting/board/read` asks for.
@@ -1603,14 +1918,20 @@ pub async fn verify(
     community: &str,
 ) -> Result<Verified, CertifyError> {
     use vti_voting::audit::{AuditFailure, Evidence, HeadRef};
-    if !rec.is_registered() {
+    if !rec.is_registered() || rec.withheld {
         return Err(CertifyError::NotTallied);
     }
+    let rules = rules_of(rec)?;
+    // The number stated to the ballot box, once one was: the board's own must be it.
+    let issued = match &rec.ticket_count {
+        Some(c) => c.tickets_issued,
+        None => store::tickets_issued(state.elections.ks(), rec).await?,
+    };
     let sel = json!({ "community": community, "electionId": rec.election_id });
     let unavailable = |e: LinkError| CertifyError::BallotBoxUnavailable(e.to_string());
 
     // Item 3: the result, the head, every entry under it.
-    let result = match exchange(state, &rec.ballot_box, "voting/result/show", &sel).await {
+    let result = match exchange(state, rec, "voting/result/show", &sel).await {
         Ok(BoxAnswer::Success { payload, .. })
             if payload["state"] == "tallied" && payload["provisional"] == false =>
         {
@@ -1619,11 +1940,11 @@ pub async fn verify(
         Ok(_) => return Err(CertifyError::NotTallied),
         Err(e) => return Err(unavailable(e)),
     };
-    let (head, entries) = read_board(state, &rec.ballot_box, &sel).await?;
+    let (head, entries) = read_board(state, rec, &sel).await?;
     let final_head =
         HeadRef::from_wire(&head).map_err(|e| CertifyError::BallotBoxUnavailable(e.to_string()))?;
     // Item 8, the encrypted levels: every trustee step is verified as its trustee's.
-    let proven = prove_trustee_steps(state, &entries).await;
+    let proven = prove_requests(state, &entries).await;
 
     // Items 4 – 9.
     let checkpoints: Vec<HeadRef> = rec
@@ -1637,14 +1958,14 @@ pub async fn verify(
         .map_err(CertifyError::App)?;
     let params = reg.params(&election);
     vti_voting::audit::audit(Evidence {
-        rules: REGISTERED_UNDER,
+        rules,
         manifest: &rec.manifest,
         params: &params,
         entries: &entries,
         head: final_head,
         checkpoints: &checkpoints,
         result: Some(&result),
-        tickets_issued: Some(store::tickets_issued(state.elections.ks(), rec).await?),
+        tickets_issued: Some(issued),
         proven: &proven,
     })
     .map_err(|f| match f {
@@ -1670,6 +1991,24 @@ pub async fn verify(
         AuditFailure::CountExceedsTickets { counted, issued } => {
             CertifyError::CountExceedsTickets { counted, issued }
         }
+        // certify/0.2 items 7 and 10; only a board of an election under a crowd floor has them.
+        AuditFailure::CommitmentUnrevealed { index } => CertifyError::BoardInconsistent(
+            json!({ "fault": "commitmentUnrevealed", "index": index }),
+        ),
+        AuditFailure::CommitmentMismatch { index, .. } => CertifyError::BoardInconsistent(
+            json!({ "fault": "commitmentMismatch", "index": index }),
+        ),
+        AuditFailure::TicketCountInvalid { index, .. } => {
+            let mut details = json!({ "fault": "ticketCountInvalid" });
+            if let Some(i) = index {
+                details["index"] = json!(i);
+            }
+            CertifyError::BoardInconsistent(details)
+        }
+        AuditFailure::TextThresholdUnmet { index, .. } => CertifyError::BoardInconsistent(
+            json!({ "fault": "textThresholdUnmet", "index": index }),
+        ),
+        AuditFailure::NotTallied(_) => CertifyError::NotTallied,
         AuditFailure::ResultMismatch(why) => CertifyError::ResultMismatch(why),
         other => CertifyError::ResultMismatch(other.to_string()),
     })?;
@@ -1804,6 +2143,7 @@ pub async fn certify(
         certified_at: now,
         attestations: attestations.to_vec(),
         attestation_issuers: issuers,
+        small_group: rec.is_small_group(),
     })
 }
 
@@ -1828,7 +2168,7 @@ enum Heard {
     Unanswered(String),
 }
 
-fn is_election_unknown(code: &str) -> bool {
+pub(super) fn is_election_unknown(code: &str) -> bool {
     code == "electionUnknown" || code.ends_with(":electionUnknown")
 }
 
@@ -1866,7 +2206,7 @@ pub async fn probe(state: &AppState, _acting: &Acting<'_>, election_id: &str, no
         return;
     };
     let payload = json!({ "community": community_did(state).await, "electionId": election_id });
-    let answer = exchange(state, &rec.ballot_box, "voting/board/head", &payload).await;
+    let answer = exchange(state, &rec, "voting/board/head", &payload).await;
     if let Err(e) = store::update(ks, election_id, |r| {
         r.box_contact
             .get_or_insert_with(BoxContact::default)
@@ -1881,7 +2221,7 @@ pub async fn probe(state: &AppState, _acting: &Acting<'_>, election_id: &str, no
 
 /// Record what `answer` told the community about the ballot box of the registered election
 /// `election_id`, log what changed, and act on `electionUnknown` ([`lost_by_box`]).
-async fn heard_from_box(
+pub(super) async fn heard_from_box(
     state: &AppState,
     election_id: &str,
     answer: &Result<BoxAnswer, LinkError>,
@@ -1975,6 +2315,8 @@ async fn lost_by_box(state: &AppState, rec: &ElectionRecord, first: bool, now: S
                 return false;
             }
             cur.standing = Standing::PendingRegistration;
+            // Registered by a build that kept no rules: the only ones it knew.
+            cur.rules.get_or_insert(ElectionRules::Earlier);
             cur.delivery = Some(Delivery {
                 attempts: 0,
                 next_at: now,
@@ -2015,37 +2357,107 @@ async fn lost_by_box(state: &AppState, rec: &ElectionRecord, first: bool, now: S
     }
 }
 
-/// An administrator asked, from the action list, that the community try the ballot box again for
-/// `election_id` now (`elections.ballotBox.review` approved). What came of it, for the decision's
-/// result; `Err` leaves the item open, with the reason shown.
+/// An administrator asked, from the action list, that the community try again for `election_id`
+/// now (`elections.ballotBox.review` approved). `episode` is the trouble the item was raised for
+/// ([`BoxTrouble::episode`]): what an approval agrees to is what its item said, whatever else is
+/// wrong with the election. What came of it, for the decision's result; `Err` leaves the item
+/// open, with the reason shown.
 ///
 /// # Errors
-/// A store failure, or why the ballot box is still not answering for the election.
+/// A store failure, or why it still does not hold.
 pub async fn ask_box_again(
     state: &AppState,
     election_id: &str,
+    episode: &str,
     now: SystemTime,
 ) -> Result<Value, String> {
     let acting = state.elections.acting().map_err(|e| e.to_string())?;
     let ks = state.elections.ks();
-    let rec = store::get(ks, election_id)
+    let mut rec = store::get(ks, election_id)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("no election {election_id}"))?;
+    let trouble = store::box_troubles(&rec, now)
+        .into_iter()
+        .find(|t| t.episode() == episode);
+    match trouble {
+        Some(BoxTrouble::BelowCrowdFloor {
+            cancel_at: None, ..
+        }) => {
+            return super::crowd::keep_open(state, election_id).await;
+        }
+        Some(BoxTrouble::BelowCrowdFloor { .. }) => {
+            return super::crowd::count_again(state, &acting, &rec, now).await;
+        }
+        Some(BoxTrouble::TicketCountRefused { .. }) => {
+            return super::crowd::send_count_again(state, &acting, &rec, now).await;
+        }
+        Some(BoxTrouble::CountAfterRestore { tickets_issued, .. }) => {
+            return super::crowd::count_after_restore(
+                state,
+                &acting,
+                election_id,
+                tickets_issued,
+                now,
+            )
+            .await;
+        }
+        // Said to have ended, or to have changed, since the item was raised.
+        None => return Ok(json!({ "electionId": election_id, "nothingToDo": true })),
+        Some(_) => {}
+    }
+    let held = matches!(trouble, Some(BoxTrouble::HeldFromBefore { .. }));
     match rec.standing {
+        // Left waiting by a build that kept no rules, and not asked about yet: the ballot box is
+        // asked first, whoever wants it delivered.
+        Standing::PendingRegistration if rec.rules.is_none() && !held => {
+            match super::crowd::ask_before_registering(state, &rec, now)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                super::crowd::AskedBefore::Registered => {
+                    Ok(json!({ "electionId": election_id, "registered": true }))
+                }
+                super::crowd::AskedBefore::Held => {
+                    Ok(json!({ "electionId": election_id, "notRegistered": true }))
+                }
+                super::crowd::AskedBefore::Superseded => {
+                    Ok(json!({ "electionId": election_id, "nothingToDo": true }))
+                }
+                super::crowd::AskedBefore::Unanswered(why) => Err(format!(
+                    "the ballot box {} did not say whether it holds the election: {why}. The \
+                     community keeps asking by itself",
+                    rec.ballot_box
+                )),
+            }
+        }
         Standing::PendingRegistration | Standing::RegistrationRefused => {
             // A refused registration is delivered again only on an administrator's word: the
-            // refusal may have been fixed at the box (its `[communities] allowed`, say).
-            let mut rec = rec;
-            if rec.standing == Standing::RegistrationRefused {
+            // refusal may have been fixed at the box (its `[communities] allowed`, say). So is one
+            // held since before this build, under the settings it was created with and no others.
+            if rec.standing == Standing::RegistrationRefused || held {
                 let reopen = |r: &mut ElectionRecord| {
                     r.standing = Standing::PendingRegistration;
                     r.refusal = None;
                     r.delivery = None;
+                    r.held_from_before = None;
+                    r.rules.get_or_insert(ElectionRules::Earlier);
                 };
-                store::update(ks, election_id, reopen)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let reopened = store::update(ks, election_id, |cur| {
+                    let waiting = matches!(
+                        cur.standing,
+                        Standing::PendingRegistration | Standing::RegistrationRefused
+                    ) && !cur.issuance_stopped;
+                    if waiting {
+                        reopen(cur);
+                    }
+                    waiting
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                if reopened != Some(true) {
+                    return Ok(json!({ "electionId": election_id, "nothingToDo": true }));
+                }
                 reopen(&mut rec);
             }
             match deliver_registration(state, &acting, rec, now)
@@ -2064,17 +2476,17 @@ pub async fn ask_box_again(
                         .and_then(|d| d.last_error)
                         .unwrap_or_else(|| "no answer".into())
                 )),
+                Delivered::Superseded(_) => {
+                    Ok(json!({ "electionId": election_id, "nothingToDo": true }))
+                }
                 Delivered::Refused { rec, code, message } => {
-                    store::update(ks, election_id, |cur| {
-                        cur.standing = Standing::RegistrationRefused;
-                        cur.refusal = Some(store::BoxRefusal {
-                            code: code.clone(),
-                            message: message.clone(),
-                        });
-                        cur.delivery = None;
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    let refusal = store::BoxRefusal {
+                        code: code.clone(),
+                        message: message.clone(),
+                    };
+                    record_refusal(state, election_id, refusal)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     Err(format!(
                         "the ballot box {} refused the registration again: {code} {message}",
                         rec.ballot_box
@@ -2121,7 +2533,7 @@ pub async fn ask_box_again(
 }
 
 /// The link to `ballot_box`, where a request can be sent to it at all.
-async fn box_link<'a>(
+pub(super) async fn box_link<'a>(
     state: &'a AppState,
     ballot_box: &str,
 ) -> Result<&'a Arc<dyn BallotBoxChannel>, LinkError> {
@@ -2146,15 +2558,15 @@ async fn box_link<'a>(
 
 async fn exchange(
     state: &AppState,
-    ballot_box: &str,
+    rec: &ElectionRecord,
     task: &str,
     payload: &Value,
 ) -> Result<BoxAnswer, LinkError> {
-    box_link(state, ballot_box)
+    box_link(state, &rec.ballot_box)
         .await?
         .exchange(
-            ballot_box,
-            &format!("{SPEC}{task}/{}", box_version(task)),
+            &rec.ballot_box,
+            &format!("{SPEC}{task}/{}", box_version(rec, task)),
             payload,
         )
         .await
@@ -2175,13 +2587,22 @@ fn fits_register_0_2(manifest: &Value) -> bool {
             .is_some_and(|t| t >= 10)
 }
 
-/// The version of a ballot-box task the community sends: `voting/board/read` at 0.2, whose
-/// lifecycle entries name their instant `occurredAt` (voting/_shared/0.2), every other task this
-/// path sends at 0.1, its current version. `voting/election/register` and
+/// The version of a ballot-box task the community sends about `rec`, by the rules the election
+/// was recorded under. Before a crowd floor: `voting/board/read` at 0.2, whose lifecycle entries
+/// name their instant `occurredAt` (voting/_shared/0.2), and every other task at 0.1. Under one,
+/// the versions whose answers carry the floor, the count and a withheld result, and never an older
+/// one, whatever the ballot box answers. `voting/election/register` and
 /// `voting/election/show` carry the manifest and go through [`exchange_with_manifest`].
-fn box_version(task: &str) -> &'static str {
+fn box_version(rec: &ElectionRecord, task: &str) -> &'static str {
+    if rec.crowd_floor().is_none() {
+        return match task {
+            "voting/board/read" => "0.2",
+            _ => "0.1",
+        };
+    }
     match task {
-        "voting/board/read" => "0.2",
+        "voting/board/read" => "0.3",
+        "voting/board/head" | "voting/election/close" | "voting/result/show" => "0.2",
         _ => "0.1",
     }
 }

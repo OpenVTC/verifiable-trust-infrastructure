@@ -48,6 +48,7 @@ pub struct ShownElection {
 pub mod task {
     use trust_tasks_rs::Payload;
 
+    #[allow(deprecated)] // superseded by 0.6
     pub const CREATE: &str = <super::create::Payload as Payload>::TYPE_URI;
     pub const LIST: &str = <super::list::Payload as Payload>::TYPE_URI;
     #[allow(deprecated)] // superseded by 0.8, which a community from before it does not serve
@@ -57,6 +58,7 @@ pub mod task {
     pub const SHOW_0_7: &str = <super::vtc_elections::show::v0_7::Payload as Payload>::TYPE_URI;
     pub const CLOSE: &str = <super::close::Payload as Payload>::TYPE_URI;
     pub const CANCEL: &str = <super::cancel::Payload as Payload>::TYPE_URI;
+    #[allow(deprecated)] // superseded by 0.2
     pub const CERTIFY: &str = <super::certify::Payload as Payload>::TYPE_URI;
     pub const TICKETS_ISSUE: &str = <super::tickets_issue::Payload as Payload>::TYPE_URI;
     pub const BALLOT_BOXES_LIST: &str = <super::ballot_boxes_list::Payload as Payload>::TYPE_URI;
@@ -71,6 +73,7 @@ impl VtcClient {
     /// [`VtcError::InvalidPayload`] for a manifest out of schema, caught before anything is sent;
     /// [`VtcError::Parked`] for a binding election waiting on another administrator's consent;
     /// the VTC's refusal otherwise.
+    #[allow(deprecated)] // create/0.5 is what this client sends
     pub async fn elections_create(
         &self,
         manifest: Value,
@@ -218,6 +221,7 @@ impl VtcClient {
     ///
     /// # Errors
     /// The VTC's refusal, naming the first fault its verification of the board found.
+    #[allow(deprecated)] // certify/0.1 is what this client sends
     pub async fn elections_certify(
         &self,
         election_id: &str,

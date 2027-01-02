@@ -2915,7 +2915,7 @@ pub struct HiddenVetterReboundData {
 }
 
 /// Payload for [`AuditEvent::ElectionChanged`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ElectionChangedData {
     /// The election, by the identifier its manifest gives it.
@@ -2924,7 +2924,13 @@ pub struct ElectionChangedData {
     /// `closed`, `closedEarly`, `cancelled`, `certified` or `tombstoneRemoved`; and, when the
     /// ballot box no longer holds a registered election, `registeringAgain` (the community sends
     /// the registration again, before anything could be cast or kept) or
-    /// `ballotBoxLostElection` (it cannot, and an administrator is asked).
+    /// `ballotBoxLostElection` (it cannot, and an administrator is asked). Of an election under a
+    /// crowd floor: `belowCrowdFloor` (fewer parties than the floor may vote), `ticketCountStated`,
+    /// `ticketCountRefused`, and `withheld` (nothing of it is ever disclosed). After a restore from
+    /// a backup: `issuanceClosedByRestore`, `ticketCountAgreedAfterRestore` and
+    /// `keptOpenAfterRestore` (an administrator let a vote that had opened go on). And
+    /// `heldFromBeforeUpgrade`: an election an earlier build left unregistered, which an
+    /// administrator is asked about.
     pub change: String,
     /// The manifest's digest, multibase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2942,7 +2948,16 @@ pub struct ElectionChangedData {
     /// 11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll_member_of: Option<String>,
-    /// The requester's stated reason (close, cancel).
+    /// The crowd floor the election was created with (create/0.6 Conformance item 12): 2 for a
+    /// small group vote, at least 10 for any other. Absent for one created under an earlier
+    /// version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crowd_floor: Option<u64>,
+    /// With `crowd_floor`: what the ballot box was given to register, the `manifest` or its
+    /// `projection` without text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_form: Option<String>,
+    /// The requester's stated reason (close, cancel), or the community's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The verified head a certification rests on: tree size and root hash.

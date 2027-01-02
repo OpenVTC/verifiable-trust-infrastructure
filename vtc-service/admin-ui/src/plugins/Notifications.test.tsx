@@ -50,7 +50,7 @@ function received(extra: object = {}) {
       notificationId: "n-1",
       revision: 1,
       kind: "election",
-      subject: { heldBy: HOLDER, id: "agm-2027", openWith: "https://trusttasks.org/spec/vtc/elections/show/0.6" },
+      subject: { heldBy: HOLDER, id: "agm-2027", openWith: "https://trusttasks.org/spec/vtc/elections/show/0.9" },
       audience: "did:webvh:QmUs:us.example",
       status: "available",
       relayable: true,

@@ -732,7 +732,13 @@ digest = "sha256:22e593fcdd8446ab6ae953e05e0df6a11702de4acf9a101f69316782cc5d191
 slug = "vtc/elections/certify"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/elections/certify/0.1"
-digest = "sha256:35e550807007495f970b598e1810e0ee6208db426f09c506060d7ae4c55da44a"
+digest = "sha256:05333c2940e819cd4d25507c5a0908916511127dad7d96db4a9ceecd90a17136"
+
+[[task]]
+slug = "vtc/elections/certify"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/elections/certify/0.2"
+digest = "sha256:1ff4c3252d3096e82d1e27090c28e9fce32b88d50fb8d8b7cbdb8f81646e4391"
 
 [[task]]
 slug = "vtc/elections/close"
@@ -744,25 +750,31 @@ digest = "sha256:46f1ac38808f2fd1acec932e56db3fc2b81d3f951a3fdc501faa3901d190fa0
 slug = "vtc/elections/create"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/elections/create/0.1"
-digest = "sha256:0b9a9e95587a8cdda802a8c0ff0ac8eea45be35121492dc18c6a45c8a1fc1edc"
+digest = "sha256:be902dee02420c512d3743a8726462f01efb92c8ec1c5109a3b71b3e73a6d7f8"
 
 [[task]]
 slug = "vtc/elections/create"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/elections/create/0.3"
-digest = "sha256:8263c787e8948ac2dd72485c509c44c18b03d7de5d08226de9346d8e61471ce5"
+digest = "sha256:3f25fd1178075ce4d3c4ae80a1742f0de669f54fa71bbaf7d68f7ff50d227328"
 
 [[task]]
 slug = "vtc/elections/create"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/elections/create/0.4"
-digest = "sha256:6b5c98c1b50b640cde964e33c528923de7d7f3ae5e6fa87b764c32ecde2c17aa"
+digest = "sha256:617b5271b65b98087451a71a981a8db63eaba12d5c10f6983999d9fa516b39ae"
 
 [[task]]
 slug = "vtc/elections/create"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vtc/elections/create/0.5"
-digest = "sha256:a44564fae7cf328006721e4d60a80a17afd3f88a06759713144f026b9d658b0c"
+digest = "sha256:038e9f532ef671d1bbd523ca8fa5a686815874dbfa8bd1fae97307232277d528"
+
+[[task]]
+slug = "vtc/elections/create"
+version = "0.6"
+type_uri = "https://trusttasks.org/spec/vtc/elections/create/0.6"
+digest = "sha256:144daa97ad4f2168ff96f35bc609affc298a79b194b4e477668532e9c27480a6"
 
 [[task]]
 slug = "vtc/elections/list"

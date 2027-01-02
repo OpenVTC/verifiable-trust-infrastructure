@@ -775,18 +775,10 @@ async fn close_issuance_after_restore(
         let event = AuditEvent::ElectionChanged(ElectionChangedData {
             election_id,
             change: "issuanceClosedByRestore".into(),
-            manifest_digest: None,
-            binding: None,
-            action_id: None,
-            ballot_box_answer: None,
-            roll_member_of: None,
             reason: Some(
                 "restored from a backup: tickets issued after it was taken are not in it".into(),
             ),
-            head_tree_size: None,
-            head_root_hash: None,
-            result_digest: None,
-            attestation_issuers: Vec::new(),
+            ..ElectionChangedData::default()
         });
         if let Err(e) = writer.write("system:backup-import", None, event).await {
             tracing::warn!(error = %e, "backup import: could not audit an election's issuance closing");

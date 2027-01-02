@@ -1,6 +1,6 @@
-//! Community elections on the signed-document spine — `vtc/elections/create/0.5` (and 0.4,
-//! 0.3), `list/0.6` (and 0.5, 0.3), `show/0.7` (and 0.6, 0.3, 0.2), `{close,cancel,certify}/0.1`,
-//! `vtc/elections/tickets/issue/0.3` (and 0.1) and
+//! Community elections on the signed-document spine — `vtc/elections/create/0.6` (and 0.5, 0.4,
+//! 0.3), `list/0.6` (and 0.5, 0.3), `show/0.9` (and 0.8, 0.7, 0.6, 0.3, 0.2), `{close,cancel}/0.1`,
+//! `certify/0.2` (and 0.1), `vtc/elections/tickets/issue/0.3` (and 0.1) and
 //! `vtc/elections/ballot-boxes/list/0.1` ([`crate::elections`], VTI-VOT-001 – 100).
 //!
 //! | task | signed by | authority (read now) |
@@ -50,17 +50,18 @@ use trust_tasks_rs::{RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use vtc_audit::{AuditEvent, ElectionChangedData, ElectionTicketIssuedData};
 use vti_specs::vtc::elections::{
     ballot_boxes::list::v0_1 as ballot_boxes_list, cancel::v0_1 as cancel,
-    certify::v0_1 as certify, close::v0_1 as close, create::v0_5 as create, list::v0_6 as list,
-    show::v0_7 as show, tickets::issue::v0_3 as issue, tombstones::show::v0_1 as tombstone_show,
+    certify::v0_2 as certify, close::v0_1 as close, create::v0_6 as create, list::v0_6 as list,
+    show::v0_9 as show, tickets::issue::v0_3 as issue, tombstones::show::v0_1 as tombstone_show,
 };
-// Still served: a client composing a manifest under voting/_shared/0.2 or 0.3 sends these. The
-// 0.2 schema holds `textReleaseThreshold` to 10 or more (VTI-VOT-065), and neither carries a
+// Still served: a client composing a manifest under voting/_shared/0.2 to 0.4 sends these, and
+// such an election has no crowd floor. The 0.2 schema holds `textReleaseThreshold` to 10 or more (VTI-VOT-065), and neither carries a
 // credential roll (VTI-VOT-025).
 #[allow(deprecated)]
 use vti_specs::vtc::elections::{
-    create::v0_3 as create_0_3, create::v0_4 as create_0_4, list::v0_3 as list_0_3,
-    list::v0_5 as list_0_5, show::v0_2 as show_0_2, show::v0_3 as show_0_3, show::v0_6 as show_0_6,
-    tickets::issue::v0_1 as issue_0_1,
+    certify::v0_1 as certify_0_1, create::v0_3 as create_0_3, create::v0_4 as create_0_4,
+    create::v0_5 as create_0_5, list::v0_3 as list_0_3, list::v0_5 as list_0_5,
+    show::v0_2 as show_0_2, show::v0_3 as show_0_3, show::v0_6 as show_0_6, show::v0_7 as show_0_7,
+    show::v0_8 as show_0_8, tickets::issue::v0_1 as issue_0_1,
 };
 
 use super::helpers::{
@@ -69,7 +70,9 @@ use super::helpers::{
 };
 use super::{JoinAuthCtx, admin_signer, capable_signer, parse_spec_payload};
 use crate::acl::{Capability, get_acl_entry};
-use crate::elections::ops::{self, CertifyError, CreateError, EndError, IssueError, TicketAsk};
+use crate::elections::ops::{
+    self, CertifyError, CreateError, CreateUnder, EndError, IssueError, TicketAsk,
+};
 use crate::elections::presentation::{self, Outcome};
 use crate::elections::store::{self, ElectionRecord};
 use crate::error::AppError;
@@ -82,6 +85,14 @@ pub(crate) const TOMBSTONE_SHOW_TYPE: &str =
 #[cfg(test)]
 #[allow(deprecated)] // superseded by show/0.8, and still served
 pub(crate) const SHOW_TYPE: &str = <show::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+#[allow(deprecated)] // superseded by show/0.9, and still served
+#[cfg(test)]
+pub(crate) const SHOW_0_8_TYPE: &str = <show_0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+#[allow(deprecated)] // superseded by show/0.8, and still served
+#[cfg(test)]
+pub(crate) const SHOW_0_7_TYPE: &str = <show_0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 #[allow(deprecated)] // superseded by show/0.7, and still served
 #[cfg(test)]
@@ -123,6 +134,9 @@ pub(crate) const CREATE_ERR_COMMUNITY_MISMATCH: &str = create::error_codes::COMM
 pub(crate) const CREATE_ERR_BALLOT_BOX_NOT_TRUSTED: &str =
     create::error_codes::BALLOT_BOX_NOT_TRUSTED.code;
 pub(crate) const CREATE_ERR_BALLOT_BOX_REFUSED: &str = create::error_codes::BALLOT_BOX_REFUSED.code;
+pub(crate) const CREATE_ERR_BELOW_CROWD_FLOOR: &str = create::error_codes::BELOW_CROWD_FLOOR.code;
+pub(crate) const CREATE_ERR_SMALL_GROUP_NOT_ALLOWED: &str =
+    create::error_codes::SMALL_GROUP_NOT_ALLOWED.code;
 pub(crate) const CREATE_ERR_ROLL_UNTRUSTED: &str = create::error_codes::ROLL_UNTRUSTED.code;
 pub(crate) const CLOSE_ERR_ELECTION_UNKNOWN: &str = close::error_codes::ELECTION_UNKNOWN.code;
 pub(crate) const CLOSE_ERR_NOT_OPEN: &str = close::error_codes::NOT_OPEN.code;
@@ -166,37 +180,43 @@ pub(crate) const CERTIFY_ERR_RESULT_MISMATCH: &str = certify::error_codes::RESUL
 /// Register every task this family serves (#2579).
 #[allow(deprecated)] // superseded versions stay served beside their successors
 pub(super) fn register(routes: Routes) -> Routes {
-    let routes = on!(routes, create::Payload => |state, ctx, doc| handle_create(state, ctx, doc, Shared::V0_4));
+    let routes = on!(routes, create::Payload => |state, ctx, doc| handle_create(state, ctx, doc, Shared::V0_5));
+    let routes = on!(routes, create_0_5::Payload => |state, ctx, doc| handle_create(state, ctx, doc, Shared::V0_4));
     let routes = on!(routes, create_0_4::Payload => |state, ctx, doc| handle_create(state, ctx, doc, Shared::V0_3));
     let routes = on!(routes, create_0_3::Payload => |state, ctx, doc| handle_create(state, ctx, doc, Shared::V0_2));
     let routes = on!(routes, list::Payload => |state, ctx, doc| handle_list(state, ctx, doc, ListVersion::V0_6));
     let routes = on!(routes, list_0_5::Payload => |state, ctx, doc| handle_list(state, ctx, doc, ListVersion::V0_5));
     let routes = on!(routes, list_0_3::Payload => |state, ctx, doc| handle_list(state, ctx, doc, ListVersion::V0_3));
-    let routes = on!(routes, show::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_4, true));
-    let routes = on!(routes, show_0_6::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_4, false));
-    let routes = on!(routes, show_0_3::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_3, false));
-    let routes = on!(routes, show_0_2::Payload => |state, ctx, doc| handle_show(state, ctx, doc, Shared::V0_2, false));
+    let routes = on!(routes, show::Payload => |state, ctx, doc| handle_show(state, ctx, doc, ShowVersion::V0_9));
+    let routes = on!(routes, show_0_8::Payload => |state, ctx, doc| handle_show(state, ctx, doc, ShowVersion::V0_8));
+    let routes = on!(routes, show_0_7::Payload => |state, ctx, doc| handle_show(state, ctx, doc, ShowVersion::V0_7));
+    let routes = on!(routes, show_0_6::Payload => |state, ctx, doc| handle_show(state, ctx, doc, ShowVersion::V0_6));
+    let routes = on!(routes, show_0_3::Payload => |state, ctx, doc| handle_show(state, ctx, doc, ShowVersion::V0_3));
+    let routes = on!(routes, show_0_2::Payload => |state, ctx, doc| handle_show(state, ctx, doc, ShowVersion::V0_2));
     let routes = on!(routes, close::Payload => |state, ctx, doc| handle_close(state, ctx, doc));
     let routes = on!(routes, cancel::Payload => |state, ctx, doc| handle_cancel(state, ctx, doc));
     let routes =
         on!(routes, issue::Payload => |state, ctx, doc| handle_issue(state, ctx, doc, true));
     let routes =
         on!(routes, issue_0_1::Payload => |state, ctx, doc| handle_issue(state, ctx, doc, false));
-    let routes = on!(routes, certify::Payload => |state, ctx, doc| handle_certify(state, ctx, doc));
+    let routes =
+        on!(routes, certify::Payload => |state, ctx, doc| handle_certify(state, ctx, doc, true));
+    let routes = on!(routes, certify_0_1::Payload => |state, ctx, doc| handle_certify(state, ctx, doc, false));
     let routes = on!(routes, ballot_boxes_list::Payload => |state, ctx, doc| handle_ballot_boxes_list(state, ctx, doc));
     on!(routes, tombstone_show::Payload => |state, ctx, doc| handle_tombstone_show(state, ctx, doc))
 }
 
-/// Which voting/_shared manifest a `create` or `show` request's version carries: 0.2 (create
-/// 0.3, show 0.2), whose `textReleaseThreshold` is 10 or more; 0.3 (create 0.4, show 0.3),
-/// whose threshold may be as low as 1 (VTI-VOT-065); or 0.4 (create 0.5, show 0.6), which adds
-/// the credential roll (VTI-VOT-025). The manifest is otherwise the same, so one election
-/// serves every version that can carry it.
+/// Which voting/_shared manifest a `create` request's version carries: 0.2 (create 0.3), whose
+/// `textReleaseThreshold` is 10 or more; 0.3 (create 0.4), whose threshold may be as low as 1
+/// (VTI-VOT-065); 0.4 (create 0.5), which adds the credential roll (VTI-VOT-025); or 0.5 (create
+/// 0.6), which adds the small group vote and whose election runs under a crowd floor. The
+/// version asked at decides the rules, never the manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shared {
     V0_2,
     V0_3,
     V0_4,
+    V0_5,
 }
 
 // ─── who is asking ───────────────────────────────────────────────────────
@@ -257,6 +277,19 @@ async fn own_signer(
     }
 }
 
+/// The framework's `unsupportedVersion`, naming the version to use: said of an election only to
+/// a caller who may see it.
+fn unsupported_version(doc: &TrustTask<Value>, message: &str) -> TrustTaskOutcome {
+    reject_with_code(
+        doc,
+        "unsupportedVersion"
+            .parse()
+            .expect("unsupportedVersion is a standard code"),
+        message.to_string(),
+        None,
+    )
+}
+
 fn unknown(doc: &TrustTask<Value>, code: &str) -> TrustTaskOutcome {
     reject_with_code(
         doc,
@@ -279,16 +312,7 @@ fn changed(election_id: &str, change: &str) -> ElectionChangedData {
     ElectionChangedData {
         election_id: election_id.to_string(),
         change: change.to_string(),
-        manifest_digest: None,
-        binding: None,
-        action_id: None,
-        ballot_box_answer: None,
-        roll_member_of: None,
-        reason: None,
-        head_tree_size: None,
-        head_root_hash: None,
-        result_digest: None,
-        attestation_issuers: Vec::new(),
+        ..ElectionChangedData::default()
     }
 }
 
@@ -331,9 +355,10 @@ fn ballot_boxes_answer(voting: &crate::elections::VotingConfig) -> Value {
 
 // ─── create ──────────────────────────────────────────────────────────────
 
-/// `vtc/elections/create/0.4` (items 1 – 10), and 0.3: the same task over a manifest whose
-/// `textReleaseThreshold` its schema holds to 10 or more. Each request is held to its own
-/// version's schema; nothing else differs.
+/// `vtc/elections/create/0.6` (items 1 – 12), and 0.5, 0.4 and 0.3, each held to its own
+/// version's schema and otherwise the same but for the crowd floor: an election created under 0.6
+/// is held to one for as long as it runs (`elections::crowd`), and one under an earlier version
+/// has none.
 async fn handle_create(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -346,7 +371,9 @@ async fn handle_create(
         Err(reject) => return reject,
     };
     let parsed = match shared {
-        Shared::V0_4 => parse_spec_payload::<create::Payload>(&doc).map(drop),
+        Shared::V0_5 => parse_spec_payload::<create::Payload>(&doc).map(drop),
+        #[allow(deprecated)]
+        Shared::V0_4 => parse_spec_payload::<create_0_5::Payload>(&doc).map(drop),
         #[allow(deprecated)]
         Shared::V0_3 => parse_spec_payload::<create_0_4::Payload>(&doc).map(drop),
         #[allow(deprecated)]
@@ -357,6 +384,11 @@ async fn handle_create(
     }
     // The manifest as received: its digest is taken over these bytes, never a re-serialisation.
     let manifest = doc.payload["manifest"].clone();
+    let under = if shared == Shared::V0_5 {
+        CreateUnder::CrowdFloor
+    } else {
+        CreateUnder::Earlier
+    };
     let now = SystemTime::now();
     let refuse = |e: CreateError| -> TrustTaskOutcome {
         match e {
@@ -400,6 +432,39 @@ async fn handle_create(
                  electionId",
                 None,
             ),
+            // The earlier versions declare no code for it, and none of them can hold a vote so few
+            // people take part in.
+            CreateError::BelowCrowdFloor { floor, eligible } if under == CreateUnder::Earlier => {
+                unsupported_version(
+                    &doc,
+                    &format!(
+                        "update the tool you create elections with: it is too old for so small a \
+                         group. Only {eligible} may vote under this roll now, fewer than this \
+                         community's crowd floor of {floor}, so a ballot could be traced to \
+                         whoever cast it (VTI-VOT-066). A newer tool uses \
+                         vtc/elections/create/0.6, which can also create a small group vote"
+                    ),
+                )
+            }
+            CreateError::BelowCrowdFloor { floor, eligible } => reject_with_code(
+                &doc,
+                extended_code(CREATE_ERR_BELOW_CROWD_FLOOR),
+                format!(
+                    "only {eligible} may vote under this roll now, and this community holds no \
+                     vote for fewer than {floor}: a ballot could be traced to whoever cast it \
+                     (VTI-VOT-066). Fewer may hold a small group vote, whose votes are not secret"
+                ),
+                Some(json!({ "crowdFloor": floor })),
+            ),
+            CreateError::SmallGroupNotAllowed { floor, eligible } => reject_with_code(
+                &doc,
+                extended_code(CREATE_ERR_SMALL_GROUP_NOT_ALLOWED),
+                format!(
+                    "a small group vote is for 2 or more parties and fewer than {floor}, and \
+                     {eligible} may vote under this roll now (VTI-VOT-067)"
+                ),
+                None,
+            ),
             CreateError::BallotBoxRefused { code, message } => reject_with_code(
                 &doc,
                 extended_code(CREATE_ERR_BALLOT_BOX_REFUSED),
@@ -427,8 +492,8 @@ async fn handle_create(
             return app_error_to_reject(&doc, &e);
         }
     };
-    // Items 2 – 6.
-    let checked = match ops::check_create(state, &acting, &manifest, now).await {
+    // Items 2 – 8.
+    let checked = match ops::check_create(state, &acting, &manifest, under, now).await {
         Ok(c) => c,
         Err(e) => return refuse(e),
     };
@@ -441,9 +506,19 @@ async fn handle_create(
         .as_ref()
         .map(|d| d.as_str().to_string());
 
-    // Item 7: a binding election takes another holder's consent; on execution the checks
+    let small_group = matches!(
+        checked.rules,
+        store::ElectionRules::V0_5 {
+            small_group: true,
+            ..
+        }
+    );
+    let uncounted = checked.uncounted;
+    let below_floor = checked.below_floor;
+
+    // Item 9: a binding election takes another holder's consent; on execution the checks
     // above ran again against the community as it is then. The action list records the
-    // parking; item 10's row is written when the creation executes, naming the action.
+    // parking; item 12's row is written when the creation executes, naming the action.
     if binding
         && let Err(outcome) = super::acl_tasks::settle_consent_gate(
             state,
@@ -451,10 +526,21 @@ async fn handle_create(
             &doc,
             crate::acl::admin_consent::Act::CreateBindingElection,
             &election_id,
-            &format!("Create the binding election {election_id}"),
+            &if small_group {
+                format!(
+                    "Create the binding small group vote {election_id}: its votes are not secret"
+                )
+            } else {
+                format!("Create the binding election {election_id}")
+            },
             &format!(
                 "Create {election_id}, an election whose result this community treats as \
-                 deciding something in its name"
+                 deciding something in its name{}{}{}",
+                if small_group { SMALL_GROUP_CONSENT } else { "" },
+                if uncounted { UNCOUNTED_CONSENT } else { "" },
+                below_floor
+                    .map(|b| format!(". {}", below_floor_notice(b)))
+                    .unwrap_or_default(),
             ),
         )
         .await
@@ -463,8 +549,10 @@ async fn handle_create(
     }
     let action_id = crate::admin_actions::executing().map(|e| e.action_id);
 
-    // Items 8 – 9.
-    let rec = match ops::create(
+    let crowd_floor = checked.rules.crowd_floor();
+    let registered_form = checked.rules.registered_form();
+    // Items 10 – 11.
+    let ops::Created { rec, adopted } = match ops::create(
         state,
         &acting,
         &actor.did,
@@ -475,7 +563,7 @@ async fn handle_create(
     )
     .await
     {
-        Ok(rec) => rec,
+        Ok(created) => created,
         Err(e) => {
             if let CreateError::BallotBoxRefused { code, .. } = &e {
                 audit(
@@ -487,6 +575,8 @@ async fn handle_create(
                         action_id: action_id.clone(),
                         ballot_box_answer: Some(code.clone()),
                         roll_member_of: roll_member_of.clone(),
+                        crowd_floor,
+                        registered_form: registered_form.map(str::to_string),
                         ..changed(&election_id, "registrationRefused")
                     }),
                 )
@@ -503,9 +593,7 @@ async fn handle_create(
     } else {
         "pendingRegistration"
     };
-    // Its ballot box already held it, and tickets may have been issued that are not recorded.
-    let taken_back = rec.issuance_closed_by_restore.is_some();
-    // Item 10.
+    // Item 12.
     audit(
         state,
         &actor.did,
@@ -523,8 +611,13 @@ async fn handle_create(
                 .into(),
             ),
             roll_member_of,
-            reason: taken_back
-                .then(|| "its ballot box already held it: no ticket is issued".into()),
+            crowd_floor,
+            registered_form: registered_form.map(str::to_string),
+            reason: adopted.then(|| {
+                "its ballot box already held it: taken back, with no ticket issued again where any \
+                 may have been"
+                    .to_string()
+            }),
             ..changed(&election_id, "created")
         }),
     )
@@ -537,19 +630,68 @@ async fn handle_create(
     if let Some(id) = action_id {
         body["actionId"] = json!(id);
     }
-    // The answer's schema has no member for it.
-    if taken_back {
-        body["ext"] = json!({ "org.openvtc.elections": {
-            "alreadyAtBallotBox": true,
-            "message": "The ballot box already held this election, and this community had no \
-                        record of it: it was created after the backup the community was restored \
-                        from. It is taken back, but tickets may have been issued that the \
-                        community does not know of, so it issues none. To hold the vote, cancel \
-                        this election and create it under another electionId.",
-        } });
+    // What the requester has to be told, which the answer's schema has no member for.
+    let mut told = serde_json::Map::new();
+    let mut messages = Vec::new();
+    // Item 8: where the community cannot count who may vote, it says so.
+    if uncounted {
+        told.insert("eligibleNotCounted".into(), json!(true));
+        messages.push(
+            "The roll names a party outside this community, so the community cannot count who \
+             may vote: it does not know whether they are few enough for a small group vote, or at \
+             least 2."
+                .to_string(),
+        );
+    }
+    if let Some(b) = below_floor {
+        told.insert(
+            "belowCrowdFloor".into(),
+            json!({ "eligible": b.eligible, "crowdFloor": b.floor }),
+        );
+        messages.push(format!("{}.", below_floor_notice(b)));
+    }
+    if adopted {
+        told.insert("alreadyAtBallotBox".into(), json!(true));
+        messages.push(
+            if rec.issuance_closed_by_restore.is_some() {
+                "The ballot box already held this election, and this community had no record of \
+                 it: it was created after the backup the community was restored from. It is taken \
+                 back, but tickets may have been issued that the community does not know of, so it \
+                 issues none, and states no ticket count until a manager agrees to one. To hold \
+                 the vote, cancel this election and create it under another electionId."
+            } else {
+                "The ballot box already held this election, and this community had no record of \
+                 it: it was created after the backup the community was restored from. It is taken \
+                 back. Its tickets have not opened, so none was issued and it runs as created."
+            }
+            .to_string(),
+        );
+    }
+    if !messages.is_empty() {
+        told.insert("message".into(), json!(messages.join(" ")));
+        body["ext"] = json!({ "org.openvtc.elections": told });
     }
     success_response(&doc, body)
 }
+
+/// What the requester, and whoever consents, is told of an election put to one of the community's
+/// own groups whose members are fewer than the crowd floor (VTI-VOT-067). No full stop.
+fn below_floor_notice(b: ops::GroupBelowFloor) -> String {
+    format!(
+        "This community's records show {} who could take a ticket under this roll, fewer than its \
+         crowd floor of {floor}: unless at least {floor} tickets are issued, nothing of this \
+         election is ever disclosed, its result included",
+        b.eligible,
+        floor = b.floor
+    )
+}
+
+/// What a party asked to consent to a small group vote is told of it (item 8, VTI-VOT-067).
+const SMALL_GROUP_CONSENT: &str = ". It is a SMALL GROUP VOTE: as few as 2 people decide, and how \
+                                   each of them voted can be worked out from the result, so their \
+                                   votes are not secret";
+const UNCOUNTED_CONSENT: &str = ". Its roll names a party outside this community, which cannot \
+                                 count how many may vote";
 
 // ─── list ────────────────────────────────────────────────────────────────
 
@@ -672,9 +814,9 @@ async fn handle_list(
         // Item 7: managers only, exactly when show/0.7 carries `ballotBox.attention`.
         if manager
             && version == ListVersion::V0_6
-            && let Some(trouble) = store::box_trouble(rec, now)
+            && let Some(reason) = store::box_trouble(rec, now).and_then(|t| t.reason())
         {
-            item["ballotBoxAttention"] = json!(trouble.reason());
+            item["ballotBoxAttention"] = json!(reason);
         }
         items.push(item);
     }
@@ -711,11 +853,6 @@ fn indeterminate(doc: &TrustTask<Value>, reference: &str) -> TrustTaskOutcome {
     )
 }
 
-/// `vtc/elections/show/0.7` (items 1 – 10), 0.6, which is the same without `ballotBox`, and 0.3
-/// and 0.2, which carry no presentation and whose manifests cannot carry what later ones can: an
-/// election under a credential roll is refused `unsupportedVersion` under 0.3 and 0.2, naming
-/// 0.7, and one releasing text below 10 under 0.2, naming 0.3 — never answered in a shape the
-/// version forbids, and only to a caller who may see it.
 /// `tombstones/show/0.1` (items 1 – 4, VTI-BRD-009): what the community keeps of an election on a
 /// deleted board, to an active member or an elections manager. No tombstone and an unreadable
 /// one are the same `electionUnknown`.
@@ -765,26 +902,125 @@ async fn handle_tombstone_show(
     success_response(&doc, body)
 }
 
+/// Which `vtc/elections/show` a read is answered at, oldest first: each carries what the one
+/// before it does, and more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ShowVersion {
+    /// A `textReleaseThreshold` of 10 or more only.
+    V0_2,
+    V0_3,
+    /// The credential roll, and a read's presentation.
+    V0_6,
+    /// `ballotBox`, to managers.
+    V0_7,
+    /// `crowdFloor`: the first that carries an election created under create/0.6.
+    V0_8,
+    /// A small group vote: `manifest.smallGroup` and `disclosure.ballotSecrecy`. Its manifest
+    /// bounds how many a roll, auditors and trustees may name.
+    V0_9,
+}
+
+/// Why `version` cannot carry `rec`, naming the version to read it with, or `None` when it can
+/// (show/0.9 Conformance item 12). Asked only once the caller is known to see the election, so a
+/// caller who may not is told `electionUnknown` whatever version they ask at.
+fn show_refusal(version: ShowVersion, rec: &ElectionRecord) -> Option<&'static str> {
+    // `smallGroup` is a member no manifest before voting/_shared/0.5 has, whatever it says: left
+    // out, the member would be shown a manifest that is not the one its digest names.
+    let small_group = rec.is_small_group() || rec.manifest.get("smallGroup").is_some();
+    if small_group && version < ShowVersion::V0_9 {
+        return Some(
+            "this version of vtc/elections/show cannot say whether this is a small group vote, \
+             whose votes are not secret; read it with vtc/elections/show/0.9 or later. If your \
+             app or agent does not offer that, update it",
+        );
+    }
+    if rec.crowd_floor().is_some() && version < ShowVersion::V0_8 {
+        return Some(
+            "this election is held to a crowd floor, which this version of vtc/elections/show \
+             cannot carry; read it with vtc/elections/show/0.9 or later, or with 0.8. If your \
+             app or agent does not offer either, update it",
+        );
+    }
+    // Created under create/0.6, an election is within those bounds.
+    if version >= ShowVersion::V0_9 && rec.crowd_floor().is_none() && beyond_bounds(&rec.manifest) {
+        return Some(
+            "this election was created before vtc/elections/show/0.9 bounded how many parties a \
+             manifest lists, and names more; read it with vtc/elections/show/0.7",
+        );
+    }
+    if rec.roll_member_of().is_some() && version < ShowVersion::V0_6 {
+        return Some(
+            "this election's roll is the holders of a membership credential, which this version \
+             of vtc/elections/show cannot carry; read it with vtc/elections/show/0.7",
+        );
+    }
+    if version == ShowVersion::V0_2
+        && rec.manifest["textReleaseThreshold"]
+            .as_u64()
+            .is_some_and(|t| t < 10)
+    {
+        return Some(
+            "this election releases written answers after fewer than 10 ballots, which \
+             vtc/elections/show/0.2 cannot carry; read it with vtc/elections/show/0.3",
+        );
+    }
+    None
+}
+
+/// Whether `manifest` names more parties than voting/_shared/0.5's schema admits, which only one
+/// created under an earlier version can.
+fn beyond_bounds(manifest: &Value) -> bool {
+    [
+        ("/roll/listed", 10_000),
+        ("/board/auditors", 64),
+        ("/trustees/dids", 64),
+    ]
+    .iter()
+    .any(|(at, most)| {
+        manifest
+            .pointer(at)
+            .and_then(Value::as_array)
+            .is_some_and(|named| named.len() > *most)
+    })
+}
+
+/// Say in `body` what crowd floor holds `rec`, and that a small group vote's votes are not secret
+/// (show/0.9 Conformance item 11): both only for an election that has them, so that their absence
+/// is never read as a promise.
+fn state_crowd(body: &mut Value, rec: &ElectionRecord) {
+    if let Some(floor) = rec.crowd_floor() {
+        body["crowdFloor"] = json!(floor);
+    }
+    if rec.is_small_group() {
+        body["disclosure"]["ballotSecrecy"] = json!(false);
+    }
+}
+
+/// `vtc/elections/show/0.9` (items 1 – 12), and 0.8, 0.7, 0.6, 0.3 and 0.2, which carry less: an
+/// election one of them cannot carry is refused `unsupportedVersion` ([`show_refusal`]), never
+/// answered in a shape the version forbids, and only to a caller who may see it.
 async fn handle_show(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
-    shared: Shared,
-    carries_box: bool,
+    version: ShowVersion,
 ) -> TrustTaskOutcome {
     let (who, manager) = match caller(state, ctx, &doc).await {
         Ok(c) => c,
         Err(reject) => return reject,
     };
-    let parsed = match (shared, carries_box) {
-        #[allow(deprecated)] // superseded by show/0.8, which this service does not serve yet
-        (Shared::V0_4, true) => parse_spec_payload::<show::Payload>(&doc).map(drop),
+    let parsed = match version {
+        ShowVersion::V0_9 => parse_spec_payload::<show::Payload>(&doc).map(drop),
         #[allow(deprecated)]
-        (Shared::V0_4, false) => parse_spec_payload::<show_0_6::Payload>(&doc).map(drop),
+        ShowVersion::V0_8 => parse_spec_payload::<show_0_8::Payload>(&doc).map(drop),
         #[allow(deprecated)]
-        (Shared::V0_3, _) => parse_spec_payload::<show_0_3::Payload>(&doc).map(drop),
+        ShowVersion::V0_7 => parse_spec_payload::<show_0_7::Payload>(&doc).map(drop),
         #[allow(deprecated)]
-        (Shared::V0_2, _) => parse_spec_payload::<show_0_2::Payload>(&doc).map(drop),
+        ShowVersion::V0_6 => parse_spec_payload::<show_0_6::Payload>(&doc).map(drop),
+        #[allow(deprecated)]
+        ShowVersion::V0_3 => parse_spec_payload::<show_0_3::Payload>(&doc).map(drop),
+        #[allow(deprecated)]
+        ShowVersion::V0_2 => parse_spec_payload::<show_0_2::Payload>(&doc).map(drop),
     };
     if let Err(reject) = parsed {
         return reject;
@@ -796,7 +1032,7 @@ async fn handle_show(
     // Item 8.1 – 8.2: a presentation in a signed, fresh document not already accepted is
     // checked before the election is looked up, on nothing but what it carries.
     let outcome = match doc.payload.get("presentation") {
-        Some(p) if shared == Shared::V0_4 => {
+        Some(p) if version >= ShowVersion::V0_6 => {
             // Compared as instants; no `issuedAt` is not fresh.
             let fresh = doc
                 .issued_at
@@ -862,31 +1098,8 @@ async fn handle_show(
     }
     // Only after the election is found and visible, so the refusal says nothing of one the
     // caller may not see.
-    let unsupported = |message: &str| {
-        reject_with_code(
-            &doc,
-            "unsupportedVersion"
-                .parse()
-                .expect("unsupportedVersion is a standard code"),
-            message.to_string(),
-            None,
-        )
-    };
-    if shared != Shared::V0_4 && rec.roll_member_of().is_some() {
-        return unsupported(
-            "this election's roll is the holders of a membership credential, which this version \
-             of vtc/elections/show cannot carry; read it with vtc/elections/show/0.7",
-        );
-    }
-    if shared == Shared::V0_2
-        && rec.manifest["textReleaseThreshold"]
-            .as_u64()
-            .is_some_and(|t| t < 10)
-    {
-        return unsupported(
-            "this election releases written answers after fewer than 10 ballots, which \
-             vtc/elections/show/0.2 cannot carry; read it with vtc/elections/show/0.3",
-        );
+    if let Some(why) = show_refusal(version, &rec) {
+        return unsupported_version(&doc, why);
     }
     let parameters = match ops::parameters(state, &rec).await {
         Ok(p) => p,
@@ -908,9 +1121,11 @@ async fn handle_show(
         };
     }
     // Items 9 – 10 (0.7): managers only.
-    if manager && carries_box {
+    if manager && version >= ShowVersion::V0_7 {
         body["ballotBox"] = store::ballot_box_view(&rec, now);
     }
+    // Item 11.
+    state_crowd(&mut body, &rec);
     // Item 6.
     if let Some(k) = &rec.election_key {
         body["electionKey"] = k.clone();
@@ -1073,8 +1288,10 @@ async fn handle_cancel(
 // ─── tickets ─────────────────────────────────────────────────────────────
 
 /// `vtc/elections/tickets/issue/0.3` (items 1 – 12), and 0.1, which carries no presentation:
-/// an election under a credential roll claimed at 0.1 is refused `unsupportedVersion` naming
-/// 0.3, once the claimant may see it.
+/// an election under a credential roll or a crowd floor claimed at 0.1 is refused
+/// `unsupportedVersion` naming 0.3, once the claimant may see it. That a voter confirmed a small
+/// group vote is their agent's to hold (`vta/pcs/voter/register/0.6`): the claim carries nothing
+/// of it.
 async fn handle_issue(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -1225,14 +1442,11 @@ async fn handle_issue(
             "the presented membership credential is revoked or suspended",
             None,
         ),
-        Err(IssueError::UnsupportedVersion) => reject_with_code(
+        Err(IssueError::UnsupportedVersion) => unsupported_version(
             &doc,
-            "unsupportedVersion"
-                .parse()
-                .expect("unsupportedVersion is a standard code"),
             "this election's roll is the holders of a membership credential, presented with the \
-             claim; claim with vtc/elections/tickets/issue/0.3",
-            None,
+             claim, or it is held to a crowd floor its voters must be told of; claim with \
+             vtc/elections/tickets/issue/0.3",
         ),
         Err(IssueError::App(e)) => app_error_to_reject(&doc, &e),
     }
@@ -1240,21 +1454,43 @@ async fn handle_issue(
 
 // ─── certify ─────────────────────────────────────────────────────────────
 
-/// `vtc/elections/certify/0.1` (items 1 – 12).
+/// `vtc/elections/certify/0.2` (items 1 – 13), and 0.1, which certifies an election under a crowd
+/// floor in no case: it has no word for what its board can be refused for, nor for a small group
+/// vote.
 async fn handle_certify(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
+    v0_2: bool,
 ) -> TrustTaskOutcome {
     // Item 1.
     let actor = match capable_signer(state, ctx, &doc, Capability::ElectionsManage, None).await {
         Ok(a) => a,
         Err(reject) => return reject,
     };
-    if let Err(reject) = parse_spec_payload::<certify::Payload>(&doc) {
+    let parsed = if v0_2 {
+        parse_spec_payload::<certify::Payload>(&doc).map(drop)
+    } else {
+        #[allow(deprecated)]
+        parse_spec_payload::<certify_0_1::Payload>(&doc).map(drop)
+    };
+    if let Err(reject) = parsed {
         return reject;
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
+    if !v0_2 {
+        match store::get(state.elections.ks(), election_id).await {
+            Ok(Some(rec)) if rec.crowd_floor().is_some() => {
+                return unsupported_version(
+                    &doc,
+                    "this election is held to a crowd floor; certify it with \
+                     vtc/elections/certify/0.2",
+                );
+            }
+            Ok(_) => {}
+            Err(e) => return app_error_to_reject(&doc, &e),
+        }
+    }
     // Kept exactly as received.
     let attestations = doc.payload["auditAttestations"]
         .as_array()
@@ -1281,16 +1517,17 @@ async fn handle_certify(
                 }),
             )
             .await;
-            success_response(
-                &doc,
-                json!({
-                    "electionId": election_id,
-                    "result": c.result,
-                    "head": c.head,
-                    "certifiedAt": rfc3339(c.certified_at),
-                    "auditAttestations": c.attestations,
-                }),
-            )
+            let mut body = json!({
+                "electionId": election_id,
+                "result": c.result,
+                "head": c.head,
+                "certifiedAt": rfc3339(c.certified_at),
+                "auditAttestations": c.attestations,
+            });
+            if c.small_group {
+                body["smallGroup"] = json!(true);
+            }
+            success_response(&doc, body)
         }
         Err(CertifyError::ElectionUnknown) => unknown(&doc, CERTIFY_ERR_ELECTION_UNKNOWN),
         Err(CertifyError::NotTallied) => declared(
@@ -1336,5 +1573,133 @@ async fn handle_certify(
             Some(json!({ "index": index })),
         ),
         Err(CertifyError::App(e)) => app_error_to_reject(&doc, &e),
+    }
+}
+
+#[cfg(test)]
+mod show_version_tests {
+    use super::*;
+    use store::ElectionRules;
+
+    const ALL: [ShowVersion; 6] = [
+        ShowVersion::V0_2,
+        ShowVersion::V0_3,
+        ShowVersion::V0_6,
+        ShowVersion::V0_7,
+        ShowVersion::V0_8,
+        ShowVersion::V0_9,
+    ];
+
+    fn record(manifest: Value, rules: Option<ElectionRules>) -> ElectionRecord {
+        let mut rec = store::test_record(SystemTime::now());
+        rec.manifest = manifest;
+        rec.rules = rules;
+        rec
+    }
+
+    fn under(crowd_floor: u64) -> Option<ElectionRules> {
+        Some(ElectionRules::V0_5 {
+            crowd_floor,
+            small_group: crowd_floor == 2,
+            projection: false,
+        })
+    }
+
+    /// The versions that carry `rec`; every refusal names `naming`.
+    fn carried(rec: &ElectionRecord, naming: &str) -> Vec<ShowVersion> {
+        ALL.into_iter()
+            .filter(|v| match show_refusal(*v, rec) {
+                None => true,
+                Some(why) => {
+                    assert!(why.contains(naming), "{v:?}: {why}");
+                    false
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_version_that_cannot_carry_an_election_names_the_one_that_can() {
+        let ordinary = json!({ "textReleaseThreshold": 10 });
+        assert_eq!(carried(&record(ordinary.clone(), None), ""), ALL);
+        assert_eq!(
+            carried(
+                &record(ordinary.clone(), under(10)),
+                "vtc/elections/show/0.9 or later"
+            ),
+            [ShowVersion::V0_8, ShowVersion::V0_9]
+        );
+        assert_eq!(
+            carried(
+                &record(
+                    json!({ "textReleaseThreshold": 2, "smallGroup": true }),
+                    under(2)
+                ),
+                "vtc/elections/show/0.9 or later"
+            ),
+            [ShowVersion::V0_9]
+        );
+        // No manifest before 0.9's has the member, whatever it says.
+        assert_eq!(
+            carried(
+                &record(
+                    json!({ "textReleaseThreshold": 10, "smallGroup": false }),
+                    under(10)
+                ),
+                "vtc/elections/show/0.9 or later"
+            ),
+            [ShowVersion::V0_9]
+        );
+        assert_eq!(
+            carried(
+                &record(json!({ "textReleaseThreshold": 3 }), None),
+                "vtc/elections/show/0.3"
+            ),
+            ALL[1..]
+        );
+        let credential = json!({
+            "textReleaseThreshold": 10,
+            "roll": { "rule": "credential", "memberOf": "did:web:party.example" },
+        });
+        assert_eq!(
+            carried(&record(credential, None), "vtc/elections/show/0.7"),
+            ALL[2..]
+        );
+        // show/0.9's manifest bounds what an earlier one did not.
+        let auditors = |n: usize| {
+            let named = vec!["did:web:a.example"; n];
+            record(
+                json!({ "textReleaseThreshold": 10, "board": { "auditors": named } }),
+                None,
+            )
+        };
+        assert_eq!(carried(&auditors(64), ""), ALL);
+        assert_eq!(carried(&auditors(65), "vtc/elections/show/0.7"), ALL[..5]);
+    }
+
+    #[test]
+    fn vti_vot_067_only_a_small_group_vote_says_its_votes_are_not_secret() {
+        let said = |rules| {
+            let mut body = json!({ "disclosure": { "sameOperator": false } });
+            state_crowd(&mut body, &record(json!({}), rules));
+            body
+        };
+        assert_eq!(
+            said(under(2)),
+            json!({
+                "crowdFloor": 2,
+                "disclosure": { "sameOperator": false, "ballotSecrecy": false },
+            })
+        );
+        assert_eq!(
+            said(under(12)),
+            json!({ "crowdFloor": 12, "disclosure": { "sameOperator": false } })
+        );
+        for none in [None, Some(ElectionRules::Earlier)] {
+            assert_eq!(
+                said(none),
+                json!({ "disclosure": { "sameOperator": false } })
+            );
+        }
     }
 }

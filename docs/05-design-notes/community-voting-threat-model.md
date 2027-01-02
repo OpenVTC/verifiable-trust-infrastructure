@@ -56,8 +56,8 @@ Elections registered under `voting/election/register/0.5` add these (CONVENTIONS
 | # | Attack | Fix |
 |---|---|---|
 | 22 | Anyone reading an open election's board during voting sees each ballot as it arrives | the board commits to each cast and reveals it after close; the voter's VTA checks the reveal is the cast it built (`vta/pcs/voter/receipt/0.2`, `revealMismatch`) and the one the receipt was given for |
-| 23 | With few tickets issued, a result, or a decrypted ballot, shows how particular people voted | nothing is revealed or decrypted below the crowd floor. The ballot box holds itself to it, and each trustee's VTA verifies the community's signed count and the floor recorded at enrolment (`vta/pcs/trustee/decrypt/0.3`, `belowCrowdFloor`), so a dishonest box alone obtains no decryption |
-| 24 | A small group's vote, whose floor is 2, is presented to a member as an ordinary one | the voter's VTA registers for one only with the member's explicit confirmation (`smallGroupNotConfirmed`), at every version |
+| 23 | With few tickets issued, a result, or a decrypted ballot, shows how particular people voted | nothing is revealed or decrypted below the crowd floor. The community creates no election for fewer eligible parties, cancels one that falls short an hour before it opens, states its ticket count once (after a restore from a backup, only the number a manager agrees to), and authorizes no decryption below it (`vtc/elections/create/0.6`). The ballot box holds itself to it, and each trustee's VTA verifies the community's signed count and the floor recorded at enrolment (`vta/pcs/trustee/decrypt/0.3`, `belowCrowdFloor`), so a dishonest box alone obtains no decryption |
+| 24 | A small group's vote, whose floor is 2, is presented to a member as an ordinary one | the community refuses one where the roll allows an ordinary election (`smallGroupNotAllowed`) and says what it is to whoever consents to it; the voter's VTA registers for one only with the member's explicit confirmation (`smallGroupNotConfirmed`), at every version |
 
 Items 1 – 8 changed the wire, as `vta/pcs/trustee/*/0.2`, `vta/pcs/vote-encrypted/0.3`,
 `voting/trustees/authorize/0.1` and CONVENTIONS §3.9 / §9.3 – 9.7. The 0.1 trustee and
@@ -101,6 +101,14 @@ leaves a cost unbounded:
 
 ## Considered, and left as they are
 
+- **A manager sees how many tickets are issued while voting is open.** `vtc/elections/show` gives it
+  to holders of `vtc.elections.manage` (show/0.9 item 4), and the community's audit log names each
+  party that took a ticket, with the time. Neither says how anyone voted, and no other member is
+  given either.
+- **A `listed` roll can be padded.** The crowd floor counts the DIDs a manager lists, and the
+  community cannot tell whether nine of ten belong to one person. A manager who lists nine of their
+  own, takes those tickets and casts them learns the tenth vote. The roll is shown to everyone on
+  it, so members should look at who is listed; a roll of the community's members is harder to pad.
 - **The ticket's class names the election, not its manifest** (`voter/<electionId>`). The cast
   binds the manifest anyway: the point a cast attests for, and the context its attestation is
   made under, both hash the manifest digest, so a ticket counts once per manifest. Using one

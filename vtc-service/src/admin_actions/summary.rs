@@ -198,8 +198,12 @@ pub(crate) const HIDDEN_PUBLISH: &str =
 pub(crate) const HIDDEN_WITHDRAW: &str =
     <vti_specs::vtc::vetting::hidden::withdraw::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const DIRECTORY_FIELDS_UPDATE: &str = crate::trust_tasks::directory_tasks::FIELDS_UPDATE_TYPE;
-/// `vtc/elections/create/0.5`, off the generated type: a build without `voting`
+/// `vtc/elections/create/0.6`, off the generated type: a build without `voting`
 /// still pins the template the console holds.
+pub(crate) const ELECTIONS_CREATE_V0_6: &str =
+    <vti_specs::vtc::elections::create::v0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/elections/create/0.5`, still served.
+#[allow(deprecated)]
 pub(crate) const ELECTIONS_CREATE: &str =
     <vti_specs::vtc::elections::create::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 /// `vtc/elections/create/0.4`, still served (its manifest carries no credential roll): a
@@ -382,6 +386,17 @@ const ELECTION_CREATE_EFFECT: &str = "The community creates {electionId}, a bind
                                       result decides something in the community's name. Voting \
                                       runs from {votingOpens} to {votingCloses} at the ballot box \
                                       {ballotBox}, and the roll is {roll}.";
+/// As above, and that a small group vote is one (create/0.6 item 8, VTI-VOT-067): who consents
+/// sees it whether or not the requester said so.
+const ELECTION_CREATE_CROWD_EFFECT: &str = "The community creates {electionId}, a binding \
+                                            election: its result decides something in the \
+                                            community's name. Voting runs from {votingOpens} to \
+                                            {votingCloses} at the ballot box {ballotBox}, and the \
+                                            roll is {roll}. Small group vote: {smallGroup} \
+                                            (absent: no). In a small group vote as few as 2 \
+                                            people decide, and how each of them voted can be \
+                                            worked out from the result: their votes are not \
+                                            secret.";
 const POLICY_EFFECT: &str = "The rules that decide who holds authority in this community change.";
 const RECOGNITION_POLICY_EFFECT: &str = "The rules that decide who this community recognises as a \
                                          person change — for joining, and for members whose \
@@ -746,6 +761,22 @@ pub const TEMPLATES: &[Template] = &[
             "/document/configOverrides/witnesses.trusted",
             "text",
         )],
+    },
+    Template {
+        kind: KIND_ELECTION_BINDING_CREATE,
+        type_uri: ELECTIONS_CREATE_V0_6,
+        title: "Create the binding election {electionId}",
+        effect: ELECTION_CREATE_CROWD_EFFECT,
+        fields: &[
+            f("electionId", "/manifest/electionId", "text"),
+            f("title", "/manifest/title", "text"),
+            f("ballotBox", "/manifest/ballotBox", "did"),
+            f("roll", "/manifest/roll/rule", "text"),
+            f("votingOpens", "/manifest/votingOpensAt", "datetime"),
+            f("votingCloses", "/manifest/votingClosesAt", "datetime"),
+            f("memberOf", "/manifest/roll/memberOf", "did"),
+            f("smallGroup", "/manifest/smallGroup", "text"),
+        ],
     },
     Template {
         kind: KIND_ELECTION_BINDING_CREATE,
@@ -1473,6 +1504,11 @@ pub const PINNED: &[(&str, &str, &str)] = &[
         KIND_ELECTION_BINDING_CREATE,
         ELECTIONS_CREATE,
         "zQmVDaP58EusQDuDEKJ9TU289EvDHpbQwdYbzZhZoF5BSEE",
+    ),
+    (
+        KIND_ELECTION_BINDING_CREATE,
+        ELECTIONS_CREATE_V0_6,
+        "zQmPhCB9cFvVwaEUCotnGDyxyAPZTQhwabsrYi7CGwWYqvk",
     ),
     (
         KIND_DIRECTORY_FIELD_WIDEN,

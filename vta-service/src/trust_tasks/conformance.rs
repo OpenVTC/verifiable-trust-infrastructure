@@ -853,7 +853,7 @@ fn ntf_notification() -> Value {
         "subject": {
             "heldBy": "did:web:community.example",
             "id": "board-2027",
-            "openWith": "https://trusttasks.org/spec/vtc/elections/show/0.6",
+            "openWith": "https://trusttasks.org/spec/vtc/elections/show/0.9",
         },
         "audience": "did:web:partner.example",
         "status": "available",

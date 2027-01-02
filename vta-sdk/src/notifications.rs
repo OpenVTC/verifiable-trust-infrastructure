@@ -41,8 +41,9 @@ pub const MAX_RELAYS: usize = 4;
 /// The registered notification kind for an election (Appendix G, VTI-NTF-060).
 pub const KIND_ELECTION: &str = "election";
 
-/// The task that opens a notified election (VTI-NTF-060).
-pub const ELECTION_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/elections/show/0.6";
+/// The task that opens a notified election (VTI-NTF-060): the first version that carries every
+/// election a community creates, a small group vote's among them.
+pub const ELECTION_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/elections/show/0.9";
 
 /// The registered notification kind for a community event (Appendix G, VTI-NTF-064): an
 /// invitation to it, or its reaching a partner community.

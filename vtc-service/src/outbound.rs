@@ -241,6 +241,41 @@ impl PeerTasks {
             .map_err(|e| PeerError::Transient(format!("reparse signed document: {e}")))
     }
 
+    /// A signed document of `type_uri` to `peer_did`, not sent: for a caller that keeps a
+    /// request before it is first sent, to send the very same one again
+    /// ([`Self::exchange_signed`]).
+    pub(crate) async fn sign(
+        &self,
+        peer_did: &str,
+        type_uri: &str,
+        payload: &Value,
+    ) -> Result<TrustTask<Value>, PeerError> {
+        let (messaging, signer) = self.ready()?;
+        self.signed_document(messaging, signer, peer_did, type_uri, payload)
+            .await
+    }
+
+    /// This VTC's messaging and signing key, once it has both.
+    fn ready(
+        &self,
+    ) -> Result<
+        (
+            &std::sync::Arc<VtcMessaging>,
+            &std::sync::Arc<crate::credentials::LocalSigner>,
+        ),
+        PeerError,
+    > {
+        let messaging = self
+            .didcomm
+            .get()
+            .ok_or_else(|| PeerError::Transient("VTC messaging is not running yet".into()))?;
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| PeerError::Transient("this VTC has no signing key yet".into()))?;
+        Ok((messaging, signer))
+    }
+
     /// Hand `doc` to the delivery layer over `matched`.
     async fn put_on_wire(
         messaging: &VtcMessaging,
@@ -331,6 +366,36 @@ impl PeerTasks {
         payload: &Value,
         deadline: tokio::time::Instant,
     ) -> Result<TrustTask<Value>, PeerError> {
+        let (messaging, signer) = self.ready()?;
+        self.exchange_prepared(messaging, peer_did, deadline, async {
+            self.signed_document(messaging, signer, peer_did, type_uri, payload)
+                .await
+        })
+        .await
+    }
+
+    /// Send `doc`, which [`Self::sign`] made to `peer_did`, exactly as it is, and await the
+    /// peer's signed reply, all within `timeout`. As [`Self::exchange_by`] otherwise.
+    pub(crate) async fn exchange_signed(
+        &self,
+        peer_did: &str,
+        doc: &TrustTask<Value>,
+        timeout: std::time::Duration,
+    ) -> Result<TrustTask<Value>, PeerError> {
+        let (messaging, _) = self.ready()?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.exchange_prepared(messaging, peer_did, deadline, async { Ok(doc.clone()) })
+            .await
+    }
+
+    /// [`Self::exchange_by`] over the document `prepare` gives, once a transport is chosen.
+    async fn exchange_prepared(
+        &self,
+        messaging: &std::sync::Arc<VtcMessaging>,
+        peer_did: &str,
+        deadline: tokio::time::Instant,
+        prepare: impl Future<Output = Result<TrustTask<Value>, PeerError>>,
+    ) -> Result<TrustTask<Value>, PeerError> {
         #[cfg(feature = "tsp")]
         use vta_sdk::protocol::matching::Protocol;
         let started = tokio::time::Instant::now();
@@ -347,20 +412,9 @@ impl PeerTasks {
                 budget.as_secs()
             ))
         };
-        let messaging = self
-            .didcomm
-            .get()
-            .ok_or_else(|| PeerError::Transient("VTC messaging is not running yet".into()))?;
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PeerError::Transient("this VTC has no signing key yet".into()))?;
         let (matched, doc) = tokio::time::timeout_at(deadline, async {
             let matched = self.select(peer_did).await?;
-            let doc = self
-                .signed_document(messaging, signer, peer_did, type_uri, payload)
-                .await?;
-            Ok::<_, PeerError>((matched, doc))
+            Ok::<_, PeerError>((matched, prepare.await?))
         })
         .await
         .map_err(|_| not_sent())??;

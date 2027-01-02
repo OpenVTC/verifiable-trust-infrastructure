@@ -169,3 +169,50 @@ pub async fn records_could_admit(
         None => Ok(false),
     }
 }
+
+/// How many parties `manifest`'s roll admits by the community's own records now (create/0.6 item
+/// 8): its active members, the parties the roll lists, or, under a credential roll naming the
+/// community or one of its groups, those active members. A party that is both listed and a member
+/// counts once. `None` where the roll names a party outside the community, whose members it
+/// cannot count (VTI-VOT-028).
+///
+/// # Errors
+/// A store failure.
+pub async fn eligible(
+    state: &AppState,
+    manifest: &serde_json::Value,
+    party: Option<&RollParty>,
+) -> Result<Option<u64>, AppError> {
+    let rule = manifest["roll"]["rule"].as_str().unwrap_or_default();
+    let mut parties = std::collections::BTreeSet::new();
+    if matches!(rule, "listed" | "membersAndListed") {
+        for d in manifest["roll"]["listed"].as_array().into_iter().flatten() {
+            parties.extend(d.as_str().map(str::to_string));
+        }
+    }
+    let members = match (rule, party) {
+        ("members" | "membersAndListed", _) => true,
+        ("credential", Some(RollParty::ThisCommunity)) => true,
+        ("credential", Some(RollParty::CommunityGroup { group_id })) => {
+            for did in crate::groups::member_dids(state, group_id).await? {
+                if active_in_group(state, group_id, &did).await? {
+                    parties.insert(did);
+                }
+            }
+            false
+        }
+        ("credential", _) => return Ok(None),
+        _ => false,
+    };
+    if members {
+        for m in crate::members::list_members(&state.members_ks).await? {
+            if crate::member_portal::active::active_member(state, &m.did)
+                .await?
+                .is_some()
+            {
+                parties.insert(m.did);
+            }
+        }
+    }
+    Ok(Some(parties.len() as u64))
+}

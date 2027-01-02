@@ -523,7 +523,8 @@ Services a node depends on but does not embody, run apart from any VTA or VTC.
   the correlators it warns about, and what a witness sees.
 - **[The voting service](07-voting/README.md)** — `vti-voting-service`:
   ballot boxes for community elections, shared by any number of communities,
-  that never learn who voted.
+  that never learn who voted. Where voting departs from the specification is
+  recorded in [its own note](05-design-notes/voting-divergences.md).
 
 ## Conventions
 

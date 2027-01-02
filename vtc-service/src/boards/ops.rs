@@ -8,7 +8,7 @@ use vtc_audit::{AuditEvent, ElectionChangedData};
 use vti_common::error::AppError;
 
 use super::{Board, BoardAudience, Idea, election_id_for};
-use crate::elections::ops::{self as eops, CreateError};
+use crate::elections::ops::{self as eops, CreateError, CreateUnder};
 use crate::server::AppState;
 
 fn stamp(t: SystemTime) -> String {
@@ -154,7 +154,7 @@ pub async fn check_template(
         .elections
         .acting()
         .map_err(|e| ("templateInvalid", e.to_string()))?;
-    match eops::check_create(state, &acting, &manifest, now).await {
+    match eops::check_create(state, &acting, &manifest, CreateUnder::BoardOrMeeting, now).await {
         Ok(_) | Err(CreateError::ElectionExists) => Ok(()),
         Err(CreateError::BallotBoxNotTrusted) => Err((
             "ballotBoxNotTrusted",
@@ -173,6 +173,13 @@ pub async fn check_template(
             "templateInvalid",
             "the template names another community".into(),
         )),
+        // Asked only of an election under a crowd floor, which an idea's is not.
+        Err(CreateError::BelowCrowdFloor { .. } | CreateError::SmallGroupNotAllowed { .. }) => {
+            Err((
+                "templateInvalid",
+                "the community's crowd floor does not allow it".into(),
+            ))
+        }
         Err(CreateError::BallotBoxRefused { message, .. }) => Err(("templateInvalid", message)),
         Err(CreateError::BallotBoxUnanswered(why)) => Err(("ballotBoxUnavailable", why)),
         Err(CreateError::App(e)) => Err(("templateInvalid", e.to_string())),
@@ -218,45 +225,53 @@ pub async fn open_election(
         code: code.to_string(),
         message,
     };
-    let checked = match eops::check_create(state, &acting, &manifest, now).await {
-        Ok(c) => c,
-        Err(CreateError::App(e)) => return Err(OpenError::App(e)),
-        Err(CreateError::InvalidManifest(why)) => return Err(refused("invalidManifest", why)),
-        Err(CreateError::UnsupportedSecrecy) => {
-            return Err(refused(
-                "unsupportedSecrecy",
-                "the template's secrecy level is not one this community runs".into(),
-            ));
-        }
-        Err(CreateError::CommunityMismatch) => {
-            return Err(refused(
-                "communityMismatch",
-                "the manifest names another community".into(),
-            ));
-        }
-        Err(CreateError::BallotBoxNotTrusted) => {
-            return Err(refused(
-                "ballotBoxNotTrusted",
-                "the template's ballot box is no longer one this community trusts".into(),
-            ));
-        }
-        Err(CreateError::RollUntrusted) => {
-            return Err(refused(
-                "rollUntrusted",
-                "the board's audience group cannot be put as a credential roll".into(),
-            ));
-        }
-        Err(CreateError::ElectionExists) => return Err(OpenError::AlreadyOpening),
-        Err(CreateError::BallotBoxRefused { code, message }) => {
-            return Err(refused(&code, message));
-        }
-        Err(CreateError::BallotBoxUnanswered(why)) => {
-            return Err(refused("ballotBoxUnavailable", why));
-        }
-    };
+    let checked =
+        match eops::check_create(state, &acting, &manifest, CreateUnder::BoardOrMeeting, now).await
+        {
+            Ok(c) => c,
+            Err(CreateError::App(e)) => return Err(OpenError::App(e)),
+            Err(CreateError::InvalidManifest(why)) => return Err(refused("invalidManifest", why)),
+            Err(CreateError::UnsupportedSecrecy) => {
+                return Err(refused(
+                    "unsupportedSecrecy",
+                    "the template's secrecy level is not one this community runs".into(),
+                ));
+            }
+            Err(CreateError::CommunityMismatch) => {
+                return Err(refused(
+                    "communityMismatch",
+                    "the manifest names another community".into(),
+                ));
+            }
+            Err(CreateError::BallotBoxNotTrusted) => {
+                return Err(refused(
+                    "ballotBoxNotTrusted",
+                    "the template's ballot box is no longer one this community trusts".into(),
+                ));
+            }
+            Err(CreateError::RollUntrusted) => {
+                return Err(refused(
+                    "rollUntrusted",
+                    "the board's audience group cannot be put as a credential roll".into(),
+                ));
+            }
+            Err(CreateError::ElectionExists) => return Err(OpenError::AlreadyOpening),
+            Err(CreateError::BelowCrowdFloor { .. } | CreateError::SmallGroupNotAllowed { .. }) => {
+                return Err(refused(
+                    "belowCrowdFloor",
+                    "the community's crowd floor does not allow it".into(),
+                ));
+            }
+            Err(CreateError::BallotBoxRefused { code, message }) => {
+                return Err(refused(&code, message));
+            }
+            Err(CreateError::BallotBoxUnanswered(why)) => {
+                return Err(refused("ballotBoxUnavailable", why));
+            }
+        };
     let roll_member_of = manifest["roll"]["memberOf"].as_str().map(str::to_string);
     let rec = match eops::create(state, &acting, requester, &manifest, checked, None, now).await {
-        Ok(r) => r,
+        Ok(created) => created.rec,
         Err(CreateError::App(e)) => return Err(OpenError::App(e)),
         Err(CreateError::BallotBoxRefused { code, message }) => {
             return Err(refused(&code, message));
@@ -277,7 +292,6 @@ pub async fn open_election(
             change: "created".into(),
             manifest_digest: Some(rec.manifest_digest.clone()),
             binding: Some(false),
-            action_id: None,
             ballot_box_answer: Some(
                 if rec.is_registered() {
                     "success"
@@ -287,11 +301,7 @@ pub async fn open_election(
                 .into(),
             ),
             roll_member_of,
-            reason: None,
-            head_tree_size: None,
-            head_root_hash: None,
-            result_digest: None,
-            attestation_issuers: Vec::new(),
+            ..ElectionChangedData::default()
         });
         writer.write(requester, None, event).await?;
     }
