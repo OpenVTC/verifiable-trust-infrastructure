@@ -1847,6 +1847,14 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"absent:",
             segments: &[Segment::hidden_rest()],
         },
+        // `hbrk:<previewId>`: the acknowledged break of its identity's holder
+        // that a plan is applying, until its outcome is recorded
+        // (`dids::plans::PlanStore::keep_holder_break`).
+        Family {
+            name: "hbrk",
+            head: b"hbrk:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `rollover:<holder>\0<request id>`: a key-role provisioning's admin
         // rollover owed once its answer is recorded
         // (`provision_integration::rollover`).

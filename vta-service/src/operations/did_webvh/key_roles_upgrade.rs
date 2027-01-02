@@ -70,7 +70,7 @@ use vta_sdk::key_assurance::{KeyAssuranceLevel, establish_levels};
 use vta_sdk::keys::KeyOrigin;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
-use super::holder_guard::{self, Break, Family, redeliver_after};
+use super::holder_guard::{self, AcknowledgedBreak, Break, Family, redeliver_after};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryAuthority,
     EntryChange, IdentityHead, commitment_of, read_head, refuse_in_flight_for,
@@ -546,8 +546,9 @@ async fn upgrade(
     // included — so it strands that holder until it reloads (VTI-KEY-233,
     // VTI-KEY-231; `holder_guard`). At the preview and again at the apply.
     // The VTA's own identity is its own holder (`own_raise`).
+    let mut holder_break = None;
     if !own {
-        holder_guard::check(
+        holder_break = holder_guard::check(
             deps.guard_stores(),
             Family::Dids,
             &auth.did,
@@ -563,7 +564,16 @@ async fn upgrade(
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against
         // (§6.1 item 2) and to the document it computed.
-        return apply(deps, auth, &request, &head, preview_id, own).await;
+        return apply(
+            deps,
+            auth,
+            &request,
+            &head,
+            preview_id,
+            own,
+            holder_break.as_ref(),
+        )
+        .await;
     }
 
     // Item 1: the level as a verifier establishes it; never lowered, never
@@ -1401,6 +1411,7 @@ async fn apply(
     head: &IdentityHead,
     preview_id: &str,
     own: bool,
+    holder_break: Option<&AcknowledgedBreak>,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
     let digest = digest(request)?;
     // Again at apply, before anything is signed: a record of the material
@@ -1425,6 +1436,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: requires_bound_step_up(KeyChange::Upgrade, request.to_level),
         authority: EntryAuthority::RaiseFromLevelOne,
+        holder_break,
     };
     let change = |plan: &Plan| match plan.preview.get("document") {
         Some(doc) if doc.is_object() => Ok(EntryChange {

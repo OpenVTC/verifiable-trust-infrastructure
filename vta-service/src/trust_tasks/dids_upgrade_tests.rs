@@ -2178,6 +2178,7 @@ async fn a_raise_that_does_not_match_its_preview_is_set_aside_3241() {
             head_version_id: &before.version_id,
             step_up: true,
             authority: EntryAuthority::RaiseFromLevelOne,
+            holder_break: None,
         },
         // Not the document the approver was shown.
         |plan| {

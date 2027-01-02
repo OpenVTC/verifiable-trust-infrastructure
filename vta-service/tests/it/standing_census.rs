@@ -670,7 +670,7 @@ const LISTED: &[(&str, &str, Then, &str)] = &[
     ),
     (
         "operations/did_webvh/key_role_append.rs",
-        "apply_for",
+        "apply_locked",
         Nothing,
         "an entry sent for publication already, recorded as its host has it",
     ),

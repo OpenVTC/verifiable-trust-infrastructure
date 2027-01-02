@@ -134,6 +134,33 @@ pub async fn rotate_did_webvh_keys(
     identity_secrets: Option<std::sync::Arc<dyn crate::operations::own_identity::OwnSecretHolders>>,
     channel: &str,
 ) -> Result<UpdateDidWebvhResult, UpdateDidWebvhError> {
+    rotate_did_webvh_keys_breaking(
+        deps,
+        auth,
+        scid,
+        opts,
+        vta_did,
+        identity_secrets,
+        None,
+        channel,
+    )
+    .await
+}
+
+/// [`rotate_did_webvh_keys`] of a DID held outside this VTA: `holder_break` is
+/// what the rotation breaks, acknowledged by its caller, and is recorded
+/// around its commit ([`UpdateDidWebvhOptions::holder_break`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_did_webvh_keys_breaking(
+    deps: &super::super::WebvhDeps<'_>,
+    auth: &AuthClaims,
+    scid: &str,
+    opts: RotateDidWebvhKeysOptions,
+    vta_did: Option<&str>,
+    identity_secrets: Option<std::sync::Arc<dyn crate::operations::own_identity::OwnSecretHolders>>,
+    holder_break: Option<crate::operations::did_webvh::holder_guard::AcknowledgedBreak>,
+    channel: &str,
+) -> Result<UpdateDidWebvhResult, UpdateDidWebvhError> {
     // 1. Load record + log.
     let record = find_record_by_scid(deps.webvh_ks, scid)
         .await?
@@ -431,6 +458,7 @@ pub async fn rotate_did_webvh_keys(
             pq_hybrid_didcomm: None,
             own_pq_hybrid: None,
             refuse_unasked_xwing: false,
+            holder_break,
         },
         vta_did,
         channel,

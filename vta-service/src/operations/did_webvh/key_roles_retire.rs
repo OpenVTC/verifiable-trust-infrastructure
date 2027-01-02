@@ -78,7 +78,7 @@ use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
-use super::holder_guard::{self, Break, Family};
+use super::holder_guard::{self, AcknowledgedBreak, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -893,12 +893,13 @@ async fn retire(
             return Err(waits_for_holder(ROTATION_IN_PROGRESS, type_uri, why));
         }
     }
+    let mut holder_break = None;
     if mode == Mode::ByRequest
         && resuming.is_none()
         && gate == RetireGate::Free
         && holder_guard::holder_may_hold(role)
     {
-        holder_guard::check(
+        holder_break = holder_guard::check(
             deps.guard_stores(),
             Family::Dids,
             &auth.did,
@@ -960,7 +961,17 @@ async fn retire(
     };
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
-        return apply(deps, auth, &request, &head, preview_id, level, target).await;
+        return apply(
+            deps,
+            auth,
+            &request,
+            &head,
+            preview_id,
+            level,
+            target,
+            holder_break.as_ref(),
+        )
+        .await;
     }
     let response = preview(
         deps,
@@ -1254,6 +1265,7 @@ async fn preview(
 /// the one the approver was shown (CONVENTIONS §6.1 item 1). `target` was
 /// decided just now, so a switch that passed since the preview is met here,
 /// before anything is signed.
+#[allow(clippy::too_many_arguments)]
 async fn apply(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
@@ -1262,6 +1274,7 @@ async fn apply(
     preview_id: &str,
     level: KeyAssuranceLevel,
     target: Target,
+    holder_break: Option<&AcknowledgedBreak>,
 ) -> Result<KeyRoleRetire, KeyRoleRetireError> {
     let digest = digest(request)?;
     let role = target.key.role;
@@ -1273,6 +1286,7 @@ async fn apply(
         head_version_id: &head.version_id,
         step_up: request.step_up(role, level),
         authority: key_role_append::EntryAuthority::RoleKey,
+        holder_break,
     };
     let change = |plan: &Plan| match plan.preview.get("document") {
         Some(doc) if doc.is_object() => Ok(EntryChange {

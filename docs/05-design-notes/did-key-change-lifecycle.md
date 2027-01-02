@@ -941,6 +941,10 @@ record yet.
   `vta/dids:heldElsewhere`, naming the holder evidence and the safe sequence,
   unless the request carries the explicit override. Every use of the override
   is audited with the holder evidence it overrode, and logged `security_alert`.
+  Its `did.keys.holder_break` rows say what became of the change: `pending`
+  before the entry is signed or committed (without that row the change is not
+  made), then `success` or `failure`. A change whose publish is not confirmed
+  stays at `pending` until the reconciler finishes it. A dry run writes none.
 - **The VTA's own mediator / transport DID:** refused outright with
   `vta/dids:wouldStrandTransport`. There is no online override. The safe
   sequence is offline.

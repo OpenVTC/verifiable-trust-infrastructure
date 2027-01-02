@@ -1291,7 +1291,10 @@ async fn vti_key_233_lowering_a_held_dids_posture_needs_the_acknowledgement() {
     acknowledged["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
     let b = h.call(&sa, acknowledged.clone()).await;
     assert!(b["payload"]["preview"].is_object(), "{b}");
-    assert!(h.audit_text().await.contains("did.keys.holder_break"));
+    assert!(
+        !h.audit_text().await.contains("did.keys.holder_break"),
+        "a dry run breaks nothing"
+    );
 
     h.state.config.write().await.messaging =
         Some(serde_json::from_value(json!({ "mediator_did": did })).unwrap());

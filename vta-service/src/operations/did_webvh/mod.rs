@@ -71,8 +71,9 @@ pub use update::{
     StagedRotationRecovery, UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult,
     UpdatePlan, agent_name_op, any_own_rotation_pending, check_agent_name, is_own_log,
     list_agent_names, own_recovery_failed, own_rotation_pending, plan_did_webvh_update,
-    recover_staged_rotations, resolve_webvh_did, rotate_did_webvh_keys, set_own_rotation_pending,
-    state_from_jsonl_pub, stored_state, update_did_webvh, update_did_webvh_reporting_commit,
+    recover_staged_rotations, resolve_webvh_did, rotate_did_webvh_keys,
+    rotate_did_webvh_keys_breaking, set_own_rotation_pending, state_from_jsonl_pub, stored_state,
+    update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub(crate) use update::{held_rotation_of, own_head_unconfirmed};
 pub(crate) use update::{hybrid_receivers, ml_kem_1024_report, publishes_xwing_key_agreement};

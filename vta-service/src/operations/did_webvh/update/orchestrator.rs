@@ -1921,15 +1921,39 @@ async fn run_update(
         let webvh_ks = webvh_ks.clone();
         let did = record.did.clone();
         let log = new_log_jsonl.clone();
+        let holder_break = opts.holder_break.clone();
+        let (audit, version, channel) =
+            (audit.clone(), new_version_id.clone(), channel.to_string());
         tokio::spawn(async move {
-            webvh_store::store_did_log(&webvh_ks, &did, &log)
-                .await
-                .map_err(|e| {
-                    (
-                        UpdateDidWebvhError::Persistence(format!("store_did_log: {e}")),
-                        Commit::NotCommitted,
-                    )
-                })?;
+            // An acknowledged break of the DID's holder: no commit without
+            // its row, and its outcome with the commit, whoever still waits.
+            if let Some(brk) = &holder_break
+                && brk.begin(&audit, &version, &channel).await.is_err()
+            {
+                return Err((
+                    UpdateDidWebvhError::HolderBreakUnrecorded,
+                    Commit::NotCommitted,
+                ));
+            }
+            let stored = webvh_store::store_did_log(&webvh_ks, &did, &log).await;
+            if let Some(brk) = &holder_break {
+                match &stored {
+                    Ok(()) => {
+                        let how = "committed here, and published next where the DID is hosted";
+                        brk.applied(&audit, &version, how, &channel).await;
+                    }
+                    Err(e) => {
+                        let why = e.to_string();
+                        brk.not_applied(&audit, &version, &why, &channel).await;
+                    }
+                }
+            }
+            stored.map_err(|e| {
+                (
+                    UpdateDidWebvhError::Persistence(format!("store_did_log: {e}")),
+                    Commit::NotCommitted,
+                )
+            })?;
             if let Some(on_commit) = on_commit {
                 on_commit().await.map_err(|e| (e, Commit::Committed))?;
             }
