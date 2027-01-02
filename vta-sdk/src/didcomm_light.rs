@@ -75,7 +75,7 @@ pub fn pack_anoncrypt(
 /// Extract the Ed25519 public key bytes from a `did:key:z6Mk...` identifier.
 pub fn parse_did_key_ed25519(did: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let multibase_part = did.strip_prefix("did:key:").ok_or("not a did:key")?;
-    let (_, decoded) = multibase::decode(multibase_part)?;
+    let (_, decoded) = crate::bounded_multibase::decode(multibase_part)?;
     // Expect 34 bytes: 2-byte multicodec (0xed 0x01) + 32-byte key
     if decoded.len() != 34 || decoded[0] != 0xed || decoded[1] != 0x01 {
         return Err("invalid did:key: expected Ed25519 multicodec prefix 0xed01".into());
@@ -304,8 +304,8 @@ fn extract_x25519_keyagreement(
         let Some(pk_mb) = vm.get("publicKeyMultibase").and_then(|v| v.as_str()) else {
             continue;
         };
-        let (_, bytes) =
-            multibase::decode(pk_mb).map_err(|e| format!("decode publicKeyMultibase: {e}"))?;
+        let (_, bytes) = crate::bounded_multibase::decode(pk_mb)
+            .map_err(|e| format!("decode publicKeyMultibase: {e}"))?;
         // X25519 multikey: multicodec varint 0xec 0x01, then 32 bytes.
         if bytes.len() == 34 && bytes[0] == 0xec && bytes[1] == 0x01 {
             let mut x_pub = [0u8; 32];

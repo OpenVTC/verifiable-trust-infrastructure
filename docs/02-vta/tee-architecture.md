@@ -147,8 +147,8 @@ This means:
 - The storage key is deterministic: same seed → same storage key → can decrypt
   data from previous enclave runs
 - The storage key never leaves the TEE
-- If the seed is rotated, the VTA must re-encrypt all existing data with the new
-  storage key (as part of the seed rotation operation)
+- The seed cannot be rotated: nothing encrypts the existing data again with the
+  new storage key, so a VTA refuses it
 
 ### 4. Dual-Mode Operation
 

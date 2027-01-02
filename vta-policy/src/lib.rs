@@ -41,6 +41,7 @@ pub mod engine;
 pub mod input;
 pub mod storage;
 pub mod types;
+pub mod versions;
 
 pub use defaults::{
     UnenforcedPolicies, install_default_policy, remove_stale_config_consent_policy,
@@ -53,6 +54,9 @@ pub use types::{
     Consumer, Discloses, Disposition, Exposure, PolicyDecision, PolicyInput, PolicyModule,
     PolicyRequest, RequireConsent, SideEffectLevel, StepUp, TaskClass,
 };
+pub use versions::{
+    HeldDecision, decide_every_version, names_version, other_versions, strictest, versions_named,
+};
 
 /// Decide a task's disposition across the priority-ordered active policy set.
 ///
@@ -60,28 +64,47 @@ pub use types::{
 /// first policy whose `decision` rule fires wins. If every policy abstains — or
 /// any evaluation errors or aborts — the result is a fail-closed `deny`.
 ///
-/// This is the single choke point the vault call sites (and, later, every
-/// dispatched task) route through, so the deny-by-default guarantee lives in
-/// exactly one place.
+/// This decides exactly the version `input` names. A dispatched task goes
+/// through [`decide_every_version`], which also asks what the policies say of
+/// the task's other versions.
 pub fn decide(policies: &[(i32, CompiledPolicy)], input: &PolicyInput) -> PolicyDecision {
+    let ordered = by_priority(policies);
+    settle(&ordered, first_opinion(&ordered, input))
+}
+
+/// The policies, highest priority first; ties keep input order (stable sort).
+pub(crate) fn by_priority(policies: &[(i32, CompiledPolicy)]) -> Vec<&CompiledPolicy> {
     let mut ordered: Vec<&(i32, CompiledPolicy)> = policies.iter().collect();
-    // Descending priority; ties keep input order (stable sort).
     ordered.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
+    ordered.into_iter().map(|(_, compiled)| compiled).collect()
+}
 
-    for (_priority, compiled) in ordered {
-        match engine::evaluate_decision(compiled, input) {
-            Ok(Some(decision)) => return decision,
-            Ok(None) => continue,
-            Err(e) => {
-                return PolicyDecision::default_deny(format!(
-                    "policy {} evaluation failed: {e}",
-                    compiled.id()
-                ));
-            }
-        }
+/// The first policy in `ordered` that does not abstain on `input`, by position,
+/// and its decision, or why it has none. `None` when every policy abstains.
+pub(crate) fn first_opinion(
+    ordered: &[&CompiledPolicy],
+    input: &PolicyInput,
+) -> Option<(usize, Result<PolicyDecision, vti_common::error::AppError>)> {
+    ordered.iter().enumerate().find_map(|(at, compiled)| {
+        engine::evaluate_decision(compiled, input)
+            .transpose()
+            .map(|decision| (at, decision))
+    })
+}
+
+/// [`first_opinion`]'s answer as a decision, failing closed.
+pub(crate) fn settle(
+    ordered: &[&CompiledPolicy],
+    opinion: Option<(usize, Result<PolicyDecision, vti_common::error::AppError>)>,
+) -> PolicyDecision {
+    match opinion {
+        Some((_, Ok(decision))) => decision,
+        Some((at, Err(e))) => PolicyDecision::default_deny(format!(
+            "policy {} evaluation failed: {e}",
+            ordered[at].id()
+        )),
+        None => PolicyDecision::default_deny("no active policy returned a decision (default-deny)"),
     }
-
-    PolicyDecision::default_deny("no active policy returned a decision (default-deny)")
 }
 
 #[cfg(test)]

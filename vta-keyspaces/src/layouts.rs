@@ -635,6 +635,12 @@ pub const VAULT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
                 Segment::hidden_rest(),
             ],
         },
+        // `joined:<community DID>\0<applicant DID>`, only ever read whole.
+        Family {
+            name: "joined",
+            head: b"joined:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
         Family {
             name: "consent",
             head: b"consent:",
@@ -2266,6 +2272,12 @@ pub const HCP_ENTRIES_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "erased",
             head: b"erased:",
             segments: &[Segment::hidden_rest()],
+        },
+        // Set once the withdrawals recorded before were carried through.
+        Family {
+            name: "withdrawals_done",
+            head: b"done:withdrawals",
+            segments: &[],
         },
     ],
 };

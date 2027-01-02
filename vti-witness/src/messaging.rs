@@ -41,6 +41,12 @@ impl vti_common::host_session::Responder for WitnessResponder {
         self.identity.did()
     }
 
+    /// Whom the operator named as opener. (For a `did:key`, as a member may
+    /// use, the session has places apart.)
+    fn knows(&self, sender: &str) -> bool {
+        self.identity.witnessing().policy().names_opener(sender)
+    }
+
     async fn answer(&self, sender: &str, document: &[u8]) -> Option<Value> {
         match dispatch::answer(
             &self.identity,

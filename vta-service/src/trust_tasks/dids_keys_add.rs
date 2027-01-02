@@ -16,13 +16,14 @@
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
 
-use super::dids_step_up::{hold_for_step_up, hold_with_preview};
+use super::dids_step_up::{hold, hold_with_preview};
 use super::helpers::{app_error_to_reject, reject_with, reject_with_code, success_response};
 use super::{AppState, TrustTaskOutcome};
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::did_webvh::key_role_append::AppendDeps;
 use crate::operations::did_webvh::key_roles_add::{KeyRoleAdd, KeyRoleAddError, add_key_role_key};
+use crate::operations::did_webvh::key_roles_held;
 use crate::operations::dids::DidStores;
 
 fn is(doc: &TrustTask<Value>, type_uri: &str) -> bool {
@@ -130,7 +131,15 @@ pub(super) async fn handle_keys_add(
         &doc.payload,
     )
     .await;
+    let person = match &outcome {
+        Ok(KeyRoleAdd::AwaitingStepUp(plan)) => key_roles_held::needs_person(&deps, plan).await,
+        _ => Ok(false),
+    };
     drop(config);
+    let person = match person {
+        Ok(person) => person,
+        Err(e) => return app_error_to_reject(&doc, e),
+    };
     match outcome {
         Ok(KeyRoleAdd::Previewed { response, held }) => match conform(&doc, response) {
             Ok(r) if held => hold_with_preview(&doc, r),
@@ -139,7 +148,7 @@ pub(super) async fn handle_keys_add(
         },
         Ok(KeyRoleAdd::AwaitingStepUp(plan)) => {
             let reason = step_up_reason(&doc, plan.base_version_id.as_deref().unwrap_or("?"));
-            hold_for_step_up(state, &doc, &plan, &reason).await
+            hold(state, &doc, &plan, &reason, person).await
         }
         Ok(KeyRoleAdd::Applied(response)) => match conform(&doc, response) {
             Ok(r) => success_response(&doc, r),

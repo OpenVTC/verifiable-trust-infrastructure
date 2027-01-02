@@ -232,13 +232,12 @@ pub async fn upsert_policy(
     match (is_reserved, declares) {
         (true, true) => {
             let model = approvals::verify_declarative_row(&req.ext, &req.module)?;
-            // A rule naming a retired version would never match: refuse it and
-            // name the version that replaced it, rather than store a gate that
-            // cannot fire.
+            // A rule naming a retired version would hold the task all the same,
+            // under a name no caller uses: name the version that replaced it.
             if let Some((old, new)) = approvals::retired_task_type_in(&model) {
                 return Err(AppError::Validation(format!(
-                    "rule names `{old}`, which this VTA no longer serves, so it would never \
-                     match. Name `{new}` instead: `pnm approvals remove {old}` then \
+                    "rule names `{old}`, which this VTA no longer serves. Name `{new}`, \
+                     which holds every version of the task: `pnm approvals remove {old}` then \
                      `pnm approvals require {new} …`"
                 )));
             }

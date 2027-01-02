@@ -13,7 +13,7 @@
 
 use predicate_credential_system::{
     pcreds::CredentialRequest,
-    serialization::{from_bytes, from_multibase, to_bytes, to_multibase},
+    serialization::{to_bytes, to_multibase},
 };
 use serde::{Deserialize, Serialize};
 
@@ -87,7 +87,7 @@ impl TokenWire {
         Ok(TokenSpend {
             label: self.label.clone(),
             serial: crate::scheme::dec_scalar(&self.serial)?,
-            shown: from_bytes(&from_multibase(&self.shown)?)?,
+            shown: crate::scheme::dec(&self.shown)?,
         })
     }
 }

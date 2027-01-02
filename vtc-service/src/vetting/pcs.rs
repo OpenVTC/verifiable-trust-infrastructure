@@ -762,6 +762,30 @@ mod tests {
             .build()
             .await;
 
+        // A text longer than any the scheme uses is refused before it is decoded, and spends
+        // nothing.
+        for (member, len) in [("/proof", 32_769), ("/statements/0/token/shown", 2_049)] {
+            let mut long = extensions.clone();
+            *long["hiddenVetting"].pointer_mut(member).unwrap() =
+                serde_json::json!(format!("z{}", "2".repeat(len - 1)));
+            let err = decide(
+                &tv.state,
+                community,
+                applicant,
+                &requirements,
+                digest,
+                &config,
+                &long,
+                now,
+            )
+            .await
+            .expect_err("a long text");
+            assert!(
+                err.to_string().contains("longer than any"),
+                "{member}: {err}"
+            );
+        }
+
         // No challenge yet: the proof verifies, and it is refused anyway.
         let err = decide(
             &tv.state,

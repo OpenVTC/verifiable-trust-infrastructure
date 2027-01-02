@@ -14,9 +14,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.7"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23d5222be7fd317da805f4c08dfecaccd7ab4e87ed40e4e520fa317b4ca01e6a"
+checksum = "a65a7461a183421404accba55bc7da49c55b6ff84f5d7d786b4c4ed466f1ab14"
 dependencies = [
  "affinidi-encoding",
  "base64 0.23.1",
@@ -37,9 +37,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bcb1442d8d0ae9da6ce0072c8a1fcaac32d94e5f42cd5c927979c2a367697b4"
+checksum = "d91d44ccfa694f1229e0ac693765ab0a3e5dcb832a9c67f9e4f536d974db61e5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -60,9 +60,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.11"
+version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa7bb0b6ffe89bbeed45778a61b26361b17628029af32f214c0b696fb120257a"
+checksum = "11f0aa2aac06b1da9f15e5a9152724ea57bb3d7f31e6d2e2be5938c85288f03d"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -78,9 +78,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.6"
+version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c2d31690e5aea838a4c385620479dbabfaf34e0b90c350c5fd8e5f7a110df54"
+checksum = "6de15f227f58176547a0598ab31bafc61ac81acb2ac88b004967380ccc261498"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -104,9 +104,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-traits"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a65731992b1b16c7371ee33f82dc45b7abdf66403ac2c6f37f847deb96050ee5"
+checksum = "2d17760ada4dae7e571ad071d4459a7fe6369f348adf9bb9702aafa21eba73c2"
 dependencies = [
  "affinidi-did-common",
  "thiserror",
@@ -130,9 +130,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-webs"
-version = "0.17.0"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "becc2c8dc17ecfc444be094860cf9d9ccdc9c63a2ad6be59a0828f200bfd92d7"
+checksum = "5142d2b7d17b05e32a74090d13fba4b9ebc459440b0f77c3cc3757b511ed38d7"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -153,9 +153,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.5"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52da3c64d96a976320b9db1c7253bbee5f65fd4be830b5b97fa5ae9e3ac369fc"
+checksum = "6eff859f899f63083b57a1a9bbcdce3b067acfe4a64b205a286f2d215a2df458"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -2157,9 +2157,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"

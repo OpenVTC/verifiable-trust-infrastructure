@@ -20,6 +20,7 @@
 
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
+use vta_sdk::protocols::trust_task_reject_details as reject_details;
 use vti_common::acl::Capability;
 use vti_common::error::AppError;
 use vti_specs::rooms::keys::profile::{read as spec_read, write as spec_write};
@@ -69,6 +70,11 @@ pub(super) enum ProfileError {
     Contended(String),
     /// The profile's version has to be searched for, and too many searches run already.
     Busy,
+    /// The newest record that may be the profile names an author whose keys, or whose
+    /// grantor's, could not be retrieved ([`Rejection::Unread`]).
+    Unread {
+        author: Option<String>,
+    },
     App(AppError),
 }
 
@@ -86,6 +92,14 @@ impl std::fmt::Display for ProfileError {
             }
             Self::Contended(m) => write!(f, "{m}"),
             Self::Busy => write!(f, "{}", room_groups::OpenError::Busy),
+            Self::Unread { author } => write!(
+                f,
+                "the room's profile is not known yet: its newest one names {} as its author, and \
+                 the keys to check that by could not be read. The one before it is not given in \
+                 its place. Ask again later; whoever may name the room can also set the profile \
+                 again, or clear it, without waiting (rooms/keys/profile/write)",
+                author.as_deref().unwrap_or("somebody")
+            ),
             Self::HostRefused { code, message } => write!(f, "{code}: {message}"),
             Self::App(e) => write!(f, "{e}"),
         }
@@ -443,10 +457,7 @@ pub(super) async fn resolve(
                     Some(b) => {
                         profile::check_statement(b.as_bytes(), &at, &vm_resolver, &keys).await
                     }
-                    None => Err(Rejected {
-                        reason: Rejection::Malformed,
-                        author: r.author.clone(),
-                    }),
+                    None => Err(Rejected::new(Rejection::Malformed, r.author.as_deref())),
                 };
                 match judged {
                     Ok(accepted) => {
@@ -455,6 +466,11 @@ pub(super) async fn resolve(
                         res.accepted = Some(accepted);
                         verification = Some(sp.verification(&served).await);
                     }
+                    Err(Rejected {
+                        reason: Rejection::Unread,
+                        author,
+                        ..
+                    }) => return Err(ProfileError::Unread { author }),
                     Err(rejected) => res.rejected.push((None, r.version, rejected)),
                 }
             }
@@ -483,10 +499,7 @@ pub(super) async fn resolve(
             verification = Some(sp.verification(&served).await);
             break;
         }
-        let reject = |reason, author: Option<&str>| Rejected {
-            reason,
-            author: author.map(str::to_string),
-        };
+        let reject = Rejected::new;
         let Some(sealed_content) = &r.sealed else {
             res.rejected.push((
                 Some(*epoch),
@@ -566,8 +579,24 @@ pub(super) async fn resolve(
                 verification = Some(sp.verification(&served).await);
                 break;
             }
+            // Not known yet: an older one is not the answer to that, as above.
+            Err(Rejected {
+                reason: Rejection::Unread,
+                author,
+                ..
+            }) => {
+                tracing::warn!(
+                    room = %sp.room_id(),
+                    epoch,
+                    version = r.version,
+                    author = author.as_deref().unwrap_or("-"),
+                    "the keys to check a room's newest profile by could not be read; no older \
+                     one is taken in its place"
+                );
+                return Err(ProfileError::Unread { author });
+            }
             Err(rejected) => {
-                if rejected.reason.is_attempted_rename() {
+                if rejected.reason.is_attempted_rename() && !rejected.maybe_older_key {
                     tracing::warn!(
                         room = %sp.room_id(),
                         epoch,
@@ -635,6 +664,12 @@ fn refuse(doc: &TrustTask<Value>, codes: &Codes, e: ProfileError) -> TrustTaskOu
             None => app_error_to_reject(doc, AppError::Conflict(m)),
         },
         ProfileError::Busy => super::room_group::open_busy(doc),
+        e @ ProfileError::Unread { .. } => reject_with_code(
+            doc,
+            trust_tasks_rs::TrustTaskCode::Standard(trust_tasks_rs::StandardCode::Unavailable),
+            e.to_string(),
+            Some(serde_json::json!({ reject_details::REASON: reject_details::NOT_KNOWN_YET })),
+        ),
         ProfileError::App(e) => app_error_to_reject(doc, e),
     }
 }
@@ -844,10 +879,17 @@ pub(super) async fn clear(sp: &Speaker<'_>, sealed: bool) -> Result<Written, Pro
         Some(served) => served.record.version,
         None => {
             // The current profile if there is one — so a reader that predates the
-            // retraction sees nothing new — else the least profile there is.
-            let (found, _) = resolve(sp, sealed, WALK_BOUND).await?;
+            // retraction sees nothing new — else the least profile there is. One not known
+            // yet is no reason to keep the room from being cleared, and an older one in place
+            // of one in doubt is not signed here either: should the retraction fail, it
+            // would stand.
+            let found = match resolve(sp, sealed, WALK_BOUND).await {
+                Ok((found, _)) if found.newer_in_doubt().is_some() => None,
+                Ok((found, _)) => found.accepted,
+                Err(ProfileError::Unread { .. }) => None,
+                Err(e) => return Err(e),
+            };
             let carried = found
-                .accepted
                 .map(|a| a.profile)
                 .unwrap_or_else(|| serde_json::json!({ "name": "-" }));
             write(sp, sealed, &carried).await?.version
@@ -1009,37 +1051,68 @@ pub(super) async fn handle_write(
 
 // ─── The epoch-advance re-write ──────────────────────────────────────────
 
-/// Before an advance: the room's current profile, where there is one this owner may write
-/// again (`rooms/keys/profile/write/0.1`, *Keeping the profile readable across epochs*,
-/// items 1, 2 and 4). `None` when the room has none (`absent`), it was deliberately cleared
-/// (`cleared`), the owner could not re-write it, or reading it failed — none of which may
-/// touch the advance, so a failure is logged and nothing more.
-pub(super) async fn carry_before_advance(sp: &Speaker<'_>) -> Option<Value> {
-    if sp.may(false).is_err() {
-        return None;
-    }
-    match resolve(sp, true, CARRY_BOUND).await {
-        Ok((res, _)) if res.status == "found" => res.accepted.map(|a| a.profile),
-        Ok(_) => None,
-        Err(e) => {
-            tracing::warn!(
-                room = %sp.room_id(),
-                error = %e,
-                "could not read the room's profile before advancing its epoch; it will not be \
-                 re-written under the new one"
-            );
-            None
-        }
-    }
+/// What an advance does with the room's profile.
+pub(super) enum Carried {
+    /// There is none to write again, or this owner may not name the room.
+    Nothing,
+    /// Written again under the new epoch.
+    Profile(Value),
+    /// Not written again, and why.
+    Withheld(String),
 }
 
-/// After the host accepted an advance: write `carried` again under the new epoch, as the
+/// Before an advance: the room's current profile, where there is one this owner may write
+/// again (`rooms/keys/profile/write/0.1`, *Keeping the profile readable across epochs*,
+/// items 1, 2 and 4). Nothing when the room has none (`absent`), it was deliberately cleared
+/// (`cleared`), or the owner could not re-write it. A profile that could not be read is
+/// withheld: the advance goes on, and its answer says why ([`rewrite_after_advance`]).
+///
+/// A record that cannot be checked yet is not taken as absent, so nothing older is carried over
+/// it: neither where its keys cannot be read, nor where only a signature speaks against it
+/// ([`Rejected::maybe_older_key`]). The answer says so, and the owner can set the
+/// profile at any time.
+pub(super) async fn carry_before_advance(sp: &Speaker<'_>) -> Carried {
+    if sp.may(false).is_err() {
+        return Carried::Nothing;
+    }
+    let why = match resolve(sp, true, CARRY_BOUND).await {
+        Ok((res, _)) => match (res.newer_in_doubt(), &res.accepted) {
+            (Some((epoch, version, rejected)), _) => format!(
+                "a newer profile record (version {version}{}) names {} as its author, and a \
+                 signature on it, theirs or that of who let them name the room, does not hold \
+                 by the keys now: it is not theirs, or those keys have been changed since. The \
+                 profile before it is not written again in its place",
+                epoch
+                    .map(|e| format!(", under epoch {e}"))
+                    .unwrap_or_default(),
+                rejected.names_author.as_deref().unwrap_or("somebody"),
+            ),
+            (None, Some(found)) if res.status == "found" => {
+                return Carried::Profile(found.profile.clone());
+            }
+            _ => return Carried::Nothing,
+        },
+        Err(e) => e.to_string(),
+    };
+    tracing::warn!(
+        room = %sp.room_id(),
+        why,
+        "the room's profile is not written again under its new epoch"
+    );
+    Carried::Withheld(why)
+}
+
+/// After the host accepted an advance: write the profile again under the new epoch, as the
 /// principal — the statement is theirs, signed now; the earlier author's stays where it was,
-/// never retracted (item 5). Tried a few times, then logged: never an error, never a delay
-/// the advance waits on beyond these attempts (item 3).
-pub(super) async fn rewrite_after_advance(sp: &Speaker<'_>, carried: Option<Value>) {
-    let Some(carried) = carried else {
-        return;
+/// never retracted (item 5). Tried a few times: never an error, never a delay the advance
+/// waits on beyond these attempts (item 3). Where the room had one that was not written
+/// again, why not, for the advance's own answer ([`say_not_carried`]).
+#[must_use]
+pub(super) async fn rewrite_after_advance(sp: &Speaker<'_>, carried: Carried) -> Option<String> {
+    let carried = match carried {
+        Carried::Nothing => return None,
+        Carried::Withheld(why) => return Some(why),
+        Carried::Profile(profile) => profile,
     };
     let mut last = None;
     for _ in 0..REWRITE_ATTEMPTS {
@@ -1053,20 +1126,31 @@ pub(super) async fn rewrite_after_advance(sp: &Speaker<'_>, carried: Option<Valu
                 )
                 .await;
                 tracing::debug!(room = %sp.room_id(), epoch = ?w.epoch, "re-wrote the room's profile under the new epoch");
-                return;
+                return None;
             }
             Err(e) => last = Some(e),
         }
     }
-    if let Some(e) = last {
-        tracing::warn!(
-            room = %sp.room_id(),
-            error = %e,
-            "the room advanced, and re-writing its profile under the new epoch failed; members \
-             who joined at this epoch read the profile as stale or absent until it is written \
-             again (rooms/keys/profile/write)"
-        );
-    }
+    let e = last?;
+    tracing::warn!(
+        room = %sp.room_id(),
+        error = %e,
+        "the room advanced, and re-writing its profile under the new epoch failed; members \
+         who joined at this epoch read the profile as stale or absent until it is written \
+         again (rooms/keys/profile/write)"
+    );
+    Some(format!("writing it failed: {e}"))
+}
+
+/// Say in an advance's `answer` that the room's profile was not written again under the new
+/// epoch, `why`, and what to do: `ext["org.openvtc.rooms"].profileNotCarried`.
+pub(super) fn say_not_carried(answer: &mut Value, why: Option<String>) {
+    let Some(why) = why else { return };
+    answer["ext"]["org.openvtc.rooms"]["profileNotCarried"] = Value::String(format!(
+        "The room's profile was not written again under the new epoch: {why}. Whoever joined at \
+         this epoch may find no profile, and others an older one, until it is set again, whole \
+         (rooms/keys/profile/write)."
+    ));
 }
 
 #[cfg(test)]

@@ -304,6 +304,7 @@ impl World {
                 valid_until: None,
                 received_at: vta_sdk::tt_time::now_rfc3339_offset(),
                 source: None,
+                accepted: false,
                 tags: Default::default(),
                 body: serde_json::to_vec(&vc).unwrap(),
                 lifecycle: vti_common::vault::VaultStatus::Active,

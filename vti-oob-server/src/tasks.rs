@@ -1147,11 +1147,11 @@ async fn handle_prove<H: OobHost>(
         // never a slot every other frame needs (`vti_common::inbound_slot`).
         // Over HTTPS only the caller's own connection waits.
         if !vti_common::inbound_slot::release() && HttpContext::current().is_none() {
-            // Off HTTPS a transport with a shared pool should have handed this
-            // handler its slot (`inbound_slot::hold`). None here means it
-            // installs none — or it links another copy of `vti-common`, whose
-            // slot this one cannot see — and the wait keeps its permit.
-            tracing::debug!("auth/oob/prove: no inbound slot to release before the refusal floor");
+            // As many refusals are held already as may be without their slot,
+            // so this one keeps it. Or the transport handed this handler none
+            // (`inbound_slot::hold`), or links another copy of `vti-common`,
+            // whose slot this one cannot see. The refusal is held all the same.
+            tracing::debug!("auth/oob/prove: the inbound slot is kept for the refusal floor");
         }
         // Held to max(floor, elapsed): a refusal already slower than the
         // floor is answered at once.

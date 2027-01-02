@@ -1759,7 +1759,7 @@ records `autoRetire` (absent in the request reads as true) and its
   cell (`attestation` a super-admin's) — and evaluates the operator's policy
   rules for the synthesised request under the initiator's identity, exactly
   as the pre-dispatch gate evaluates theirs (`trust_tasks::decide_scheduled`:
-  the same input, rules and stricter-of-`GATED_AS`, with no side effect),
+  the same input and rules, for every version of the task, with no side effect),
   before the preview and again before the apply (#3275 review, M1). Anything
   but `allow` refuses: a `requireStepUp` / `requireConsent` cannot be
   answered by a request nobody sends, and a consent grant is consumed by the

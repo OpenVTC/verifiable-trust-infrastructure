@@ -61,7 +61,8 @@
 //! complete only when its answer arrives, and none within the window is
 //! [`RequestError::Timeout`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -83,10 +84,11 @@ use affinidi_tdk::messaging::profiles::ATMProfile;
 use futures_util::StreamExt as _;
 use rand::RngExt as _;
 use serde_json::Value;
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 use trust_tasks_didcomm::ENVELOPE_TYPE;
 
+use crate::inbound_places::{Held, InboundPlaces, Verdict};
 use crate::inbox::{Escalation, InboxWatch, ReconnectGovernor};
 use crate::sender_order::{FrameOrder, SenderOrder};
 
@@ -103,6 +105,10 @@ pub trait Responder: Send + Sync + 'static {
     fn name(&self) -> &str;
     /// The identity's DID: the one its socket is held for and its replies are from.
     fn did(&self) -> &str;
+    /// Whether `sender` takes a known sender's place
+    /// ([`crate::inbound_places`]): one the operator named. Decided from the DID
+    /// alone, before anything is looked up.
+    fn knows(&self, sender: &str) -> bool;
     /// Answer `document` from `sender`.
     async fn answer(&self, sender: &str, document: &[u8]) -> Option<Value>;
 }
@@ -117,8 +123,9 @@ pub const MIN_HEALTHY_SESSION: Duration = Duration::from_secs(60);
 pub const SELF_RESOLUTION_FRESH_FOR: Duration = Duration::from_secs(300);
 /// Bound on enabling the websocket, which can hang against a `did:webvh` mediator.
 const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Inbound frames handled at once, per identity.
-const MAX_INFLIGHT_INBOUND: usize = 16;
+/// Dropped frames waiting to be acknowledged. Each takes room in the inbox at
+/// the mediator, which by default has far less than this.
+const MAX_UNACKED_DROPS: usize = 4096;
 
 /// What every identity's session shares.
 pub struct Shared {
@@ -128,6 +135,34 @@ pub struct Shared {
     pub did_resolver: DIDCacheClient,
     /// The resolver sidecar self-resolution goes through, when configured.
     pub resolver_url: Option<String>,
+    /// The inbound frames held, for every identity together.
+    pub held: HeldByHost,
+}
+
+/// See [`Shared::held`].
+#[derive(Clone, Default)]
+pub struct HeldByHost {
+    /// Of senders with a `did:key` the identity does not know.
+    did_key: Held,
+    others: Held,
+}
+
+/// The places of one session. Anyone can make a `did:key`, but its document
+/// comes from no one's host: those senders have places apart, where neither
+/// others' look-ups hold them up nor they others.
+struct HostPlaces {
+    did_key: InboundPlaces,
+    others: Arc<InboundPlaces>,
+}
+
+impl HostPlaces {
+    fn new(held: HeldByHost) -> Self {
+        let others = InboundPlaces::new(held.others);
+        Self {
+            did_key: others.beside(held.did_key),
+            others: Arc::new(others),
+        }
+    }
 }
 
 /// One identity, ready to connect: who answers for it, where it is reached,
@@ -207,6 +242,141 @@ struct Live {
     /// This session's inbox watch, which the dispatcher hands the mediator's
     /// resync signal.
     inbox: InboxWatch,
+    /// Set when the session is over; handlers may still be at work.
+    ended: AtomicBool,
+}
+
+impl Live {
+    fn is_up(&self) -> bool {
+        !self.ended.load(Ordering::SeqCst)
+            && *self.transport.connection_state().borrow() == ConnState::Connected
+    }
+}
+
+/// An answer to a request, as it is sent.
+struct Reply {
+    to: String,
+    body: ReplyBody,
+}
+
+enum ReplyBody {
+    Tsp(Vec<u8>),
+    Didcomm(Box<Message>),
+}
+
+/// The frames of one identity being handled or done with, by ack id. Kept
+/// across its sessions: the mediator offers a frame again until it is
+/// acknowledged, to a new session too, and it is handled once.
+#[derive(Default)]
+struct Handled(Mutex<HandledIds>);
+
+#[derive(Default)]
+struct HandledIds {
+    working: HashSet<String>,
+    done: HashSet<String>,
+    /// `done`, oldest first.
+    order: VecDeque<String>,
+    /// Replies that did not go out because the session was lost, oldest first.
+    /// Each goes out when its request is offered again, which is not handled
+    /// again.
+    owed: VecDeque<(String, Arc<Reply>)>,
+}
+
+/// How many replies are kept: more than one loop's handlers can owe.
+const OWED_KEPT: usize = 64;
+
+/// How many frames done with are remembered.
+const HANDLED_KEPT: usize = 4096;
+
+/// What is known of a frame that arrives.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    No,
+    /// It is being handled, and acknowledged after that.
+    Working,
+    /// It is to be acknowledged again: the first time was lost. One whose reply
+    /// is owed is not done.
+    Done,
+}
+
+impl HandledIds {
+    fn finish(&mut self, id: String) {
+        if self.done.insert(id.clone()) {
+            self.order.push_back(id);
+        }
+        if self.order.len() > HANDLED_KEPT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.done.remove(&oldest);
+        }
+    }
+}
+
+impl Handled {
+    fn ids(&self) -> std::sync::MutexGuard<'_, HandledIds> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn seen(&self, id: &str) -> Seen {
+        let ids = self.ids();
+        if ids.working.contains(id) {
+            Seen::Working
+        } else if ids.done.contains(id) {
+            Seen::Done
+        } else {
+            Seen::No
+        }
+    }
+
+    fn start(self: &Arc<Self>, id: &str) -> Working {
+        self.ids().working.insert(id.to_string());
+        Working {
+            handled: Arc::clone(self),
+            id: id.to_string(),
+        }
+    }
+}
+
+/// A frame being handled. Dropped without [`done`](Self::done), it was not,
+/// and is taken again.
+struct Working {
+    handled: Arc<Handled>,
+    id: String,
+}
+
+impl Working {
+    /// The reply owed to this frame, if it was handled before.
+    fn owed(&self) -> Option<Arc<Reply>> {
+        let mut ids = self.handled.ids();
+        let at = ids.owed.iter().position(|(id, _)| *id == self.id)?;
+        ids.owed.remove(at).map(|(_, reply)| reply)
+    }
+
+    /// Handled, and `reply` is still to go out.
+    fn owe(self, reply: Arc<Reply>) {
+        let mut ids = self.handled.ids();
+        if ids.owed.len() >= OWED_KEPT
+            && let Some((oldest, _)) = ids.owed.pop_front()
+        {
+            // Rather unanswered than handled twice.
+            ids.finish(oldest);
+        }
+        ids.owed.push_back((self.id.clone(), reply));
+        // Before `self` goes, which takes the lock again.
+        drop(ids);
+    }
+
+    fn done(self) {
+        self.handled.ids().finish(self.id.clone());
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.handled.ids().working.remove(&self.id);
+    }
 }
 
 /// Why a session ended.
@@ -247,6 +417,7 @@ pub async fn supervise_reporting(
     let mut probe = SelfResolution::new(&did, shared.resolver_url.as_deref());
     // Kept across sessions: a fresh session is not a reason to reconnect sooner.
     let governor = Arc::new(ReconnectGovernor::new(Escalation::EndSession));
+    let handled = Arc::new(Handled::default());
     let mut attempt: u32 = 0;
 
     loop {
@@ -279,7 +450,16 @@ pub async fn supervise_reporting(
                     if let Some(requester) = &session.requester {
                         requester.attach(live.clone(), &did);
                     }
-                    let end = serve(&live, &session, &governor, &mut shutdown, &connected).await;
+                    let end = serve(
+                        &live,
+                        &session,
+                        &governor,
+                        &handled,
+                        shared.held.clone(),
+                        &mut shutdown,
+                        &connected,
+                    )
+                    .await;
                     if let Some(requester) = &session.requester {
                         requester.detach();
                     }
@@ -391,6 +571,7 @@ async fn connect(session: &IdentitySession, shared: &Shared) -> Result<Live, Str
             profile,
             transport: Arc::new(transport),
             inbox: InboxWatch::new(),
+            ended: AtomicBool::new(false),
         }),
         Err(e) => {
             atm.graceful_shutdown().await;
@@ -444,6 +625,8 @@ async fn serve(
     live: &Arc<Live>,
     session: &IdentitySession,
     governor: &Arc<ReconnectGovernor>,
+    handled: &Arc<Handled>,
+    held: HeldByHost,
     shutdown: &mut watch::Receiver<bool>,
     connected: &watch::Sender<bool>,
 ) -> SessionEnd {
@@ -459,7 +642,26 @@ async fn serve(
         live.inbox.clone(),
         governor.clone(),
     ));
-    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_INBOUND));
+    let places = HostPlaces::new(held);
+    let ask_task = tokio::spawn(crate::inbox::ask_for_left(
+        live.atm.clone(),
+        live.profile.clone(),
+        places.others.clone(),
+        live.inbox.clone(),
+    ));
+    // A frame dropped or done with is acknowledged too, or it would come back;
+    // apart from the loop, which must not wait for the mediator.
+    let (dropped, mut to_ack) = mpsc::channel(MAX_UNACKED_DROPS);
+    let ack_task = tokio::spawn({
+        let live = live.clone();
+        async move {
+            while let Some(ack) = to_ack.recv().await {
+                if let Err(e) = live.transport.ack(ack).await {
+                    debug!(error = %e, "could not ack a frame that is not handled");
+                }
+            }
+        }
+    });
     let sender_order = SenderOrder::new();
 
     let end = loop {
@@ -468,21 +670,31 @@ async fn serve(
                 let Some(frame) = frame else {
                     break SessionEnd::Lost("the inbound stream ended".to_string());
                 };
-                let Ok(permit) = inflight.clone().acquire_owned().await else {
-                    break SessionEnd::Lost("the inbound limiter closed".to_string());
+                let admission = match admit(&places, session, handled, &frame) {
+                    Verdict::Admitted(admission) => admission,
+                    Verdict::Left => continue,
+                    Verdict::Dropped => {
+                        let _ = dropped.try_send(frame.ack.clone());
+                        continue;
+                    }
                 };
+                let working = handled.start(&frame.ack.0);
                 let ticket = sender_order.admit(frame.message.sender.as_deref(), frame_order(&frame));
                 let live = live.clone();
                 let identity = session.identity.clone();
                 let mediator_did = session.mediator_did.clone();
                 let requester = session.requester.clone();
-                // The permit is held for the handler, unless it gives it back
-                // before a deliberate wait (`inbound_slot::release`).
-                tokio::spawn(crate::inbound_slot::hold(permit, async move {
+                tokio::spawn(async move {
                     ticket.ready().await;
                     let _ticket = ticket;
-                    handle_frame(frame, &live, &*identity, &mediator_did, requester.as_ref()).await;
-                }));
+                    // The place is held for the handler, unless it gives it back
+                    // before a deliberate wait (`inbound_slot::release`).
+                    let place = admission.place().await;
+                    crate::inbound_slot::hold(place, async move {
+                        handle_frame(frame, working, &live, &*identity, &mediator_did, requester.as_ref()).await;
+                    })
+                    .await;
+                });
             }
             // A dropped sender disables this arm for the iteration; the
             // session's end is the inbound stream's or the watch's to call.
@@ -502,7 +714,46 @@ async fn serve(
         }
     };
     watch_task.abort();
+    ask_task.abort();
+    ack_task.abort();
+    live.ended.store(true, Ordering::SeqCst);
     end
+}
+
+/// Whether `frame` is handled. Known are this session's mediator, a peer that
+/// owes it an answer, and whom the identity [`knows`](Responder::knows).
+fn admit(
+    places: &HostPlaces,
+    session: &IdentitySession,
+    handled: &Handled,
+    frame: &Inbound,
+) -> Verdict {
+    let id = frame.ack.0.as_str();
+    match handled.seen(id) {
+        Seen::No => {}
+        Seen::Working => return Verdict::Left,
+        Seen::Done => return Verdict::Dropped,
+    }
+    let message = &frame.message;
+    let sender = message.sender.as_deref().filter(|_| message.verified);
+    let known = sender.is_some_and(|sender| {
+        sender == session.mediator_did
+            || session.requester.as_ref().is_some_and(|r| r.awaits(sender))
+            || session.identity.knows(sender)
+    });
+    let bytes = message.payload.len();
+    let places = match sender {
+        Some(sender) if !known && sender.starts_with("did:key:") => &places.did_key,
+        _ => &places.others,
+    };
+    // A relationship message stays ahead of what its sender sends next.
+    if known
+        && frame.is_relationship_control()
+        && let Some(admission) = places.admit_taken(sender, known, true, bytes)
+    {
+        return Verdict::Admitted(admission);
+    }
+    places.decide(id, sender, known, bytes)
 }
 
 /// A TSP relationship-control frame is a barrier for that sender's later
@@ -515,19 +766,111 @@ fn frame_order(frame: &Inbound) -> FrameOrder {
     }
 }
 
+/// What became of a reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// The mediator took it, or it cannot be sent.
+    Settled,
+    /// The session was lost before it went out.
+    SessionLost,
+}
+
+/// Handle a frame once and send its reply, or send the reply still owed for it.
+/// `false` leaves the frame with the mediator, for the reply to go out when it
+/// is offered to the next session.
+async fn answer_once<F, S>(
+    working: Working,
+    handle: impl FnOnce() -> F,
+    send: impl FnOnce(Arc<Reply>) -> S,
+) -> bool
+where
+    F: std::future::Future<Output = Option<Reply>>,
+    S: std::future::Future<Output = Sent>,
+{
+    let reply = match working.owed() {
+        Some(reply) => Some(reply),
+        None => handle().await.map(Arc::new),
+    };
+    if let Some(reply) = reply
+        && send(Arc::clone(&reply)).await == Sent::SessionLost
+    {
+        working.owe(reply);
+        return false;
+    }
+    working.done();
+    true
+}
+
+/// Send `reply`. One that fails while the session is up cannot be sent, and is
+/// given up; after a reconnect meanwhile it is tried once more.
+async fn send_reply(
+    reply: &Reply,
+    live: &Live,
+    identity: &dyn Responder,
+    mediator_did: &str,
+) -> Sent {
+    let to = reply.to.as_str();
+    for _ in 0..2 {
+        let mut conn = live.transport.connection_state();
+        conn.borrow_and_update();
+        let sent = match &reply.body {
+            // Routed to the sender's own mediator when it is not ours.
+            ReplyBody::Tsp(bytes) => {
+                crate::tsp_route::send_reply(&live.atm, &live.profile, mediator_did, to, bytes)
+                    .await
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }
+            ReplyBody::Didcomm(message) => send_didcomm(live, identity, to, message).await,
+        };
+        match sent {
+            // "Handed to the mediator", not "delivered" (R1.1).
+            Ok(()) => {
+                debug!(identity = %identity.name(), sender = %to, "reply handed to the mediator");
+                return Sent::Settled;
+            }
+            Err(e) => {
+                warn!(identity = %identity.name(), sender = %to, error = %e, "could not send a reply")
+            }
+        }
+        if !live.is_up() {
+            return Sent::SessionLost;
+        }
+        if !conn.has_changed().unwrap_or(false) {
+            break;
+        }
+    }
+    Sent::Settled
+}
+
 /// Handle one inbound frame, then acknowledge it.
 ///
-/// Every way out reaches the ack: an unacked frame is not dropped — the
-/// mediator re-pushes it on every reconnect — and nothing here is a reason to
-/// keep one. The ack comes after any reply is away, never before.
+/// The ack comes after any reply is away, never before. Every way out reaches
+/// it, but for a frame whose reply is owed because the session was lost: an
+/// unacked frame is not dropped, the mediator offers it to the next session.
 async fn handle_frame(
     frame: Inbound,
+    working: Working,
     live: &Live,
     identity: &dyn Responder,
     mediator_did: &str,
     requester: Option<&Requester>,
 ) {
-    handle(&frame, live, identity, mediator_did, requester).await;
+    if frame.is_relationship_control() {
+        // Not remembered: the relationship's own state tells a copy.
+        handle(&frame, live, identity, requester).await;
+        drop(working);
+    } else {
+        let settled = answer_once(
+            working,
+            || handle(&frame, live, identity, requester),
+            |reply| async move { send_reply(&reply, live, identity, mediator_did).await },
+        )
+        .await;
+        if !settled {
+            return;
+        }
+    }
     if let Err(e) = live.transport.ack(frame.ack.clone()).await {
         debug!(identity = %identity.name(), error = %e, "could not ack an inbound frame");
     }
@@ -537,9 +880,8 @@ async fn handle(
     frame: &Inbound,
     live: &Live,
     identity: &dyn Responder,
-    mediator_did: &str,
     requester: Option<&Requester>,
-) {
+) -> Option<Reply> {
     // The transport proved the sender, or there is nobody to answer.
     let Some(sender) = frame
         .message
@@ -548,7 +890,7 @@ async fn handle(
         .filter(|_| frame.message.verified)
     else {
         debug!(identity = %identity.name(), "inbound frame has no verified sender — dropped");
-        return;
+        return None;
     };
 
     if let InboundKind::RelationshipControl {
@@ -567,27 +909,28 @@ async fn handle(
             *reply_expected,
         )
         .await;
-        return;
+        return None;
     }
 
     match frame.message.protocol {
-        Protocol::TSP => {
-            handle_tsp(frame, live, identity, mediator_did, &sender).await;
-        }
+        Protocol::TSP => handle_tsp(frame, identity, &sender).await,
         Protocol::DIDComm => {
             // An answer to a request this identity sent goes to its waiter.
             if let Some(requester) = requester
                 && requester.complete(&sender, &frame.message.payload)
             {
-                return;
+                return None;
             }
             handle_didcomm(frame, live, identity, &sender).await
         }
-        other => debug!(
+        other => {
+            debug!(
             identity = %identity.name(),
             protocol = ?other,
             "inbound frame in a protocol this service does not speak — dropped"
-        ),
+            );
+            None
+        }
     }
 }
 
@@ -671,13 +1014,7 @@ async fn answer_relationship(
 /// A TSP frame: open the binding envelope, dispatch, and answer in the
 /// carriage the request came in — a peer still sending the bare document
 /// could not open an envelope.
-async fn handle_tsp(
-    frame: &Inbound,
-    live: &Live,
-    identity: &dyn Responder,
-    mediator_did: &str,
-    sender: &str,
-) {
+async fn handle_tsp(frame: &Inbound, identity: &dyn Responder, sender: &str) -> Option<Reply> {
     let payload = &frame.message.payload;
     let wrapped = vta_sdk::tsp_binding::open_envelope(payload);
     let document = match &wrapped {
@@ -686,29 +1023,29 @@ async fn handle_tsp(
     };
     let Some(reply) = identity.answer(sender, document).await else {
         debug!(identity = %identity.name(), %sender, "TSP frame dropped unanswered");
-        return;
+        return None;
     };
-    let Ok(bytes) = serde_json::to_vec(&reply) else {
-        return;
-    };
+    let bytes = serde_json::to_vec(&reply).ok()?;
     let bytes = if wrapped.is_ok() {
         vta_sdk::tsp_binding::wrap_envelope(&bytes)
     } else {
         bytes
     };
-    // Routed to the sender's own mediator when it is not ours. `Ok` means the
-    // mediator accepted it, not that the peer has it.
-    if let Err(e) =
-        crate::tsp_route::send_reply(&live.atm, &live.profile, mediator_did, sender, &bytes).await
-    {
-        warn!(identity = %identity.name(), %sender, error = %e, "could not send a TSP reply");
-    }
+    Some(Reply {
+        to: sender.to_string(),
+        body: ReplyBody::Tsp(bytes),
+    })
 }
 
 /// A DIDComm frame: only a Trust-Task binding envelope is a request. A
 /// problem report, a ping or a pickup status is not answered — though the
 /// mediator's resync signal, a pickup status, is handed to the inbox watch.
-async fn handle_didcomm(frame: &Inbound, live: &Live, identity: &dyn Responder, sender: &str) {
+async fn handle_didcomm(
+    frame: &Inbound,
+    live: &Live,
+    identity: &dyn Responder,
+    sender: &str,
+) -> Option<Reply> {
     let Some((thread, document)) = didcomm_request(&frame.message.payload) else {
         if let Ok(msg) = serde_json::from_slice::<Message>(&frame.message.payload)
             && live.inbox.note_mediator_status(
@@ -723,14 +1060,14 @@ async fn handle_didcomm(frame: &Inbound, live: &Live, identity: &dyn Responder, 
                 identity = %identity.name(),
                 "the mediator reports messages it could not push; asking for redelivery"
             );
-            return;
+            return None;
         }
         debug!(identity = %identity.name(), %sender, "DIDComm message is not a Trust-Task envelope — not answered");
-        return;
+        return None;
     };
     let Some(reply) = identity.answer(sender, &document).await else {
         debug!(identity = %identity.name(), %sender, "DIDComm request dropped unanswered");
-        return;
+        return None;
     };
     let message = Message::build(
         uuid::Uuid::new_v4().to_string(),
@@ -741,29 +1078,26 @@ async fn handle_didcomm(frame: &Inbound, live: &Live, identity: &dyn Responder, 
     .to(sender.to_string())
     .thid(thread)
     .finalize();
-    let packed = match crate::didcomm_pack::pack_authcrypt(
-        &live.atm,
-        &message,
-        sender,
-        identity.did(),
-    )
-    .await
-    {
-        Ok(packed) => packed,
-        Err(e) => {
-            warn!(identity = %identity.name(), %sender, error = %e, "could not pack a DIDComm reply");
-            return;
-        }
-    };
-    // `Ok` is "handed to the mediator", not "delivered" (R1.1).
-    match live.transport.send(sender, packed.into_bytes()).await {
-        Ok(_) => {
-            debug!(identity = %identity.name(), %sender, "DIDComm reply handed to the mediator")
-        }
-        Err(e) => {
-            warn!(identity = %identity.name(), %sender, error = %e, "could not send a DIDComm reply")
-        }
-    }
+    Some(Reply {
+        to: sender.to_string(),
+        body: ReplyBody::Didcomm(Box::new(message)),
+    })
+}
+
+async fn send_didcomm(
+    live: &Live,
+    identity: &dyn Responder,
+    sender: &str,
+    message: &Message,
+) -> Result<(), String> {
+    let packed = crate::didcomm_pack::pack_authcrypt(&live.atm, message, sender, identity.did())
+        .await
+        .map_err(|e| e.to_string())?;
+    live.transport
+        .send(sender, packed.into_bytes())
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 /// Why a [`Requester::request`] did not return an answer.
@@ -870,6 +1204,14 @@ impl Requester {
             // The waiter went without an answer: the same as none arriving.
             Ok(Err(_)) | Err(_) => Err(RequestError::Timeout(timeout)),
         }
+    }
+
+    /// Whether an answer from `peer` is outstanding.
+    fn awaits(&self, peer: &str) -> bool {
+        self.inner
+            .pending
+            .lock()
+            .is_ok_and(|pending| pending.values().any(|(p, _)| p == peer))
     }
 
     /// Complete the waiter `payload` answers, if any: a binding envelope from
@@ -1034,6 +1376,193 @@ mod tests {
             m["thid"] = json!(t);
         }
         serde_json::to_vec(&m).unwrap()
+    }
+
+    struct Knows(&'static str);
+
+    #[async_trait::async_trait]
+    impl Responder for Knows {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn did(&self) -> &str {
+            "did:example:host"
+        }
+        fn knows(&self, sender: &str) -> bool {
+            sender == self.0
+        }
+        async fn answer(&self, _: &str, _: &[u8]) -> Option<Value> {
+            None
+        }
+    }
+
+    /// Senders the host does not know leave room for whom it knows, its
+    /// mediator and a peer that owes it an answer.
+    #[tokio::test]
+    async fn unknown_senders_leave_places_for_those_the_host_knows() {
+        let requester = Requester::new();
+        let _answer = waiting(&requester, "req-1", "did:example:registry");
+        let session = IdentitySession::new(
+            Arc::new(Knows("did:example:community")),
+            "did:example:mediator".into(),
+            Vec::new(),
+        )
+        .with_requester(requester);
+        let handled = Handled::default();
+        let places = HostPlaces::new(HeldByHost::default());
+        let admit = |id: &str, sender: &str| admit(&places, &session, &handled, &frame(id, sender));
+        let mut held = Vec::new();
+        for i in 0..crate::inbound_places::UNKNOWN.held.frames {
+            let unknown = format!("did:example:unknown-{i}");
+            match admit(&unknown, &unknown) {
+                Verdict::Admitted(admission) => held.push(admission),
+                _ => panic!("no room for {unknown}"),
+            }
+        }
+        assert!(matches!(admit("late", "did:example:late"), Verdict::Left));
+        // Senders with a `did:key` have places apart from both.
+        for i in 0..crate::inbound_places::UNKNOWN.held.frames {
+            let unknown = format!("did:key:z{i}");
+            match admit(&unknown, &unknown) {
+                Verdict::Admitted(admission) => held.push(admission),
+                _ => panic!("no room for {unknown}"),
+            }
+        }
+        for known in [
+            "did:example:community",
+            "did:example:mediator",
+            "did:example:registry",
+        ] {
+            let Verdict::Admitted(admission) = admit(known, known) else {
+                panic!("no room for {known}");
+            };
+            tokio::time::timeout(Duration::from_secs(5), admission.place())
+                .await
+                .expect("a place at once");
+        }
+    }
+
+    fn frame(id: &str, sender: &str) -> Inbound {
+        Inbound::new(
+            affinidi_messaging_core::ReceivedMessage {
+                id: id.to_string(),
+                sender: Some(sender.to_string()),
+                recipient: "did:example:host".to_string(),
+                payload: b"{}".to_vec(),
+                protocol: Protocol::DIDComm,
+                verified: true,
+                encrypted: true,
+            },
+            None,
+            affinidi_messaging_core::InboundAck(id.to_string()),
+        )
+    }
+
+    /// A frame offered again while it is handled is left alone, by the next
+    /// session too; one done with is acknowledged again. Neither needs room.
+    #[tokio::test]
+    async fn a_frame_offered_again_is_handled_once() {
+        let session = IdentitySession::new(
+            Arc::new(Knows("did:example:community")),
+            "did:example:mediator".into(),
+            Vec::new(),
+        );
+        let handled = Arc::new(Handled::default());
+        let one = frame("one", "did:example:someone");
+        // Each call as in a new session: only `handled` is kept.
+        let offer = || {
+            admit(
+                &HostPlaces::new(HeldByHost::default()),
+                &session,
+                &handled,
+                &one,
+            )
+        };
+
+        assert!(matches!(offer(), Verdict::Admitted(_)));
+        let working = handled.start("one");
+        assert!(matches!(offer(), Verdict::Left));
+        working.done();
+        assert!(matches!(offer(), Verdict::Dropped), "acknowledged again");
+
+        // A handler that did not come to its end leaves the frame unhandled.
+        let two = frame("two", "did:example:someone");
+        drop(handled.start("two"));
+        let again = admit(
+            &HostPlaces::new(HeldByHost::default()),
+            &session,
+            &handled,
+            &two,
+        );
+        assert!(matches!(again, Verdict::Admitted(_)));
+    }
+
+    /// A reply that did not go out with its session goes out with the next, and
+    /// its request is not handled again.
+    #[tokio::test]
+    async fn a_reply_lost_with_its_session_is_sent_by_the_next() {
+        use std::sync::atomic::AtomicUsize;
+
+        let handled = Arc::new(Handled::default());
+        let runs = AtomicUsize::new(0);
+        let sent = Mutex::new(Vec::new());
+        let sent_replies = &sent;
+        for (outcome, settled) in [
+            (Sent::SessionLost, false),
+            (Sent::SessionLost, false),
+            (Sent::Settled, true),
+        ] {
+            assert_eq!(handled.seen("one"), Seen::No, "it is taken");
+            let done = answer_once(
+                handled.start("one"),
+                || async {
+                    let run = runs.fetch_add(1, Ordering::SeqCst);
+                    Some(Reply {
+                        to: "did:example:someone".into(),
+                        body: ReplyBody::Tsp(vec![run as u8]),
+                    })
+                },
+                |reply| async move {
+                    if let ReplyBody::Tsp(bytes) = &reply.body {
+                        sent_replies.lock().unwrap().push(bytes.clone());
+                    }
+                    outcome
+                },
+            )
+            .await;
+            assert_eq!(done, settled);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(*sent.lock().unwrap(), vec![vec![0]; 3]);
+        assert_eq!(handled.seen("one"), Seen::Done);
+        assert!(handled.ids().owed.is_empty());
+    }
+
+    #[test]
+    fn a_reply_owed_too_long_is_given_up() {
+        let handled = Arc::new(Handled::default());
+        for i in 0..=OWED_KEPT {
+            let reply = Reply {
+                to: "did:example:someone".into(),
+                body: ReplyBody::Tsp(Vec::new()),
+            };
+            handled.start(&i.to_string()).owe(Arc::new(reply));
+        }
+        assert_eq!(handled.seen("0"), Seen::Done);
+        assert_eq!(handled.seen("1"), Seen::No);
+        assert_eq!(handled.ids().owed.len(), OWED_KEPT);
+    }
+
+    #[test]
+    fn only_so_many_handled_frames_are_remembered() {
+        let handled = Arc::new(Handled::default());
+        for i in 0..=HANDLED_KEPT {
+            handled.start(&i.to_string()).done();
+        }
+        assert_eq!(handled.seen("0"), Seen::No);
+        assert_eq!(handled.seen("1"), Seen::Done);
+        assert_eq!(handled.ids().done.len(), HANDLED_KEPT);
+        assert!(handled.ids().working.is_empty());
     }
 
     #[test]

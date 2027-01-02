@@ -259,7 +259,7 @@ pub fn raw_public_key(
     public_key_multibase: &str,
 ) -> Result<Vec<u8>, RenderError> {
     let codec = sdk_key_type(key_type).ok_or(RenderError::MalformedPublicKey(key_type))?;
-    let (_, bytes) = multibase::decode(public_key_multibase)
+    let (_, bytes) = vta_sdk::bounded_multibase::decode(public_key_multibase)
         .map_err(|_| RenderError::MalformedPublicKey(key_type))?;
     let prefix = codec.multicodec_public();
     bytes

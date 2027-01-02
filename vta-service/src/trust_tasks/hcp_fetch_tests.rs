@@ -713,3 +713,36 @@ async fn hcp_question_77_a_fetched_request_whose_thread_id_holds_a_control_chara
         assert!(stores.fetched_requests().await.unwrap().is_empty());
     }
 }
+
+/// Asking for a site's request drops a listed key that is no longer a
+/// candidate. The pending removal of that key lapses with it, and the lapse is
+/// told like any other.
+#[tokio::test]
+async fn hcp_a_removal_that_lapses_as_a_request_is_fetched_is_told() {
+    const SITE: u8 = 0xD9;
+    let vta = vta().await;
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+    let set = management_client_set(&vta, ADMIN, ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+    for action in ["add", "remove"] {
+        let reply = management_client_at(
+            &vta,
+            ADMIN,
+            MANAGEMENT_CLIENT_SET,
+            json!({ "action": action, "did": did(SECOND_ADMIN) }),
+        )
+        .await;
+        assert!(code(&reply).is_none(), "{action}: {reply}");
+    }
+    assert!(removal_recorded(&vta, &did(SECOND_ADMIN), &did(ADMIN)).await);
+    seed_admin(&vta, SECOND_ADMIN, vec!["ctx-a".into()]).await;
+    removal_notices(&vta);
+
+    ask(&vta, SITE).await;
+    assert!(!removal_recorded(&vta, &did(SECOND_ADMIN), &did(ADMIN)).await);
+    told(
+        &removal_notices(&vta),
+        "lapsed",
+        &[did(ADMIN), did(SECOND_ADMIN)],
+    );
+}

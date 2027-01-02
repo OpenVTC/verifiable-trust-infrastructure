@@ -62,6 +62,9 @@ struct Community {
     /// Serves as long as this lives.
     _vta: MockVta,
     admin: VtaClient,
+    /// Who takes the keys out of the VTA. Not `admin`, who changes them: whoever
+    /// took them retires one only with a passkey.
+    courier: VtaClient,
     mediator: TestMediatorHandle,
     dir: tempfile::TempDir,
     port: u16,
@@ -76,6 +79,7 @@ impl Community {
     async fn set_up() -> Self {
         let vta = MockVta::start_with_transports().await;
         let admin = vta.signing_client(0x21, "admin", vec![]).await;
+        let courier = vta.signing_client(0x22, "admin", vec![]).await;
         admin
             .create_context(vta_sdk::client::CreateContextRequest::new(
                 CONTEXT,
@@ -120,6 +124,7 @@ impl Community {
         let mut c = Self {
             _vta: vta,
             admin,
+            courier,
             mediator,
             dir,
             port,
@@ -268,8 +273,9 @@ impl Community {
         let preview = send(payload.clone()).await.expect("the preview");
         payload.as_object_mut().unwrap().remove("dryRun");
         payload["previewId"] = preview["preview"]["previewId"].clone();
-        let Err(VtaError::NextStep(step)) = send(payload.clone()).await else {
-            panic!("the change waits for an approval");
+        let step = match send(payload.clone()).await {
+            Err(VtaError::NextStep(step)) => step,
+            other => panic!("{task} waits for an approval, not {other:?}"),
         };
         self.admin
             .approve_step_up(step.approve_request.as_ref().unwrap())
@@ -370,7 +376,7 @@ impl Community {
         self.vtc(&["keys", "request", "--out", request.to_str().unwrap()])
             .await;
         let released = self
-            .admin
+            .courier
             .fetch_context_secrets_sealed(CONTEXT, Some(&self.did))
             .await
             .expect("the VTA hands over the keys in use");

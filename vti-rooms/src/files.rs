@@ -148,6 +148,10 @@ pub fn blob_ref<T: Serialize>(manifest: &T) -> Result<String, FileError> {
 ///
 /// The same digest has a base58btc and a base64url spelling, and both are conforming.
 pub fn same_digest(a: &str, b: &str) -> bool {
+    // Longer than a digest is in any base; base58 is not decoded in linear time.
+    if a.len().max(b.len()) > 1_024 {
+        return false;
+    }
     match (multibase::decode(a), multibase::decode(b)) {
         (Ok((_, a)), Ok((_, b))) => a == b,
         _ => false,

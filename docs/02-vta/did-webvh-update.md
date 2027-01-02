@@ -772,10 +772,11 @@ which it tells by the public key, and never stores one over another.
 | It says | What to do |
 |---|---|
 | its secret is stored under another name | Others may have used the secret under that name. Replace the key where it is in use and revoke it, which destroys the secret. To use it until then, rename it back; if another key has the name now, first rename that one back to its own. |
-| the secret under its name is another key's, and its own is not stored | Replace the key and revoke it. The other key's secret stays. If the key was imported, a backup from before may hold its secret. |
-| its secret is not stored | The same. |
+| the secret under its name is another key's, and no secret that can be read is stored for it | The other key's secret stays. If the key was imported, restore a backup that holds its secret. If the check also names a stored secret that cannot be read, that may be this key's under an earlier name: do not revoke the key then, since that cannot be undone. Otherwise replace it where it is in use and revoke it. |
+| its secret is stored, but no seed generation opens it | Do not revoke the key: that cannot be undone. Start the VTA once, which repairs the archive of old seeds, and check again. Keep the data folder and every backup. If the key was imported, a backup that holds its secret brings it back. Replace and revoke it only when no backup does. |
+| no secret that can be read is stored for it | If the key was imported, restore a backup that holds its secret. If the check also names a stored secret that cannot be read, that may be this key's under an earlier name: do not revoke the key then, since that cannot be undone. Otherwise replace it where it is in use and revoke it. |
 | revoked, but its secret is still stored | Revoke it again. The reply is that it is revoked, and the secret is destroyed. |
-| a secret is no recorded key's, or cannot be read | Nothing uses it, and no key can be imported under that name. |
+| a secret is no recorded key's, or cannot be read | Nothing uses it, and no key can be imported under that name. If it cannot be read, keep it: it may be a renamed key's. |
 
 A restart is not needed after a repair.
 

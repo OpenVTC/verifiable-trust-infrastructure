@@ -7,7 +7,9 @@ use super::*;
 use crate::operations::did_webvh::key_role_append::{AppendDeps, read_head};
 use crate::operations::did_webvh::key_roles_auto_retire::auto_retire_due;
 use crate::operations::did_webvh::key_roles_held::{self, Step};
-use crate::trust_tasks::{dids_changes, dids_keys, dids_keys_retire, dids_keys_rotate};
+use crate::trust_tasks::{
+    dids_changes, dids_keys, dids_keys_add, dids_keys_retire, dids_keys_rotate,
+};
 use vta_key_roles::rotate::KeySchedule;
 
 const ROTATE_1_6: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_6;
@@ -17,6 +19,7 @@ const ABORT: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_CHANGES_ABORT_0_1;
 const ROTATE_1_3: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3;
 const KEYS_LIST: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2;
 const DAY: i64 = 86_400;
+const ADD: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4;
 const RETIRE: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5;
 
 /// A level-2 identity whose keys a service has loaded, and its administrator.
@@ -68,6 +71,7 @@ impl Service {
             ABORT => dids_changes::handle_abort(state, auth, doc).await,
             KEYS_LIST => dids_keys::handle_keys_list(state, auth, doc).await,
             RETIRE => dids_keys_retire::handle_keys_retire(state, auth, doc).await,
+            ADD => dids_keys_add::handle_keys_add(state, auth, doc).await,
             _ => dids_keys_rotate::handle_keys_rotate(state, auth, doc).await,
         };
         body(&out)
@@ -481,6 +485,221 @@ async fn a_party_and_a_stranger_move_nothing() {
         s.change(cid.as_str().unwrap()).await["state"],
         "waitingForHolder"
     );
+}
+
+/// §22.8: a party adds and retires no key of a role a service holds, whatever
+/// its entry allows.
+#[tokio::test]
+async fn a_party_adds_and_retires_no_key_of_a_held_role() {
+    let s = Service::new().await;
+    let holder = Caller {
+        sk: s.held.sk.clone(),
+        auth: auth_as(&s.held.auth.did, Role::Admin, &[CONTEXT]),
+    };
+    let acl = &s.state().acl_ks;
+    let mut e = vti_common::acl::get_acl_entry(acl, &holder.auth.did)
+        .await
+        .unwrap()
+        .unwrap();
+    e.role = Role::Admin;
+    e.capabilities = vec![Capability::ContextSecretsRelease, Capability::KeyMint];
+    vti_common::acl::store_acl_entry(acl, &e).await.unwrap();
+
+    let before = s.head().await.version_id;
+    let add = json!({ "did": s.held.did, "role": "operational", "keyType": "ed25519" });
+    let retire = json!({
+        "did": s.held.did,
+        "verificationMethod": s.document().await["authentication"][0],
+        "role": "operational",
+        "acknowledgeHolderBreak": true,
+    });
+    for (task, request) in [(ADD, add), (RETIRE, retire)] {
+        let b = s.ask(&holder, task, request).await;
+        assert_eq!(code(&b), "permissionDenied", "{task}: {b}");
+        assert!(
+            b.to_string().contains("you hold the `operational` keys"),
+            "{task}: {b}"
+        );
+    }
+    assert_eq!(s.head().await.version_id, before);
+}
+
+/// §22.8: a credential that was given the identity's keys changes a held role
+/// only with an approval that shows a person was there. One that never was
+/// needs no more than before.
+#[tokio::test]
+async fn a_credential_that_took_the_keys_adds_and_retires_with_a_person_there() {
+    let s = Service::new().await;
+    // A service holds the role's keys, so adding one has to be acknowledged.
+    let add = json!({
+        "did": s.held.did,
+        "role": "operational",
+        "keyType": "ed25519",
+        "ext": { "org.openvtc.holder-break": { "acknowledge": true } },
+    });
+    let hold = async |task: &str, request: &Value| {
+        let b = s.ask(&s.admin, task, request.clone()).await;
+        let preview = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+        assert!(preview.is_string(), "{b}");
+        let mut apply = request.clone();
+        apply["previewId"] = preview;
+        (s.ask(&s.admin, task, apply.clone()).await, apply)
+    };
+    let (b, apply) = hold(ADD, &add).await;
+    s.held.h.approve(&s.admin, &b).await;
+    let b = s.ask(&s.admin, ADD, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    let added = b["payload"]["keys"][0]["verificationMethod"].clone();
+
+    crate::operations::dids::holder_record::record_taken(
+        &s.state().webvh_ks,
+        &s.state().acl_ks,
+        &s.held.did,
+        Some(&s.admin.auth.did),
+        None,
+        "provision-integration",
+    )
+    .await
+    .unwrap();
+    let retire = json!({
+        "did": s.held.did,
+        "verificationMethod": added,
+        "role": "operational",
+        "acknowledgeHolderBreak": true,
+    });
+    for (task, request) in [(ADD, &add), (RETIRE, &retire)] {
+        let (b, _) = hold(task, request).await;
+        assert_eq!(code(&b), "permissionDenied", "{task}: {b}");
+        assert!(b.to_string().contains("shows a person was there"), "{b}");
+    }
+}
+
+/// §22.8: a party's approval of a key change counts for nothing: not where a
+/// rule counts approvals, and not where one would confer a right.
+#[tokio::test]
+async fn a_party_approves_no_change_to_the_keys_it_holds() {
+    let s = Service::new().await;
+    let (party, other) = (s.held.auth.did.clone(), s.admin.auth.did.clone());
+    let set = [party.clone(), other];
+    let of = async |task: &str, payload: Value| {
+        key_roles_held::parties_among(s.state(), task, &payload, &set)
+            .await
+            .unwrap()
+    };
+    let change = json!({ "did": s.held.did });
+    for task in [
+        ADD,
+        RETIRE,
+        ROTATE_1_6,
+        ADVANCE,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
+    ] {
+        assert_eq!(
+            of(task, change.clone()).await,
+            std::slice::from_ref(&party),
+            "{task}"
+        );
+    }
+    // Neither a reading, nor a revocation, nor an identity kept elsewhere.
+    for task in [
+        KEYS_LIST,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5,
+    ] {
+        assert!(of(task, change.clone()).await.is_empty(), "{task}");
+    }
+    assert!(
+        of(ADD, json!({ "did": "did:webvh:Qm:elsewhere.example" }))
+            .await
+            .is_empty()
+    );
+    // The holder of a change that is open is a party after its entry changed.
+    let (open, _) = s.rotate("messaging").await;
+    let advance = json!({ "did": s.held.did, "changeId": open["changeId"] });
+    assert_eq!(of(ADVANCE, advance).await, [party]);
+}
+
+/// §22.8 at the consent gate: of two approvals a rule asks for, the one by the
+/// service that holds the keys does not count; two administrators' do.
+#[tokio::test]
+async fn a_quorum_with_a_party_in_it_is_not_reached() {
+    use crate::policy::consent;
+    let s = Service::new().await;
+    let state = s.state();
+    let party = s.held.auth.did.clone();
+    let other = another_admin();
+    admin_entry(&s.held.h, &other).await;
+    // Each may approve anything, so what is left to refuse is the party.
+    for did in [&party, &s.admin.auth.did, &other.auth.did] {
+        let mut e = vti_common::acl::get_acl_entry(&state.acl_ks, did)
+            .await
+            .unwrap()
+            .unwrap();
+        e.approve_scope = vta_sdk::acl::ApproveScope::All;
+        vti_common::acl::store_acl_entry(&state.acl_ks, &e)
+            .await
+            .unwrap();
+    }
+    let rule = "package vta.policy\nimport rego.v1\ndecision := {\"decision\": \
+                \"requireConsent\", \"requireConsent\": {\"approverSet\": \"ops\", \
+                \"minApprovals\": 2, \"excludeRequester\": false}}";
+    let module = serde_json::from_value(json!({
+        "id": "two", "name": "two", "module": rule, "appliesTo": [], "priority": 0,
+        "enabled": true, "version": 1,
+        "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+    }))
+    .unwrap();
+    crate::policy::storage::store_policy(&state.policy_ks, &module)
+        .await
+        .unwrap();
+    let doc = doc_with(
+        &s.admin.auth.did,
+        ADD,
+        json!({ "did": s.held.did, "role": "operational", "keyType": "ed25519" }),
+    );
+    let now = vti_common::auth::session::now_epoch();
+    // Who is in the set and signed: with the party no quorum, without it one.
+    for (approvers, reached) in [
+        ([party, other.auth.did.clone()], false),
+        ([s.admin.auth.did.clone(), other.auth.did.clone()], true),
+    ] {
+        {
+            let mut cfg = state.config.write().await;
+            cfg.policy.enforcement = true;
+            cfg.policy
+                .approver_sets
+                .insert("ops".into(), approvers.to_vec());
+        }
+        consent::store_grant(
+            &state.task_consent_ks,
+            &consent::TaskConsentGrant {
+                digest: consent::payload_digest(ADD, &doc.payload).unwrap(),
+                requester_did: s.admin.auth.did.clone(),
+                type_uri: ADD.into(),
+                approvers: approvers.to_vec(),
+                state_pin: None,
+                guards: Default::default(),
+                delegated_contexts: vec![],
+                approval_reach: None,
+                granted_at: now,
+                expires_at: now + 600,
+            },
+        )
+        .await
+        .unwrap();
+        let answer = crate::trust_tasks::policy_gate::policy_gate(
+            state,
+            &s.admin.auth,
+            ADD,
+            &doc,
+            &mut Vec::new(),
+        )
+        .await
+        .map(|out| body(&out).to_string());
+        assert_eq!(answer.is_none(), reached, "{answer:?}");
+        if let Some(answer) = answer {
+            assert!(answer.contains("holds its keys does not count"), "{answer}");
+        }
+    }
 }
 
 /// `keys/rotate/1.6` item 7: a version that cannot say `waitingForHolder` is

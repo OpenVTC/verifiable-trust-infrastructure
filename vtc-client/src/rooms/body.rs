@@ -23,7 +23,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver, verify_proof_set};
+use vta_sdk::trust_task_proof::{
+    ProofPurpose, PurposeVmResolver, unretrievable_signer, verify_proof_set,
+};
 use vta_sdk::trust_task_sign::{HolderKey, sign_object_for_assertion};
 
 pub use vti_rooms::files::FileManifest;
@@ -51,6 +53,10 @@ pub enum BodyError {
     /// The proof is missing, does not verify, or verifies for someone other than `author`.
     #[error("the record body's signature does not hold: {0}")]
     Signature(String),
+    /// The author's keys could not be retrieved, so whether the body is theirs is not known.
+    /// Nothing of it is shown, as for any other refusal; reading it again later can succeed.
+    #[error("the keys of its author, {author}, could not be read, so it was not checked: {why}")]
+    AuthorUnread { author: String, why: String },
     /// The body was signed for another room, key or version than the one it was read from.
     #[error("the record body was signed for {signed}, but was read from {read}")]
     Relocated { signed: String, read: String },
@@ -306,6 +312,15 @@ pub async fn verify_record_body(
     let signed: Value = serde_json::from_slice(plaintext)
         .map_err(|e| BodyError::Malformed(format!("not JSON: {e}")))?;
 
+    if let Some(author) = signed.get("author").and_then(Value::as_str)
+        && let Some(why) =
+            unretrievable_signer(&signed, author, resolver, ProofPurpose::AssertionMethod).await
+    {
+        return Err(BodyError::AuthorUnread {
+            author: author.to_string(),
+            why,
+        });
+    }
     let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, resolver)
         .await
         .map_err(|e| BodyError::Signature(e.to_string()))?;
@@ -560,5 +575,38 @@ mod tests {
             body.sign(&key).await,
             Err(BodyError::Malformed(_))
         ));
+    }
+
+    /// Keys that cannot be read are said to be that, not a signature that fails; a proof by
+    /// another DID beside it changes nothing about the author's.
+    #[tokio::test]
+    async fn an_author_whose_keys_cannot_be_read_is_not_a_failed_signature() {
+        let author = "did:web:author.example";
+        let mut seed = vec![0x80, 0x26];
+        seed.extend_from_slice(&[9; 32]);
+        let seed = multibase::encode(multibase::Base::Base58Btc, &seed);
+        let key = HolderKey::new(format!("{author}#key-0"), seed).expect("a holder key");
+        let mut body = SealedRecordBody::new(at("k1", 3), author);
+        body.body = Some("Unchecked.".into());
+        let bytes = body.sign(&key).await.expect("signs");
+        let err = verify_record_body(&bytes, at("k1", 3), None, &resolver())
+            .await
+            .expect_err("nothing of it is shown");
+        assert!(
+            matches!(&err, BodyError::AuthorUnread { author: named, .. } if named == author),
+            "{err}"
+        );
+
+        let (_, bytes) = signed_by(7, at("k1", 3)).await;
+        let mut changed: Value = serde_json::from_slice(&bytes).unwrap();
+        changed["body"] = "Another text.".into();
+        let mut elsewhere = changed["proof"].clone();
+        elsewhere["verificationMethod"] = format!("{author}#key-0").into();
+        changed["proof"] = serde_json::json!([changed["proof"].clone(), elsewhere]);
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        let err = verify_record_body(&bytes, at("k1", 3), None, &resolver())
+            .await
+            .expect_err("changed");
+        assert!(matches!(err, BodyError::Signature(_)), "{err}");
     }
 }

@@ -1526,8 +1526,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // (its "Repeated requests"). The read changes nothing.
     (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, RetrySafe),
     (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2, RetrySafe),
+    (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_3, RetrySafe),
     (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2, ReadOnly),
+    (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_3, ReadOnly),
     // The VTA's removal notice to a Management Client key: a fresh document
     // per attempt under one `noticeId`, which the key de-duplicates on, and a
     // report that changes nothing.
@@ -1537,6 +1539,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     ),
     (
         trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
+        RetrySafe,
+    ),
+    (
+        trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_3,
         RetrySafe,
     ),
     // An election is made once per request: a second, fresh document is

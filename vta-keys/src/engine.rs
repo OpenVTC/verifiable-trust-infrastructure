@@ -98,6 +98,16 @@ impl KeyEngine {
         load_seed_bytes(keys_ks, &*self.seeds, seed_id).await
     }
 
+    /// The active seed, which imported secrets are sealed under. Never
+    /// `load_seed(None)`: that is generation 0, as a record without a
+    /// generation means, and is the active one only until the first rotation.
+    async fn active_seed(&self, keys_ks: &KeyspaceHandle) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        let seed_id = self.active_seed_id(keys_ks).await?;
+        self.load_seed(keys_ks, Some(seed_id))
+            .await
+            .map_err(internal)
+    }
+
     /// An imported key's secret, decrypted under the active seed's KEK.
     ///
     /// Returns that one key's secret, never the seed. Which imported key a
@@ -121,7 +131,7 @@ impl KeyEngine {
                 record.key_type
             )));
         }
-        let seed = self.load_seed(keys_ks, None).await.map_err(internal)?;
+        let seed = self.active_seed(keys_ks).await?;
         crate::stored_secret::load_imported(imported_ks, keys_ks, &seed, &record).await
     }
 
@@ -197,7 +207,7 @@ impl KeyEngine {
         keys_ks: &KeyspaceHandle,
         record: &crate::KeyRecord,
     ) -> Result<Option<String>, AppError> {
-        let seed = self.load_seed(keys_ks, None).await.map_err(internal)?;
+        let seed = self.active_seed(keys_ks).await?;
         crate::stored_secret::stored_as(imported_ks, internal_ks, keys_ks, &seed, record).await
     }
 
@@ -209,7 +219,7 @@ impl KeyEngine {
         keys_ks: &KeyspaceHandle,
         record: &crate::KeyRecord,
     ) -> Result<bool, AppError> {
-        let seed = self.load_seed(keys_ks, None).await.map_err(internal)?;
+        let seed = self.active_seed(keys_ks).await?;
         crate::stored_secret::destroy(imported_ks, internal_ks, keys_ks, &seed, record).await
     }
 
@@ -220,7 +230,7 @@ impl KeyEngine {
         internal_ks: &KeyspaceHandle,
         keys_ks: &KeyspaceHandle,
     ) -> Result<Vec<crate::stored_secret::SecretFinding>, AppError> {
-        let seed = self.load_seed(keys_ks, None).await.map_err(internal)?;
+        let seed = self.active_seed(keys_ks).await?;
         crate::stored_secret::check(imported_ks, internal_ks, keys_ks, &seed).await
     }
 

@@ -104,6 +104,23 @@ pub async fn put_received(
     Err(kept_changing(&cred.id))
 }
 
+/// How many credentials that are not accepted
+/// ([`StoredCredential::is_accepted`]) the vault holds from `sender`, and in
+/// all. Counted from the index, so one that an earlier release stored counts
+/// only once it has been written again.
+pub async fn count_arrived(
+    vault: &KeyspaceHandle,
+    sender: &str,
+) -> Result<(usize, usize), AppError> {
+    let from_sender = index::scan(vault, IndexField::ArrivedFrom, sender)
+        .await?
+        .len();
+    Ok((
+        from_sender,
+        index::count(vault, IndexField::ArrivedFrom).await?,
+    ))
+}
+
 /// The primary key for `id`, refusing an empty one.
 fn checked_record_key(id: &str) -> Result<Vec<u8>, AppError> {
     if id.trim().is_empty() {
@@ -276,6 +293,7 @@ mod tests {
             valid_until: Some("2027-01-01T00:00:00Z".into()),
             received_at: "2026-06-03T00:00:00Z".into(),
             source: Some("exchange:thread-42".into()),
+            accepted: false,
             tags: std::collections::BTreeMap::from([("label".into(), "alice-invite".into())]),
             body: b"opaque.credential.bytes".to_vec(),
             lifecycle: vti_common::vault::VaultStatus::Active,

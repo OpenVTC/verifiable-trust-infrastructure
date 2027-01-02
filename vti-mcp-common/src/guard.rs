@@ -1687,7 +1687,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 57, "the fifty-seven pinned hcp/* task versions");
+        assert_eq!(hcp.len(), 60, "the sixty pinned hcp/* task versions");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(

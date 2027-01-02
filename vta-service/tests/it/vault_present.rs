@@ -170,6 +170,7 @@ async fn mint_and_put(
         valid_until: valid_until.map(str::to_string),
         received_at: "2026-01-01T00:00:00Z".into(),
         source: None,
+        accepted: false,
         tags: Default::default(),
         body: compact.into_bytes(),
         lifecycle: vti_common::vault::VaultStatus::Active,

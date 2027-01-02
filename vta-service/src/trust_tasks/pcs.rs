@@ -1299,7 +1299,8 @@ pub(super) async fn handle_voter_receipts_list(
         Err(r) => return r,
     };
     let election = str_of(&doc, "electionId").to_string();
-    match crate::operations::pcs_voter::receipts(state, &context, &community, &election).await {
+    match crate::operations::pcs_voter::receipts(state, auth, &context, &community, &election).await
+    {
         Ok(answer) => {
             audit(
                 state,
@@ -1317,6 +1318,21 @@ pub(super) async fn handle_voter_receipts_list(
             _ => None,
         }),
     }
+}
+
+/// Refuse `doc` with `code`, and what else is `known` under the elections' namespace of `details`.
+fn refuse_telling(
+    doc: &TrustTask<Value>,
+    code: &trust_tasks_rs::DeclaredErrorCode,
+    why: String,
+    known: Option<Value>,
+) -> TrustTaskOutcome {
+    let code = trust_tasks_rs::TrustTaskCode::Extended {
+        slug: code.namespace().to_string(),
+        local: code.local().to_string(),
+    };
+    let details = known.map(|known| json!({ crate::operations::pcs_voter::ELECTIONS_EXT: known }));
+    super::helpers::reject_with_code(doc, code, why, details)
 }
 
 /// `vta/pcs/voter/receipt/0.2`, which recognises a committed cast by its board `entry` and checks its
@@ -1370,6 +1386,18 @@ pub(super) async fn handle_voter_receipt(
                 TaskVersion::Earlier => respond::<v0_1::Response>(&doc, answer),
                 TaskVersion::V0_5 => respond::<t::Response>(&doc, answer),
             }
+        }
+        Err(PcsError::ReceiptUnchecked {
+            why,
+            stored,
+            status,
+        }) => {
+            let mut known = json!({ "stored": stored });
+            if let Some(status) = status {
+                known["onBoard"] = json!(matches!(status, "included" | "revealed"));
+                known["status"] = json!(status);
+            }
+            refuse_telling(&doc, &t::error_codes::RECEIPT_INVALID, why, Some(known))
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),
@@ -1443,6 +1471,10 @@ pub(super) async fn handle_vote_encrypted(
                 TaskVersion::V0_5 if latest => respond::<t::Response>(&doc, answer),
                 TaskVersion::V0_5 => respond::<v0_6::Response>(&doc, answer),
             }
+        }
+        Err(PcsError::TrusteeReadAgain { why, vote_from }) => {
+            let known = vote_from.map(|from| json!({ "voteFrom": from }));
+            refuse_telling(&doc, &t::error_codes::ELECTION_KEY_INVALID, why, known)
         }
         Err(e) => refuse(&doc, e, |e| match e {
             PcsError::NotFound => Some(t::error_codes::NOT_FOUND),

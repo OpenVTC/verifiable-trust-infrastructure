@@ -1306,6 +1306,27 @@ mod tests {
         .unwrap()
     }
 
+    /// A row kept for a key that cannot be read could be of any key: no guard
+    /// that asks whose a key is goes on without it.
+    #[tokio::test]
+    async fn an_unreadable_row_of_a_kept_key_refuses_every_key() {
+        use vta_sdk::keys::KeyType;
+        let ts = crate::test_support::open_test_store().await;
+        let (did, _) = crate::test_support::did_for_seed(7);
+        let key = record(
+            "did:web:a.example#k",
+            did.trim_start_matches("did:key:"),
+            KeyType::Ed25519,
+            "c",
+        );
+        assert!(SameKey::of(&ts.keys_ks, &key).await.is_ok());
+        ts.keys_ks
+            .insert_raw("ties:key:broken", b"{".to_vec())
+            .await
+            .unwrap();
+        assert!(SameKey::of(&ts.keys_ks, &key).await.is_err());
+    }
+
     /// A key is what it holds, over every record of it kept or deleted: the
     /// same public key, its X25519 form, or the same path of the same seed,
     /// whatever type of key was made there. A label speaks for its own record.
@@ -1318,7 +1339,7 @@ mod tests {
             did.strip_prefix("did:key:").unwrap().to_string()
         };
         let (ed, other) = (public(1), public(2));
-        let raw = multibase::decode(&ed).unwrap().1[2..].to_vec();
+        let raw = vta_sdk::bounded_multibase::decode(&ed).unwrap().1[2..].to_vec();
         let x =
             affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&raw.clone().try_into().unwrap())
                 .unwrap();

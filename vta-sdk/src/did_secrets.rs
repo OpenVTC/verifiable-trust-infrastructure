@@ -127,7 +127,7 @@ impl SecretEntry {
         if self.key_type != KeyType::MlKem768X25519 {
             return Ok(None);
         }
-        let (base, mut raw) = multibase::decode(&self.private_key_multibase)
+        let (base, mut raw) = crate::bounded_multibase::decode(&self.private_key_multibase)
             .map_err(|_| format!("{}: the TSP key's seed is not multibase", self.key_id))?;
         let seed = if base == multibase::Base::Base64Url && raw.len() == 32 {
             let mut seed = [0u8; 32];

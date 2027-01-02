@@ -206,6 +206,24 @@ pub async fn list_seed_records(
     Ok(records)
 }
 
+/// Every retired generation whose archive opens under `active_seed`, the newest
+/// first. The cipher authenticates each archive with its generation's number; a
+/// plaintext one from before archives were encrypted is left out.
+pub(crate) async fn retired_seeds(
+    keys_ks: &KeyspaceHandle,
+    active_seed: &[u8],
+    salt: &[u8],
+) -> Result<Vec<Zeroizing<Vec<u8>>>, AppError> {
+    let records = list_seed_records(keys_ks)
+        .await
+        .map_err(|e| AppError::Internal(format!("list seed records: {e}")))?;
+    Ok(records
+        .iter()
+        .rev()
+        .filter_map(|r| decrypt_archived_seed(active_seed, salt, r.id, r.seed_enc.as_deref()?))
+        .collect())
+}
+
 /// A retired seed generation whose archive does not decrypt under the active seed — stale
 /// after an interrupted seed rotation. Deterministic: no retry decrypts it until the archive
 /// is reconciled (a restart), so a caller tells it from a store or seed-store read that

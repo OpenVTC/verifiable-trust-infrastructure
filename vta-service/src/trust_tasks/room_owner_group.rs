@@ -376,19 +376,18 @@ pub(super) async fn handle_add_v0_3(
     }
 
     // ... and written again under the new epoch, as the owner. Never the advance's to fail.
-    super::room_profile::rewrite_after_advance(&profile, carried).await;
+    let not_carried = super::room_profile::rewrite_after_advance(&profile, carried).await;
 
     // The member's DID and the room, never the Welcome or the KeyPackage.
     record(state, "rooms.owner.group.add", auth, &room_id).await;
-    success_response(
-        &doc,
-        serde_json::json!({
-            "roomId": room_id,
-            "member": member,
-            "epoch": pending.epoch,
-            "welcome": pending.welcome,
-        }),
-    )
+    let mut body = serde_json::json!({
+        "roomId": room_id,
+        "member": member,
+        "epoch": pending.epoch,
+        "welcome": pending.welcome,
+    });
+    super::room_profile::say_not_carried(&mut body, not_carried);
+    success_response(&doc, body)
 }
 
 /// `rooms/owner/group/renew/0.2` — advance a sealed room's group with a commit that adds
@@ -517,13 +516,12 @@ pub(super) async fn handle_renew_v0_2(
         return r;
     }
 
-    super::room_profile::rewrite_after_advance(&profile, carried).await;
+    let not_carried = super::room_profile::rewrite_after_advance(&profile, carried).await;
 
     record(state, "rooms.owner.group.renew", auth, &room_id).await;
-    success_response(
-        &doc,
-        serde_json::json!({ "roomId": room_id, "epoch": pending.epoch }),
-    )
+    let mut body = serde_json::json!({ "roomId": room_id, "epoch": pending.epoch });
+    super::room_profile::say_not_carried(&mut body, not_carried);
+    success_response(&doc, body)
 }
 
 fn own_leaf(doc: &TrustTask<Value>, room_id: &str, member: &str) -> TrustTaskOutcome {
@@ -1754,19 +1752,18 @@ pub(super) async fn handle_remove_v0_4(
         {
             return r;
         }
-        super::room_profile::rewrite_after_advance(&profile, carried).await;
+        let not_carried = super::room_profile::rewrite_after_advance(&profile, carried).await;
         // The room only: who left is the owner's business, and the host never learns it
         // either (it sees an opaque commit).
         record(state, "rooms.owner.group.remove", auth, &room_id).await;
-        return success_response(
-            &doc,
-            serde_json::json!({
-                "roomId": room_id,
-                "member": member,
-                "withdrawn": false,
-                "epoch": pending.epoch,
-            }),
-        );
+        let mut body = serde_json::json!({
+            "roomId": room_id,
+            "member": member,
+            "withdrawn": false,
+            "epoch": pending.epoch,
+        });
+        super::room_profile::say_not_carried(&mut body, not_carried);
+        return success_response(&doc, body);
     };
 
     // Item 4, and item 5's second half: the room's next list, one `subject` entry for the
@@ -1947,7 +1944,7 @@ pub(super) async fn handle_remove_v0_4(
     }
 
     // The removed member cannot open what is sealed from here on, the profile included.
-    super::room_profile::rewrite_after_advance(&profile, carried).await;
+    let not_carried = super::room_profile::rewrite_after_advance(&profile, carried).await;
 
     // Item 9: every mirror is delivered the list too; one that does not confirm is named,
     // not waited for.
@@ -1974,6 +1971,7 @@ pub(super) async fn handle_remove_v0_4(
     if !mirrors_pending.is_empty() {
         body["mirrorsPending"] = serde_json::json!(mirrors_pending);
     }
+    super::room_profile::say_not_carried(&mut body, not_carried);
     success_response(&doc, body)
 }
 
@@ -2438,6 +2436,7 @@ mod tests {
                 valid_until: None,
                 received_at: "2026-01-01T00:00:00Z".into(),
                 source: None,
+                accepted: false,
                 tags: Default::default(),
                 body: serde_json::to_vec(cred).unwrap(),
                 lifecycle: VaultStatus::Active,

@@ -1053,6 +1053,7 @@ async fn vti_cal_062_a_choice_turned_off_meanwhile_answers_no_poll() {
             valid_until: None,
             received_at: "2026-01-01T00:00:00Z".into(),
             source: None,
+            accepted: false,
             tags: Default::default(),
             body: b"{}".to_vec(),
             lifecycle: vti_common::vault::VaultStatus::Active,

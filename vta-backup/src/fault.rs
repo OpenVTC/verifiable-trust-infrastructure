@@ -6,6 +6,10 @@ pub(crate) enum At {
     Stage,
     /// The bundle of a committed import could not be recorded as such.
     BundleRecord,
+    /// A restore being applied has emptied the store and stops there.
+    Wiped,
+    /// A restore being applied has written the backup's rows and stops there.
+    StateWritten,
 }
 
 tokio::task_local! {

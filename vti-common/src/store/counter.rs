@@ -106,6 +106,29 @@ pub async fn allocate_u32_block(
     count: u32,
     expected: Option<u32>,
 ) -> Result<u32, AppError> {
+    allocate_below(ks, counter_key, count, expected, u32::MAX).await
+}
+
+/// [`allocate_u32_block`] for a counter of derivation indexes: refused, with
+/// nothing consumed, where the block would reach the numbers of key branches
+/// ([`super::branch::FIRST`]).
+pub async fn allocate_index_block(
+    ks: &KeyspaceHandle,
+    counter_key: &str,
+    count: u32,
+    expected: Option<u32>,
+) -> Result<u32, AppError> {
+    allocate_below(ks, counter_key, count, expected, super::branch::FIRST).await
+}
+
+/// Allocate a block whose values are all below `limit`.
+async fn allocate_below(
+    ks: &KeyspaceHandle,
+    counter_key: &str,
+    count: u32,
+    expected: Option<u32>,
+    limit: u32,
+) -> Result<u32, AppError> {
     let _guard = lock_counter(counter_key).await;
     let current = read_u32(ks, counter_key).await?;
 
@@ -122,7 +145,11 @@ pub async fn allocate_u32_block(
         return Ok(current);
     }
 
-    ks.insert_raw(counter_key, (current + count).to_le_bytes().to_vec())
+    let next = current
+        .checked_add(count)
+        .filter(|next| *next <= limit)
+        .ok_or_else(|| super::branch::index_limit_error(counter_key))?;
+    ks.insert_raw(counter_key, next.to_le_bytes().to_vec())
         .await?;
     ks.persist().await?;
     // Re-seal the TEE integrity manifest so the counter bump is reflected in the

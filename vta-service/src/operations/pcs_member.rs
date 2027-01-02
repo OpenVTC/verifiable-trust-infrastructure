@@ -732,7 +732,11 @@ pub async fn enrol_accept(
             ));
         }
         let bytes = Zeroizing::new(
-            predicate_credential_system::serialization::from_multibase(encoded).map_err(proto)?,
+            vti_vetting_pcs::scheme::bytes_from_text(
+                encoded,
+                vti_vetting_pcs::scheme::MAX_LIST_LEN,
+            )
+            .map_err(proto)?,
         );
         let blinding = ClassBlinding::from_bytes(&bytes).map_err(proto)?;
         let cred = engine
@@ -781,7 +785,11 @@ pub async fn enrol_accept(
             return Err(PcsError::NoEnrolmentPending);
         };
         let bytes = Zeroizing::new(
-            predicate_credential_system::serialization::from_multibase(encoded).map_err(proto)?,
+            vti_vetting_pcs::scheme::bytes_from_text(
+                encoded,
+                vti_vetting_pcs::scheme::MAX_LIST_LEN,
+            )
+            .map_err(proto)?,
         );
         let blinding = ClassBlinding::from_bytes(&bytes).map_err(proto)?;
         let cred = engine

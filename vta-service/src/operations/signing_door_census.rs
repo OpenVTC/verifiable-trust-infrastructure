@@ -466,7 +466,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// file is. A module given a `#[path]` is not followed, so it stays scanned,
 /// and so does any file a `#[path]` attribute anywhere names: it may also be
 /// compiled under that other declaration.
-fn production_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn production_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     rust_files(dir, &mut files);
     let named_by_path = path_attribute_targets(&files);
@@ -793,7 +793,7 @@ fn is_test_only(predicate: &str) -> bool {
 }
 
 /// A file's production code, with comments, literals and test items blanked.
-fn production_code(path: &Path) -> Option<String> {
+pub(crate) fn production_code(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let shown = path.to_string_lossy();
     if name.ends_with("_tests.rs")
@@ -808,12 +808,12 @@ fn production_code(path: &Path) -> Option<String> {
     Some(blank_test_items(&blank_comments_and_literals(&src)))
 }
 
-fn is_ident(c: u8) -> bool {
+pub(crate) fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
 /// Every `fn name` in `code` with the span of its body.
-fn fn_spans(code: &str) -> Vec<(String, usize, usize)> {
+pub(crate) fn fn_spans(code: &str) -> Vec<(String, usize, usize)> {
     let b = code.as_bytes();
     let mut spans = Vec::new();
     let mut from = 0;
@@ -856,7 +856,7 @@ fn fn_spans(code: &str) -> Vec<(String, usize, usize)> {
     spans
 }
 
-fn rel(crate_dir: &Path, path: &Path) -> String {
+pub(crate) fn rel(crate_dir: &Path, path: &Path) -> String {
     path.strip_prefix(crate_dir)
         .unwrap()
         .to_string_lossy()

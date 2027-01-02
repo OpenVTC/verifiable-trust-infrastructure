@@ -386,18 +386,13 @@ fn former_keys(record: &ManagementClientRecord) -> Vec<KeyPeriod> {
 /// still as read: each leaves the list with its period closed and no
 /// `removedBy`, and the first remaining key becomes primary where the
 /// primary left. Best effort: a failure leaves them ignored, as before.
-pub async fn drop_stale(stores: &HcpStores, resolution: &Resolution) {
-    drop_stale_with_events(stores, resolution).await;
-}
-
-/// [`drop_stale`], also returning the pending removals it ended
-/// ([`RemovalEvent`], `lapsed` with `targetLeft`): those whose target was
-/// dropped and that carry no compromise mark, each to be told to the
-/// person's keys and its target (`hcp/management-client/removal-notice`).
-pub async fn drop_stale_with_events(
-    stores: &HcpStores,
-    resolution: &Resolution,
-) -> Vec<RemovalEvent> {
+///
+/// Returns the pending removals it ended ([`RemovalEvent`], `lapsed` with
+/// `targetLeft`): those whose target was dropped and that carry no compromise
+/// mark, each to be told to the person's keys and its target
+/// (`hcp/management-client/removal-notice`).
+#[must_use = "each event is to be told to the person's keys"]
+pub async fn drop_stale(stores: &HcpStores, resolution: &Resolution) -> Vec<RemovalEvent> {
     let Some(read) = &resolution.stale else {
         return Vec::new();
     };
@@ -757,11 +752,18 @@ pub struct SetOutcome {
 }
 
 impl SetOutcome {
-    /// The `hcp/management-client/set/0.2` response (0.1's, as JSON).
+    /// The `hcp/management-client/set/0.3` response (0.1's and 0.2's, as JSON).
     pub fn into_response(self) -> Result<crate::wire::management_client_set::Response, HcpError> {
+        // With no stored key the sole administrator is the list in effect, of
+        // one key, shown as `get` shows it: `keys` is never empty.
+        let keys = if self.keys.is_empty() {
+            vec![json!({ "did": self.primary.as_str(), "addedAt": null, "addedBy": null })]
+        } else {
+            self.keys.iter().map(key_json).collect::<Vec<_>>()
+        };
         let mut response = json!({
             "managementClient": self.primary.as_str(),
-            "keys": self.keys.iter().map(key_json).collect::<Vec<_>>(),
+            "keys": keys,
             "source": "store",
             "changed": self.changed,
         });

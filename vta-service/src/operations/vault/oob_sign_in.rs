@@ -1227,7 +1227,7 @@ fn is_request_id(s: &str) -> bool {
 /// design §10, "Rules for the whole family").
 fn is_ed25519_did_key(s: &str) -> bool {
     s.strip_prefix("did:key:")
-        .and_then(|id| multibase::decode(id).ok())
+        .and_then(|id| vta_sdk::bounded_multibase::decode(id).ok())
         .is_some_and(|(base, bytes)| {
             base == multibase::Base::Base58Btc && bytes.len() == 34 && bytes[..2] == [0xed, 0x01]
         })

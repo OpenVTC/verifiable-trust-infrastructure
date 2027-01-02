@@ -276,6 +276,11 @@ fn matches_constraint(
             .map(|p| p.as_index_token() == value)
             .unwrap_or(false),
         IndexField::Status => status.as_index_token() == value,
+        IndexField::ArrivedFrom => {
+            !cred.is_accepted()
+                && cred.lifecycle != vti_common::vault::VaultStatus::Deleted
+                && cred.source.as_deref().unwrap_or_default() == value
+        }
     }
 }
 
@@ -457,6 +462,7 @@ mod tests {
             valid_until: Some("2099-01-01T00:00:00Z".into()),
             received_at: "2026-06-03T00:00:00Z".into(),
             source: Some("exchange:thread-42".into()),
+            accepted: false,
             tags: std::collections::BTreeMap::from([("label".into(), "alice-invite".into())]),
             body: b"opaque.credential.bytes".to_vec(),
             lifecycle: vti_common::vault::VaultStatus::Active,

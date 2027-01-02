@@ -1055,6 +1055,63 @@ async fn verification_resolves_only_the_issuers_that_can_count() {
     );
 }
 
+/// Which DIDs verification looks up: not the holder of a member presentation
+/// without a served community's credential, nor whoever a proof names in the
+/// signer's place.
+#[tokio::test]
+async fn verification_resolves_members_and_communities_only() {
+    let w = World::new();
+    let mallory = Key::new();
+    let (_, reply) = w.open().await;
+    let bound = |holder, creds| vp(holder, creds, challenge(&reply), domain(&reply));
+    let honest = vec![
+        vrc(&w.alice, &w.bob.did).await,
+        vmc(&w.community, &w.alice.did, None).await,
+    ];
+    let own = bound(&w.alice, honest.clone()).await;
+    let no_member = bound(&mallory, vec![vmc(&mallory, &mallory.did, None).await]).await;
+
+    let elsewhere = json!(format!("{}#key", mallory.did));
+    let mut other_holder = own.clone();
+    other_holder["proof"]["verificationMethod"] = elsewhere.clone();
+    let mut other_issuer = honest;
+    other_issuer[1]["proof"]["verificationMethod"] = elsewhere;
+    let other_issuer = bound(&w.alice, other_issuer).await;
+
+    for (what, vp, member_vp) in [
+        ("member presentation", &own, Some(&no_member)),
+        ("the presentation's proof", &other_holder, None),
+        ("a credential's proof", &other_issuer, None),
+    ] {
+        let resolver = CountingResolver {
+            inner: TrustTaskVmResolver::did_key_only(),
+            asked: Default::default(),
+        };
+        vti_witness::presentation::verify(
+            vp,
+            member_vp,
+            &vti_witness::presentation::Expected {
+                submitter: &w.alice.did,
+                counterparty: &w.bob.did,
+                witness: w.witness_did(),
+                challenge: challenge(&reply),
+                domain: domain(&reply),
+            },
+            w.h.identity.witnessing().policy(),
+            &resolver,
+            SystemTime::now(),
+        )
+        .await
+        .err()
+        .expect(what);
+        let asked = resolver.asked.lock().unwrap().clone();
+        assert!(
+            !asked.iter().any(|vm| vm.starts_with(&mallory.did)),
+            "{what}: {asked:?}"
+        );
+    }
+}
+
 /// Each way a presentation fails after the binding holds.
 #[tokio::test]
 async fn presentation_failures_are_presentation_invalid() {

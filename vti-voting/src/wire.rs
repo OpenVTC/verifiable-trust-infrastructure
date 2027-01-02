@@ -83,6 +83,15 @@ pub fn one_of_value(p: &OneOf) -> Value {
     Value::Array(p.parts.iter().map(|(c, z)| sigma_value(c, z)).collect())
 }
 
+/// A `SealedPayload` that holds a trustee's share, which is a scalar: a longer body is refused
+/// unread. A dealing carries one for each trustee.
+fn share(v: &Value) -> Result<Sealed> {
+    if text(&v["body"], "body")?.len() > 1_024 {
+        return Err(bad("a share"));
+    }
+    sealed(v)
+}
+
 /// A `SealedPayload`.
 pub fn sealed(v: &Value) -> Result<Sealed> {
     let body = crate::trustees::b58_decode(text(&v["body"], "body")?)?;
@@ -127,7 +136,7 @@ pub fn dealing(v: &Value) -> Result<SealedDealing> {
     let mut shares = BTreeMap::new();
     for s in v["shares"].as_array().ok_or_else(|| bad("shares"))? {
         let r = index(&s["recipient"], "recipient")?;
-        if shares.insert(r, sealed(&s["share"])?).is_some() {
+        if shares.insert(r, share(&s["share"])?).is_some() {
             return Err(TrusteeError::DealingInvalid(format!(
                 "two shares for trustee {r}"
             )));
