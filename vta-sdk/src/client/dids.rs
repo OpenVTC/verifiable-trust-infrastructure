@@ -145,14 +145,16 @@ impl PostureRequest {
 }
 
 /// What [`VtaClient::rotate_role_key`] asks for (`vta/dids/keys/rotate/1.6`):
-/// replace the key of one role of a key-role identity.
+/// replace the keys of one role of a key-role identity, or some of them.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RotateRoleRequest {
     pub did: String,
     /// `attestation`, `operational` or `messaging`.
     pub role: String,
-    /// The new key's algorithm; the replaced key's when absent.
+    /// The verification methods to replace; every key of the role when empty.
+    pub replace: Vec<String>,
+    /// Every new key's algorithm; that of the key it replaces when absent.
     pub key_type: Option<String>,
     /// The old key stays published until retired by request, rather than
     /// being retired by the VTA at the end of the overlap.
@@ -169,6 +171,7 @@ impl RotateRoleRequest {
         Self {
             did: did.into(),
             role: role.into(),
+            replace: Vec::new(),
             key_type: None,
             keep_old_key: false,
             dry_run: false,
@@ -179,6 +182,10 @@ impl RotateRoleRequest {
 
     fn payload(&self) -> Value {
         let mut p = json!({ "did": self.did, "role": self.role });
+        // An empty list is no request the schema takes; absent means every key.
+        if !self.replace.is_empty() {
+            p["replace"] = json!(self.replace);
+        }
         if let Some(t) = &self.key_type {
             p["keyType"] = json!(t);
         }
@@ -1150,5 +1157,19 @@ mod tests {
         }))
         .unwrap();
         assert!(unreadable_of(odd.ext.as_ref()).is_empty());
+    }
+
+    /// Keys named for a rotation go out as `replace`; none named, the member
+    /// is left out, as the schema refuses an empty list. Both conform to 1.6.
+    #[test]
+    fn a_rotation_names_the_keys_to_replace_only_when_asked() {
+        const KEY: &str = "did:webvh:QmScid:host.example#key-2";
+        let mut request = RotateRoleRequest::new("did:webvh:QmScid:host.example", "operational");
+        assert!(request.payload().get("replace").is_none());
+        request.replace = vec![KEY.into()];
+        assert_eq!(request.payload()["replace"], json!([KEY]));
+        let read: dids::keys::rotate::v1_6::Payload =
+            serde_json::from_value(request.payload()).expect("a conforming request");
+        assert_eq!(serde_json::to_value(read).unwrap()["replace"], json!([KEY]));
     }
 }

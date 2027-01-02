@@ -12,6 +12,7 @@ pub async fn run(
         C::Rotate {
             did,
             role,
+            keys,
             key_type,
             keep_old_key,
             reason,
@@ -19,6 +20,7 @@ pub async fn run(
             approve,
         } => {
             let mut request = vta_sdk::client::RotateRoleRequest::new(did, role);
+            request.replace = keys;
             request.key_type = key_type;
             request.keep_old_key = keep_old_key;
             request.reason = reason;

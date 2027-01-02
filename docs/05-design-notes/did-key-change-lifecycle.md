@@ -807,7 +807,8 @@ change:<changeId> → { did, kind, phase, entries: [versionId…], holders: {cre
   a restart the VTA re-reads the change and the host's log and continues, as the
   VTA's own raise already does (R2.1, *Remote-First*).
 - **Commands:** `pnm did-mgmt key-changes`
-  - `rotate --did <did> <role>`: preview, approve and start.
+  - `rotate --did <did> <role> [--key <id>]…`: preview, approve and start.
+    Without `--key`, every active key of the role is replaced.
   - `list [--did] [--context] [--all]`: what each change waits for, each
     holder's answers and the earliest next step.
   - `advance --did <did> <changeId> --holder <credential> <gate> --reason <why>`:

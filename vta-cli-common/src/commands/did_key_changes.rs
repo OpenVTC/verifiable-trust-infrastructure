@@ -25,6 +25,19 @@ fn typed<T: serde::de::DeserializeOwned>(payload: Value) -> Result<T, VtaError> 
     serde_json::from_value(payload).map_err(|e| VtaError::Validation(e.to_string()))
 }
 
+/// What is about to be rotated: every key of the role, or those the request
+/// names.
+fn heading(request: &RotateRoleRequest) -> String {
+    let (role, did) = (&request.role, &request.did);
+    if request.replace.is_empty() {
+        return format!("Rotating every active {role} key of {did}:");
+    }
+    format!(
+        "Rotating only these {role} keys of {did}: {}",
+        request.replace.join(", ")
+    )
+}
+
 /// Preview the rotation, show it, then apply it, resubmitting the same request
 /// while the VTA holds it for the caller's approval.
 pub async fn cmd_key_rotate(
@@ -36,7 +49,7 @@ pub async fn cmd_key_rotate(
     request.dry_run = true;
     let answer = client.rotate_role_key(&request).await?;
     let preview = &answer["preview"];
-    println!("Rotating the {} key of {}:", request.role, request.did);
+    println!("{}", heading(&request));
     for c in preview["changes"].as_array().into_iter().flatten() {
         println!(
             "  {CYAN}{:<22}{RESET} {:<12} {:<14} {DIM}{}{RESET}",
