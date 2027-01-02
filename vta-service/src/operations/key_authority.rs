@@ -133,6 +133,7 @@ pub(crate) async fn own_dids(auth: &AuthClaims) -> Result<Vec<String>, AppError>
 }
 
 /// Whether `did` is one of [`own_dids`].
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 pub(crate) async fn is_own(auth: &AuthClaims, did: &str) -> Result<bool, AppError> {
     Ok(names(&own_dids(auth).await?, did))
 }

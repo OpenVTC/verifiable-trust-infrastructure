@@ -1031,6 +1031,7 @@ fn route_for(
 /// as best-effort and never a hard dependency — so an approver whose DID host
 /// is slow or down must not hold the caller's response open. On timeout the
 /// push is skipped exactly as any other no-route case.
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(super) async fn approver_mediator(
     approver_did: &str,
     configured: Option<&str>,
@@ -1187,8 +1188,12 @@ pub(super) async fn push_to_device_with(
 /// (`recipient == caller`). Failures are swallowed — the `403`/reject still
 /// carries the approve-request as a relay fallback, so the push is an
 /// enhancement, never a hard dependency.
+#[cfg_attr(
+    not(any(feature = "didcomm", feature = "tsp")),
+    allow(clippy::needless_return)
+)]
 async fn maybe_push_step_up(
-    state: &AppState,
+    #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))] state: &AppState,
     recipient: &str,
     caller_did: &str,
     #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))]

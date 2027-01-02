@@ -1022,6 +1022,7 @@ pub(crate) const UNCONDITIONED_URIS: &[&str] = &[
 /// for the grant it names, per grant (the suite's question 62,
 /// trust-tasks-tf #1481). `None` charges the shared budget as usual, so a
 /// relinquishment with an unknown token or another grant's gets no exemption.
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 async fn separate_budget_key(
     state: &AppState,
     doc: &trust_tasks_rs::TrustTask<serde_json::Value>,

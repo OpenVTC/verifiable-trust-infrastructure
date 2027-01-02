@@ -9,10 +9,12 @@
 //! ([`declares_pq`]), whichever came first.
 
 use affinidi_did_common::posture::{CryptoPosture, crypto_posture};
+#[cfg(feature = "webvh")]
 use vti_common::vault::{VaultListFilter, list_vault_entries};
 
 use crate::error::AppError;
 use crate::operations::persona::{PersonaStores, own_document};
+#[cfg(feature = "webvh")]
 use crate::store::KeyspaceHandle;
 
 /// The ids of the active vault entries that sign as the identity whose log is

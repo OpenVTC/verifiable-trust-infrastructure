@@ -742,6 +742,7 @@ impl<'a> Outbound<'a> {
     /// asked about again once the peer is looked up. `None` where the caller of
     /// the seam asks for itself.
     #[must_use]
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
     pub(crate) fn asking_for(mut self, auth: Option<&'a crate::auth::AuthClaims>) -> Self {
         self.auth = auth;
         self

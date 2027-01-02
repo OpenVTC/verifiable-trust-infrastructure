@@ -648,6 +648,7 @@ impl CustodyContexts {
     }
 
     /// The base of the context `id`, when it is in the set.
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
     pub(crate) fn base_of(&self, id: &str) -> Option<&str> {
         self.0
             .iter()
@@ -658,6 +659,7 @@ impl CustodyContexts {
     /// `true` when every context's base parses. `owning_context` skips a base
     /// it cannot parse, so a caller that must *establish* attribution
     /// (VTI-CTX-033 item 3) checks this first and refuses otherwise.
+    #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
     pub(crate) fn every_base_parses(&self) -> bool {
         self.0
             .iter()

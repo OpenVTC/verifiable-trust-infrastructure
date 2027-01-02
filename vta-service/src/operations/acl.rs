@@ -423,6 +423,7 @@ async fn caller_entry_with_bytes(
 }
 
 /// Refuse a caller whose own entry no longer says what its claims do.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 pub(crate) async fn require_caller_unchanged(
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,

@@ -577,6 +577,7 @@ pub fn mediator_of(document: &serde_json::Value) -> Option<String> {
 }
 
 /// Whether the last entry of a `did:webvh` log deactivates it.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 fn log_deactivated(log: &str) -> bool {
     log.lines()
         .rfind(|l| !l.trim().is_empty())
@@ -1761,6 +1762,7 @@ pub async fn record_suspension(state: &AppState) -> Result<(), AppError> {
 /// keys of a `did:webvh` it mints for another party: the holder's `did:key`,
 /// then ` signing key` or ` key-agreement key` (`did_webvh::create_did_webvh`
 /// with `label: Some(client_did)`).
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 fn provisioned_key_label(label: &str) -> bool {
     [" signing key", " key-agreement key"].iter().any(|suffix| {
         label.strip_suffix(suffix).is_some_and(|holder| {
@@ -1790,6 +1792,7 @@ pub async fn backfill_provisioned(state: &AppState) -> Result<Option<BackfillRec
         return Ok(None);
     }
     let own = state.config.read().await.vta_did.as_deref().map(identity);
+    #[cfg_attr(not(feature = "webvh"), allow(unused_mut))]
     let mut found: Vec<(String, &'static str)> = Vec::new();
 
     let mut exported: HashSet<String> = HashSet::new();

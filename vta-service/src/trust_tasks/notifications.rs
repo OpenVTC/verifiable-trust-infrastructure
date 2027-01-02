@@ -40,6 +40,7 @@ use super::helpers::{
 /// The tasks an originator or a relayer sends this VTA: dispatched on a zero-authority claim
 /// when the ACL does not know the sender (`messaging::auth::resolve_trust_task_sender`). The
 /// handlers read the proven sender as nothing but the party to answer.
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) fn is_counterparty_task(type_uri: &str) -> bool {
     type_uri == vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1
         || type_uri == vta_sdk::trust_tasks::TASK_NOTIFICATIONS_RELAY_0_1

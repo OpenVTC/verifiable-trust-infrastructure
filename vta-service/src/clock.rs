@@ -64,6 +64,7 @@ pub(crate) fn from_unix_secs(secs: i64) -> Option<SystemTime> {
 }
 
 /// Milliseconds since the epoch, floored (chrono's `timestamp_millis()`).
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) fn unix_millis(t: SystemTime) -> i64 {
     let nanos: i128 = match t.duration_since(UNIX_EPOCH) {
         Ok(after) => i128::try_from(after.as_nanos()).unwrap_or(i128::MAX),
@@ -116,6 +117,7 @@ pub(crate) fn secs(secs: i64) -> Option<Duration> {
 /// Epoch seconds as RFC 3339 in whole seconds with `Z` (chrono's
 /// `DateTime::from_timestamp(secs, 0).unwrap_or_default()` written with
 /// `to_rfc3339_opts(Secs, true)`): a count RFC 3339 cannot write is the epoch.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 pub(crate) fn unix_rfc3339_secs(secs: i64) -> String {
     rfc3339_secs(from_unix_secs(secs).unwrap_or(UNIX_EPOCH))
 }

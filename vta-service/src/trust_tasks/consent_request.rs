@@ -175,8 +175,8 @@ pub(super) async fn push_signed_requests(state: &AppState, requests: &[Value]) {
 }
 
 async fn push_one(
-    state: &AppState,
-    approver: &str,
+    #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))] state: &AppState,
+    #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))] approver: &str,
     #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))] request: &Value,
 ) {
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -328,7 +328,7 @@ mod no_route_warn_tests {
 /// the requester already holds. Mirrors [`push_one`]: buffer at the requester's
 /// mediator, send Guaranteed, ring the doorbell.
 pub(super) async fn push_granted(
-    state: &AppState,
+    #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))] state: &AppState,
     #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))] requester: &str,
     #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(unused))] wire_digest: &str,
     // The ceremony's minted correlator, used as the notice's `threadId`.

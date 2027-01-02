@@ -110,6 +110,7 @@ impl PendingReplies {
     }
 
     /// Whether a request to `peer` is still waiting for its reply.
+    #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
     pub(crate) fn awaits(&self, peer: &str) -> bool {
         let peer = base_did(peer);
         self.lock().values().any(|w| w.peer == peer)

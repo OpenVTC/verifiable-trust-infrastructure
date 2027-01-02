@@ -372,6 +372,7 @@ async fn invited_request(
     Ok(Some(r))
 }
 
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn handle_invitee_show(
     state: &AppState,
     call: &InviteeCall<'_>,
@@ -390,6 +391,7 @@ pub(crate) async fn handle_invitee_show(
     }
 }
 
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn handle_invitee_answer(
     state: &AppState,
     call: &InviteeCall<'_>,

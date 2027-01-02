@@ -149,6 +149,7 @@ impl OperationBudget {
     /// shared by senders without standing: an `hcp/grants/relinquish` whose
     /// token verifies, per grant (`super::separate_budget_key`, the suite's
     /// question 62).
+    #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
     pub(crate) fn charge_separately(&self, key: &str, type_uri: &str) -> Result<(), Refused> {
         self.0.charge_separately(key, type_uri)
     }

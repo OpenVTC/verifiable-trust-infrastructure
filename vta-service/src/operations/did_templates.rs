@@ -570,6 +570,7 @@ pub(crate) fn reserved_caller_vars<'a>(
 
 /// Refuse a DID-creating render whose caller variables name one the VTA
 /// supplies itself (see [`reserved_caller_vars`]).
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 pub(crate) fn refuse_reserved_caller_vars<'a>(
     template: &DidTemplate,
     supplied: impl IntoIterator<Item = &'a str>,

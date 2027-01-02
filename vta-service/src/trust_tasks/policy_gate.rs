@@ -940,6 +940,7 @@ pub(crate) async fn all_named_approvers(
 
 /// Whether `did` is named by *any* approver set — the question the pre-auth
 /// transport gate asks before letting a ceremony task past the ACL.
+#[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(crate) async fn is_named_approver(state: &AppState, did: &str) -> Result<bool, AppError> {
     Ok(effective_approver_sets(state)
         .await?

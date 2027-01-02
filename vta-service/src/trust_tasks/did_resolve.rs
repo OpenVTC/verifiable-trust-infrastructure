@@ -111,6 +111,7 @@ fn max_did_len(doc: &TrustTask<Value>) -> usize {
 }
 
 /// Each fetch: connect, send and read the body.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The whole resolution, every fetch it needs included (rule 11).
@@ -119,6 +120,7 @@ const RESOLUTION_DEADLINE: Duration = Duration::from_secs(20);
 /// The most a single fetched body may hold before reading stops — the
 /// specification's `maxDocumentBytes.response`, which its rationale names as
 /// the bound the VTA applies to what it fetches.
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 const MAX_FETCH_BYTES: u64 = 262_144;
 
 /// The most the response payload may serialise to: `maxDocumentBytes.response`

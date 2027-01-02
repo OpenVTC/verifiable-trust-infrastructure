@@ -194,6 +194,7 @@ fn shared(state: &AppState) -> Arc<AppState> {
 /// a stored entry: [`recheck`] reads that entry again. The step is made here,
 /// and not in the caller's frame, as [`with_dispatch`] says why.
 #[inline(never)]
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 pub(crate) fn on_entry<F: Future, M: FnOnce() -> F>(
     state: &AppState,
     auth: &AuthClaims,
