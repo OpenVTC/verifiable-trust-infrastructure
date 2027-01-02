@@ -908,14 +908,10 @@ async fn partner_presentation(
             Ok(())
         }
         Outcome::Failed { .. } => Ok(()),
-        Outcome::Indeterminate { reference } => Err(reject_with_code(
+        Outcome::Indeterminate { reference } => Err(super::helpers::indeterminate(
             doc,
-            "indeterminate"
-                .parse()
-                .expect("indeterminate is a standard code"),
-            "the presented credential could not be checked now; send the same document again \
-             later",
-            Some(json!({ "reference": reference })),
+            reference,
+            super::helpers::PRESENTATION_NOT_CHECKED,
         )),
     }
 }

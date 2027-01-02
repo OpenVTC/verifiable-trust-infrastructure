@@ -34,6 +34,13 @@ pub enum TaskError {
     App(AppError),
     /// Answered with the task's declared code beside the usual rendering.
     Declared { code: &'static str, error: AppError },
+    /// Something published by somebody else, which the task needs, could not be
+    /// read now. On the Trust Task path this is the framework's `indeterminate`
+    /// with the kind of the `reference` in `details`.
+    Indeterminate {
+        reference: &'static str,
+        error: AppError,
+    },
     /// The operation needs the requester's passkey gesture bound to it, and
     /// none is recorded yet. A ceremony is parked; on the Trust Task path the
     /// refusal is `permissionDenied` with `request` inline as
@@ -52,6 +59,15 @@ impl TaskError {
         Self::Declared { code, error }
     }
 
+    /// `message` goes to the caller: that they may try again, and not why the
+    /// reference could not be read.
+    pub fn indeterminate(reference: &'static str, message: impl Into<String>) -> Self {
+        Self::Indeterminate {
+            reference,
+            error: service_unavailable_error(message),
+        }
+    }
+
     /// The refusal for an operation still waiting on its bound gesture.
     pub fn step_up(request: Box<crate::acl::bound_step_up::ApproveRequest>) -> Self {
         Self::StepUp {
@@ -67,13 +83,19 @@ impl TaskError {
         match self {
             Self::App(_) | Self::StepUp { .. } => None,
             Self::Declared { code, .. } => Some(code),
+            Self::Indeterminate { .. } => {
+                Some(trust_tasks_rs::StandardCode::Indeterminate.as_str())
+            }
         }
     }
 
     /// The underlying error, whichever form this is.
     pub fn app_error(&self) -> &AppError {
         match self {
-            Self::App(e) | Self::Declared { error: e, .. } | Self::StepUp { error: e, .. } => e,
+            Self::App(e)
+            | Self::Declared { error: e, .. }
+            | Self::Indeterminate { error: e, .. }
+            | Self::StepUp { error: e, .. } => e,
         }
     }
 }
@@ -91,6 +113,7 @@ impl From<TaskError> for AppError {
         match e {
             TaskError::App(e)
             | TaskError::Declared { error: e, .. }
+            | TaskError::Indeterminate { error: e, .. }
             | TaskError::StepUp { error: e, .. } => e,
         }
     }
@@ -105,6 +128,10 @@ impl std::fmt::Display for TaskError {
 impl IntoResponse for TaskError {
     fn into_response(self) -> Response {
         match self {
+            Self::Indeterminate { error, .. } => {
+                let code = trust_tasks_rs::StandardCode::Indeterminate.as_str();
+                Self::Declared { code, error }.into_response()
+            }
             Self::App(e) | Self::StepUp { error: e, .. } => e.into_response(),
             Self::Declared { code, error } => {
                 let message = error.to_string();

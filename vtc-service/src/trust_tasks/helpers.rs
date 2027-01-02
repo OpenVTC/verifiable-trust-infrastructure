@@ -86,6 +86,28 @@ pub(crate) fn reject_declaring_not_found<P>(
     }
 }
 
+/// What [`indeterminate`] says of a presentation.
+pub(crate) const PRESENTATION_NOT_CHECKED: &str =
+    "the presented credential could not be checked now; send the same document again later";
+
+/// The framework's `indeterminate` (SPEC §8.3, retryable): the task needed
+/// something published by somebody else, and it could not be read now. Its
+/// `details` name only the kind of that `reference`, and `message` must not say
+/// more about it: why it failed is for this service's log. What this service
+/// itself runs and cannot reach is `unavailable`.
+pub(crate) fn indeterminate<P>(
+    doc: &TrustTask<P>,
+    reference: &str,
+    message: impl Into<String>,
+) -> TrustTaskOutcome {
+    reject_with_code(
+        doc,
+        trust_tasks_rs::TrustTaskCode::Standard(trust_tasks_rs::StandardCode::Indeterminate),
+        message,
+        Some(serde_json::json!({ "reference": reference })),
+    )
+}
+
 /// Map a [`TaskError`](crate::error::TaskError) into a routed rejection.
 ///
 /// An undeclared error goes through [`app_error_to_reject`] unchanged. A
@@ -101,6 +123,9 @@ pub(crate) fn task_error_to_reject<P>(
     use crate::error::TaskError;
     match err {
         TaskError::App(e) => app_error_to_reject(doc, e),
+        TaskError::Indeterminate { reference, error } => {
+            indeterminate(doc, reference, error.to_string())
+        }
         // The same refusal `settle_signed_gate` answers a grant with.
         TaskError::StepUp { request, .. } => reject_with_code(
             doc,
