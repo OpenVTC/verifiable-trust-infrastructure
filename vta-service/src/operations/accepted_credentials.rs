@@ -523,9 +523,13 @@ mod tests {
         let (state, _dir) = vault().await;
         let vault = &state.vault_ks;
         sign(vault, "vtc/join-requests/submit/0.3").await;
-        arrive(vault, &membership_of("first", 20, None)).await;
+        let first = membership_of("first", 20, None);
+        arrive(vault, &first).await;
         sign(vault, "vtc/members/renew/0.1").await;
-        arrive(vault, &membership_of("again", 20, None)).await;
+        // The same second as the first: made on its own it can be one later.
+        let mut again = membership_of("again", 20, None);
+        again.valid_from = first.valid_from.clone();
+        arrive(vault, &again).await;
         assert_eq!(
             noted(vault).await,
             (true, Some("first".into())),
