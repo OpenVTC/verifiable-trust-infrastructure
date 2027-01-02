@@ -188,8 +188,13 @@ pub async fn holders(state: &AppState, audience: &Value) -> Result<u64, AppError
     Ok(entries.len() as u64)
 }
 
+/// How many classes one `classes/show` answer, and one `classes/enrol` request, may name: the
+/// specification's limit.
+pub const CLASSES_PER_ANSWER: usize = 33;
+
 /// The classes `entry` may hold in `period`: the membership's, where they are an active
-/// member, and each group's they belong to now (VTI-EVT-212).
+/// member, then each group's they belong to now, by group identifier (VTI-EVT-212). All of
+/// them: an answer names at most [`CLASSES_PER_ANSWER`].
 ///
 /// # Errors
 /// A store failure.
@@ -215,8 +220,7 @@ pub async fn classes_of(
         groups
             .iter()
             .map(|g| group_class(g, period))
-            .filter(|l| ClassLabel::parse(l).is_some())
-            .take(32),
+            .filter(|l| ClassLabel::parse(l).is_some()),
     );
     Ok(out)
 }

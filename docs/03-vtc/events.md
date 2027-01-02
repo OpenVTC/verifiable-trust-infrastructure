@@ -379,6 +379,13 @@ one member is one key, so one member is one tag. The class key is HKDF from the 
 signer's derivation root (`vtc-events-pcs-secret/v1`), unrelated to hidden vetting's and
 voting's.
 
+One answer of `classes/show` names at most 33 classes, the specification's limit: the
+membership's and the first 32 groups' by identifier. A member of more groups is told how many
+are left out, in the answer's `ext`: `{"org.openvtc.events": {"classesOmitted": 3}}`. The
+member's agent cannot get a credential for those: it enrols only for classes the answer names.
+So the member cannot register anonymously for an event whose audience is one of those groups
+alone.
+
 **Revocation is the period running out**: a member who leaves keeps their credential until
 the period ends, and every anonymous event says so (VTI-EVT-218).
 

@@ -171,6 +171,9 @@ pub(super) fn register(routes: Routes) -> Routes {
     on!(routes, persona_withdraw::Payload => |state, ctx, doc| handle_persona_withdraw(state, ctx, doc))
 }
 
+/// Where `classes/show` says how many classes it left out (`classesOmitted`).
+const CLASSES_EXT: &str = "org.openvtc.events";
+
 async fn running(state: &AppState) -> bool {
     let c = state.config.read().await;
     c.events.enabled && c.events.anonymous
@@ -179,7 +182,8 @@ async fn running(state: &AppState) -> bool {
 // ─── classes ─────────────────────────────────────────────────────────────
 
 /// `vtc/events/classes/show` (VTI-EVT-212, 217, 218): the parameters and the classes the
-/// caller may hold this period.
+/// caller may hold this period. The answer names at most [`anon::CLASSES_PER_ANSWER`]; how many
+/// more the caller may hold is said beside them, in `ext`.
 async fn handle_classes_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let who = match member(state, ctx, &doc).await {
         Ok(w) => w,
@@ -201,10 +205,12 @@ async fn handle_classes_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
     let entry = tri!(&doc, own_entry(state, &who).await);
     let issuer = tri!(&doc, anon::issuer(state).await);
     let (period, ends) = anon::period(SystemTime::now());
-    let classes = tri!(
+    let mut classes = tri!(
         &doc,
         anon::classes_of(state, &entry, who.active_member, &period).await
     );
+    let omitted = classes.len().saturating_sub(anon::CLASSES_PER_ANSWER);
+    classes.truncate(anon::CLASSES_PER_ANSWER);
     // One key per class, published as a list naming each key's class.
     let key = tri!(
         &doc,
@@ -213,18 +219,19 @@ async fn handle_classes_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
             .map_err(|e| AppError::Internal(format!("encode the class keys: {e}")))
     );
     let floor = state.config.read().await.events.floor();
-    success_response(
-        &doc,
-        json!({
-            "suite": anon::SUITE,
-            "verificationKey": key,
-            "deployment": anon::deployment(issuer.community()),
-            "period": period,
-            "periodEndsAt": crate::clock::secs(ends),
-            "classes": classes,
-            "floor": floor,
-        }),
-    )
+    let mut answer = json!({
+        "suite": anon::SUITE,
+        "verificationKey": key,
+        "deployment": anon::deployment(issuer.community()),
+        "period": period,
+        "periodEndsAt": crate::clock::secs(ends),
+        "classes": classes,
+        "floor": floor,
+    });
+    if omitted > 0 {
+        answer["ext"] = json!({ CLASSES_EXT: { "classesOmitted": omitted } });
+    }
+    success_response(&doc, answer)
 }
 
 /// `vtc/events/classes/enrol` (VTI-EVT-212): blind class credentials for the current period,

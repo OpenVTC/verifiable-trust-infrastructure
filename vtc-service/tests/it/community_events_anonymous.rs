@@ -554,6 +554,81 @@ async fn vti_evt_212_classes_are_issued_once_per_class_and_period() {
     );
 }
 
+/// VTI-EVT-212: an answer names 33 classes at most. A member of more groups is told how many
+/// are left out, and only how many; and a class left out is held, so enrolling for it is not
+/// refused as one that is not.
+#[tokio::test]
+async fn vti_evt_212_a_member_of_many_groups_is_told_what_is_left_out() {
+    let tv = community(true).await;
+    let alice = member(&tv).await;
+    let ks = tv.state.directory.ks();
+    let entry = vtc_service::directory::cards::ensure(
+        ks,
+        &alice.did,
+        &vtc_service::directory::model::Settings::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .entry_id;
+    let join = |n: u32, state: &str| vtc_service::groups::Membership {
+        group_id: format!("grp-{n:04}"),
+        entry_id: entry.clone(),
+        source: "added".into(),
+        since: SystemTime::now(),
+        state: state.into(),
+        credential_id: None,
+        credential_valid_until: None,
+    };
+    for n in 0..32 {
+        vtc_service::groups::put_membership(ks, &join(n, "active"))
+            .await
+            .unwrap();
+    }
+    // A request that is not decided yet is not a class, shown or left out.
+    vtc_service::groups::put_membership(ks, &join(90, "pending"))
+        .await
+        .unwrap();
+    let all = show_classes(&tv, &alice).await;
+    assert_eq!(all["classes"].as_array().unwrap().len(), 33, "{all}");
+    assert!(all.get("ext").is_none(), "{all}");
+
+    for n in 32..35 {
+        vtc_service::groups::put_membership(ks, &join(n, "active"))
+            .await
+            .unwrap();
+    }
+    let (_, doc) = call(&tv, &alice, &uri("classes/show"), json!({})).await;
+    assert_conforms(&uri("classes/show"), &doc);
+    let params = payload(&doc);
+    assert_eq!(params["classes"], all["classes"], "{params}");
+    assert_eq!(
+        params["ext"],
+        json!({ "org.openvtc.events": { "classesOmitted": 3 } }),
+        "{params}"
+    );
+
+    let period = params["period"].as_str().unwrap();
+    let engine = MemberEngine::from_seed(&community_did(&tv).await, &[1; 32]).unwrap();
+    for (group, code) in [
+        ("grp-0034", CLASSES_ENROL_ERR_REQUEST_INVALID),
+        ("grp-0090", CLASSES_ENROL_ERR_CLASS_NOT_HELD),
+    ] {
+        let (_, doc) = call(
+            &tv,
+            &alice,
+            &uri("classes/enrol"),
+            json!({
+                "period": period,
+                "pcsIdentity": engine.identity().unwrap(),
+                "requests": [{ "classLabel": format!("group/{group}/{period}"), "request": "z1111" }],
+            }),
+        )
+        .await;
+        assert_eq!(tt_error_code(&doc), code, "{group}: {doc}");
+    }
+}
+
 // ─── anonymous registration ─────────────────────────────────────────────
 
 /// VTI-EVT-213 – 218, end to end: published once ten members hold a credential, the event
