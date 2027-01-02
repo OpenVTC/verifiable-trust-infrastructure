@@ -2,6 +2,113 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.75.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.74.0...vta-keyspaces-v0.75.0) — 2027-01-02
+
+
+### Added
+
+- **vta-service**: A list of did:webvh witnesses ([#3679](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3679))
+- **vta**: Tell the services that hold a revoked key ([#3632](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3632))
+
+* fix(vta): do not audit a delivered key as destroyed with a plan that names it
+
+  The entry that publishes a key delivered to a holder has a plan of its own,
+  which names that key. When such a plan lapsed or was replaced, the sweep wrote
+  a `did.keys.pendingDestroyed` row with outcome `success` for the key, although
+  the key was untouched and could be in use.
+
+  Each pending key is now looked up by its key id. One that is recorded as a key
+  of the identity, by whichever plan, is left alone and gets no such row. A key
+  that only the plan had is destroyed and audited as before, and a plan whose own
+  keys were applied is still kept with a security alert.
+
+
+
+### Fixed
+
+- Take the new messaging release, hold approval rules for every version of a task, and bound what a service reads ([#3710](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3710))
+
+* fix!: take the new messaging release, hold approval rules for every version of a task, and bound what a service reads
+
+  This change moves `main` to `affinidi-messaging-sdk` 0.63, `affinidi-tdk` 0.65 and the mediator crates of 0.74.1. With it come clearer limits on what a VTA and a VTC read and keep, approval rules that hold a task in all its versions, and fixes to backups, elections, rooms and key changes.
+
+  The release notes have the steps for operators.
+
+  ## What and why
+
+  **Messaging and documents**
+  - Senders that a service knows have places of their own among the messages it handles. When there is no room, a message stays at the mediator and is fetched later.
+  - Ids, encoded keys, signatures, lists of keys and sign-in documents have a stated maximum length. The same size applies to a sign-in document on every transport.
+  - At most 8 proofs are read on one document, and all of them have to name one signer.
+  - A service waits at most 5 seconds when it reads a partner's DID document again. A refusal says that a DID could not be looked up, and the log has the reason.
+  - A sender with a `did:scid` is recognised with and without its source.
+
+  **Approval rules**
+  - A rule for one version of a task holds every version, and the tasks that do the same. If several rules hold a task, the strictest applies.
+  - The passkey routes that the browser uses follow the rules of their tasks.
+  - `pnm approvals explain` shows every rule that holds a task.
+
+  **Credentials that others send**
+  - A credential counts as a relationship when the holder accepted it: deposited by a client, fetched by the VTA, or issued by a community that the VTA asked to join.
+
+  **Backups and keys**
+  - A restored VTA never gives out a key path again. A damaged backup restores as far as it can, and says what is damaged.
+  - `keys rotate-seed` and the task `vta/seeds/rotate` are switched off, because a VTA may not start again after a rotation. Imported keys work again in a VTA whose seed was rotated before.
+
+  **Elections**
+  - `pnm elections verify` compares the election with the ticket, and says what the board shows of a vote whatever its receipt is worth.
+  - The VTA reads the DID documents of the ballot box and the trustees when it takes the ticket.
+  - If a vote was sent and its receipt could not be checked yet, the VTA and `pnm` say so.
+
+  **Rooms**
+  - A room's profile whose author cannot be looked up is shown as not known yet.
+
+  **Hosted Contexts (`hcp`, off by default)**
+  - `hcp/management-client/get`, `set` and `removal-notice` are served in version 0.3, which takes long DIDs.
+  - A withdrawn entry is `deleted` in every status. Earlier withdrawals are corrected once.
+
+  **Logs and metrics**
+  - Requests are logged and counted under their route. `http_requests_total` now counts.
+
+  **Dependencies**
+  - `curve25519-dalek` 4.1.4, the fixed version of the 4.x line (RUSTSEC-2026-0620). The exception for it in `deny.toml` is gone.
+
+  ## Upgrade
+
+  - **Did you ever rotate the seed of this VTA, and has it run without a stop since then?** Do not stop it, not even for this update. Export a backup first (`pnm backup export`), import it into a new VTA (`pnm backup import --move`), and then stop the old one for good.
+  - **Backup first.** After you have restored a backup with this version, do not go back to an older one.
+  - **Order:** the mediator, the VTA, the VTC, then `pnm`, `cnm` and other clients.
+  - **Elections:** update the VTA and the clients that vote together. In an election with trustees, the first vote can be refused once. The VTA says when to try again.
+  - **DID documents:** one with more than 64 keys in a list, or more than 8 long ones such as post-quantum keys, is refused. Take old keys out before you update, and do not list more than that afterwards: this version does not stop you.
+  - **Approval rules:** if `policy.enforcement` is on, read the section on them in the release notes before you update. A rule may now ask for an approval where it did not before.
+  - **Logs and dashboards:** the field `uri=` of the request log is now `route=`, and the label `path` of the VTA's metrics holds the route. Change saved searches, alerts and dashboards.
+  - **Communities, groups and contacts** whose credentials nobody deposited in the VTA: deposit the credential once, or add the party to `[notifications] accept_from`.
+  - **Code that uses the crates:** raise `affinidi-tdk` and `affinidi-messaging-sdk` in the same step as `vta-sdk`. `CompiledPolicy` of `vta-policy` is a type of its own. `StoredCredential` of `vta-vault` has a new field, `accepted`.
+
+  ## Requirements
+
+  VTI-APV-001, VTI-APV-010, VTI-CTX-036, VTI-CTX-037, VTI-NTF-030, VTI-VOT-011, VTI-VOT-053
+
+  ## Backport
+
+  None from this pull request. `release/fig` gets its own, because the code differs.
+
+  ## Checklist
+
+  - [x] Targets `main` (or is a backport / `release-direct` PR into `release/<name>`)
+  - [x] No `version =` edits in any `Cargo.toml`
+  - [x] Tests cover the change; `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean
+
+- **vta**: Answer find-a-time and event tasks before telling the invitees ([#3693](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3693))
+
+The VTA stores the change and answers, then sends the notifications in the
+  background and without holding the store lock. What was not sent is still sent
+  by the sweeper, also after a restart. A deleted request leaves only the
+  withdrawals it owes, for at most seven days, and an invitation keeps the
+  withdrawals of earlier notifications until they are sent.
+
+
+
 ## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.73.0...vta-keyspaces-v0.74.0) — 2026-12-31
 
 
