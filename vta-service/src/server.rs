@@ -3965,7 +3965,7 @@ fn unenforced_policies_message(found: &vta_policy::UnenforcedPolicies) -> String
 }
 
 /// Build the operator-facing boot-refusal message for the missing-identity
-/// gate (P0.9b). Names the specific gap so the fix is obvious, and always
+/// gate (P0.9b). Says what is missing or where the cause is logged, and always
 /// points at the `--allow-degraded` escape hatch (mirrors CLAUDE.md's
 /// "operator errors should suggest the fix").
 fn missing_identity_message(config: &AppConfig) -> String {
@@ -3973,16 +3973,13 @@ fn missing_identity_message(config: &AppConfig) -> String {
         "vta_did is not configured — this VTA has no identity. Run `vta setup` \
          to provision one"
             .to_string()
-    } else if config.auth.jwt_signing_key.is_none() {
-        "auth.jwt_signing_key is not configured — the VTA can't issue access \
-         tokens. Run `vta setup`, or restore the key to config.toml"
-            .to_string()
     } else {
+        // Not by looking at the config: the key for session tokens is in the
+        // store, and why a key was not loaded is known where it was refused.
         format!(
-            "vta_did is set ({}) but its signing identity could not be loaded — \
-             the VTA key records may be missing from the store or the seed \
-             backend may be unreachable. Check the store data_dir and the \
-             secrets backend",
+            "this VTA ({}) could not set up its signing identity or the key for its \
+             session tokens. The cause is logged earlier in this start: look for \
+             a warning or error, mostly with the words `auth endpoints will not work`",
             config.vta_did.as_deref().unwrap_or_default()
         )
     };
@@ -6586,25 +6583,14 @@ mod tests {
         assert!(msg.contains("--allow-degraded"), "{msg}");
     }
 
+    /// With an identity configured the cause is the one logged, never a guess
+    /// from the config: it holds no session-token key on a VTA in order.
     #[test]
-    fn missing_identity_message_names_absent_jwt_key() {
-        // vta_did present, JWT signing key absent → the message must point at
-        // the JWT key, not the DID.
+    fn missing_identity_message_sends_to_the_logged_cause() {
         let msg = missing_identity_message(&cfg("vta_did = \"did:key:z6MkTest\"\n"));
-        assert!(msg.contains("auth.jwt_signing_key"), "{msg}");
-        assert!(!msg.contains("vta_did is not configured"), "{msg}");
-        assert!(msg.contains("--allow-degraded"), "{msg}");
-    }
-
-    #[test]
-    fn missing_identity_message_falls_back_to_key_material() {
-        // Both identity fields present but key material unloadable (the real
-        // gate reaches this arm when `init_auth` can't derive/find the keys).
-        let msg = missing_identity_message(&cfg(
-            "vta_did = \"did:key:z6MkTest\"\n[auth]\njwt_signing_key = \"AAAA\"\n",
-        ));
-        assert!(msg.contains("could not be loaded"), "{msg}");
         assert!(msg.contains("did:key:z6MkTest"), "{msg}");
+        assert!(msg.contains("logged earlier in this start"), "{msg}");
+        assert!(!msg.contains("vta setup"), "{msg}");
         assert!(msg.contains("--allow-degraded"), "{msg}");
     }
 
