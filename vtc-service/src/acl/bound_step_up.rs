@@ -90,6 +90,7 @@ use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
 use vti_specs::auth::step_up::approve_response::v0_8 as approve_response_v0_8;
 use vti_specs::auth::step_up::approver::attest::v0_2 as attest;
 use vti_specs::auth::step_up::requests::show::v0_1 as requests_show;
+use vti_trust_task_server::reject::details_within_bound;
 
 use crate::auth::session::now_epoch;
 use crate::server::AppState;
@@ -995,6 +996,10 @@ fn approve_request_payload(
 /// are alternatives (approve-response 0.8 consumer item 6a; requests/show 0.2
 /// consumer item 6; VTI-KEY-089): without 0.8 named, an approver whose key
 /// signs only for `authentication` is shut out of the hold.
+///
+/// An error's `details` may be 4,096 bytes long (SPEC §8.2.2), and a receiver
+/// ignores a longer one whole. Each `hint` repeats `stepUpRequest`, so where the
+/// three do not fit together the hints are left out and the request stays.
 pub fn refusal_details(request: &ApproveRequest) -> Value {
     let mut details = json!({
         "stepUpRequest": request.request,
@@ -1003,16 +1008,25 @@ pub fn refusal_details(request: &ApproveRequest) -> Value {
     if let Some(handoff) = &request.handoff {
         details["stepUpHandoff"] = handoff_details(handoff);
     }
+    if !details_within_bound(&details) {
+        for entry in details["expects"].as_array_mut().into_iter().flatten() {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("hint");
+            }
+        }
+        warn!(
+            fits = details_within_bound(&details),
+            "a step-up refusal's `details` exceeds the framework bound; left out the `expects` \
+             hints, which repeat `stepUpRequest`"
+        );
+    }
     details
 }
 
 /// The `expects` entries of [`refusal_details`]: approve-response 0.7, then
 /// 0.8, each with the same `hint`.
 fn response_expects(request: &approve_request::Payload) -> Value {
-    let reason = format!(
-        "a step-up by {} bound to this operation is required",
-        request.subject.as_str()
-    );
+    let reason = "a step-up by its `subject`, bound to this operation, is required";
     json!([
         {
             "typeUri": <approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI,
@@ -1689,6 +1703,50 @@ mod tests {
         assert_eq!(bytes.len(), 34);
     }
 
+    /// A step-up request for a subject of `did_len` characters, with one
+    /// passkey, one approver and a hand-off.
+    fn request_for(did_len: usize) -> ApproveRequest {
+        let subject = format!("did:peer:2.{}", "a".repeat(did_len - 11));
+        let request = approve_request_payload(
+            &subject,
+            "Y2hhbGxlbmdlLWNoYWxsZW5nZS1jaGFsbGVuZ2U",
+            "sha-256:abc",
+            "Invite a member",
+            Some(&options()),
+            &["did:key:z6MkApprover".to_string()],
+        )
+        .unwrap();
+        ApproveRequest {
+            request,
+            handoff: Some(StepUpHandoff {
+                handle: "A".repeat(22),
+                expires_at: 1_800_000_000,
+            }),
+        }
+    }
+
+    /// SPEC §8.2.2: `details` may be 4,096 bytes long, and a longer one is
+    /// ignored whole. The hints repeat the request, so they go first.
+    #[test]
+    fn a_refusal_leaves_out_the_hints_before_its_details_are_too_long() {
+        let short = refusal_details(&request_for(60));
+        assert!(details_within_bound(&short));
+        for entry in short["expects"].as_array().unwrap() {
+            assert_eq!(entry["hint"], short["stepUpRequest"]);
+        }
+
+        let long = refusal_details(&request_for(2_000));
+        assert!(details_within_bound(&long), "{long}");
+        let expects = long["expects"].as_array().unwrap();
+        assert_eq!(expects.len(), 2);
+        assert!(expects.iter().all(|e| e.get("hint").is_none()));
+        assert_eq!(
+            long["stepUpRequest"]["subject"].as_str().unwrap().len(),
+            2_000
+        );
+        assert_eq!(long["stepUpHandoff"]["handle"], "A".repeat(22));
+    }
+
     fn options() -> Value {
         json!({
             "challenge": "Y2hhbGxlbmdlLWNoYWxsZW5nZS1jaGFsbGVuZ2U",
@@ -1698,6 +1756,45 @@ mod tests {
             "userVerification": "preferred",
             "hints": [],
         })
+    }
+
+    /// Where the bound falls for the DIDs in use, with a request for a passkey: a
+    /// classical `did:peer` keeps the hints, one with post-quantum keys does not
+    /// fit even without them.
+    #[test]
+    fn the_subjects_did_decides_what_fits() {
+        let details = |subject: &str| {
+            let request = approve_request_payload(
+                subject,
+                &"c".repeat(43),
+                &"b".repeat(51),
+                &"r".repeat(180),
+                Some(&options()),
+                &[],
+            )
+            .unwrap();
+            refusal_details(&ApproveRequest {
+                request,
+                handoff: Some(StepUpHandoff {
+                    handle: "A".repeat(22),
+                    expires_at: 1_800_000_000,
+                }),
+            })
+        };
+        let mediator = format!("did:webvh:{}:mediator.example.com", "Q".repeat(46));
+        let classical = vta_sdk::did_peer::mint_tsp_peer(&mediator).unwrap().did;
+        let fits = details(&classical);
+        assert!(details_within_bound(&fits), "{classical}");
+        assert!(fits["expects"][0].get("hint").is_some(), "{classical}");
+
+        for length in [1_000, 3_000] {
+            let fits = details(&format!("did:peer:2.{}", "a".repeat(length - 11)));
+            assert!(details_within_bound(&fits), "{length}");
+            assert!(fits["expects"][0].get("hint").is_none(), "{length}");
+        }
+
+        let post_quantum = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap().did;
+        assert!(!details_within_bound(&details(&post_quantum)));
     }
 
     #[test]
