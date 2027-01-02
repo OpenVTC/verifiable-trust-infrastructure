@@ -82,7 +82,7 @@ build_android() {
   # short `-p` was dropped in v4; `-p 24` is forwarded to cargo as `--package 24`
   # and panics with "unknown package: 24".
   cargo ndk "${ndk_args[@]}" --platform "$ANDROID_API" -o "$TARGET_DIR/mobile/jniLibs" \
-    build -p vta-mobile-core --lib $CARGO_PROFILE_FLAG
+    build --locked -p vta-mobile-core --lib $CARGO_PROFILE_FLAG
 }
 
 # Generate the foreign-language bindings from the host build and assert the
@@ -103,7 +103,7 @@ check_bindings() {
   local out="$TARGET_DIR/bindings"
   rm -rf "$out"
   for lang in kotlin swift; do
-    cargo run -p vta-mobile-core --bin uniffi-bindgen -- \
+    cargo run --locked -p vta-mobile-core --bin uniffi-bindgen -- \
       generate --library "$lib" --language "$lang" --out-dir "$out/$lang"
   done
   # Kotlin lands under org/openvtc/vta/mobilecore/, Swift as VtaMobileCore.swift

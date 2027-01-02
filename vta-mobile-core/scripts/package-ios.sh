@@ -82,7 +82,9 @@ for cand in "$TARGET_DIR/$PROFILE_DIR/libvta_mobile_core.dylib" \
 done
 [ -n "$HOST_LIB" ] || { echo "  host library not found for bindgen" >&2; exit 1; }
 BIND="$STAGE/bindings"
-cargo run -p vta-mobile-core --bin uniffi-bindgen -- \
+# The same profile as the host library: with another one cargo builds every
+# dependency a second time.
+cargo run --locked -p vta-mobile-core --bin uniffi-bindgen $CARGO_PROFILE_FLAG -- \
   generate --library "$HOST_LIB" --language swift --out-dir "$BIND"
 
 cp "$BIND/VtaMobileCore.swift" "$OUT/Sources/VtaMobileCore.swift"
