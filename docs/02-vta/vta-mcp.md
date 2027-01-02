@@ -109,7 +109,8 @@ host (an agent memory plugin, say) uses the same way:
    the categories, actions and purposes asked for; `grantType: persistent` to
    ask for a grant the person elects to keep). The person decides on their
    own device, so the answer is usually `pending` with `retryAfterSeconds` and a
-   **grant handle** (`hcp-…`).
+   **grant handle** (`hcp-…`). The same request made again while it is pending
+   returns that handle, and the person is not asked again.
 2. `hcp_access_status` with the handle, once `retryAfterSeconds` have passed:
    the bridge resubmits the same request on the same thread (what the VTA
    matches on) and answers `pending`, `granted` (the grant's scope and expiry),

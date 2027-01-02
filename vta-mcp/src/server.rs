@@ -1556,7 +1556,8 @@ impl VtaMcp {
                        personal context (Human Context Protocol, hcp/grants/request). The person \
                        decides on their own device, so the first answer is usually `pending` with \
                        `retryAfterSeconds`: tell the person, then call hcp_access_status with the \
-                       returned handle. Returns a grant handle; the access token stays inside \
+                       returned handle. The same request made again while it is pending returns \
+                       the same handle. Returns a grant handle; the access token stays inside \
                        this bridge and is never shown to you.",
         annotations(
             title = "Request access to the person's context",
